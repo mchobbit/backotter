@@ -1939,8 +1939,9 @@ pub fn unrecorded(layout: &Layout, d: &Disk, t: &TargetDisk, opts: &Options, sys
 }
 
 /// Whether this run's partition stage wipes the targets: --only partition
-/// does; --through (and the plan, which ends in the --through command to
-/// run) skips it once status shows it done on every target, as exec does.
+/// does; --through (and the plan, --only plan too, which ends in the
+/// --through command to run) skips it once status shows it done on every
+/// target, as exec does.
 pub(crate) fn partition_runs(
     layout: &Layout,
     opts: &Options,
@@ -1948,7 +1949,7 @@ pub(crate) fn partition_runs(
     sys: &Sys,
     m: &Mapping,
 ) -> bool {
-    if let Some(s) = opts.only {
+    if let Some(s) = opts.only.filter(|s| *s != Stage::Plan) {
         return s == Stage::Partition;
     }
     let done = m
@@ -3809,9 +3810,7 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     release_holders(&out, &o2, &system, sys, &mut mapping);
     mapping.records = records(&out, &system, &mapping, sys, &fit);
     let whole = Options {
-        only: o2
-            .only
-            .filter(|s| !matches!(s, Stage::Plan | Stage::Status)),
+        only: o2.only.filter(|s| *s != Stage::Status),
         ..o2.clone()
     };
     mapping.partition_runs = partition_runs(&out, &whole, &system, sys, &mapping);

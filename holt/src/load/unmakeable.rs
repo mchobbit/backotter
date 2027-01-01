@@ -787,8 +787,13 @@ fn never_warning(
             format!("{refuses}; {IN_BACKUP}: {MOVE}, then dump and back up again")
         }
         (None, None) => {
-            let start = layout.filter(|l| needed(l, n).is_none());
-            let start = start.and_then(|l| start_without(l, n));
+            if let Some(need) = layout.and_then(|l| needed(l, n)) {
+                let text = format!(
+                    "{refuses}; {need}, so it can't be left out: {MOVE}, then dump and back up again"
+                );
+                return (text, option);
+            }
+            let start = layout.and_then(|l| start_without(l, n));
             let start = start.map_or(String::new(), |s| format!("; {s}"));
             format!(
                 "{refuses} unless it is run by hand and told to leave that disk out (--leave-out-disk {n}); {ELSEWHERE} (--exclude-disk {n} leaves it out){start}"
@@ -2173,6 +2178,22 @@ mod tests {
                 None,
             ),
             ("in an array", MEMBER, vec![], "", format!("; {clear}"), None),
+            (
+                "with / on it",
+                EMPTY_MBR,
+                vec![r#""mounts": [{"target": "/", "device": "sdb", "fstype": "ext4"}]"#],
+                "",
+                format!("; the system's / is on it, so it can't be left out: {MOVE}, then dump and back up again"),
+                None,
+            ),
+            (
+                "with a volume group",
+                EMPTY_MBR,
+                vec![r#""lvm": {"volume_groups": [{"name": "vg0", "physical_volumes": [{"name": "pv0", "device": "sdb"}]}]}"#],
+                "",
+                format!("; the volume group vg0 is on it, so it can't be left out: {MOVE}, then dump and back up again"),
+                None,
+            ),
             (
                 "beside an own tree",
                 EMPTY_MBR,

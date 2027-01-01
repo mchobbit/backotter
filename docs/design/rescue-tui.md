@@ -2021,15 +2021,13 @@ mount that refuses every mount).
     systems anew.  Go on's run is
     `--only` status's `next`, no `--erase`; RT12's second part runs the
     rest stage by stage.
-- **Found, not fixed (for holt):** `load --only plan --json` reports
-  every target's `will_erase` false and leaves `partition` out of
-  `writes` (`target::partition_runs` returns false for any `--only`
+- **Found, fixed in holt (2027-01-01):** `load --only plan --json`
+  reported every target's `will_erase` false and left `partition` out of
+  `writes` (`target::partition_runs` returned false for any `--only`
   other than partition), so the recorded rec-* plans (made with `--only
-  plan`) show no target as erased.  bko-rescue plans with `--through
-  plan`, which computes them; the fix in holt (`opts.only.filter(writes)`)
-  would touch text mode's `--only plan` notes, so it is left for a
-  holt change of its own.  (Since 2026-12-28 `--only plan` does report the
-  `only_copy` problems of the run that it plans, and fails by them.)
+  plan`) show no target as erased.  Now `--only plan` is the same plan as
+  `--through plan`, which bko-rescue uses: the same problems, notes,
+  `will_erase` and `writes`, in text mode too.
 - **Found in the mocks:** sizes of three figures are `32.0 GB` and `20.0
   GB`, not `32 GB` and `20 GB`; the decision's plain transcript asks
   `[1, 2, o, b]` where every list asks `[1-2, ...]`; the overview's "has

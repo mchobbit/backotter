@@ -1410,17 +1410,11 @@ fn check_listed(
         raw_notes.0.extend(same_system_beside(layout, &system, &mapping));
     }
     // A filesystem mounted nowhere at the dump, its only copy on a target
-    // this run wipes (load/unbacked.rs, audit r2stacks-3).  (`--only plan` says
-    // what the run that it plans is refused for.)
-    let planned = (opts.only == Some(Stage::Plan)).then(|| Options {
-        only: None,
-        ..opts.clone()
-    });
-    let planned = planned.as_ref().unwrap_or(opts);
+    // this run wipes (load/unbacked.rs, audit r2stacks-3).
     let only = super::unbacked::only_copy_problems(
         crate::other::Family::current(),
         layout,
-        planned,
+        opts,
         sys,
         &system,
         &mapping,
@@ -1432,7 +1426,7 @@ fn check_listed(
     problems.extend(super::zfslost::problems(
         crate::other::Family::current(),
         layout,
-        planned,
+        opts,
         sys,
         &system,
         &mapping,
@@ -1455,8 +1449,8 @@ fn check_listed(
     // Where bko-backup left something out, each target that isn't blank and
     // that this run would erase something on (load/left_out.rs).
     let writes = || {
-        let rows = || super::status::rows(given, planned, sys).0;
-        would_run(layout, planned, sys, &system, &mapping, &built, rows).writes
+        let rows = || super::status::rows(given, opts, sys).0;
+        would_run(layout, opts, sys, &system, &mapping, &built, rows).writes
     };
     problems.extend(securelevel_problem(crate::other::Family::current(), sys, writes));
     problems.extend(super::left_out::problems(layout, opts, sys, &system, &mapping, writes));
@@ -1500,8 +1494,8 @@ fn check_listed(
     // What an earlier bko-holt made goes on, and is warned of.
     let clashes = key_clashes(layout, opts, &built, &problems);
     if !clashes.is_empty() {
-        let rows = || super::status::rows(given, planned, sys).0;
-        let would = would_run(layout, planned, sys, &system, &mapping, &built, rows);
+        let rows = || super::status::rows(given, opts, sys).0;
+        let would = would_run(layout, opts, sys, &system, &mapping, &built, rows);
         let makes = would.partition || !would.remaking.is_empty();
         for c in clashes {
             if makes {
@@ -2541,6 +2535,43 @@ mod tests {
             assert!(out.contains(&format!("# ---- {st} ----\n")), "{st}");
         }
         assert!(out.contains("--through close --commit"), "{out}");
+    }
+
+    /// `--only plan` is the plan of the whole run: refused for what the same
+    /// options with no stage are, and with the same targets erased.
+    #[test]
+    fn only_plan_says_what_no_stage_says() {
+        let t = tree();
+        t.file("/k/pw", "pw").file("/k/empty", "");
+        let ls = format!(
+            "/usr/sbin/rustic-bko -P {} --repository /srv/r --password-file /k/pw --no-progress ls nosuch:/etc/fstab",
+            crate::load::archprofile::path()
+        );
+        let version = "/usr/sbin/rustic-bko --version";
+        let runner = FakeRunner::default()
+            .with(version, "rustic 0.11.4+backotter.4\n")
+            .exits(&ls, 1);
+        let s = Sys::new(t.root(), Box::new(runner), true);
+        let run = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw"];
+        let of = |more: &[&str]| {
+            let p = check(&layout(), &opts(&[&run[..], more].concat()), &s);
+            let erases = p.json.map(|j| (j.plan_sha256, j.partition_runs, j.writes));
+            (p.problems.0, p.notes.0, erases)
+        };
+        for (more, code) in [
+            (&["--snapshot", "nosuch"][..], Some(ProblemCode::BackupUnusable)),
+            (&["--key-file", "x=/k/empty"], Some(ProblemCode::KeyFileUnsafe)),
+            (&["--json"], None),
+        ] {
+            let whole = of(more);
+            let found = whole.0.iter().any(|p| Some(p.code) == code);
+            assert_eq!(found, code.is_some(), "{more:?}: {whole:?}");
+            if let Some((_, partition, writes)) = &whole.2 {
+                let stages = vec!["partition", "format"];
+                assert!(*partition && *writes == [("vdb".to_string(), stages)], "{whole:?}");
+            }
+            assert_eq!(of(&[more, &["--only", "plan"]].concat()), whole, "{more:?}");
+        }
     }
 
     #[test]

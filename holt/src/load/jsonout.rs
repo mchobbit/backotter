@@ -3684,6 +3684,8 @@ mod tests {
             [true, true, false]
         );
         assert_eq!(list(&doc, &["erase"]), ["/dev/vdb"]);
+        let named = on.doc(&dump, &format!("{erase} --only plan"));
+        assert_eq!(named.at(&["disks"]), doc.at(&["disks"]));
         // This session's record of the table: passes without --erase, and
         // the partition stage is done.
         let l = layout(&dump);
@@ -3696,6 +3698,8 @@ mod tests {
         let target = doc.at(&["disks", "0", "target"]).unwrap();
         assert_eq!(flags(target, &["recorded", "will_erase"]), [true, false]);
         assert_eq!(list(target, &["writes"]), ["format"]);
+        let named = on.doc(&dump, &format!("{args} --only plan"));
+        assert_eq!(named.at(&["disks"]), doc.at(&["disks"]));
         // It holds for the candidate too, be it the target or not; another
         // disk isn't ours.
         let elsewhere = on.doc(&dump, "--map vda=vdc");

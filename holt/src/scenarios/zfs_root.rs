@@ -841,6 +841,8 @@ fn a14_in_place_a_stale_same_named_pool_is_not_erased_unasked() {
         assert!(s[0].text.contains(w), "{w:?}: {}", s[0].text);
     }
     assert!(warned(&notes), "{notes:?}");
+    // `--only plan` says the same.
+    assert_eq!(zfs_stale_plan(&v, &t, &["--only", "plan"]), (p, notes));
     // The way through: named, it is erased as before; nothing else refused.
     let (p, notes) = zfs_stale_plan(&v, &t, &["--accept-empty", "vdb1"]);
     assert!(stale(&p).is_empty(), "{p:?}");

@@ -142,7 +142,8 @@ same way (`anduinos_signed_grub`).
 ### `load`
 
 1. **Initramfs:** the existing dracut step. No new code.
-2. **UEFI (V1, V2, V3):** an arm of its own in `boot_stage`, beside AnduinOS's:
+2. **UEFI (V1, V2, V3):** an arm of its own in `loader_steps`
+   (`load/commands/boot.rs`), before the generic GRUB one:
    - no `grub-install`; a note says that shim and GRUB are the restored ones;
    - `/boot/grub/grub.cfg` is remade with `grub-mkconfig -o`, if the dump has
      `grub-common` (V1, V3). `os-prober` is off for that, as for any system;

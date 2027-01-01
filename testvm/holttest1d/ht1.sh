@@ -5438,7 +5438,7 @@ rescue_rebuild() {
         if ht_status_read "$R/logs/rebuild-status-after-rescue.txt" sshk "$rkey" "$RHOLT load /mnt/share/layout.json ${map[*]} --only status"; then
             local st
             for st in partition format close; do
-                grep -q "^$st  *done" "$R/logs/rebuild-status-after-rescue.txt" || bad "status after bko-rescue's restore: $(grep "^$st " "$R/logs/rebuild-status-after-rescue.txt")"
+                grep -q "^$st  *done" "$R/logs/rebuild-status-after-rescue.txt" || { [[ $st == format ]] && ht_status_closed "$R/logs/rebuild-status-after-rescue.txt"; } || bad "status after bko-rescue's restore: $(grep "^$st " "$R/logs/rebuild-status-after-rescue.txt")"
             done
             grep -q "^next: nothing" "$R/logs/rebuild-status-after-rescue.txt" || bad "status after bko-rescue's restore: $(grep '^next' "$R/logs/rebuild-status-after-rescue.txt")"
         else
@@ -5767,10 +5767,11 @@ PY
             { harness "the load status after $tag couldn't be read: ssh got no answer (logs/rebuild-status-after-$tag.txt)"; continue; }
         if [[ $s == oneshot ]]; then
             # Once closed, mount, restore and boot can't be seen (status
-            # says so), just as after the staged run's close.
+            # says so), just as after the staged run's close; nor the file
+            # systems in a closed container (ht_status_closed).
             local st
             for st in partition format close; do
-                grep -q "^$st  *done" "$R/logs/rebuild-status-after-$s.txt" || bad "status after the one-command rebuild: $(grep "^$st " "$R/logs/rebuild-status-after-$s.txt")"
+                grep -q "^$st  *done" "$R/logs/rebuild-status-after-$s.txt" || { [[ $st == format ]] && ht_status_closed "$R/logs/rebuild-status-after-$s.txt"; } || bad "status after the one-command rebuild: $(grep "^$st " "$R/logs/rebuild-status-after-$s.txt")"
             done
             grep -q "^next: nothing" "$R/logs/rebuild-status-after-$s.txt" || bad "status after the one-command rebuild: $(grep '^next' "$R/logs/rebuild-status-after-$s.txt")"
         else

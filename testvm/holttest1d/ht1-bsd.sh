@@ -2784,7 +2784,7 @@ phase_rebuild() {
         if [[ $s == oneshot ]]; then
             local st
             for st in partition format close; do
-                grep -q "^$st  *done" "$R/logs/rebuild-status-after-$s.txt" || bad "status after the one-command rebuild: $(grep "^$st " "$R/logs/rebuild-status-after-$s.txt")"
+                grep -q "^$st  *done" "$R/logs/rebuild-status-after-$s.txt" || { [[ $st == format ]] && ht_status_closed "$R/logs/rebuild-status-after-$s.txt"; } || bad "status after the one-command rebuild: $(grep "^$st " "$R/logs/rebuild-status-after-$s.txt")"
             done
             grep -q "^next: nothing" "$R/logs/rebuild-status-after-$s.txt" || bad "status after the one-command rebuild: $(grep '^next' "$R/logs/rebuild-status-after-$s.txt")"
         else

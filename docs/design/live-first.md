@@ -194,7 +194,7 @@ They stay in the main restore, unlike D 208-213. Today a failed snapshot's are d
 back. Now they are renamed to `.bko-holt-<name>` in the same directory; but those of one that the backup hasn't got are deleted, as no later try makes it. Naming them back is a step of its own for each late one, also for one that is whole already, and never over a file that is there; its failure counts as one of that snapshot.
 That keeps their metadata exact and needs no more archiver runs.
 
-Limit: if the power fails before a late snapshot is made, Snapper's `info.xml` is there without its snapshot. Snapper then lists one that isn't there [NV: and doesn't use its number again]. If its cleanup deletes that directory, Go on makes the snapshot without its `info.xml`.
+Limit: if the power fails before a late snapshot is made, Snapper's `info.xml` is there without its snapshot. Snapper doesn't list it until Go on has made it (seen on Tumbleweed, test 1) [NV: whether it uses its number again]. If its cleanup deletes that directory, Go on makes the snapshot without its `info.xml`.
 Timeshift is a case for the design's stage 3, which brings its snapshots: it deletes all there is of a snapshot without `info.json` (comment above `tidy`), so a renamed one could be lost there.
 
 ### 3.8 bko-rescue
@@ -391,7 +391,7 @@ The three scripts (bko-stick-restore, bs1-restore, bko-realworld-1a) compare the
 4. MicroOS with an update waiting: slot 7 is there before boot, and started.
 5. Garuda: the menu lists the restored snapshots, with the source's dates, and one of them starts.
 6. A program of the restored system, run in boot, finds no secret in files, environment, command lines or open descriptors.
-7. bko-rescue: boot fails, Try again finishes with the password typed once.
+7. bko-rescue: boot fails after the password was wiped. Try again asks for it once more, and Go on finishes from boot without a second copy (backup-all-snapshots.md, "Try again and Go on").
 8. A cut right after a snapshot is listed as whole: every file of it against the backup.
 9. A second restore over a finished system, cut in the middle, then a restart: Go on starts at restore. Let through: exit 0, nothing missing.
 10. A hibernated system: Go on refuses.

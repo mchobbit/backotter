@@ -144,6 +144,26 @@ ht_status_read() {
     done
     return 1
 }
+# ht_status_closed FILE: whether FILE, `load --only status` after close, has format "not made
+# yet" only for what is in containers that close has closed: each device and each ZFS dataset
+# that format's row names must be one that assemble's row misses, or in a pool it misses.
+# Status can't look into a closed LUKS or GELI container, an array, a volume group or an
+# exported pool (next_stage in holt/src/load/status.rs), so there format's row says nothing of
+# what load made.  A file system outside them that is missing still counts.
+ht_status_closed() {
+    python3 -I -c '
+import re, sys
+t = open(sys.argv[1]).read()
+def row(name, what):
+    m = re.search(r"^%s .*\(%s: (.*)\)[ \t]*$" % (name, what), t, re.M)
+    return m.group(1).split(", ") if m else []
+missing = row("assemble", "missing")
+def closed(x):
+    node = re.sub(r" \([^()]*\)$", "", x)
+    return node in missing if node.startswith("/") else "pool " + node.split("/")[0] in missing
+made = row("format", "not made yet")
+sys.exit(not (made and all(map(closed, made))))' "$1"
+}
 # ht_load_stages FILE CMD...: the stages to run, on one line: CMD is load with
 # `--only plan`, its output kept in FILE.  Only a plan with btrfs snapshots to
 # make after boot has the stage snapshots, and an older bko-holt's never.

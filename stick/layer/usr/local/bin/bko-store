@@ -792,6 +792,8 @@ def raw_read(dev, size, sumfile):
 
 
 def size_words(n):
+    if 0 < n < 1 << 20:
+        return "less than 1 MiB"
     return "%.1f GiB" % (n / (1 << 30)) if n >= 1 << 30 else "%.0f MiB" % (n / (1 << 20))
 
 

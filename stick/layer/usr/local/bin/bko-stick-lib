@@ -457,7 +457,8 @@ v = json.load(open(sys.argv[1])).get(sys.argv[2])
 print("" if v is None else v)' "$1" "$2"
 }
 
-hsize() { awk -v b="$1" 'BEGIN { if (b >= 1073741824) printf "%.1f GiB", b / 1073741824; else printf "%.0f MiB", b / 1048576 }'; }
+# hsize BYTES: in words.  (bko-stick-backup's screens alone say "less than".)
+hsize() { awk -v b="$1" -v plain="$PLAIN" 'BEGIN { if (plain == "yes" && b > 0 && b < 1048576) printf "less than 1 MiB"; else if (b >= 1073741824) printf "%.1f GiB", b / 1073741824; else printf "%.0f MiB", b / 1048576 }'; }
 
 # menu DEFAULT OPTION...: numbered; sets PICK to the chosen index from 0.
 # Anything but a number on the list stops the run: nothing was changed.

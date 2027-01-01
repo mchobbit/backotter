@@ -156,6 +156,12 @@ Never saved, and that is no fault:
                       "  This PC has backups on the stick.  This one is added to them.\n", out)
         self.assertNotIn("PARTIAL", out)
 
+    def test_a_small_folder_isnt_0_mib(self):
+        self.assertIn("  what is in /home (less than 1 MiB): you left it out\n", self.screen("EXCL=(/home) CAND=([/home]=4096)"))
+        # (The other programs' screens stay as they are.)
+        self.assertEqual(self.go("for PLAIN in yes no; do hsize 4096; echo; hsize 0; echo; hsize 1048576; echo; done").stdout.split("REASON")[0].splitlines(),
+                         ["less than 1 MiB", "0 MiB", "1 MiB", "0 MiB", "0 MiB", "1 MiB"])
+
     def test_what_is_lost_or_made_says_so(self):
         for state, want in (
                 ("NEW_PART=yes OLD_AT=5 OLD_BKO=yes", "WARNING (--wipe-old-backups): the stick holds OLD BACKUPS where partition 4 goes.  It will be LOST."),
@@ -644,6 +650,7 @@ class Progress(unittest.TestCase):
         w = store.far_words
         self.assertEqual(w(self.status(int(3.9 * GIB), int(10.6 * GIB), 400), None), "  36% (3.9 GiB of 10.6 GiB), about 7 minutes left")
         self.assertEqual(w(self.status(5 << 20, 0), None), "  5 MiB read so far")
+        self.assertEqual(w(self.status(4096, 0), None), "  less than 1 MiB read so far")
         # (A raw volume's: rustic-bko reads a pipe, and can't tell how much comes.)
         self.assertEqual(w(self.status(GIB, 0, secs=60), 2 * GIB), "  50% (1.0 GiB of 2.0 GiB), about 1 minute left")
         self.assertEqual([store.time_words(x) for x in (0, 60, 61, 7100, 7200, 9000, 9100)],

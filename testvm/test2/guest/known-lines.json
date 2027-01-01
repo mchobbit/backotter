@@ -345,7 +345,7 @@
   "^!!! The following binary packages have been ignored due to non matching USE:$",
   "^=[a-z0-9]+(-[a-z0-9]+)*/\\S+( -?(X|[a-zN0-9_+-]+))*$",
   "^(NOTE: The --binpkg-respect-use=n option will prevent emerge|from ignoring these binary packages if possible\\.|Using --binpkg-respect-use=y will silence this warning\\.)$",
-  "^in-guest: emerge --sync failed: again in N s \\(N of N\\): ",
+  "^in-guest: (emerge --sync failed|the binhost's index wasn't fetched): again in N s \\(N of N\\): ",
   "^in-guest: held back, no build for this guest on the binhost yet:( [a-z0-9]+(-[a-z0-9]+)*/\\S+)+$",
   "^\\* [a-zN]+(-[a-zN]+)*/[\\w+.-]+ for (?!.*\\b(fail|error))[\\w -]+$",
   "^\\* (Found (kernel source directory|sources for kernel version):|Checking for suitable kernel configuration options ?\\.\\.\\.|N\\.N\\.N\\S*-gentoo\\S*)$"

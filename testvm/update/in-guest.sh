@@ -271,6 +271,30 @@ if [ "$(uname)" = Linux ] && [ -e /etc/gentoo-release ] && has emerge; then
     done
     cat /run/bko-sync.out; cat /run/bko-sync.err >&2
     rm -f /run/bko-sync.out /run/bko-sync.err
+    # The binhost's index, fetched before the plan below needs it.  When it
+    # can't be fetched, emerge says so on stderr, goes on with the copy it
+    # has and exits 0: with an old copy nearly every upgrade then looks
+    # unbuilt and is held back, and what is left builds from source (the
+    # guest's resolver had no answer: gentoo-systemd,
+    # t2v-20261231T1624-089d).  So a plan that isn't printed, again up to 10
+    # times a minute apart while it says that.  The plans below use the copy
+    # it fetched (the index has a TTL of an hour).  Any other failure of it
+    # is left for them to print.
+    tries=0
+    while :; do
+        emerge -puDN $o @world >/run/bko-index.out 2>&1
+        # "!!! [gentoo] Error fetching binhost package info from 'URL'", and
+        # the next line, which has the cause
+        why=$(tr -d '\r' </run/bko-index.out |
+            awk '/Error fetching binhost package info/ { f = 1 }
+                f && NF { $1 = $1; w = w s $0; s = " "; if (++n == 2) exit }
+                END { print w }')
+        rm -f /run/bko-index.out
+        [ -n "$why" ] || break
+        tries=$((tries + 1))
+        if [ $tries -ge 10 ]; then say "the binhost's index couldn't be fetched (10 tries): $why"; exit 1; fi
+        say "the binhost's index wasn't fetched: again in 60 s ($tries of 9): $why"; sleep 60
+    done
     # The binhost builds a version some hours after the tree has it, and its
     # builds with other USE flags over a day or two (glib 2.88.2's five on
     # 2026-11-11 from 09:25 to 13:10 UTC, this guest's the fourth, and one

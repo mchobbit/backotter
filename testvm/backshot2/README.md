@@ -542,9 +542,9 @@ tiers 1 and 2 and A8 not.
 
 **Sources** (`bs2lib/sources.py`, read at run time): every guest of
 `holt/tests/corpus/index.tsv` with a `src.json`, amd64 only.  `classify()`
-says "built" (bs2 runs it: today 94, every Linux source with a family, ZFS,
+says "built" (bs2 runs it: today 95, every Linux source with a family, ZFS,
 md and more than one disk too since 2026-12-17, Sculpt OS, and since
-2026-12-20 the 14 BSD sources, illumos' four HoltTest2 guests, Haiku and
+2026-12-20 the BSD sources, 15 today, illumos' four HoltTest2 guests, Haiku and
 Redox), "tier0"
 (its family has a tier 1 driver the source can't take: omnios58 and
 omnios58-mirror, not HoltTest2 sources, 2

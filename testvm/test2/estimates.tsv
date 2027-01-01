@@ -90,7 +90,7 @@ holt	holt:debian13-zfs	2.80	168	0.00	2.36	ht_rows.json r3all cinqcent PASS; r3al
 holt	holt:debian14	4.28	257	0.00	-	cinqcent deb14a 2026-12-15, all four phases in 257 s (source 58, backup 16, rebuild 110, verify 73; phases.tsv; ht1.sh in RAM; RAM-disk peak 2.6 GiB; os/debian14's bko-holt; its one judged diff, the key-file key slots' argon2 cost, approved by the user 2026-12-15; docs/design/debian14.md "The farm guest"), until Test2's own runs
 holt	holt:devuan6	2.65	159	0.00	2.38	ht_rows.json r3all chopin PASS; r3all_files.tsv left 1.88 GiB
 holt	holt:dragonfly6	15.38	923	0.00	0.01	ht_rows.json r3all cinqcent PASS; r3all_files.tsv left 0.01 GiB
-holt	holt:dragonfly6-uefi	15.38	923	0.00	-	as holt:dragonfly6 (the same files and rescuer), until measured (est.)
+holt	holt:dragonfly6-uefi	16.42	985	0.00	-	czerny dflygpt2 PASS 2027-01-01, all four phases in 985 s (source 50, backup 752, rebuild 71, verify 112; phases.tsv; ht1-bsd.sh in RAM; RAM-disk peak 1.5 GiB), until Test2's own runs
 holt	holt:fedora44	3.60	216	0.00	5.39	ht_rows.json r3all chopin PASS; r3all_files.tsv left 4.25 GiB
 holt	holt:fedora44-uefi	5.18	311	0.00	5.38	ht_rows.json r3all chopin PASS; r3all_files.tsv left 4.25 GiB
 holt	holt:freebsd14	4.75	285	0.00	0.01	ht_rows.json r3all chopin PASS; r3all_files.tsv left 0.01 GiB

@@ -42,9 +42,9 @@ class Classes(unittest.TestCase):
             self.assertEqual(F.hooks(g, K.dump(g)).tier1, BSD.TIER1, g)
             self.assertIn(g, B.OTHER_SOURCES)
             self.assertEqual(B.n_of(20, g), 20)
-            # Tier 2 on the UEFI ones only (alpinebsd, freebsd15-geli, freebsd15-geli-ufs).
+            # Tier 2 on the UEFI ones only (alpinebsd, dragonfly6-uefi, freebsd15-geli, freebsd15-geli-ufs).
             self.assertEqual(B.tier2_of(g, list(B.SOURCES)) > 0, S.uefi(g), g)
-        self.assertEqual({g for g in BSD_GUESTS if S.uefi(g)}, {"alpinebsd", "freebsd15-geli", "freebsd15-geli-ufs"})
+        self.assertEqual({g for g in BSD_GUESTS if S.uefi(g)}, {"alpinebsd", "dragonfly6-uefi", "freebsd15-geli", "freebsd15-geli-ufs"})
         self.assertFalse(BSD.is_bsd("debian13") or BSD.is_bsd("omnios60") or BSD.is_bsd("nosuch"))
 
     def test_seconds_reuse_nothing(self):

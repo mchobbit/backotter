@@ -1004,7 +1004,7 @@ fn a_group_that_lvm_wont_make_on_a_data_disk_can_be_left_out() {
         all.next().unwrap()
     };
     let text = refusal(&v);
-    let both = "then dump and back up again; or give load --leave-out-disk sdk to restore without sdk; or, if the source is gone, give load --leave-out-vg nas to restore everything but that group (";
+    let both = "then dump and back up again; or give load --leave-out-disk sdk to restore without sdk; or, if the source is gone, give load --leave-out-vg nas to restore everything but that group";
     assert!(text.contains(both), "{text}");
     // The dump says it with the option that bko-rescue and the stick offer.
     let warned = |v: &Value| {

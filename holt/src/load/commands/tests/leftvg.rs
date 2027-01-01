@@ -124,7 +124,7 @@ fn plan_of(v: &Value, args: &[&str]) -> (LeftOut, Built) {
 }
 
 const OUT: &[&str] = &["--leave-out-vg", "debvg"];
-const WAY: &str = "; or, if the source is gone, give load --leave-out-vg debvg to restore everything but that group (bko-rescue and the rescue stick don't offer that: run bko-holt load by hand, in a shell)";
+const WAY: &str = "; or, if the source is gone, give load --leave-out-vg debvg to restore everything but that group";
 
 /// The plan of V with OUT, which nothing is wrong with.
 #[track_caller]
@@ -137,6 +137,10 @@ fn without(v: &Value) -> (LeftOut, Built) {
 
 fn texts(left: &LeftOut) -> Vec<&str> {
     left.problems.iter().map(|p| p.text.as_str()).collect()
+}
+
+fn notes(left: &LeftOut) -> Vec<&str> {
+    left.notes.iter().map(|n| n.text.as_str()).collect()
 }
 
 /// Why OUT is refused for V.
@@ -159,9 +163,111 @@ fn the_refusal_names_the_option() {
     }
     let problems = super::built_from(&twins(), &[]).problems;
     let way = format!(
-        "give load --leave-out-vg {TWIN_ID} (the one on vda1) or --leave-out-vg {DEBVG_ID} (the one on vda2) to restore everything but that group ("
+        "give load --leave-out-vg {TWIN_ID} (the one on vda1) or --leave-out-vg {DEBVG_ID} (the one on vda2) to restore everything but that group"
     );
     assert_has!(problems, &way);
+}
+
+/// The fields of V's only refusal, as --json has them.
+#[track_caller]
+fn refusal_fields(v: &Value) -> Value {
+    let plan = super::built_from(v, &[]);
+    let all = plan.coded_problems();
+    let [p] = &all[..] else {
+        panic!("{all:#?}");
+    };
+    assert_eq!(p.code.as_str(), "unsupported");
+    Value::Obj(p.fields.clone())
+}
+
+/// What a menu needs to offer the option: why, each way with the words that the
+/// option takes, and what is missing then, as the plan says it afterwards.
+#[test]
+fn the_refusal_has_the_ways_as_fields() {
+    for (v, why) in [(exported(), "exported"), (too_big(), "pv_too_big")] {
+        let p = refusal_fields(&v);
+        assert_eq!(p.get_str("vg"), Some("debvg"));
+        assert_eq!(p.get_str("why"), Some(why));
+        let says = p.get_str("says").unwrap();
+        let text = &super::built_from(&v, &[]).problems[0];
+        assert!(text.starts_with(&format!("{says}: ")), "{says}\n{text}");
+        assert_eq!(p.arr_at(&["needed"]).len(), 0);
+        let [way] = p.arr_at(&["leave_out_vg"]) else {
+            panic!("{p:#?}");
+        };
+        assert_eq!(way.get("vgs"), Some(&json(r#"["debvg"]"#)));
+        let group = format!(r#"[{{"name": "debvg", "uuid": "{DEBVG_ID}", "on": ["vda2"]}}]"#);
+        assert_eq!(way.get("groups"), Some(&json(&group)));
+        let volumes = json(r#"["debvg/swap", "debvg/boot"]"#);
+        assert_eq!(way.get("volumes"), Some(&volumes));
+        assert_eq!(way.get("mounts"), Some(&json(r#"["/srv"]"#)));
+
+        // The plan with the option has the same of it, in its note.
+        let (left, _) = without(&v);
+        let [note] = left.notes.as_slice() else {
+            panic!("{:#?}", left.notes);
+        };
+        assert_eq!(note.code.as_str(), "vg_left_out");
+        for key in ["volumes", "mounts", "missing"] {
+            assert_eq!(note.field(key), way.get(key), "{key}");
+        }
+        assert_eq!(note.str_field("name"), Some("debvg"));
+        assert_eq!(note.str_field("uuid"), Some(DEBVG_ID));
+        let clauses = way.arr_at(&["missing"]).iter();
+        let clauses: Vec<&str> = clauses.filter_map(Value::as_str).collect();
+        assert!(clauses.len() > 3, "{clauses:?}");
+        let said = format!("--leave-out-vg: WARNING: {}", clauses.join("; "));
+        assert_eq!(note.text, said);
+    }
+}
+
+/// Of two with one name each that can go is a way, by its UUID, and one that
+/// the system needs is none: the fields say why.
+#[test]
+fn the_refusals_fields_tell_two_groups_of_one_name_apart() {
+    let vgs = |p: &Value| -> Vec<Value> {
+        let ways = p.arr_at(&["leave_out_vg"]).iter();
+        ways.filter_map(|w| w.get("vgs").cloned()).collect()
+    };
+    let one = |id: &str| json(&format!(r#"["{id}"]"#));
+    let p = refusal_fields(&twins());
+    assert_eq!(p.get_str("why"), Some("same_name"));
+    assert_eq!(vgs(&p), [one(TWIN_ID), one(DEBVG_ID)]);
+    assert_eq!(
+        p.str_at(&["leave_out_vg", "0", "groups", "0", "on", "0"]),
+        Some("vda1")
+    );
+
+    let mut v = twins();
+    set(&mut v, "storage.fstab.1.file", "/usr");
+    let p = refusal_fields(&v);
+    assert_eq!(vgs(&p), [one(TWIN_ID)]);
+    let needed = format!(
+        r#"[{{"name": "debvg", "uuid": "{DEBVG_ID}", "on": ["vda2"], "why": "the system's /usr is on it"}}]"#
+    );
+    assert_eq!(p.get("needed"), Some(&json(&needed)));
+
+    // Alone, and needed: no way.
+    let mut v = exported();
+    set(&mut v, "storage.fstab.2.file", "/usr");
+    let p = refusal_fields(&v);
+    assert_eq!(vgs(&p), [Value::Null; 0]);
+    assert_eq!(p.get("needed"), Some(&json(&needed)));
+
+    // Neither comes back, as both were exported: both go, or neither does.
+    let mut v = twins();
+    for i in [0, 1] {
+        let status = vec!["EXPORTED", "RESIZEABLE", "READ", "WRITE"];
+        set(
+            &mut v,
+            &format!("storage.lvm.volume_groups.{i}.status"),
+            status,
+        );
+    }
+    let p = refusal_fields(&v);
+    let both = json(&format!(r#"["{DEBVG_ID}", "{TWIN_ID}"]"#));
+    assert_eq!(vgs(&p), [both]);
+    assert_eq!(p.arr_at(&["leave_out_vg", "0", "groups"]).len(), 2);
 }
 
 /// Where the option would be refused, the refusal says why in its place.
@@ -226,13 +332,13 @@ fn the_group_is_left_out_and_everything_else_restored() {
 fn the_plan_says_what_is_missing() {
     let (left, _) = without(&too_big());
     assert_eq!(
-        left.notes,
+        notes(&left),
         [format!(
             "--leave-out-vg: WARNING: volume group debvg (UUID {DEBVG_ID}, on vda2) isn't made, so these are missing: its volumes debvg/swap and debvg/boot, what was mounted at /srv; vda2 is made and left blank; the backup has files of /srv: they are restored into the filesystem above, which needs the room for it; the restored system's lines for /srv and swap get nofail, so that it starts without them"
         )]
     );
     let (left, _) = without(&exported());
-    let note = &left.notes[0];
+    let note = notes(&left)[0];
     assert_has!(
         note,
         "; the backup has no files of /srv; the backup has nothing of debvg/boot; "
@@ -241,7 +347,7 @@ fn the_plan_says_what_is_missing() {
     let mut v = too_big();
     set(&mut v, "storage.mounts.2.used_bytes", 3u64 << 30);
     assert_has!(
-        without(&v).0.notes,
+        notes(&without(&v).0),
         "which needs the room for it (3 GiB on the source); "
     );
 
@@ -254,10 +360,10 @@ fn the_plan_says_what_is_missing() {
     );
     let (left, plan) = without(&v);
     assert_has!(
-        left.notes,
+        notes(&left),
         "; the backup's image of debvg/boot isn't written, and stays in the backup"
     );
-    assert_lacks!(left.notes, "nothing of");
+    assert_lacks!(notes(&left), "nothing of");
     assert_lacks!(every_command(&plan), "raw-write");
     let mut v = exported();
     set(&mut v, &format!("{DEBVG}.logical_volumes"), json("[]"));
@@ -267,7 +373,7 @@ fn the_plan_says_what_is_missing() {
         .truncate(2);
     let (left, plan) = without(&v);
     assert_eq!(
-        left.notes,
+        notes(&left),
         [format!(
             "--leave-out-vg: WARNING: volume group debvg (UUID {DEBVG_ID}, on vda2) isn't made; vda2 is made and left blank"
         )]
@@ -312,6 +418,9 @@ fn a_group_that_load_can_make_is_not_left_out() {
         plan.problems,
         "--leave-out-vg debvg: load can make that group again"
     );
+    let all = plan.coded_problems();
+    let p = all.iter().find(|p| p.str_field("vg") == Some("debvg"));
+    assert_eq!(p.unwrap().str_field("uuid"), Some(DEBVG_ID));
 }
 
 #[test]
@@ -355,8 +464,8 @@ fn of_two_groups_of_one_name_one_is_left_out() {
     );
     assert_lacks!(commands, "000021");
     assert_lacks!(commands, "--nofail");
-    assert_has!(left.notes, "on vda1) isn't made");
-    assert_lacks!(left.notes, "/srv");
+    assert_has!(notes(&left), "on vda1) isn't made");
+    assert_lacks!(notes(&left), "/srv");
 
     let (left, plan) = plan_of(
         &v,
@@ -375,7 +484,7 @@ fn of_two_groups_of_one_name_one_is_left_out() {
     assert_has!(commands, "--uuid bkoLVM-0000-0000-0000-0000-0000-000021 ");
     assert_lacks!(commands, "000011");
     assert_lacks!(commands, "dadadada");
-    assert_has!(left.notes, "on vda2) isn't made");
+    assert_has!(notes(&left), "on vda2) isn't made");
 
     // Not both, where either alone is enough.
     let (left, _) = plan_of(&v, &["--leave-out-vg", DEBVG_ID, "--leave-out-vg", TWIN_ID]);
@@ -484,7 +593,7 @@ fn a_group_that_the_command_line_names_is_not_left_out() {
     );
     let (left, _) = without(&v);
     assert_has!(
-        left.notes,
+        notes(&left),
         "the kernel's command line has resume=UUID=5e5e5e5e-0000-4000-8000-000000000009, which is on it: each start may wait for that"
     );
 }
@@ -515,7 +624,7 @@ fn what_else_is_on_the_group() {
         &array(r#"[{"device": "dm-0"}, {"device": "dm-1"}]"#),
     );
     let (left, plan) = without(&v);
-    assert_has!(left.notes, "the md array md0 on it");
+    assert_has!(notes(&left), "the md array md0 on it");
     assert_lacks!(every_command(&plan), "mdadm --create");
 
     let mut v = too_big();
@@ -557,7 +666,7 @@ fn what_else_is_on_the_group() {
             );
         } else {
             let (left, plan) = without(&v);
-            assert_has!(left.notes, "the volume group inner on it");
+            assert_has!(notes(&left), "the volume group inner on it");
             assert_lacks!(every_command(&plan), "vgcfgrestore");
         }
     }
@@ -594,7 +703,7 @@ fn what_assemble_makes_for_the_group_gets_no_old_label() {
     let last = assemble.last().unwrap();
     assert_has!(last, "wipefs --all --types LVM2_member /dev/md");
     assert_has!(assemble, "mdadm --create");
-    assert_has!(left.notes, "md0 is made and left blank");
+    assert_has!(notes(&left), "md0 is made and left blank");
 }
 
 /// The restored system's lines for what was on the group get `nofail`, before
@@ -631,7 +740,7 @@ fn the_restored_system_starts_without_the_group() {
         "--nofail fstab /dev/debvg/swap none --nofail fstab /srv/www /www --nofail crypttab safe /dev/debvg/boot\n"
     );
     assert_has!(
-        left.notes,
+        notes(&left),
         "lines for swap, /www and safe (crypttab) get nofail"
     );
 
@@ -645,7 +754,7 @@ fn the_restored_system_starts_without_the_group() {
     let (left, plan) = without(&v);
     assert_has!(boot_text(&plan), "--nofail fstab LABEL=films /films");
     assert_has!(
-        left.notes,
+        notes(&left),
         "the restored system's line for /films, which may be on it too, gets nofail"
     );
 
@@ -657,7 +766,7 @@ fn the_restored_system_starts_without_the_group() {
         .remove(2);
     let (left, _) = without(&v);
     assert_has!(
-        left.notes,
+        notes(&left),
         "; something other than /etc/fstab mounted /srv: load leaves that as it is"
     );
 }

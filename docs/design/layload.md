@@ -1548,7 +1548,12 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   - Each stage needs the same: all of them, and `status`, then work from one
     layout without the group, so also after a reboot and in a run again after
     a stop.
-  - bko-rescue and the rescue stick don't offer it: run load by hand.
+  - bko-rescue (Linux, BSD, illumos and Haiku sticks alike) and the Linux
+    stick's bko-stick-restore offer it (the user, 2027-01-01; it comes with the
+    next images).  They ask only when the refusal has a way in its JSON
+    (`leave_out_vg`, holt-json.md, "Plan problems"), with load's reason and
+    its list of what is missing.  No is the default.  The yes answers nothing
+    else: an only copy and the erase are asked about on their own.
 - `--leave-out-disk SRC`: a backup that is the system's own tree only:
   SteamOS (steamos.md), and since 2026-12-15 (audit r2bugreport-1, -2;
   load/unbacked.rs) KDE Linux, Tiny Hat, Puppy, EasyOS and Ubuntu Core,

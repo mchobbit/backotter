@@ -218,13 +218,25 @@ impl Refusal<'_> {
         }
     }
 
+    /// Its `why` in --json (holt-json.md, "Plan problems", `unsupported`).
+    fn code(&self) -> &'static str {
+        match self.why {
+            Wont::SameName => "same_name",
+            Wont::Exported => "exported",
+            Wont::PastTheEnd { .. } => "pv_too_big",
+        }
+    }
+
     /// The ways to restore LAYOUT without them, as the end of a sentence; and
     /// the option for it that bko-rescue and the stick offer, if one does.
     fn ways(&self, layout: &Layout) -> (String, Option<&'static str>) {
         let disks = without_disks(layout, &self.groups);
-        let option = disks.is_some().then_some("--leave-out-disk");
-        let disks = disks.unwrap_or_default();
-        (disks + &layout.way_without_vgs(&self.groups), option)
+        let vgs = layout.ways_without_vgs(&self.groups);
+        let option = match &disks {
+            Some(_) => Some("--leave-out-disk"),
+            None => vgs.any().then_some("--leave-out-vg"),
+        };
+        (disks.unwrap_or_default() + &vgs.text(), option)
     }
 }
 
@@ -309,7 +321,11 @@ impl Builder<'_> {
                 r.ways(layout).0
             );
             self.refused_groups.insert(r.name.to_string());
-            self.coded(Problem::new(ProblemCode::Unsupported, text).with("vg", r.name));
+            let p = Problem::new(ProblemCode::Unsupported, text)
+                .with("vg", r.name)
+                .with("why", r.code())
+                .with("says", r.says());
+            self.coded(layout.ways_without_vgs(&r.groups).fields(p));
         }
     }
 

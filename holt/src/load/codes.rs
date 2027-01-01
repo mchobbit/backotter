@@ -165,6 +165,7 @@ codes! {
         DuplicateName => "duplicate_name",
         Bystanders => "bystanders",
         NotRestored => "not_restored",
+        VgLeftOut => "vg_left_out",
         LiveMayNotFit => "live_may_not_fit",
         SnapshotsMayNotFit => "snapshots_may_not_fit",
         Other => "other",

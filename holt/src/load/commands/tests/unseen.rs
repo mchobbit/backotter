@@ -378,7 +378,7 @@ fn the_dump_warns_of_each_group_that_load_refuses() {
                 "the restore would stop there with the disks wiped",
                 &format!("bko-holt load refuses this layout{unless}"),
             );
-            assert_eq!(dump_warnings(&v), [(dumps, None)]);
+            assert_eq!(dump_warnings(&v), [(dumps, Some("--leave-out-vg"))]);
             assert_has!(
                 problem,
                 "; or, if the source is gone, give load --leave-out-vg "

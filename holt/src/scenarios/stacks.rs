@@ -570,7 +570,7 @@ fn a_group_that_load_refuses_is_warned_of_at_the_dump() {
         if let [mark] = of.as_slice() {
             let text = mark.get_str("text").unwrap();
             assert!(w.iter().any(|w| w == text), "{w:#?}");
-            assert_eq!(mark.get("accept"), Some(&Value::Null));
+            assert_eq!(mark.get_str("accept"), Some("--leave-out-vg"));
             assert!(text.contains("give load --leave-out-vg "), "{text}");
             assert!(marked.is_none(), "{inactive}");
             assert!(

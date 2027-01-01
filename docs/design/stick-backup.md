@@ -600,12 +600,11 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   check for the dump and load).  Since 2027-01-01 also a volume group that LVM
   can't make or activate again: an exported one, one of two with the same
   name, or one with a PV bigger than its device (load/unseen.rs, one rule for
-  the dump and load).  Its warning names `--leave-out-vg`, which is for load
-  run by hand, so `accept` is null, and `--leave-out-disk` where that is a way
-  too: then `accept` is that.
+  the dump and load).  `accept` is `--leave-out-disk` where that is a way, else
+  `--leave-out-vg`, and null where the system needs the group.
   `bko-store warnings LAYOUT` sorts them: `refused`, `ask` (the restore
-  needs a decision: it asks about `--leave-out-disk`, and stops, naming the
-  option, without `--accept-empty` or `--accept-luks-defaults`),
+  needs a decision: it asks about `--leave-out-disk` and `--leave-out-vg`, and
+  stops, naming the option, without `--accept-empty` or `--accept-luks-defaults`),
   `warning`, `kept` (advice to keep the LUKS2 header files, which the backup
   does: log only).  The confirm screen shows the first ten, `--dry-run`'s
   too; the log has all.  With a `refused` or an `ask` the backup still runs,

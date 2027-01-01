@@ -17,7 +17,7 @@
 //! What is left out is in the new layout's `storage.lvm.left_out`, an object
 //! for each group (`of`), for the plan, for close and for the boot stage.
 
-use super::codes::{Problem, ProblemCode};
+use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::{Builder, Cmd, own_exe};
 use super::layout::Layout;
 use super::rawvol::mapper_name;
@@ -28,10 +28,6 @@ use crate::mounts;
 use crate::other::Family;
 use crate::report::human;
 use std::collections::BTreeSet;
-
-/// What bko-rescue and the stick's menus don't offer.
-const BY_HAND: &str =
-    "bko-rescue and the rescue stick don't offer that: run bko-holt load by hand, in a shell";
 
 /// Why LVM won't make a volume group again, or activate it.
 //
@@ -162,7 +158,7 @@ impl Line {
 pub(crate) struct LeftOut {
     /// The layout without the groups.
     pub layout: Layout,
-    pub notes: Vec<String>,
+    pub notes: Vec<Note>,
     pub problems: Vec<Problem>,
 }
 
@@ -669,9 +665,9 @@ impl Groups<'_> {
         .collect()
     }
 
-    /// What the backup has of their files, as an end of a sentence.  PATHS:
-    /// where they were mounted.
-    fn files(&self, paths: &[String]) -> String {
+    /// What the backup has of their files, each as a clause.  PATHS: where they
+    /// were mounted.
+    fn files(&self, paths: &[String]) -> Vec<String> {
         let sources = self.list("backup_sources");
         let is_source = |p: &&String| {
             sources.is_empty() || sources.iter().any(|s| s.get_str("path") == Some(p))
@@ -712,12 +708,13 @@ impl Groups<'_> {
         if !lost.is_empty() {
             out.push(format!("the backup has nothing of {}", and(&lost)));
         }
-        out.join("; ")
+        out
     }
 
-    /// What the plan says of how the system starts without them.
-    fn start(&self, paths: &[String]) -> String {
-        let mut out = String::new();
+    /// What the plan says of how the system starts without them, each as a
+    /// clause.
+    fn start(&self, paths: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
         for perhaps in [false, true] {
             let lines = self.lines().into_iter().filter(|(.., p)| *p == perhaps);
             let what = once(lines.map(|(_, what, _)| what));
@@ -729,13 +726,13 @@ impl Groups<'_> {
             } else {
                 ""
             };
-            out += &format!(
-                "; the restored system's line{} for {}{may} get{} nofail, so that it starts without {}",
+            out.push(format!(
+                "the restored system's line{} for {}{may} get{} nofail, so that it starts without {}",
                 if what.len() == 1 { "" } else { "s" },
                 and(&what),
                 if what.len() == 1 { "s" } else { "" },
                 if what.len() == 1 { "it" } else { "them" },
-            );
+            ));
         }
         let in_fstab = |p: &&String| {
             let mut lines = self.list("fstab").iter();
@@ -743,15 +740,15 @@ impl Groups<'_> {
         };
         let other: Vec<String> = paths.iter().filter(|p| !in_fstab(p)).cloned().collect();
         if !other.is_empty() {
-            out += &format!(
-                "; something other than /etc/fstab mounted {}: load leaves that as it is, and it may fail at each start",
+            out.push(format!(
+                "something other than /etc/fstab mounted {}: load leaves that as it is, and it may fail at each start",
                 and(&other)
-            );
+            ));
         }
         if let Some(word) = self.words().into_iter().find(|w| is_resume(w)) {
-            out += &format!(
-                "; the kernel's command line has {word}, which is on it: each start may wait for that, a minute and a half as a rule, and then goes on, until you take the word out"
-            );
+            out.push(format!(
+                "the kernel's command line has {word}, which is on it: each start may wait for that, a minute and a half as a rule, and then goes on, until you take the word out"
+            ));
         }
         out
     }
@@ -859,70 +856,165 @@ impl Layout {
         }
     }
 
-    /// The other way on where the plan refuses the groups SAME, all of one
-    /// name, within a sentence: to leave out as few as it takes, or why that
-    /// can't be.
-    pub(crate) fn way_without_vgs(&self, same: &[&Value]) -> String {
-        let word = |g: &Value| {
-            let word = if same.len() > 1 { "id" } else { "name" };
-            g.get_str(word).unwrap_or_default().to_string()
-        };
+    /// The ways to restore everything but groups of SAME, which the plan
+    /// refuses and which are all of one name.
+    pub(crate) fn ways_without_vgs<'a>(&'a self, same: &[&'a Value]) -> Ways<'a> {
         let bytes = |dev: &str| self.device(dev)?.get_u64("size_bytes");
         // All but one that LVM makes then; else all of them.
-        let mut ways: Vec<(Vec<&Value>, String)> = Vec::new();
+        let mut all: Vec<Vec<&Value>> = Vec::new();
         for (i, kept) in same.iter().enumerate() {
             if same.len() > 1 && wont_make(kept, 1, bytes).is_none() {
                 let rest = same.iter().enumerate().filter(|(j, _)| *j != i);
-                let rest = rest.map(|(_, g)| *g).collect();
-                ways.push((rest, "everything but that group".to_string()));
+                all.push(rest.map(|(_, g)| *g).collect());
             }
         }
-        if ways.is_empty() {
-            let what = if same.len() > 1 {
+        let leaves_all = all.is_empty();
+        if leaves_all {
+            all.push(same.to_vec());
+        }
+        let (mut can, mut needed) = (Vec::new(), Vec::new());
+        for groups in all {
+            let mut needs = groups
+                .iter()
+                .filter_map(|g| Some((*g, Groups::new(self, vec![g]).needed()?)));
+            match needs.next() {
+                None => can.push(groups),
+                Some(need) => needed.push(need),
+            }
+        }
+        Ways {
+            layout: self,
+            several: same.len() > 1,
+            leaves_all,
+            can,
+            needed,
+        }
+    }
+}
+
+/// The ways to restore everything but one or more volume groups, all of one
+/// name, that LVM can't make or activate.
+pub(crate) struct Ways<'a> {
+    layout: &'a Layout,
+    /// Whether the source has more than one group of that name.
+    several: bool,
+    /// Whether a way leaves all of them out.
+    leaves_all: bool,
+    /// Each way: the groups that it leaves out, as few as it takes.
+    can: Vec<Vec<&'a Value>>,
+    /// The groups that can't be left out, each with the reason.
+    needed: Vec<(&'a Value, String)>,
+}
+
+impl Ways<'_> {
+    /// Whether there is one.
+    pub(crate) fn any(&self) -> bool {
+        !self.can.is_empty()
+    }
+
+    /// What --leave-out-vg takes for the group G.
+    fn word<'v>(&self, g: &'v Value) -> &'v str {
+        let key = if self.several { "id" } else { "name" };
+        g.get_str(key).unwrap_or_default()
+    }
+
+    /// They, as the end of a sentence; or why there is none.
+    pub(crate) fn text(&self) -> String {
+        if self.any() {
+            let flags = self.can.iter().map(|groups| {
+                let words: Vec<&str> = groups.iter().map(|g| self.word(g)).collect();
+                let on: Vec<&str> = groups.iter().flat_map(|g| pvs_of(g)).collect();
+                let on = if self.several {
+                    format!(" (the one on {})", on.join(", "))
+                } else {
+                    String::new()
+                };
+                format!("--leave-out-vg {}{on}", words.join(" --leave-out-vg "))
+            });
+            let flags: Vec<String> = flags.collect();
+            let what = if self.several && self.leaves_all {
                 "those groups"
             } else {
                 "that group"
             };
-            ways.push((same.to_vec(), format!("everything but {what}")));
-        }
-        let (mut can, mut cant) = (Vec::new(), Vec::new());
-        for (groups, what) in ways {
-            let names: Vec<String> = groups.iter().map(|g| word(g)).collect();
-            let need = groups
-                .iter()
-                .find_map(|g| Some((*g, Groups::new(self, vec![g]).needed()?)));
-            match need {
-                None => {
-                    let on = groups.iter().flat_map(|g| pvs_of(g));
-                    let on = on.collect::<Vec<_>>().join(", ");
-                    let on = if same.len() > 1 {
-                        format!(" (the one on {on})")
-                    } else {
-                        String::new()
-                    };
-                    let flags = names.join(" --leave-out-vg ");
-                    can.push((format!("--leave-out-vg {flags}{on}"), what));
-                }
-                Some((g, need)) => cant.push(format!(
-                    "the one on {} can't be left out, as {need}",
-                    pvs_of(g).join(", ")
-                )),
-            }
-        }
-        if let Some((_, what)) = can.first() {
-            let flags: Vec<&str> = can.iter().map(|(flags, _)| flags.as_str()).collect();
             return format!(
-                "; or, if the source is gone, give load {} to restore {what} ({BY_HAND})",
+                "; or, if the source is gone, give load {} to restore everything but {what}",
                 flags.join(" or ")
             );
         }
-        if same.len() == 1 {
-            let need = Groups::new(self, same.to_vec()).needed();
-            return need.map_or_else(String::new, |n| {
-                format!("; the group can't be left out, as {n}")
-            });
+        let needed = self.needed.iter();
+        if !self.several {
+            return needed
+                .map(|(_, need)| format!("; the group can't be left out, as {need}"))
+                .collect();
         }
-        format!("; {}", cant.join("; "))
+        let needed = needed.map(|(g, need)| {
+            format!(
+                "the one on {} can't be left out, as {need}",
+                pvs_of(g).join(", ")
+            )
+        });
+        format!("; {}", needed.collect::<Vec<_>>().join("; "))
+    }
+
+    /// P with these, for a menu that offers them (holt-json.md, "Plan
+    /// problems", `unsupported`): `leave_out_vg`, what each way leaves out, and
+    /// `needed`, what can't be.
+    pub(crate) fn fields(&self, p: Problem) -> Problem {
+        let way = |groups: &Vec<&Value>| {
+            let vgs: Vec<&str> = groups.iter().map(|g| self.word(g)).collect();
+            let its: Vec<Value> = groups.iter().map(|g| identity(g).build()).collect();
+            // (Each as `leave_out_vgs` takes it out.)
+            let mut v = self.layout.v.clone();
+            let mut missing = Missing::default();
+            for g in groups {
+                let one = Groups::new(self.layout, vec![g]);
+                let with = one.take_out(&mut v);
+                missing.add(one.missing(g, &with));
+            }
+            missing
+                .fields(Obj::new().set("vgs", vgs).set("groups", its))
+                .build()
+        };
+        let needed = self
+            .needed
+            .iter()
+            .map(|(g, need)| identity(g).set("why", need.as_str()).build());
+        p.with("leave_out_vg", self.can.iter().map(way).collect::<Vec<_>>())
+            .with("needed", needed.collect::<Vec<_>>())
+    }
+}
+
+/// Which group G is: its name, its UUID and what it is on.
+fn identity(g: &Value) -> Obj {
+    Obj::new()
+        .set("name", g.get_str("name"))
+        .set("uuid", g.get_str("id"))
+        .set("on", pvs_of(g))
+}
+
+/// What is missing without a group.
+#[derive(Default)]
+struct Missing {
+    /// Its volumes, as `VG/LV`.
+    volumes: Vec<String>,
+    /// Where something of it was mounted, or is by fstab.
+    mounts: Vec<String>,
+    /// All of it in words, each text a clause.
+    says: Vec<String>,
+}
+
+impl Missing {
+    fn add(&mut self, other: Self) {
+        self.volumes.extend(other.volumes);
+        self.mounts.extend(other.mounts);
+        self.says.extend(other.says);
+    }
+
+    fn fields(self, o: Obj) -> Obj {
+        o.set("volumes", self.volumes)
+            .set("mounts", self.mounts)
+            .set("missing", self.says)
     }
 }
 
@@ -936,10 +1028,9 @@ fn refused(n: &str, why: &str) -> Problem {
 }
 
 impl Groups<'_> {
-    /// The plan's note of the group G, the only one of these, which LVM won't
-    /// make for WHY; and its object for `of`.  WITH: what else went.
-    fn said(&self, g: &Value, with: &[String], why: &Wont) -> (String, Value) {
-        let paths = self.paths();
+    /// What isn't there without the group G, the only one of these: the group
+    /// as a sentence's subject, and what goes with it.  WITH: what else went.
+    fn gone(&self, with: &[String], paths: &[String]) -> String {
         let volumes = self.named_volumes();
         let mut parts = Vec::new();
         if !volumes.is_empty() {
@@ -948,27 +1039,51 @@ impl Groups<'_> {
         }
         parts.extend(once(with.iter().cloned()).into_iter().map(|w| w + " on it"));
         if !paths.is_empty() {
-            parts.push(format!("what was mounted at {}", and(&paths)));
+            parts.push(format!("what was mounted at {}", and(paths)));
         }
-        let gone = if parts.is_empty() {
+        if parts.is_empty() {
             String::new()
         } else {
             format!(", so these are missing: {}", parts.join(", "))
-        };
+        }
+    }
+
+    /// What the plan says is missing without the group G, the only one of
+    /// these.  WITH: what else went.
+    fn missing(&self, g: &Value, with: &[String]) -> Missing {
+        let paths = self.paths();
         let pvs: Vec<String> = pvs_of(g).into_iter().map(str::to_string).collect();
-        let files = self.files(&paths);
-        let files = if files.is_empty() {
-            files
-        } else {
-            format!("; {files}")
-        };
-        let said = format!(
-            "--leave-out-vg: WARNING: {} isn't made{gone}; {} {} made and left blank{files}{}",
+        let are = if pvs.len() == 1 { "is" } else { "are" };
+        let mut says = vec![
+            format!("{} isn't made{}", called(g), self.gone(with, &paths)),
+            format!("{} {are} made and left blank", and(&pvs)),
+        ];
+        says.extend(self.files(&paths));
+        says.extend(self.start(&paths));
+        Missing {
+            volumes: self.named_volumes(),
+            mounts: paths,
+            says,
+        }
+    }
+
+    /// The plan's note of the group G, the only one of these, which LVM won't
+    /// make for WHY; and its object for `of`.  WITH: what else went.
+    fn said(&self, g: &Value, with: &[String], why: &Wont) -> (Note, Value) {
+        let missing = self.missing(g, with);
+        let text = format!("--leave-out-vg: WARNING: {}", missing.says.join("; "));
+        let mut note = Note::new(NoteCode::VgLeftOut, text);
+        for (key, v) in missing.fields(identity(g)).0 {
+            note = note.with(&key, v);
+        }
+
+        let paths = self.paths();
+        let mut gone = vec![format!(
+            "{} was left out, as --leave-out-vg asked{}",
             called(g),
-            and(&pvs),
-            if pvs.len() == 1 { "is" } else { "are" },
-            self.start(&paths)
-        );
+            self.gone(with, &paths)
+        )];
+        gone.extend(self.files(&paths));
         let pairs =
             |all: Vec<Vec<String>>| -> Vec<Value> { all.into_iter().map(Value::from).collect() };
         let images = self.images().into_iter().map(|(lv, at)| vec![lv, at]);
@@ -981,15 +1096,9 @@ impl Groups<'_> {
         let entry = Obj::new()
             .set("name", g.get_str("name"))
             .set("id", g.get_str("id"))
-            .set("pvs", pvs)
+            .set("pvs", pvs_of(g))
             .set("lost", self.lost())
-            .set(
-                "gone",
-                format!(
-                    "{} was left out, as --leave-out-vg asked{gone}{files}",
-                    called(g)
-                ),
-            )
+            .set("gone", gone.join("; "))
             .set("images", images)
             .set("lines", lines);
         let entry = if matches!(why, Wont::PastTheEnd { .. }) {
@@ -1001,7 +1110,7 @@ impl Groups<'_> {
         } else {
             entry
         };
-        (said, entry.build())
+        (note, entry.build())
     }
 }
 
@@ -1038,7 +1147,8 @@ impl Builder<'_> {
             let known = pvs_of(g).iter().all(|on| bytes(on).is_some());
             if known && wont_make(g, 1, bytes).is_none() {
                 let name = g.get_str("name").unwrap_or_default();
-                self.coded(refused(name, CAN_MAKE));
+                // (The option may have had its UUID.)
+                self.coded(refused(name, CAN_MAKE).with("uuid", g.get_str("id")));
             }
         }
     }
@@ -1209,7 +1319,9 @@ pub(crate) fn only_copies(
             .with("target", at.target)
             .with("type", "LVM2_member")
             .with("mount", "")
-            .with("container", "LVM2_member");
+            .with("container", "LVM2_member")
+            .with("vg", name)
+            .with("volumes", lost);
         out.push(match at.unread {
             None => p.with("container_at", unbacked::at_name(&at.at)),
             Some(why) => p.with("unread", why),

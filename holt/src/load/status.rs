@@ -4826,6 +4826,9 @@ mod tests {
         assert_eq!(here.len(), 1, "{here:#?}");
         assert_eq!(here[0].get_str("dev"), Some("vda2"));
         assert_eq!(here[0].get_str("container_at"), Some("vdb2"));
+        assert_eq!(here[0].get_str("vg"), Some("debvg"));
+        let volumes: Vec<Value> = ["debvg/swap", "debvg/boot"].map(Value::from).into();
+        assert_eq!(here[0].arr_at(&["volumes"]), volumes);
         assert_eq!(
             here[0].get_str("text"),
             Some(

@@ -345,14 +345,16 @@ def full(a, res, case: str) -> None:
         r = vm.root("m=$(findmnt -rno TARGET -t btrfs | grep stick-backup | head -n 1); i=0; for s in 1G 100M 10M 1M; do "
                     "while fallocate -l $s $m/filler$((i += 1)) 2>/dev/null; do :; done; done; df -h $m", 120)
         SB.log(r.stdout + r.stderr)
-        i, t = s.wait(r"the stick is full\.  Use a larger stick", r"^RESULT: PASS", timeout=900)
+        i, t = s.wait(r"the stick\s+is\s+full\.\s+Use\s+a\s+larger\s+stick", r"^RESULT: PASS", timeout=900)
         s.wait(r"^Enter: ", timeout=300)
         s.shot("full" + a.sfx)
         res.check(case, i == 0, "a full stick is said as that")
-        # Many small files: the metadata fills up first, and df still shows room.
+        # A btrfs whose metadata is full while df still shows room: no space that no block group
+        # has, every second data file away, and small files, which go into the metadata.
         r = vm.root("cd /run && truncate -s 600M b.img && mkfs.btrfs -q b.img && mkdir -p b && mount -o loop,max_inline=2048 b.img b && "
-                    "head -c 300M /dev/urandom >b/big; sync; head -c 2000 /dev/urandom >one; i=0; while [ $i -lt 400000 ] && cp one b/$i 2>/dev/null; "
-                    "do i=$((i + 1)); done; rm b/big; sync; sleep 3; btrfs filesystem sync b; df -B1 --output=avail b | tail -n 1; "
+                    "i=0; while fallocate -l 4M b/big$i 2>/dev/null; do i=$((i + 1)); done; rm -f b/big*[02468]; sync; "
+                    "python3 -c 'import os, sys\nd = os.urandom(2000)\nfor i in range(400000):\n    with open(f\"b/{i}\", \"wb\") as f: f.write(d)' "
+                    "2>&1 | tail -n 1 >&2; sync; df -B1 --output=avail b | tail -n 1; "
                     "btrfs filesystem usage -b b; BK=/run/b; eval \"$(sed -n '/^no_metadata_room()/,/^}/p' /usr/local/bin/bko-stick-backup)\"; "
                     "no_metadata_room && echo FULL; umount b; rm b.img", 900)
         SB.log(r.stdout + r.stderr)
@@ -371,7 +373,7 @@ def pull(a, res, case: str) -> None:
         saving(s)
         time.sleep(3)
         vm.qmp("device_del", id="dev-stick")
-        i, t = s.wait(r"the stick isn't there any more", r"^RESULT: PASS", timeout=900)
+        i, t = s.wait(r"the\s+stick\s+isn't\s+there\s+any\s+more", r"^RESULT: PASS", timeout=900)
         s.wait(r"^Enter: ", timeout=300)
         s.shot("pulled" + a.sfx)
         res.check(case, i == 0, "a stick that was pulled out is said as that")

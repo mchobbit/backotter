@@ -451,6 +451,9 @@ candidates() {{ :; }}
         loop = between(self.TEXT, "# A volume left out (VG/LV), or a file system", "# /.bko-holt is the backup tool's own name.")
         r = self.sh(f"raw_check\nLEFT=($'pve/a\\t0') opts=() SNAPOPTS=()\n{loop}" + 'printf "TAG %s\\n" "${opts[@]}" -- "${SNAPOPTS[@]}"')
         tags = ["excluded:pve/a", r"excluded:/mnt/My\040Data", r"excluded:/srv/a\054b\134c"]
+        # bko-rescue says "you left this out" only of what was a choice.
+        why = ["chosen:", "not-open:", "not-open:"]
+        tags = [x for t, w in zip(tags, why) for x in (t, w + t.split(":", 1)[1])]
         want = [x for t in tags for x in ("--tag", t)]
         self.assertEqual([l[4:] for l in r.stdout.splitlines() if l.startswith("TAG ")], want + ["--"] + want, r.stdout + r.stderr)
         # bko-stick-restore's list reads each back whole.

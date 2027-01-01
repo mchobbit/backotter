@@ -9,7 +9,7 @@
   │ The backup of 22 Nov 2026 02:00 UTC+01:00:                               │  
   │ - Paths that couldn't be read whole when it was made: 3.  They are       │  
   │ missing, or come back without their owner and permissions.               │  
-  │ - Left out of it, so empty after a restore: /home.                       │  
+  │ - You left this out when you backed up: /home.  It comes back empty.     │  
   │                                                                          │  
   │ Choosing it erases nothing yet.  Use this backup all the same?           │  
   │                                                                          │  
@@ -63,7 +63,7 @@ s 0;40
   | The backup of 22 Nov 2026 02:00 UTC+01:00:                               |  
   | - Paths that couldn't be read whole when it was made: 3.  They are       |  
   | missing, or come back without their owner and permissions.               |  
-  | - Left out of it, so empty after a restore: /home.                       |  
+  | - You left this out when you backed up: /home.  It comes back empty.     |  
   |                                                                          |  
   | Choosing it erases nothing yet.  Use this backup all the same?           |  
   |                                                                          |  

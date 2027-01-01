@@ -6859,7 +6859,7 @@ fn a_backup_that_lacks_something_is_marked_and_agreed_to_first() {
     assert!(snap.contains("( ) 20 Nov 2026 02:00 UTC+01:00    60.9 GB   unchecked    d1185e77"), "{snap}");
     assert!(ui.flat("Which backup?", 0).contains(s::MARKED_AFTER), "{snap}");
     let gaps = ui.flat(s::GAPS_TITLE, 0);
-    for want in ["The backup of 22 Nov 2026 02:00 UTC+01:00:", "whole when it was made: 3.", "so empty after a restore: /home.", "Choosing it erases nothing yet.", "< Use this backup >", "< Choose another >"] {
+    for want in ["The backup of 22 Nov 2026 02:00 UTC+01:00:", "whole when it was made: 3.", "You left this out when you backed up: /home.", "Choosing it erases nothing yet.", "< Use this backup >", "< Choose another >"] {
         assert!(gaps.contains(want), "{want}: {gaps}");
     }
     ui.golden("Which backup?", 0, "snapshot-incomplete");
@@ -6905,7 +6905,7 @@ fn plain_mode_asks_about_a_backup_that_lacks_something() {
     t.app.run(&mut pl);
     let out = pl.into_line().out;
     assert!(out.contains("  1) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   incomplete   a7f3c901"), "{out}");
-    assert_eq!(out.matches("so empty after a restore: /home.").count(), 2, "{out}");
+    assert_eq!(out.matches("You left this out when you backed up: /home.").count(), 2, "{out}");
     assert!(out.contains("y) use this backup") && out.contains("n) choose another"), "{out}");
     assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("a7f3c901"));
 }

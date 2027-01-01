@@ -977,7 +977,7 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   │ The backup of 22 Nov 2026 02:00 CET:                                     │
   │ - Paths that couldn't be read whole when it was made: 3.  They are       │
   │ missing, or come back without their owner and permissions.               │
-  │ - Left out of it, so empty after a restore: /home.                       │
+  │ - You left this out when you backed up: /home.  It comes back empty.     │
   │                                                                          │
   │ Choosing it erases nothing yet.  Use this backup all the same?           │
   │                                                                          │
@@ -990,6 +990,12 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   `excluded:PATH` (a folder, or a raw volume as `VG/LV`), `left-empty:NAME`
   (a partition left out by choice; shown since 2027-01), `degraded:NAME`,
   `restore-refused` and `restore-asks` (`Snap::gaps`).
+- Since 2027-01 what the person chose to leave out is said as that: "You left
+  this out when you backed up".  That is a folder, a partition
+  (`left-empty:`), and a volume that the tags call `chosen:VG/LV`.  A file
+  system that wasn't open then (`not-open:PATH` beside its `excluded:`), and a
+  volume without `chosen:`, keep "Left out of it, so empty after a restore".
+  The mark and the question are the same for both.
 - Its tag column says "incomplete", or "degraded" when a degraded array or
   pool is all, after "unchecked" and before "newest"; a
   line under the list says to choose it to see what it lacks.  The newest

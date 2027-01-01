@@ -456,10 +456,13 @@ pub enum Gap {
     /// `partial:N`: N paths it couldn't read whole; None when the tag
     /// doesn't say how many (partial all the same).
     Partial(Option<u64>),
-    /// `excluded:WHAT`: a folder's contents (`/home`) or a raw volume
-    /// (`VG/LV`) left out on purpose, or a file system that wasn't open.
-    /// `left-empty:NAME`: a partition left out on purpose.
+    /// `excluded:WHAT`: a file system that wasn't open when it was made, or
+    /// a volume of which the tags don't say that it was a choice (`chosen`).
     LeftOut(String),
+    /// Left out by the person who backed up: `excluded:WHAT`, a folder's
+    /// contents (`/home`) or a raw volume (`VG/LV`), or `left-empty:NAME`, a
+    /// partition.  No damage.
+    Chosen(String),
     /// `degraded:NAME`: an array or pool with a disk missing or failing.
     Degraded(String),
     /// `restore-refused`: its layout said that a restore refuses it.
@@ -476,7 +479,7 @@ impl Snap {
 
     /// What it lacks, in its tags' order, its names cleaned for a screen.
     pub fn gaps(&self) -> Vec<Gap> {
-        self.tags.iter().filter_map(|t| gap(t)).collect()
+        self.tags.iter().filter_map(|t| gap(t, &self.tags)).collect()
     }
 
     /// The one word for what it lacks, on the list and in Review:
@@ -500,14 +503,23 @@ impl Snap {
     }
 }
 
-/// What TAG says a backup lacks; None for any other tag.
-fn gap(tag: &str) -> Option<Gap> {
+/// Whether WHAT, of an `excluded:` tag among ALL, was left out by choice: a
+/// folder, unless `not-open:WHAT` says that it wasn't open; anything else (a
+/// volume) only if `chosen:WHAT` says so.
+fn chosen(what: &str, all: &[String]) -> bool {
+    let has = |kind: &str| all.iter().any(|t| t.strip_prefix(kind) == Some(what));
+    has("chosen:") || what.starts_with('/') && !has("not-open:")
+}
+
+/// What TAG, one of ALL, says a backup lacks; None for any other tag.
+fn gap(tag: &str, all: &[String]) -> Option<Gap> {
     // autorewritten
     let clean = |name: &str| Clean::line(name, 40).as_str().to_string();
     match tag.split_once(':') {
         Some(("partial", count)) => Some(Gap::Partial(count.parse().ok())),
+        Some(("excluded", what)) if chosen(what, all) => Some(Gap::Chosen(clean(what))),
         Some(("excluded", what)) => Some(Gap::LeftOut(clean(what))),
-        Some(("left-empty", name)) => Some(Gap::LeftOut(format!("the partition {}", clean(name)))),
+        Some(("left-empty", name)) => Some(Gap::Chosen(format!("the partition {}", clean(name)))),
         Some(("degraded", name)) => Some(Gap::Degraded(clean(name))),
         None if tag == "restore-refused" => Some(Gap::Refused),
         None if tag == "restore-asks" => Some(Gap::Asks),
@@ -1087,10 +1099,10 @@ mod tests {
             ("partial:x", Gap::Partial(None), "incomplete"),
             ("partial:", Gap::Partial(None), "incomplete"),
             ("partial:3:4", Gap::Partial(None), "incomplete"),
-            ("excluded:/home", Gap::LeftOut("/home".into()), "incomplete"),
+            ("excluded:/home", Gap::Chosen("/home".into()), "incomplete"),
             (
                 "excluded:/srv/a:b",
-                Gap::LeftOut("/srv/a:b".into()),
+                Gap::Chosen("/srv/a:b".into()),
                 "incomplete",
             ),
             (
@@ -1100,7 +1112,7 @@ mod tests {
             ),
             (
                 "left-empty:sda3",
-                Gap::LeftOut("the partition sda3".into()),
+                Gap::Chosen("the partition sda3".into()),
                 "incomplete",
             ),
             ("restore-refused", Gap::Refused, "incomplete"),
@@ -1123,6 +1135,24 @@ mod tests {
             let x = tagged(&[tag]);
             assert_eq!((x.gaps(), x.mark()), (vec![], None), "{tag}");
         }
+        // What the person left out, and what wasn't open when it was made.
+        assert_eq!(
+            tagged(&[
+                "excluded:/home",
+                "excluded:/data",
+                "not-open:/data",
+                "excluded:pve/vm",
+                "chosen:pve/vm",
+                "excluded:zroot/vm",
+            ])
+            .gaps(),
+            [
+                Gap::Chosen("/home".into()),
+                Gap::LeftOut("/data".into()),
+                Gap::Chosen("pve/vm".into()),
+                Gap::LeftOut("zroot/vm".into()),
+            ]
+        );
         // Files missing outweigh the array.
         let both = tagged(&["degraded:md0", "partial:1"]);
         assert_eq!(both.mark(), Some("incomplete"));
@@ -1144,7 +1174,7 @@ mod tests {
         // autorewritten
         assert_eq!(
             tagged(&["excluded:/a\u{1b}[31mb", "degraded:a\u{1b}b"]).gaps(),
-            [Gap::LeftOut("/a?[31mb".into()), Gap::Degraded("a?b".into())]
+            [Gap::Chosen("/a?[31mb".into()), Gap::Degraded("a?b".into())]
         );
         let (fits, cut) = ("x".repeat(40), format!("{}>", "x".repeat(39)));
         assert_eq!(

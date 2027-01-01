@@ -506,6 +506,7 @@ pub const BTN_CHOOSE_ANOTHER: &str = "Choose another";
 pub fn gaps_text(when: &str, gaps: &[Gap]) -> String {
     let mut t = format!("The backup of {when}:");
     let mut left = Vec::new();
+    let mut chosen = Vec::new();
     let mut degraded = Vec::new();
     for g in gaps {
         match g {
@@ -514,6 +515,7 @@ pub fn gaps_text(when: &str, gaps: &[Gap]) -> String {
                 t.push_str(&format!("\n- Paths that couldn't be read whole when it was made: {n}.  They are missing, or come back without their owner and permissions."));
             }
             Gap::LeftOut(x) => left.push(x.clone()),
+            Gap::Chosen(x) => chosen.push(x.clone()),
             Gap::Degraded(x) => degraded.push(x.clone()),
             Gap::Refused => t.push_str("\n- Its disk layout said that a restore refuses it as it is.  If so, bko-rescue stops and says why."),
             Gap::Asks => t.push_str("\n- Its disk layout said that a restore needs a decision from you."),
@@ -521,6 +523,9 @@ pub fn gaps_text(when: &str, gaps: &[Gap]) -> String {
     }
     if !left.is_empty() {
         t.push_str(&format!("\n- Left out of it, so empty after a restore: {}.", some_of(&left)));
+    }
+    if !chosen.is_empty() {
+        t.push_str(&format!("\n- You left this out when you backed up: {}.  It comes back empty.", some_of(&chosen)));
     }
     if !degraded.is_empty() {
         t.push_str(&format!("\n- An array or pool with a disk missing or failing when it was made: {}.  Restored here, it may be degraded again, or the restore is refused.  \"Restore this PC\" in the stick's boot menu can make it whole.", some_of(&degraded)));
@@ -2864,7 +2869,7 @@ mod tests {
             review_head("lovelace", Some("Debian 13"), Some(INCOMPLETE), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),
             scan_failed("it took too long, and was stopped"),
             scan_skipped(&["sdc1".to_string(), "sdd2".to_string()]),
-            gaps_text("22 Nov 2026 02:00 CET", &[Gap::Partial(Some(3)), Gap::LeftOut("/home".into()), Gap::Degraded("md0".into()), Gap::Refused, Gap::Asks]),
+            gaps_text("22 Nov 2026 02:00 CET", &[Gap::Partial(Some(3)), Gap::LeftOut("/srv".into()), Gap::Chosen("/home".into()), Gap::Degraded("md0".into()), Gap::Refused, Gap::Asks]),
             boot_kb("lovelace", "German", "English (US)", Some("German"), Some(YZ_SWAPPED_BOOT), None),
             boot_kb("lovelace", "English (US)", "German", None, None, Some("the passphrase for /home")),
             kb_start_differs("English (US)", "lovelace", &["English (US)".to_string(), "German".to_string()]),
@@ -2982,6 +2987,9 @@ mod tests {
         let t = gaps_text("22 Nov 2026 02:00 CET", &left(&["/a", "/b", "/c", "/d", "vg0/e"]));
         assert_eq!(t, "The backup of 22 Nov 2026 02:00 CET:\n- Left out of it, so empty after a restore: /a, /b, /c and 2 more.\n\nChoosing it erases nothing yet.  Use this backup all the same?");
         assert!(gaps_text("x", &left(&["/a", "/b"])).contains(": /a and /b."));
+        // The person's own choice is said as that, and nothing else of it.
+        let t = gaps_text("x", &[Gap::Chosen("/home".into()), Gap::Chosen("the partition sda3".into())]);
+        assert_eq!(t, "The backup of x:\n- You left this out when you backed up: /home and the partition sda3.  It comes back empty.\n\nChoosing it erases nothing yet.  Use this backup all the same?");
         assert!(gaps_text("x", &[Gap::Partial(Some(1))]).contains("whole when it was made: 1.  "));
         assert!(gaps_text("x", &[Gap::Partial(None)]).contains("whole when it was made: an unknown number.  "));
         assert!(gaps_text("x", &[Gap::Degraded("md0".into())]).contains("made: md0.  Restored here, it may be degraded again, or the restore is refused.  \"Restore this PC\""));

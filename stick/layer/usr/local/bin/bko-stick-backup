@@ -2510,10 +2510,11 @@ done
 # is in the tags too: the restore's list and backups.txt show them, and
 # bko-rescue marks the backup incomplete and asks before it uses it.  A path
 # with a blank or comma is tagged as fstab writes it (tag_name), as a folder's.
-for e in "${LEFT[@]}" "${GAPS[@]}"; do
+# A second tag says which was the person's choice and which wasn't.
+for e in "${LEFT[@]/#/chosen:}" "${GAPS[@]/#/not-open:}"; do
     e=$(tag_name "${e%%$'\t'*}")
-    opts+=(--tag "excluded:$e")
-    SNAPOPTS+=(--tag "excluded:$e")
+    opts+=(--tag "excluded:${e#*:}" --tag "$e")
+    SNAPOPTS+=(--tag "excluded:${e#*:}" --tag "$e")
 done
 # /.bko-holt is the backup tool's own name.  bko-holt load restores an
 # installed system's own /.bko-holt exactly when the layout has raw volumes

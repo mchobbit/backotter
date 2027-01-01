@@ -112,8 +112,9 @@ def boot(a, name: str, stick: str, internal: str):
     usb = SB.usb("stick", stick)
     # A real stick's speed: a run on this host's RAM disk ends before a key is typed.
     usb[1] += ",throttling.bps-write=25000000,throttling.bps-read=80000000"
+    # --text: a card Linux has no driver for, so that the console stays VGA text.
     vm = SB.VM(a, name + a.sfx, [usb, SB.nvme(internal)], uefi=not a.text, serial=True,
-               extra=["-vga", "none", "-device", "isa-vga"] if a.text else None)
+               extra=["-vga", "none", "-device", "ati-vga,model=rage128p"] if a.text else None)
     if not vm.wait_ssh():
         raise RuntimeError(f"{name}: no SSH")
     s = Screen(vm, a.shots)
@@ -288,8 +289,8 @@ def full(a, res, case: str) -> None:
     try:
         saving(s)
         # The room that is left, taken away.
-        r = vm.root("m=$(findmnt -rno TARGET -t btrfs | grep backotter | head -n 1); n=$(df -B1 --output=avail $m | tail -n 1); "
-                    "fallocate -l $((n - 50000000)) $m/filler; df -h $m; ls -l $m", 60)
+        r = vm.root("m=$(findmnt -rno TARGET -t btrfs | grep stick-backup | head -n 1); i=0; for s in 1G 100M 10M 1M; do "
+                    "while fallocate -l $s $m/filler$((i += 1)) 2>/dev/null; do :; done; done; df -h $m", 120)
         SB.log(r.stdout + r.stderr)
         i, t = s.wait(r"the stick is full\.  Use a larger stick", r"^RESULT: PASS", timeout=900)
         s.wait(r"^Enter: ", timeout=300)

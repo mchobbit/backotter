@@ -74,7 +74,8 @@ HALVES_OK = {"library": (["A", "B"], ["A"]), "bootstrap": (["I", "R"], ["I", "R"
 UNLOCKS = ("none", "drive", "own", "attended", "mybig512-label", "mybig512-xfs")
 # What drive-label makes of the lane's drive for a row; "own" for every other unlock.
 # mybig512-label takes the drive as it is, ext4, or the stick's key partition where there is one (then
-# mybig512-xfs, as a stick has one LABEL=mybig512); mybig512-xfs is a row that needs the key partition.
+# mybig512-xfs, as a stick has one LABEL=mybig512); mybig512-xfs is a row that needs the key partition.  With
+# none on the stick, it runs as mybig512-label where the lane has a Pi: that types what the old run asks for.
 LABELS = {"mybig512-label": "mybig512", "mybig512-xfs": "mybig512-xfs"}
 # A row's drive_key: a file of ~/.ssh/backshot1, lent to the drive for the row.
 DRIVE_KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]*-(disk-passphrase|recovery-key)\Z")
@@ -1307,10 +1308,15 @@ class Lane:
 
     def row_body(self, row, ctx):
         want = LABELS.get(row["unlock"], "own")
-        if want == "mybig512":
+        if want != "own":
             r = self.do("drive-label", ["status"], label="label", conf=self.own_conf)
-            if r["rc"] == 0 and r["kv"].get("KEYPART"):
+            part = r["kv"].get("KEYPART")
+            if r["rc"] == 0 and part:
                 want = "mybig512-xfs"
+            elif r["rc"] == 0 and want == "mybig512-xfs" and self.typist() and not self.dry:
+                want = "mybig512"
+                self.journal("label", "OK", f"no key partition on the stick (backshot1 key-part make): the drive "
+                                            f"is relabelled, and {self.typist()} types if the old run asks")
         args = [want] + ([row["drive_key"]] if row.get("drive_key") else [])
         r = self.do("drive-label", args, label="label", conf=self.own_conf)
         if r["rc"] != 0:
@@ -1373,10 +1379,10 @@ class Lane:
         return {"env": {"BS1_TYPE_KEY": "drive", "BS1_TYPE_LATE": "yes"}, "late": self.typed_note(row)}
 
     def typed_note(self, row):
-        # Of an old mybig512 run too: a restore gives each volume the drive's key, and only
-        # a mybig512-label row (row_body), which nobody types at, has mybig512's there.
-        # A row's drive_key is the drive's key while the row runs, so the typist's too.
-        what = f"~/.ssh/backshot1/{row['drive_key']}" if row.get("drive_key") else f"{self.name}'s own keys/disk-passphrase"
+        # Of an old mybig512 run too: a restore gives each volume the drive's key.  That is mybig512's
+        # while a row of LABELS runs (row_body), and a row's drive_key while that one does.
+        f = "mybig512-disk-passphrase" if row["unlock"] in LABELS else row.get("drive_key")
+        what = f"~/.ssh/backshot1/{f}" if f else f"{self.name}'s own keys/disk-passphrase"
         n = row.get("prompts") or 1
         return f"type {what} at {self.name}: {n} prompt{'s' if n != 1 else ''}"
 

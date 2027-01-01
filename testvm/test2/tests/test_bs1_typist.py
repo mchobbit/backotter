@@ -618,6 +618,14 @@ class Driver(ALL.Base):
     def test_it_typed_in_vain(self):
         got = self.untyped("TYPIST=typed 1\nTYPIST=gave-up after 1 tries; the last: typed\n", unlock="drive")
         self.assertEqual([x[1] for x in got], ["TYPED", "NEED-PASSPHRASE"] * 2 + ["OK"])
+        self.assertIn("type x13's own keys/disk-passphrase at x13", got[1][2])
+
+    def test_it_typed_in_vain_at_an_old_run(self):
+        """The drive, and so the restored volume, has mybig512's key then."""
+        for unlock in ("mybig512-label", "mybig512-xfs"):
+            with self.subTest(unlock=unlock):
+                got = self.untyped("TYPIST=gave-up after 1 tries; the last: typed\n", unlock=unlock)
+                self.assertIn("type ~/.ssh/backshot1/mybig512-disk-passphrase at x13", got[0][2])
 
     def test_never_without_encryption(self):
         self.assertEqual(self.untyped("TYPIST=typed 1\n", unlock="none", mode="steps")[-1][2], "passed A,B")

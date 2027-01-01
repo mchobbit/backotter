@@ -210,7 +210,9 @@ drive's key while it plans, before anything is erased.
 Per row, rows.json's `unlock` says which way:
 
 - `mybig512-xfs`: an old run that needs the stick's key partition (below):
-  hands-free, the drive's label its own.
+  hands-free, the drive's label its own. On a stick without one, the lane runs the
+  row as `mybig512-label`, its Pi types when the boot asks, and the journal's
+  `label` line says so. With no Pi either, the row parks before anything is erased.
 - `mybig512-label`: an old run whose `unlock.txt` says `drive` and that reads the
   key from ext4 too (families G and S): relabel, hands-free. If A's first boot
   asks all the same, the lane's Pi types mybig512's key, which the drive has then
@@ -256,7 +258,7 @@ phase 2 gives the restored volumes that key.
 | PikaOS LUKS | P | the same |
 | Void ZBM | Z | the same, in ZFSBootMenu's hook |
 | NixOS LUKS | N | its initrd comes back from the backup as it was, built for XFS (`boot.initrd.supportedFilesystems`; its root is XFS too), so it can't be expected to mount ext4 |
-| AerynOS | B | its initramfs comes prebuilt with the kernel; it mounted XFS, and nobody has seen it mount ext4 |
+| AerynOS | B | as the run had it; but it opened from the relabelled ext4 drive too (a100, 2027-01-01) |
 
 Void has no B: its backup, from before phase 1 refused that, has no files of its
 second boot environment, which comes back empty.
@@ -992,7 +994,7 @@ The loop:
      the file in `~/.ssh/backshot1` that matches the drive's
      `keys/disk-passphrase`, and gives up at once if none does. That holds for
      a library row with import `copy` too: a restored volume gets the key that
-     is on the drive, which is mybig512's for a `mybig512-label` row and the
+     is on the drive, which is mybig512's for a `mybig512-label` or `mybig512-xfs` row and the
      drive's own for any other. The driver
      reads the step's log for backshot1's `TYPIST=` lines: `typed N` becomes
      `TYPED`, and `gave-up WHY` becomes `NEED-PASSPHRASE` at once; the 90 s

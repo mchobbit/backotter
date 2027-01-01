@@ -817,11 +817,33 @@ class TestRun(Base):
     def test_mybig512_xfs(self):
         """The lane's own conf throughout: the drive keeps its label."""
         rows = self.rows([lib("lib-m", "x13", "m-1", X13, unlock="mybig512-xfs")], lanes=("x13",))
+        self.rules([{"step": "drive-label", "skip": 1, "times": 1, "out": "LABEL=bs1-x13\nMODE=own\nKEYPART=/dev/sda5"}])
         self.start(rows)
         self.assertIn("passed=1", self.wait_done())
         calls = self.calls("x13")
-        self.assertEqual([c["args"][0] for c in calls if c["step"] == "drive-label"], ["own", "mybig512-xfs", "own"])
+        self.assertEqual([c["args"][0] for c in calls if c["step"] == "drive-label"], ["own", "status", "mybig512-xfs", "own"])
         self.assertEqual({c["conf"] for c in calls}, {"x13"})
+
+    def test_mybig512_xfs_without_a_key_partition(self):
+        """The Pi stands in for it: the drive relabelled, and typed at if the boot asks.  With no Pi,
+        drive-label says what is missing, and the row parks before anything is erased."""
+        rows = self.rows([lib("lib-m", "x13", "m-1", X13, unlock="mybig512-xfs")], lanes=("x13",))
+        self.start(rows)
+        self.assertIn("passed=1", self.wait_done())
+        calls = self.calls("x13")
+        self.assertEqual([c["args"][0] for c in calls if c["step"] == "drive-label"], ["own", "status", "mybig512", "own"])
+        self.assertTrue(all("mybig512" in c["conf"] for c in calls if c["step"] in ("cycle", "phase1")), calls)
+        self.assertIn("no key partition on the stick", self.journal_text())
+
+    def test_mybig512_xfs_without_a_key_partition_or_a_pi(self):
+        self.no_typist()
+        rows = self.rows([lib("lib-m", "x13", "m-1", X13, unlock="mybig512-xfs")], lanes=("x13",))
+        self.rules([{"step": "drive-label", "skip": 2, "times": 1, "rc": 4, "out": "no key partition"}])
+        self.start(rows)
+        self.assertIn("parked=1", self.wait_done())
+        calls = self.calls("x13")
+        self.assertEqual([c["args"][0] for c in calls if c["step"] == "drive-label"], ["own", "status", "mybig512-xfs", "own"])
+        self.assertFalse([c for c in calls if c["step"] == "cycle"])
 
     def test_mybig512_label_on_a_stick_with_a_key_partition(self):
         rows = self.rows([lib("lib-m", "x13", "m-1", X13, unlock="mybig512-label")], lanes=("x13",))

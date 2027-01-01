@@ -343,7 +343,7 @@
    "unlock": "mybig512-xfs",
    "extra_checks": [],
    "est_min": 40,
-   "notes": "Unlocked from mybig512 as XFS; whether the kernel's prebuilt initramfs has ext4 isn't known (root is XFS): the stick's key partition (backshot1 key-part; 2027-01-01) is what the run had.",
+   "notes": "Unlocked from mybig512 as XFS; the stick's key partition (backshot1 key-part; 2027-01-01) is what the run had. It opened from the relabelled ext4 drive too (a100, 2027-01-01).",
    "mode": "cycle",
    "halves": [
     "A",

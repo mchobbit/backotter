@@ -4225,7 +4225,8 @@ mybig512's), so the old run unlocks as it did; the next row that wants the
 drive's own label gets it back, and each lane ends on its own label with
 `hold off`.  A row whose `unlock` is `mybig512-xfs` needs the stick's key
 partition instead, a small XFS labelled `mybig512` (`backshot1 key-part`):
-docs/design/bs1-all.md, "The key partition", has the steps.
+docs/design/bs1-all.md, "The key partition", has the steps.  Without one, the
+drive is relabelled for that row too, and the lane's Pi types.
 
 **Installers started by kexec** (AlmaLinux, CentOS: `bootstrap.kexec_result`
 in rows.json).  The script ends by booting the installer in the stick's

@@ -597,7 +597,12 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   `warn_split_pools`).  Also a filesystem bigger than
   its device (not what a thin pool's own devices show, a thin LV's), and an
   XFS whose internal log or geometry mkfs.xfs won't make (load/sizes.rs, one
-  check for the dump and load).
+  check for the dump and load).  Since 2027-01-01 also a volume group that LVM
+  can't make or activate again: an exported one, one of two with the same
+  name, or one with a PV bigger than its device (load/unseen.rs, one rule for
+  the dump and load).  Its warning names `--leave-out-vg`, which is for load
+  run by hand, so `accept` is null, and `--leave-out-disk` where that is a way
+  too: then `accept` is that.
   `bko-store warnings LAYOUT` sorts them: `refused`, `ask` (the restore
   needs a decision: it asks about `--leave-out-disk`, and stops, naming the
   option, without `--accept-empty` or `--accept-luks-defaults`),

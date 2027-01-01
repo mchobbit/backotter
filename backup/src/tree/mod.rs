@@ -1908,6 +1908,56 @@ pub(crate) mod tests {
         }
     }
 
+    /// A group that LVM won't make again, as the dump warns of it: the run
+    /// stops as for one with a disk missing, and the kept layout has the
+    /// warning still, also where what setup left out was all there is on it,
+    /// and with another way out.  The same group that fits: none of it.
+    #[test]
+    fn a_group_that_lvm_wont_make() {
+        let fits = with_vg1(ON_PV0, "", true);
+        let exported = json(&with_vg1(ON_PV0, "", false).compact().replace(
+            r#"extent_size_bytes":4194304,"status":["#,
+            r#"extent_size_bytes":4194304,"status":["EXPORTED","#,
+        ));
+        let past_the_end = json(
+            &fits
+                .compact()
+                .replace(r#""pe_count":2047"#, r#""pe_count":4000"#),
+        );
+        assert!(exported != fits && past_the_end != fits);
+        for (l, says, open) in [
+            (exported, "volume group vg1 was exported (vgexport)", false),
+            (
+                past_the_end,
+                "volume group vg1: its physical volume on vdb takes ",
+                true,
+            ),
+            (fits, "", true),
+        ] {
+            let mut l = l;
+            if open {
+                // (By hand: fstab would still name it.)
+                mounted(&mut l, "dm-9", "ext4", "/usr/local");
+            }
+            let warned = bko_holt::load::refusals_warned(&l);
+            l.put("warnings", warned.clone());
+            let refused = !says.is_empty();
+            assert_eq!(warned.len(), usize::from(refused), "{warned:?}");
+            let lo = if open { left([by_uuid("e-9")]) } else { vec![] };
+            for lo in [vec![], lo] {
+                let view = leaving_out(&lo);
+                let stopped = plan_restorable(&l, &view).err().map(|s| s.text);
+                assert_eq!(stopped.is_some(), refused, "{says}: {stopped:?}");
+                assert!(stopped.is_none_or(|t| t.contains(says)), "{says}");
+                let kept = stored::stored(&l, &view);
+                assert_eq!(restorable::warnings(&kept), warned, "{says}");
+                // (The ways out of it are others: the whole text isn't the same.)
+                let now = bko_holt::load::refusals_warned(&kept);
+                assert_eq!(now == warned, lo.is_empty() || !refused, "{now:?}");
+            }
+        }
+    }
+
     // ---- devices with nothing recognised on them
 
     /// QA 10: a partition with nothing bko-holt recognises on it (Windows

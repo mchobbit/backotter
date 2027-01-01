@@ -774,8 +774,15 @@ pub(crate) fn warn_activated(sys: &Sys, dm: &[Value], activated: &Activated<'_>)
 /// A warning per volume group (and per reason) naming its LVs whose content
 /// the dump couldn't read because they aren't active (`inactive_lvs`), but
 /// for those `activate_inactive` already warned of, and why it didn't
-/// activate them.
-pub(crate) fn warn_inactive(sys: &Sys, inactive: &[InactiveLv], activated: &Activated<'_>) {
+/// activate them.  REFUSED: the groups that load refuses the layout for
+/// whatever it is given for their LVs (`load::unseen`), of which the dump warns
+/// apart.
+pub(crate) fn warn_inactive(
+    sys: &Sys,
+    inactive: &[InactiveLv],
+    activated: &Activated<'_>,
+    refused: &std::collections::BTreeSet<String>,
+) {
     let mut by: std::collections::BTreeMap<(&str, Option<String>), Vec<&InactiveLv>> =
         std::collections::BTreeMap::new();
     for l in inactive {
@@ -802,11 +809,19 @@ pub(crate) fn warn_inactive(sys: &Sys, inactive: &[InactiveLv], activated: &Acti
             .iter()
             .map(|l| named(&format!("{vg}/{}", l.lv), l.bytes, &l.kind, l.skip))
             .collect();
+        let why = why
+            .map(|w| format!("the dump left them alone, as {w}; "))
+            .unwrap_or_default();
+        if refused.contains(vg) {
+            sys.warn(format!(
+                "LVM: not active, so their content wasn't read and isn't in the backup: {}; {why}bko-holt load refuses this layout for volume group {vg} itself, whatever --accept-empty gives: another warning says why, and what to do",
+                names.join(", ")
+            ));
+            continue;
+        }
         let text = format!(
-            "LVM: not active, so their content wasn't read and bko-holt load refuses this layout: {}; {}activate them (lvchange -ay, with -K for activation skip) and dump again, remove what isn't needed, or give load --accept-empty VG/LV for what may come back empty",
-            names.join(", "),
-            why.map(|w| format!("the dump left them alone, as {w}; "))
-                .unwrap_or_default()
+            "LVM: not active, so their content wasn't read and bko-holt load refuses this layout: {}; {why}activate them (lvchange -ay, with -K for activation skip) and dump again, remove what isn't needed, or give load --accept-empty VG/LV for what may come back empty",
+            names.join(", ")
         );
         // (load's `unread`: another type is refused whatever it is given,
         // and so is one with an external origin.)
@@ -3419,10 +3434,12 @@ mod tests {
             recorded: false,
             signals: None,
         };
+        let none = std::collections::BTreeSet::new();
         warn_inactive(
             &s,
             &[l("vg", "f"), l("vg", "x"), l("san", "d"), l("far", "y")],
             &a,
+            &none,
         );
         let w = s.warnings();
         assert_eq!(w.len(), 3, "{w:?}");
@@ -3436,10 +3453,10 @@ mod tests {
         // an external origin, or a list with either.
         let mut raid = l("vg", "r");
         raid.kind = "raid1".into();
-        warn_inactive(&s, &[l("vg", "x"), raid], &a);
+        warn_inactive(&s, &[l("vg", "x"), raid], &a, &none);
         let mut ext = l("vg", "e");
         (ext.kind, ext.external) = ("thin".into(), true);
-        warn_inactive(&s, &[ext], &a);
+        warn_inactive(&s, &[ext], &a, &none);
         let r = s.restore_refused().unwrap();
         let accept: Vec<Option<&str>> = r.iter().map(|x| x.get_str("accept")).collect();
         let e = Some("--accept-empty");

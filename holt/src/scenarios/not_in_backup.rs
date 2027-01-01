@@ -1006,6 +1006,17 @@ fn a_group_that_lvm_wont_make_on_a_data_disk_can_be_left_out() {
     let text = refusal(&v);
     let both = "then dump and back up again; or give load --leave-out-disk sdk to restore without sdk; or, if the source is gone, give load --leave-out-vg nas to restore everything but that group (";
     assert!(text.contains(both), "{text}");
+    // The dump says it with the option that bko-rescue and the stick offer.
+    let warned = |v: &Value| {
+        let all = crate::load::unrecognised::dump_warnings(v).into_iter();
+        let mut all = all.filter(|(t, _)| t.starts_with("volume group nas was exported"));
+        (all.next().unwrap(), all.next())
+    };
+    let ((said, option), None) = warned(&v) else {
+        panic!("twice")
+    };
+    assert!(said.contains(both), "{said}");
+    assert_eq!(option, Some("--leave-out-disk"));
 
     let line = r#"{"spec": "/dev/nas/share", "file": "/media/share", "type": "ext4", "options": "defaults", "freq": 0, "passno": 0, "resolves_to": "dm-21"}"#;
     let fstab = crate::json::parse(&format!("[{line}]")).unwrap();

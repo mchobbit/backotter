@@ -499,6 +499,94 @@ fn a_vg_that_another_pv_gives_is_not_warned_of() {
     assert_eq!(unread_warnings(&v), Vec::<String>::new());
 }
 
+/// A PV of SECTORS with the group TEXT, both with other UUIDs than METADATA's.
+fn another_pv(text: &str) -> Vec<u8> {
+    let text = text
+        .replacen("Yb3kFa-", "Zb3kFa-", 1)
+        .replacen("Hc7n2m-", "Zz7n2m-", 1);
+    let mut pv = lvm::sample::pv_with(512, 1 << 20, &text);
+    pv[512 + 32..512 + 64].copy_from_slice(b"Zz7n2maaaabbbbccccddddeeeeffffff");
+    pv
+}
+
+/// Each kind of group that LVM won't make or activate is warned of by the dump
+/// and refused by load, once by each; a healthy one by neither.  None has a
+/// volume active here.  The dump doesn't say of such a group that
+/// --accept-empty is an answer: load takes none.
+#[test]
+fn a_group_that_load_refuses_is_warned_of_at_the_dump() {
+    let fits = lvm::sample::fitted(lvm::sample::METADATA, PART_SECTORS);
+    let status = r#"status = ["RESIZEABLE", "#;
+    let exported = fits.replacen(status, r#"status = ["EXPORTED", "RESIZEABLE", "#, 1);
+    assert_ne!(exported, fits);
+    for (sdb, sdc, says) in [
+        (&fits[..], None, None),
+        (
+            &exported[..],
+            None,
+            Some("volume group vg0 was exported (vgexport) "),
+        ),
+        (
+            &fits[..],
+            Some(&fits[..]),
+            Some("the source has 2 volume groups named vg0 ("),
+        ),
+        (
+            lvm::sample::METADATA,
+            None,
+            Some("volume group vg0: its physical volume on sdb1 takes 15 GiB (16103 MiB"),
+        ),
+    ] {
+        let t = base();
+        let pv = lvm::sample::pv_with(512, 1 << 20, sdb);
+        add_disk(&t, "sdb", 16, super::LINUX, &pv);
+        if let Some(text) = sdc {
+            add_disk(&t, "sdc", 32, super::LINUX, &another_pv(text));
+        }
+        let v = run(&t, true, FakeRunner::default());
+        let marks = v.arr_at(&["restore_refused"]);
+        let is_it = |text: &str| says.is_some_and(|s| text.starts_with(&s[..30]));
+        let of: Vec<&Value> = marks
+            .iter()
+            .filter(|m| m.get_str("text").is_some_and(is_it))
+            .collect();
+        assert_eq!(of.len(), usize::from(says.is_some()), "{marks:#?}");
+        let b = plan(
+            &v,
+            &[("nvme1n1", "nvme9n1"), ("sdb", "sdx"), ("sdc", "sdy")],
+        );
+        let refused = b.problems.iter().filter(|p| is_it(p)).count();
+        assert_eq!(refused, of.len(), "{:#?}", b.problems);
+
+        let w = warnings(&v);
+        let inactive: Vec<&String> = w
+            .iter()
+            .filter(|w| w.starts_with("LVM: not active"))
+            .collect();
+        let [inactive] = inactive.as_slice() else {
+            panic!("{w:#?}");
+        };
+        let marked = marks.iter().find(|m| m.get_str("text") == Some(inactive));
+        if let [mark] = of.as_slice() {
+            let text = mark.get_str("text").unwrap();
+            assert!(w.iter().any(|w| w == text), "{w:#?}");
+            assert_eq!(mark.get("accept"), Some(&Value::Null));
+            assert!(text.contains("give load --leave-out-vg "), "{text}");
+            assert!(marked.is_none(), "{inactive}");
+            assert!(
+                inactive.contains("bko-holt load refuses this layout for volume group vg0 itself, whatever --accept-empty gives: another warning says why, and what to do"),
+                "{inactive}"
+            );
+        } else {
+            assert_eq!(
+                marked.and_then(|m| m.get_str("accept")),
+                Some("--accept-empty"),
+                "{inactive}"
+            );
+        }
+    }
+}
+
 /// A LUKS container on an LV of the missing group: assemble's refusal says
 /// the cause too.
 #[test]

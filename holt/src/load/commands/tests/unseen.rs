@@ -347,6 +347,93 @@ fn only_a_run_that_makes_the_group_refuses_it() {
     }
 }
 
+/// The dump's warnings of V about its groups.
+fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
+    let all = crate::load::unrecognised::dump_warnings(v).into_iter();
+    all.filter(|(text, _)| text.contains("volume group"))
+        .collect()
+}
+
+/// The dump says of each what load does, word for word but for what comes of
+/// it: why, what to do on the source, and the ways without the group.
+#[test]
+fn the_dump_warns_of_each_group_that_load_refuses() {
+    let cases: [(Change, &str); 3] = [
+        (exported, ""),
+        (twice, ""),
+        (
+            past_the_end,
+            ", unless vda2 gets that much room where it is restored",
+        ),
+    ];
+    for (change, unless) in cases {
+        for active in [false, true] {
+            let mut v = json(&sample::second_group(active));
+            change(&mut v);
+            let plan = built_from(&v, &[]);
+            let [problem] = plan.problems.as_slice() else {
+                panic!("{:#?}", plan.problems);
+            };
+            let dumps = problem.replace(
+                "the restore would stop there with the disks wiped",
+                &format!("bko-holt load refuses this layout{unless}"),
+            );
+            assert_eq!(dump_warnings(&v), [(dumps, None)]);
+            assert_has!(
+                problem,
+                "; or, if the source is gone, give load --leave-out-vg "
+            );
+            // (bko-backup asks for the same again of what it keeps of a dump.)
+            let again = crate::load::refusals_warned(&v);
+            assert!(again.contains(&dump_warnings(&v)[0].0), "{again:?}");
+
+            // Load goes by the groups, not by what the dump said of them.
+            set(&mut v, "warnings", json("[]"));
+            assert_eq!(built_from(&v, &[]).problems, plan.problems);
+        }
+    }
+}
+
+/// Each on its own: a group that load makes, one in a virtual machine's disk,
+/// which comes back as it is, and every dump of a real system there is here.
+#[test]
+fn the_dump_has_nothing_against_a_healthy_group() {
+    for active in [false, true] {
+        let mut v = json(&sample::second_group(active));
+        sized(&mut v);
+        assert_empty!(dump_warnings(&v));
+    }
+    let mut guests = json(&sample::second_group(true));
+    for change in [exported, twice] {
+        change(&mut guests);
+    }
+    set(
+        &mut guests,
+        "storage.dm_devices.0.raw_volume",
+        json(r#"{"image": "/.bko-holt/raw/debvg/swap.img", "why": "x"}"#),
+    );
+    for i in 0..2 {
+        let on = format!("storage.lvm.volume_groups.{i}.physical_volumes.0.device");
+        set(&mut guests, &on, "dm-0");
+    }
+    assert_empty!(dump_warnings(&guests));
+
+    let corpus = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus");
+    let mut with_groups = 0;
+    for dir in std::fs::read_dir(corpus).unwrap() {
+        let file = dir.unwrap().path().join("src.json");
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let v = json(&text);
+        let groups = v.arr_at(&["storage", "lvm", "volume_groups"]);
+        with_groups += usize::from(!groups.is_empty());
+        let refused = crate::load::unseen::names_refused(v.get("storage").unwrap().clone());
+        assert!(refused.is_empty(), "{}: {refused:?}", file.display());
+    }
+    assert!(with_groups >= 15, "{with_groups}");
+}
+
 // The containers that load makes nothing on.
 
 /// The member of an array that no device of the dump is.

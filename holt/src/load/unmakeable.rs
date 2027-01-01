@@ -21,6 +21,8 @@
 //!
 //! And a volume group with a PV on no device of the dump (`lost_pvs`), as one
 //! is on a disk that keeps an older GPT: assemble would stop at its pvcreate.
+//! `dump` warns here too of the groups that LVM won't make or activate
+//! (load/unseen.rs `refusals`).
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
@@ -747,6 +749,7 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
         );
         (text, None)
     }));
+    out.extend(layout.iter().flat_map(super::unseen::dump_warnings));
     out
 }
 

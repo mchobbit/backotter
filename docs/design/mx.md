@@ -654,8 +654,8 @@ tests and not yet in a guest. The table shows the runs before the fix.
   that its volumes come back without content; load ran no `vgcfgrestore` and ended with exit 1.
   Now `assemble` makes the group and its volumes, and the restore ends with exit 0. A group
   with no volume is made too. A group that LVM can't make or activate is refused before
-  anything is written ([layload.md](layload.md), "assemble"). If the source is gone,
-  `--leave-out-vg` restores everything but that group.
+  anything is written ([layload.md](layload.md), "assemble"), and the dump warns of it. If the
+  source is gone, `--leave-out-vg` restores everything but that group.
 
 Not run: a container on an array, a wrong passphrase, the last row and the 4 MiB one on
 antiX. The logs are on Bigfoot, `~/backotter-work/mx-shared-esp-records/closed-luks`.

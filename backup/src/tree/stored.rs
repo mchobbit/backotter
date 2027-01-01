@@ -269,7 +269,7 @@ impl<'a> Cut<'a> {
         // Load doesn't refuse the layout any more for what isn't in it.
         let still = load::refusals_warned(l);
         let mut over = load::refusals_warned(layout);
-        over.retain(|w| !still.contains(w));
+        over.retain(|w| !still.iter().any(|s| same_fault(s, w)));
         // (By LAYOUT's labels: L has none of these pools any more.)
         let labels = layout.arr_at(LABELS).iter();
         let pools: Vec<&Value> = labels.filter(|p| self.left_pool(p)).collect();
@@ -286,6 +286,18 @@ impl<'a> Cut<'a> {
             r.get_str("text").is_some_and(is_over)
         });
     }
+}
+
+/// Whether the dump's warnings A and B say the same of a layout that load
+/// refuses.  What they give as ways out of it can be another once something is
+/// left out: the volume group that held the system's /usr can be done without.
+fn same_fault(a: &str, b: &str) -> bool {
+    let what = |w: &str| {
+        w.split(": bko-holt load refuses")
+            .next()
+            .map(str::to_string)
+    };
+    a == b || what(a) == what(b)
 }
 
 /// What isn't in the backup, in words: what setup left out, by its device

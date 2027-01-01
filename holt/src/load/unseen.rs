@@ -13,16 +13,18 @@
 //! - a group with no volume shows by its physical volumes (`BareGroup`).
 //!
 //! And the groups that LVM won't make or activate after the wipe are refused
-//! before it (`refuse_groups`).
+//! before it (`refuse_groups`), and the dump warns of them (`dump_warnings`).
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
-use super::leftvg::{Wont, wont_make};
+use super::layout::{FORMATS, Layout};
+use super::leftvg::{Wont, pvs_of, wont_make};
 use super::rawvol::mapper_name;
 use super::{Stage, unbacked};
-use crate::json::Value;
+use crate::json::{Obj, Value};
 use crate::report::human;
 use crate::sys::{Sys, safe_lvm_name};
+use std::collections::BTreeSet;
 
 /// A volume group that has no volume, as assemble makes it.
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +143,152 @@ impl Builder<'_> {
 
 // The groups that LVM won't make or activate (`leftvg::wont_make`).
 
+/// The volume groups of one name that load refuses the layout for.
+pub(crate) struct Refusal<'a> {
+    name: &'a str,
+    /// They: one, or those of the same name.
+    groups: Vec<&'a Value>,
+    why: Wont,
+}
+
+/// Those of LAYOUT that LVM won't make or activate, each name once.  BYTES: the
+/// size of a source device, if known.
+///
+/// Load refuses a layout by this, and the dump warns by it: whatever is added
+/// here, both say.
+pub(crate) fn refusals(layout: &Layout, bytes: impl Fn(&str) -> Option<u64>) -> Vec<Refusal<'_>> {
+    let all = layout.arr(&["storage", "lvm", "volume_groups"]).iter();
+    let all: Vec<&Value> = all.filter(|g| !layout.in_raw_volumes(g)).collect();
+    let mut out: Vec<Refusal<'_>> = Vec::new();
+    for vg in &all {
+        let Some(name) = vg.get_str("name") else {
+            continue;
+        };
+        if out.iter().any(|r| r.name == name) {
+            continue;
+        }
+        let same = all.iter().filter(|g| g.get_str("name") == Some(name));
+        let groups: Vec<&Value> = same.copied().collect();
+        if let Some(why) = wont_make(vg, groups.len(), &bytes) {
+            out.push(Refusal { name, groups, why });
+        }
+    }
+    out
+}
+
+impl Refusal<'_> {
+    /// What is wrong.
+    fn says(&self) -> String {
+        let name = self.name;
+        match &self.why {
+            Wont::SameName => {
+                let called = self.groups.iter().map(|g| {
+                    let id = g.get_str("id").unwrap_or("unknown");
+                    format!("UUID {id} on {}", pvs_of(g).join(", "))
+                });
+                let called: Vec<String> = called.collect();
+                format!(
+                    "the source has {} volume groups named {name} ({}), and LVM won't make one while another of its name is active",
+                    self.groups.len(),
+                    called.join("; ")
+                )
+            }
+            Wont::Exported => format!(
+                "volume group {name} was exported (vgexport) when the dump was made, and LVM activates no volume of such a group"
+            ),
+            Wont::PastTheEnd { on, end, has } => format!(
+                "volume group {name}: its physical volume on {on} takes {} ({end} bytes), and {on} has {} ({has} bytes), so LVM won't make it again",
+                human(*end),
+                human(*has)
+            ),
+        }
+    }
+
+    /// What to do about it on the source.
+    fn todo(&self) -> String {
+        let name = self.name;
+        match &self.why {
+            Wont::SameName => "on the source, rename one of them (vgrename UUID NEWNAME), not the one that the system starts from".to_string(),
+            Wont::Exported => format!(
+                "import it on the source (vgimport {name}, then vgchange --activate y {name})"
+            ),
+            Wont::PastTheEnd { on, .. } => format!(
+                "on the source, make the physical volume fit (pvresize) or {on} bigger"
+            ),
+        }
+    }
+
+    /// The ways to restore LAYOUT without them, as the end of a sentence; and
+    /// the option for it that bko-rescue and the stick offer, if one does.
+    fn ways(&self, layout: &Layout) -> (String, Option<&'static str>) {
+        let disks = without_disks(layout, &self.groups);
+        let option = disks.is_some().then_some("--leave-out-disk");
+        let disks = disks.unwrap_or_default();
+        (disks + &layout.way_without_vgs(&self.groups), option)
+    }
+}
+
+/// The dump's warning of each group that load refuses LAYOUT for, and the
+/// option that answers it.
+pub(crate) fn dump_warnings(layout: &Layout) -> Vec<(String, Option<&'static str>)> {
+    let bytes = |on: &str| layout.device(on)?.get_u64("size_bytes");
+    let all = refusals(layout, bytes).into_iter();
+    all.map(|r| {
+        let unless = match &r.why {
+            Wont::PastTheEnd { on, .. } => {
+                format!(", unless {on} gets that much room where it is restored")
+            }
+            Wont::SameName | Wont::Exported => String::new(),
+        };
+        let (ways, option) = r.ways(layout);
+        let text = format!(
+            "{}: bko-holt load refuses this layout{unless}; {}, then dump and back up again{ways}",
+            r.says(),
+            r.todo()
+        );
+        (text, option)
+    })
+    .collect()
+}
+
+/// The names of the groups that `dump_warnings` warns of, of a dump that so far
+/// has STORAGE.
+pub(crate) fn names_refused(storage: Value) -> BTreeSet<String> {
+    // (A layout has a system; which one it is changes nothing here.)
+    let os = Obj::new().set("id", "debian").set("version_id", "13");
+    let v = Obj::new()
+        .set("format", FORMATS[0])
+        .set("schema", crate::report::SCHEMA)
+        .set("os", os.build())
+        .set("storage", storage)
+        .build();
+    let Ok(layout) = Layout::from_json(v) else {
+        return BTreeSet::new();
+    };
+    let bytes = |on: &str| layout.device(on)?.get_u64("size_bytes");
+    let all = refusals(&layout, bytes).into_iter();
+    all.map(|r| r.name.to_string()).collect()
+}
+
+/// The way to restore LAYOUT without the disks of GROUPS, where there is one,
+/// as the end of a sentence.  (Of a system whose backup is its own tree alone:
+/// `way_without`.)
+fn without_disks(layout: &Layout, groups: &[&Value]) -> Option<String> {
+    let on: Vec<&str> = groups.iter().flat_map(|g| pvs_of(g)).collect();
+    let is_under = |disk: &str| {
+        on.iter()
+            .any(|dev| layout.on_disks(dev, &[disk.to_string()], 0))
+    };
+    let disks = layout.disks.iter().filter(|d| is_under(&d.name));
+    let mut ways = disks.filter_map(|d| unbacked::way_without(layout, &d.name)?.ok());
+    let with = ways.next()?;
+    let flags = with.join(" --leave-out-disk ");
+    Some(format!(
+        "; or give load --leave-out-disk {flags} to restore without {}",
+        with.join(" and ")
+    ))
+}
+
 impl Builder<'_> {
     /// The plan's problem for each volume group that LVM won't make or
     /// activate, where this run would make it: the restore would stop there
@@ -152,36 +300,16 @@ impl Builder<'_> {
         if !self.opts.stages().iter().any(makes) {
             return;
         }
-        let groups = self.layout.arr(&["storage", "lvm", "volume_groups"]).iter();
-        let groups: Vec<&Value> = groups.filter(|g| !self.in_raw_volumes(g)).collect();
-        for vg in &groups {
-            let Some(name) = vg.get_str("name") else {
-                continue;
-            };
-            let same = groups.iter().filter(|g| g.get_str("name") == Some(name));
-            let same: Vec<&Value> = same.copied().collect();
-            if self.refused_groups.contains(name) {
-                continue;
-            }
-            let Some(why) = wont_make(vg, same.len(), |on| self.most_bytes(on)) else {
-                continue;
-            };
-            let why = match why {
-                Wont::SameName => namesakes(name, &same),
-                Wont::Exported => format!(
-                    "volume group {name} was exported (vgexport) when the dump was made, and LVM activates no volume of such a group: the restore would stop there with the disks wiped; import it on the source (vgimport {name}, then vgchange --activate y {name}), then dump and back up again"
-                ),
-                Wont::PastTheEnd { on, end, has } => format!(
-                    "volume group {name}: its physical volume on {on} takes {} ({end} bytes), and {on} has {} ({has} bytes), so LVM won't make it again: the restore would stop there with the disks wiped; on the source, make the physical volume fit (pvresize) or {on} bigger, then dump and back up again",
-                    human(end),
-                    human(has)
-                ),
-            };
-            let without = self.without_groups(&same) + &self.layout.way_without_vgs(&same);
-            self.refused_groups.insert(name.to_string());
-            self.coded(
-                Problem::new(ProblemCode::Unsupported, format!("{why}{without}")).with("vg", name),
+        let layout = self.layout;
+        for r in refusals(layout, |on| self.most_bytes(on)) {
+            let text = format!(
+                "{}: the restore would stop there with the disks wiped; {}, then dump and back up again{}",
+                r.says(),
+                r.todo(),
+                r.ways(layout).0
             );
+            self.refused_groups.insert(r.name.to_string());
+            self.coded(Problem::new(ProblemCode::Unsupported, text).with("vg", r.name));
         }
     }
 
@@ -192,38 +320,4 @@ impl Builder<'_> {
         let source = self.layout.device(on)?.get_u64("size_bytes")?;
         Some(source.max(self.bytes_here(on, 0)?))
     }
-
-    /// The other way, where there is one: to restore without the disks of
-    /// GROUPS, within a sentence.  (Of a system whose backup is its own tree
-    /// alone: `way_without`.)
-    fn without_groups(&self, groups: &[&Value]) -> String {
-        let pvs = groups.iter().flat_map(|g| g.arr_at(&["physical_volumes"]));
-        let on = pvs.filter_map(|pv| pv.get_str("device"));
-        for disk in on.flat_map(|dev| self.disks_under(dev)) {
-            if let Some(Ok(with)) = unbacked::way_without(self.layout, &disk) {
-                let flags = with.join(" --leave-out-disk ");
-                return format!(
-                    "; or give load --leave-out-disk {flags} to restore without {}",
-                    with.join(" and ")
-                );
-            }
-        }
-        String::new()
-    }
-}
-
-/// Why LVM won't make both of SAME, the groups of the name NAME.
-fn namesakes(name: &str, same: &[&Value]) -> String {
-    let called = same.iter().map(|g| {
-        let pvs = g.arr_at(&["physical_volumes"]).iter();
-        let on: Vec<&str> = pvs.filter_map(|pv| pv.get_str("device")).collect();
-        let id = g.get_str("id").unwrap_or("unknown");
-        format!("UUID {id} on {}", on.join(", "))
-    });
-    let called: Vec<String> = called.collect();
-    format!(
-        "the source has {} volume groups named {name} ({}), and LVM won't make one while another of its name is active: the restore would stop there with the disks wiped; on the source, rename one of them (vgrename UUID NEWNAME), not the one that the system starts from, then dump and back up again",
-        same.len(),
-        called.join("; ")
-    )
 }

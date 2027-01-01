@@ -3892,7 +3892,18 @@ pub fn build_with(
     let mut raw_sources =
         crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.names(), &in_use);
     let inactive = crate::qubes::inactive_lvs(&lvm, &dm, qubes.as_ref(), dom0);
-    crate::qubes::warn_inactive(sys, &inactive, &activated);
+    let refused = if inactive.is_empty() {
+        BTreeSet::new()
+    } else {
+        // (With the raw volumes marked: a group in those isn't load's to make.)
+        let storage = Obj::new()
+            .set("disks", disks.clone())
+            .set("md_arrays", md.clone())
+            .set("dm_devices", dm.clone())
+            .set("lvm", lvm.clone());
+        crate::load::unseen::names_refused(storage.build())
+    };
+    crate::qubes::warn_inactive(sys, &inactive, &activated, &refused);
     let mount_dev = |m: &Mount| {
         ctx.by_devno(&m.devno)
             .map(|d| d.b.name.clone())

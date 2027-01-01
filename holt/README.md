@@ -1059,8 +1059,8 @@ what the key file's did (docs/design/layload.md, "Keys follow the original syste
 
 LVM refuses to make or activate some volume groups again: an exported one, the
 second of two with the same name, and one with a physical volume bigger than its
-device.  `plan` refuses a layout with such a group and says what to do on the
-source before you dump again.  If the source is gone, `--leave-out-vg NAME` (of
+device.  `dump` warns of such a group, and `plan` refuses the layout.  Both say
+what to do on the source before you dump again.  If the source is gone, `--leave-out-vg NAME` (of
 two with the same name, the UUID; every stage the same) restores everything but
 that group.  What it was on is made and left blank.  The plan, and close at the
 end, say what is missing and what the backup has of it.  The boot stage gives

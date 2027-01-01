@@ -578,6 +578,11 @@ live on.
   takes that.  If the source is gone, `--leave-out-vg` restores everything
   but the group; the refusal gives the words to type, or says why the system
   can't do without the group ("Command line" below).
+  `dump` warns of each such group, by the same rule (`unseen.rs`
+  `refusals`), while the source can still be corrected ("What dump must
+  record first" below).  It knows the source's devices only.  So its warning
+  of a PV bigger than its device says "unless" that device gets the room
+  where it is restored: load accepts the layout then.
   The seqno: vgcfgrestore commits the file's seqno + 1, and each of close's
   `lvchange`s (read-only, activation skip) one more (lvm2 2.03.31).  The
   restored root's `/etc/lvm/backup/VG` is the source's, at the source's
@@ -2831,6 +2836,12 @@ five were closed on 2026-11-05 (bko-holt 0.2.0):
    (stick-backup.md, "What the dump warns of").  With no ZFS, or a zfs that
    answers, nothing is said.  bko-rescue waits an hour for a bug report,
    whose dump may need up to five such walks.
+   Volume groups that LVM can't make or activate ("assemble" above) are warned
+   of in the same way since 2027-01-01: what is wrong, that load refuses the
+   layout, what to do on the source, and `--leave-out-vg` for when the source
+   is gone.  The dump's warning of volumes that weren't active doesn't suggest
+   `--accept-empty` for such a group, as load doesn't take it there.  A layout
+   from before these warnings loads, or is refused, as it was.
 2. **btrfs**: subvolume flags (read-only), properties (compression), and
    qgroups.
 3. **XFS**: the external log's device, when there is one.

@@ -17,6 +17,7 @@
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
+use super::leftvg::{Wont, wont_make};
 use super::rawvol::mapper_name;
 use super::{Stage, unbacked};
 use crate::json::Value;
@@ -56,7 +57,7 @@ impl BareGroup {
 /// The volumes of the group VG that have a node of their own name once the
 /// group is active: none that LVM hides, and no cache or VDO pool, which LVM
 /// shows and gives no such node.
-fn volumes_with_node(vg: &Value) -> impl Iterator<Item = &str> {
+pub(crate) fn volumes_with_node(vg: &Value) -> impl Iterator<Item = &str> {
     let volumes = vg.arr_at(&["logical_volumes"]).iter();
     let shown = volumes.filter(|lv| {
         let mut status = lv.arr_at(&["status"]).iter();
@@ -138,22 +139,7 @@ impl Builder<'_> {
     }
 }
 
-// The groups that LVM won't make or activate.
-//
-// Tried with LVM 2.03.31, 2027-01-01, by assemble's own commands:
-// - a group whose metadata says EXPORTED: vgcfgrestore makes it, and
-//   `vgchange --activate y` ends with 5;
-// - one with the name of another that has an active volume: vgcfgrestore asks,
-//   and with no terminal writes nothing and ends with 5;
-// - one with a physical volume whose extents go past the end of its device:
-//   `pvcreate --restorefile` ends with 5.  LVM activates the same group on
-//   the source, as long as no volume lies there.
-
-/// Whether the group VG is exported.
-fn is_exported(vg: &Value) -> bool {
-    let mut status = vg.arr_at(&["status"]).iter();
-    status.any(|x| x.as_str() == Some("EXPORTED"))
-}
+// The groups that LVM won't make or activate (`leftvg::wont_make`).
 
 impl Builder<'_> {
     /// The plan's problem for each volume group that LVM won't make or
@@ -174,20 +160,24 @@ impl Builder<'_> {
             };
             let same = groups.iter().filter(|g| g.get_str("name") == Some(name));
             let same: Vec<&Value> = same.copied().collect();
-            let why = if same.len() > 1 {
-                if self.refused_groups.contains(name) {
-                    continue;
-                }
-                Some(namesakes(name, &same))
-            } else if is_exported(vg) {
-                Some(format!(
-                    "volume group {name} was exported (vgexport) when the dump was made, and LVM activates no volume of such a group: the restore would stop there with the disks wiped; import it on the source (vgimport {name}, then vgchange --activate y {name}), then dump and back up again"
-                ))
-            } else {
-                self.past_the_end(vg, name)
+            if self.refused_groups.contains(name) {
+                continue;
+            }
+            let Some(why) = wont_make(vg, same.len(), |on| self.most_bytes(on)) else {
+                continue;
             };
-            let Some(why) = why else { continue };
-            let without = self.without_groups(&same);
+            let why = match why {
+                Wont::SameName => namesakes(name, &same),
+                Wont::Exported => format!(
+                    "volume group {name} was exported (vgexport) when the dump was made, and LVM activates no volume of such a group: the restore would stop there with the disks wiped; import it on the source (vgimport {name}, then vgchange --activate y {name}), then dump and back up again"
+                ),
+                Wont::PastTheEnd { on, end, has } => format!(
+                    "volume group {name}: its physical volume on {on} takes {} ({end} bytes), and {on} has {} ({has} bytes), so LVM won't make it again: the restore would stop there with the disks wiped; on the source, make the physical volume fit (pvresize) or {on} bigger, then dump and back up again",
+                    human(end),
+                    human(has)
+                ),
+            };
+            let without = self.without_groups(&same) + &self.layout.way_without_vgs(&same);
             self.refused_groups.insert(name.to_string());
             self.coded(
                 Problem::new(ProblemCode::Unsupported, format!("{why}{without}")).with("vg", name),
@@ -195,25 +185,12 @@ impl Builder<'_> {
         }
     }
 
-    /// Why pvcreate would refuse a physical volume of VG, NAME: its extents
-    /// go past the end of its device, here and on the source.  (Only here:
-    /// the target is too small, which is said of the disk.)
-    fn past_the_end(&self, vg: &Value, name: &str) -> Option<String> {
-        let extent = vg.get_u64("extent_size_bytes")?;
-        vg.arr_at(&["physical_volumes"]).iter().find_map(|pv| {
-            let on = pv.get_str("device")?;
-            let extents = pv.get_u64("pe_count")?.checked_mul(extent)?;
-            let end = extents.checked_add(pv.get_u64("pe_start_bytes")?)?;
-            let source = self.layout.device(on)?.get_u64("size_bytes")?;
-            let has = source.max(self.bytes_here(on, 0)?);
-            (end > has).then(|| {
-                format!(
-                    "volume group {name}: its physical volume on {on} takes {} ({end} bytes), and {on} has {} ({has} bytes), so LVM won't make it again: the restore would stop there with the disks wiped; on the source, make the physical volume fit (pvresize) or {on} bigger, then dump and back up again",
-                    human(end),
-                    human(has)
-                )
-            })
-        })
+    /// The size of the source device ON, here or on the source, whichever is
+    /// more.  (Where only here it is too small for its physical volume, the
+    /// target is, which is said of the disk.)
+    pub(crate) fn most_bytes(&self, on: &str) -> Option<u64> {
+        let source = self.layout.device(on)?.get_u64("size_bytes")?;
+        Some(source.max(self.bytes_here(on, 0)?))
     }
 
     /// The other way, where there is one: to restore without the disks of

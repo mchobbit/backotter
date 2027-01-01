@@ -29,7 +29,7 @@ pub(crate) fn log_copy(root: &str, dir: &str) -> Cmd {
 }
 
 /// This bko-holt's own path, for the steps that run it again.
-fn own_exe() -> String {
+pub(crate) fn own_exe() -> String {
     std::env::current_exe().map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned())
 }
 
@@ -39,6 +39,34 @@ type OwnBoot<'a> = (
     fn(&Value) -> Option<&Value>,
     fn(&mut Builder<'a>, &Value) -> Vec<Cmd>,
 );
+
+/// The systems with a boot stage of their own.
+fn own_boots<'a>() -> [OwnBoot<'a>; 13] {
+    use crate::load::{
+        abroot, deepin, easyos, gnomeos, kdelinux, nitrux, ostree, puppy, snapcore, steamos,
+        tinyhat, transactional, zimaos,
+    };
+    [
+        (deepin::of, Builder::deepin_boot),
+        (nitrux::of, Builder::nitrux_boot),
+        (ostree::of, Builder::ostree_boot),
+        (abroot::of, Builder::abroot_boot),
+        (snapcore::of, Builder::snapcore_boot),
+        (tinyhat::of, Builder::tinyhat_boot),
+        (puppy::of, Builder::puppy_boot),
+        (easyos::of, Builder::easyos_boot),
+        (transactional::of, Builder::transactional_boot),
+        (kdelinux::of, Builder::kdelinux_boot),
+        (gnomeos::of, Builder::gnomeos_boot),
+        (steamos::of, Builder::steamos_boot),
+        (zimaos::of, Builder::zimaos_boot),
+    ]
+}
+
+/// Whether the system of the layout V has a boot stage of its own.
+pub(crate) fn has_own_boot(v: &Value) -> bool {
+    own_boots().iter().any(|(of, _)| of(v).is_some())
+}
 
 /// The restored system, as the boot stage goes by it.
 struct System<'a> {
@@ -184,30 +212,11 @@ impl Builder<'_> {
 
     fn boot_stage(&mut self) -> Vec<Cmd> {
         // autorewritten
-        use crate::load::{
-            abroot, deepin, easyos, gnomeos, kdelinux, nitrux, ostree, puppy, snapcore, steamos,
-            tinyhat, transactional, zimaos,
-        };
         if let Some(fam) = self.fam {
             return self.other_boot(fam);
         }
-        let own: [OwnBoot<'_>; 13] = [
-            (deepin::of, Builder::deepin_boot),
-            (nitrux::of, Builder::nitrux_boot),
-            (ostree::of, Builder::ostree_boot),
-            (abroot::of, Builder::abroot_boot),
-            (snapcore::of, Builder::snapcore_boot),
-            (tinyhat::of, Builder::tinyhat_boot),
-            (puppy::of, Builder::puppy_boot),
-            (easyos::of, Builder::easyos_boot),
-            (transactional::of, Builder::transactional_boot),
-            (kdelinux::of, Builder::kdelinux_boot),
-            (gnomeos::of, Builder::gnomeos_boot),
-            (steamos::of, Builder::steamos_boot),
-            (zimaos::of, Builder::zimaos_boot),
-        ];
         let layout = self.layout;
-        for (of, boot) in own {
+        for (of, boot) in own_boots() {
             if let Some(system) = of(&layout.v) {
                 return boot(self, system);
             }
@@ -241,6 +250,7 @@ impl Builder<'_> {
         out.push(self.atimes_cmd(t, "if-missing"));
         let kept_at = out.len();
         out.extend(self.rewrite_cmd(false));
+        out.extend(self.left_out_lines_cmd());
         let [keep_lvm_devices, lvm_devices_back] = lvm_devices_kept(t);
         out.push(keep_lvm_devices);
         for d in ["dev", "proc", "sys", "run"] {

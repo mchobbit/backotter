@@ -3592,7 +3592,10 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     let all: &Layout = only.as_ref().map_or(layout, |o| &o.layout);
     // --leave-out-disk: the same for the disks it names.
     let left = (!opts.leave_out.is_empty()).then(|| all.leave_out_disks(&opts.leave_out));
-    let src: &Layout = left.as_ref().map_or(all, |o| &o.layout);
+    let with_vgs: &Layout = left.as_ref().map_or(all, |o| &o.layout);
+    // --leave-out-vg: without the volume groups it names, on the same disks.
+    let vgs = (!opts.leave_out_vgs.is_empty()).then(|| with_vgs.leave_out_vgs(&opts.leave_out_vgs));
+    let src: &Layout = vgs.as_ref().map_or(with_vgs, |o| &o.layout);
     let mut o2 = opts.clone();
     if let Some(o) = &only {
         o2.maps.retain(|(s, _)| !o.disks.contains(s));
@@ -3634,6 +3637,12 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
         mapping.problems.extend(o.problems.iter().cloned());
         mapping.notes.extend(o.notes.iter().cloned());
         let p = left_out_disk_problems(opts, o, &mapping, &system, sys);
+        mapping.problems.extend(p);
+    }
+    if let Some(o) = &vgs {
+        mapping.problems.extend(o.problems.iter().cloned());
+        mapping.notes.extend(o.notes.iter().cloned());
+        let p = super::leftvg::option_problems(with_vgs, o, opts);
         mapping.problems.extend(p);
     }
     let mut fit = Fit::default();
@@ -3693,7 +3702,7 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
             }
         }
     }
-    let mut out: Cow<'a, Layout> = if only.is_some() || left.is_some() {
+    let mut out: Cow<'a, Layout> = if only.is_some() || left.is_some() || vgs.is_some() {
         Cow::Owned(src.clone())
     } else {
         Cow::Borrowed(layout)

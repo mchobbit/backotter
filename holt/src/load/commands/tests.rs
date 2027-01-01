@@ -187,6 +187,7 @@ mod grub;
 mod initramfs;
 mod keys;
 mod keyslots;
+mod leftvg;
 mod lilo;
 mod loaders;
 mod luks;

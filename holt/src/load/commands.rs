@@ -59,7 +59,7 @@ mod zero;
 
 #[cfg(test)]
 pub(crate) use atimes::{assert_atimes_by_bash, atimes_list};
-pub(crate) use boot::log_copy;
+pub(crate) use boot::{has_own_boot, log_copy, own_exe};
 pub(crate) use btrfs::{btrfs_top, run_mounts};
 pub(crate) use btrfsplan::nobara_job_path;
 pub use cmd::Cmd;
@@ -622,6 +622,7 @@ impl<'a> Builder<'a> {
         self.btrfs_unread();
         self.qubes_problems();
         self.refuse_groups();
+        self.left_out_fits();
         self.unread_problems();
         self.qubes_note();
         self.thin_problems();

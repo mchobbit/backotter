@@ -303,6 +303,7 @@ impl Builder<'_> {
         if !self.kept.is_empty() {
             out.insert(0, self.kept_guard());
         }
+        out.extend(self.left_out_labels());
         out
     }
 

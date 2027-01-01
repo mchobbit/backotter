@@ -6374,6 +6374,77 @@ mod tests {
         }
     }
 
+    /// A group that --leave-out-vg leaves out: the partition and assemble
+    /// stages of one run, and those after it, end with exit 0, and close says
+    /// what is missing.  What else is missing is still a failure, and without
+    /// the option nothing runs.
+    #[test]
+    fn a_restore_without_a_group_left_out_is_no_failure() {
+        let (t, s, _) = restored("load-exec-left-out-vg", "/usr/sbin/rustic-bko");
+        for p in ["pvcreate", "vgcfgrestore", "vgchange", "vgs", "lvs"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        let l = crate::load::layout::sample::exported_group();
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let a = ["--map", "vda=vdb", "--leave-out-vg", "debvg"];
+        for (path, text) in crate::load::target::prepare(&lay, &opts_of(&a), &s)
+            .mapping
+            .records
+        {
+            t.file(&path, text);
+        }
+        let nothing = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| panic!("{c:?}");
+        t.file("/proc/self/mountinfo", "");
+        let stages = [Stage::Partition, Stage::Assemble];
+        let o = opts_of(&["--map", "vda=vdb", "--through", "assemble", "--commit"]);
+        let (code, out, err) = run_with(&lay, &o, &s, &stages, &nothing);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(
+            format!("{out}{err}")
+                .contains("give load --leave-out-vg debvg to restore everything but that group"),
+            "{out}{err}"
+        );
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let ran = RefCell::new(Vec::new());
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            Ok(Vec::new())
+        };
+        let o = opts_of(&[&a[..], &["--through", "assemble", "--commit"]].concat());
+        // (Twice: a run again does the same.)
+        for _ in 0..2 {
+            let (code, out, err) = run_with(&lay, &o, &s, &stages, &step);
+            assert_eq!(code, EXIT_OK, "{out}{err}");
+        }
+        let ran = ran.into_inner();
+        assert!(!ran.iter().any(|c| c.contains("vgcfgrestore")), "{ran:#?}");
+
+        let o = opts_of(&[&a[..], &["--only", "close", "--commit"]].concat());
+        let said = "bko-holt load: close: volume group debvg (UUID bkoLVM-0000-0000-0000-0000-0000-000012, on vda2) was left out, as --leave-out-vg asked, so these are missing: its volumes debvg/swap and debvg/boot; the backup has nothing of debvg/swap and debvg/boot\n";
+        for gone in [None, Some("/dev/vdb1")] {
+            with_filesystems(&t);
+            t.file("/proc/self/mountinfo", "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n");
+            t.file("/dev/vdb2", vec![0u8; 65536]);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if closes_the_tree(c) {
+                    t.file("/proc/self/mountinfo", "");
+                    if let Some(dev) = gone {
+                        t.file(dev, vec![0u8; 65536]);
+                    }
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Close], &step);
+            if gone.is_none() {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+                assert!(err.contains(said), "{out}{err}");
+            } else {
+                assert_eq!(code, EXIT_FAILED, "{out}{err}");
+                assert!(err.contains("(not made: /dev/vdb1)\n"), "{err}");
+            }
+        }
+    }
+
     /// A volume group none of whose volumes was active when the dump was made
     /// is the only thing assemble makes: --through runs the stage, as its plan
     /// says (it was skipped as "nothing to do already", and close then ended

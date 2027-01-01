@@ -1526,7 +1526,7 @@ enum Place {
 }
 
 /// `Place::At`'s AT, a problem's `container_at`: the device's name.
-fn at_name(at: &str) -> &str {
+pub(crate) fn at_name(at: &str) -> &str {
     at.strip_prefix("/dev/").unwrap_or(at)
 }
 
@@ -1594,6 +1594,41 @@ fn scanned_on<'a>(
     let others = wiped.iter().filter(|(o, _)| o.name != d.name && !twin(o));
     let mut all = own.chain(others);
     all.find_map(|(_, t)| Some((*t, scanned(t, ty, uuid)?)))
+}
+
+/// Where a physical volume is right now (`on_target`).
+pub(crate) struct OnTarget {
+    /// The target disk's name.
+    pub(crate) target: String,
+    /// The node that holds it, or the target's, where its place there can't be
+    /// read: why.
+    pub(crate) at: String,
+    pub(crate) unread: Option<String>,
+}
+
+/// Where a target of WIPED holds the physical volume PV, or what it is on, as
+/// the dump found it (`held_now`).
+fn on_target(
+    fam: Option<Family>,
+    layout: &Layout,
+    sys: &Sys,
+    wiped: &[(&Disk, &TargetDisk)],
+    pv: &str,
+) -> Option<OnTarget> {
+    let (_, t, place, ..) = held_now(fam, layout, sys, wiped, &under(layout, pv))?;
+    let target = t.b.name.clone();
+    Some(match place {
+        Place::At(at, _) => OnTarget {
+            target,
+            at,
+            unread: None,
+        },
+        Place::Unread(why) => OnTarget {
+            target,
+            at: t.path(),
+            unread: Some(why),
+        },
+    })
 }
 
 /// A container's type in words.
@@ -2171,7 +2206,8 @@ pub(crate) fn only_copy_problems(
     let (mut out, mut lvs) = (Vec::new(), Vec::new());
     let beside = crate::other::geom::lost(&layout.v);
     let unknown = crate::other::geom::unknown(&layout.v);
-    let none = built.unbacked.is_empty() && built.closed.is_empty();
+    let left_out_vgs = !super::leftvg::of(layout).is_empty();
+    let none = built.unbacked.is_empty() && built.closed.is_empty() && !left_out_vgs;
     if none && beside.is_empty() && unknown.is_empty() {
         return out;
     }
@@ -2182,6 +2218,9 @@ pub(crate) fn only_copy_problems(
     let wiped = wiped(layout, sys, system, mapping);
     if wipes {
         out.extend(closed_problems(fam, layout, opts, sys, &wiped, built));
+        out.extend(super::leftvg::only_copies(layout, opts, |pv| {
+            on_target(fam, layout, sys, &wiped, pv)
+        }));
     }
     for (x, is, foreign) in &beside {
         let said = built.closed.contains(&x.dev) || opts.accept_empty.contains(&x.dev);

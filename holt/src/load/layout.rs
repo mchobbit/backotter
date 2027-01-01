@@ -2323,6 +2323,15 @@ pub mod sample {
         .replacen(r#""lvm": {"volume_groups": []}"#, &vg, 1)
     }
 
+    /// `second_group`, exported.
+    pub fn exported_group() -> String {
+        second_group(false).replacen(
+            r#""status": ["RESIZEABLE", "READ", "WRITE"]"#,
+            r#""status": ["EXPORTED", "RESIZEABLE", "READ", "WRITE"]"#,
+            1,
+        )
+    }
+
     /// A minimal dump: Debian 13, one BIOS + MBR disk with /boot, swap and /.
     pub fn bios_mbr() -> String {
         r#"{

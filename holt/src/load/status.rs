@@ -1589,7 +1589,9 @@ pub(crate) fn read_as<'a>(
         if uuid_at(sys, fam, &node) != Some(want.to_ascii_lowercase()) {
             // A container load makes nothing on, as the plan's note says
             // (`Built::left_blank`): not missing, but said.
-            if let Some((_, ty)) = built.left_blank.iter().find(|(d, _)| d == name) {
+            if super::leftvg::on_device(layout, name).is_some() {
+                // (Said of its group, below.)
+            } else if let Some((_, ty)) = built.left_blank.iter().find(|(d, _)| d == name) {
                 left_blank.push(left_blank_text(&node, name, ty));
             } else {
                 blank.push((name.to_string(), node.clone()));
@@ -1662,6 +1664,7 @@ pub(crate) fn read_as<'a>(
     let why = if open {
         "still open".into()
     } else if closed {
+        left_blank.extend(super::leftvg::gone(layout));
         left_blank.join("; ")
     } else if !partitioned {
         String::new()
@@ -4743,6 +4746,119 @@ mod tests {
             (State::NotDone, "not made: /dev/vdb1"),
             "{r:?}"
         );
+    }
+
+    /// A volume group that --leave-out-vg left out: each stage's row is as of
+    /// a layout without it, close is done, and says what is missing, in
+    /// --json's document too.
+    #[test]
+    fn close_wants_no_group_that_was_left_out() {
+        let t = rescue_j("status-close-left-out-vg", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::exported_group();
+        record(&t, &l, &s);
+        formatted(&t);
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let a = ["--map", "vda=vdb", "--only", "status"];
+        let with = [&a[..], &["--leave-out-vg", "debvg"]].concat();
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let all = |a: &[&str]| rows(&lay, &opts_j(a), &s).0;
+        let said = "volume group debvg (UUID bkoLVM-0000-0000-0000-0000-0000-000012, on vda2) was left out, as --leave-out-vg asked, so these are missing: its volumes debvg/swap and debvg/boot; the backup has nothing of debvg/swap and debvg/boot";
+        let left = all(&with);
+        let row = |stage: Stage| left.iter().find(|r| r.0 == stage).unwrap();
+        assert_eq!(row(Stage::Assemble).1, State::Nothing, "{left:?}");
+        let close = row(Stage::Close);
+        assert_eq!((close.1, close.2.as_str()), (State::Done, said), "{left:?}");
+        let v = doc_of(&l, &[&with[..], &["--json"]].concat(), &s).1;
+        let stages = v.arr_at(&["stages"]);
+        assert_eq!(stages.last().unwrap().get_str("why"), Some(said));
+        // Without the option the group is still wanted.
+        let close = all(&a).pop().unwrap();
+        assert_eq!(close.1, State::NotDone, "{close:?}");
+    }
+
+    /// The source's own disk as the target, with the group on it still: what
+    /// the backup has nothing of is asked about once, by its physical volume.
+    #[test]
+    fn the_only_copy_of_a_group_left_out_is_asked_about() {
+        let t = rescue_j("status-only-copy-left-out-vg", &source_mbr());
+        for (n, start, sectors) in [
+            (1, 2048, 1_953_792),
+            (2, 1_955_840, 3_905_536),
+            (3, 5_861_376, 27_693_056),
+        ] {
+            let (name, devno) = (format!("vdb{n}"), format!("253:{}", 16 + n));
+            t.partition("vdb", &name, &devno, n, start, sectors, &[]);
+        }
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::exported_group().replace(
+            "bkoLVM-0000-0000-0000-0000-0000-000011",
+            "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff",
+        );
+        let a = [
+            "--map",
+            "vda=vdb",
+            "--erase",
+            "/dev/vdb",
+            "--only",
+            "plan",
+            "--json",
+            "--leave-out-vg",
+            "debvg",
+        ];
+        let problems = |more: &[&str]| -> Vec<Value> {
+            let v = doc_of(&l, &[&a[..], more].concat(), &s).1;
+            v.arr_at(&["problems"]).to_vec()
+        };
+        let asks = |p: &Value| p.get_str("code") == Some("only_copy");
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let blank = problems(&[]);
+        assert!(!blank.iter().any(asks), "{blank:#?}");
+
+        t.file("/dev/vdb2", crate::probe::lvm::sample::pv(512, 1 << 20));
+        let here = problems(&[]);
+        let here: Vec<&Value> = here.iter().filter(|p| asks(p)).collect();
+        assert_eq!(here.len(), 1, "{here:#?}");
+        assert_eq!(here[0].get_str("dev"), Some("vda2"));
+        assert_eq!(here[0].get_str("container_at"), Some("vdb2"));
+        assert_eq!(
+            here[0].get_str("text"),
+            Some(
+                "vda2: --leave-out-vg leaves out volume group debvg, and its physical volume is on /dev/vdb2 right now; the backup has nothing of debvg/swap and debvg/boot: this may be the only copy, and the restore would erase it; copy off what you still need of it, or restore onto another disk, or give --accept-empty vda2 to restore with it erased"
+            )
+        );
+        let yes = problems(&["--accept-empty", "vda2"]);
+        assert!(!yes.iter().any(asks), "{yes:#?}");
+        let about = |p: &Value| {
+            p.get_str("text")
+                .is_some_and(|t| t.contains("--accept-empty"))
+        };
+        assert!(!yes.iter().any(about), "{yes:#?}");
+    }
+
+    /// --reformat of what the group left out held.
+    #[test]
+    fn nothing_of_a_group_left_out_is_reformatted() {
+        let t = rescue_j("status-reformat-left-out-vg", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::exported_group().replacen(
+            r#""fstab": ["#,
+            r#""fstab": [{"spec": "/dev/mapper/debvg-boot", "file": "/srv", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": null},"#,
+            1,
+        );
+        let a = [
+            "--map",
+            "vda=vdb",
+            "--leave-out-vg",
+            "debvg",
+            "--reformat",
+            "/srv=xfs",
+        ];
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let p = target::prepare(&lay, &opts_j(&a), &s).mapping.problems;
+        let said =
+            "--reformat /srv=xfs: --leave-out-vg leaves out the volume group that /srv is on";
+        assert!(p.iter().any(|p| p.text.starts_with(said)), "{p:?}");
     }
 
     /// A container that was open is load's to make: one that isn't there is

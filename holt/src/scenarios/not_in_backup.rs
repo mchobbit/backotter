@@ -988,6 +988,33 @@ fn a_data_disk_that_cant_be_left_out_or_was_read_is_not_refused_for_that() {
     assert!(whats(&not_restored(&plan)).contains(&("covering", "dm-21")));
 }
 
+/// A volume group that LVM can't make, on a data disk: the refusal names the
+/// other ways, to leave out that disk or the group alone; or why not the
+/// group, where the system's own boot stage leaves a line of fstab as it is.
+#[test]
+fn a_group_that_lvm_wont_make_on_a_data_disk_can_be_left_out() {
+    let t = kdelinux::kdelinux_tree(true);
+    share_disk(&t, true);
+    let mut v = run(&t, true, kdelinux::kdelinux_runner());
+    let group = v.at_mut(&["storage", "lvm", "volume_groups", "0"]).unwrap();
+    group.put("status", vec!["EXPORTED", "RESIZEABLE", "READ", "WRITE"]);
+    let refusal = |v: &Value| -> String {
+        let all = planned_on(v, "nvme0n1").problems.into_iter();
+        let mut all = all.filter(|p| p.starts_with("volume group nas was exported"));
+        all.next().unwrap()
+    };
+    let text = refusal(&v);
+    let both = "then dump and back up again; or give load --leave-out-disk sdk to restore without sdk; or, if the source is gone, give load --leave-out-vg nas to restore everything but that group (";
+    assert!(text.contains(both), "{text}");
+
+    let line = r#"{"spec": "/dev/nas/share", "file": "/media/share", "type": "ext4", "options": "defaults", "freq": 0, "passno": 0, "resolves_to": "dm-21"}"#;
+    let fstab = crate::json::parse(&format!("[{line}]")).unwrap();
+    v.at_mut(&["storage"]).unwrap().put("fstab", fstab);
+    let text = refusal(&v);
+    let why = "; or give load --leave-out-disk sdk to restore without sdk; the group can't be left out, as kde-linux would wait for /media/share at each start, and load can't change that in its /etc";
+    assert!(text.ends_with(why), "{text}");
+}
+
 /// Device DEVID of a btrfs on two of 32 MiB.
 fn btrfs_of_two(devid: u8) -> Vec<u8> {
     let mut img = btrfs::sample::image("pool", 0x1 | 0x20 | 0x40 | 0x100 | 0x200);

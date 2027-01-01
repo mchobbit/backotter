@@ -1138,6 +1138,7 @@ impl Builder<'_> {
                 || devs.contains(&full.as_str())
                 || self.accepts_unbacked(full)
                 || self.accepts_left_out(full)
+                || self.accepts_left_out_vg(full)
                 || self.zfs_stale.iter().any(|z| z.dev == *full)
             {
                 continue;
@@ -1259,6 +1260,11 @@ impl Builder<'_> {
     /// straight on its disk).  Not one the layout does rebuild (the
     /// container open, the group or array made), nor a raw volume.
     pub(crate) fn closed_lv_note(&mut self, src: &str, ty: &str) {
+        // (A group that --leave-out-vg left out was on it: the plan says so.)
+        if super::leftvg::on_device(self.layout, src).is_some() {
+            self.left_blank.push((src.to_string(), ty.to_string()));
+            return;
+        }
         let named = |sect: &str, crypt: bool| {
             self.layout
                 .arr(&["storage", sect])

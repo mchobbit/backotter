@@ -49,6 +49,7 @@ pub(crate) mod landing;
 pub mod late;
 pub mod layout;
 pub(crate) mod left_out;
+pub(crate) mod leftvg;
 pub mod logcopy;
 pub mod luks1digest;
 pub(crate) mod lukskeys;
@@ -317,6 +318,9 @@ pub struct Options {
     /// (`SteamOS`, and the other systems whose backup is their own tree,
     /// unbacked.rs `own_tree`; layout.rs `leave_out_disks`).
     pub leave_out: Vec<String>,
+    /// --leave-out-vg VG: volume groups, by name or UUID, that LVM can't make
+    /// or activate again, and that aren't made (load/leftvg.rs).
+    pub leave_out_vgs: Vec<String>,
     /// --only-disk DISK: the disks attached here load may use; every other
     /// disk here is a bystander.  As given until `run` resolves every form
     /// to the kernel name (target.rs `choose_disks`).
@@ -385,6 +389,7 @@ impl Options {
             accept_empty: vec![],
             accept_luks_defaults: vec![],
             leave_out: vec![],
+            leave_out_vgs: vec![],
             only_disks: vec![],
             exclude_disks: vec![],
             new_machine: false,
@@ -468,7 +473,8 @@ pub const USAGE: &str =
                      [--accept-luks-defaults DEV]...
                      [--no-nvram] [--removable] [--pools NAME[,NAME]]
                      [--luks-header-dir DIR] [--new-machine]
-                     [--leave-out-disk SRC]... [--no-inactive-bes]
+                     [--leave-out-disk SRC]... [--leave-out-vg NAME|UUID]...
+                     [--no-inactive-bes]
                      [--only-disk DISK]... [--exclude-disk DISK]...
                      [--repo REPO|--repo-file FILE
                       [--password-file FILE] [--ssh-key FILE] [--snapshot ID]
@@ -645,6 +651,20 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     make, or on DragonFly one with a mount load refuses (a
                     backup drive; the plan says so), and that the system
                     doesn't need
+  --leave-out-vg NAME|UUID
+                    an LVM volume group that LVM can't make or activate
+                    again, which is a problem otherwise (an exported one,
+                    one of two with the same name, one with a physical
+                    volume bigger than its device), isn't made, and
+                    everything else is restored: for when the source machine
+                    is gone and the group can't be put right there.  What it
+                    was on is made and left blank.  Plan, and close at the
+                    end, say what is missing and what the backup has of it.
+                    The restored system's fstab and crypttab lines for it
+                    get nofail, so that it starts without them.  Refused for
+                    a group that load can make, and where the system needs
+                    it (its / or /usr is on it, say).  Of two groups with the
+                    same name, give the UUID.  Give every stage the same
   --only-disk DISK  a disk attached here that load may use (repeat for
                     more); every other disk here is left alone: never a
                     target, never written.  --only-disk nvme0n1
@@ -743,6 +763,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--btrfs-snapshots",
     "--pools",
     "--leave-out-disk",
+    "--leave-out-vg",
     "--only-disk",
     "--exclude-disk",
     "--luks-header-dir",
@@ -987,6 +1008,17 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 }
                 if !o.leave_out.contains(&v) {
                     o.leave_out.push(v);
+                }
+            }
+            "--leave-out-vg" => {
+                let v = value(&mut it, a)?;
+                if !crate::sys::safe_lvm_name(&v) && !crate::sys::safe_lvm_id(&v) {
+                    return Err(format!(
+                        "--leave-out-vg {v:?}: give a volume group's name or UUID, as the plan names it"
+                    ));
+                }
+                if !o.leave_out_vgs.contains(&v) {
+                    o.leave_out_vgs.push(v);
                 }
             }
             "--only-disk" | "--exclude-disk" => {
@@ -1987,6 +2019,36 @@ mod tests {
         // The writing stages write their events on standard output as they
         // happen (RT10f): json_cli.rs runs them as a program, and exec.rs's
         // tests read them from a sink.
+    }
+
+    #[test]
+    fn leave_out_vg_arguments() {
+        for name in [
+            "debvg",
+            "vg_0.a+b-c",
+            "bkoLVM-0000-0000-0000-0000-0000-000012",
+        ] {
+            assert_eq!(opts(&["l", "--leave-out-vg", name]).leave_out_vgs, [name]);
+        }
+        let two = [
+            "l",
+            "--leave-out-vg",
+            "a",
+            "--leave-out-vg",
+            "b",
+            "--leave-out-vg",
+            "a",
+        ];
+        assert_eq!(opts(&two).leave_out_vgs, ["a", "b"]);
+        for bad in ["", "-a", "/dev/debvg", "a/b", "a b", ".."] {
+            let e = parse_args(&args(&["l", "--leave-out-vg", bad])).unwrap_err();
+            assert!(
+                e.starts_with("--leave-out-vg") && e.contains("name or UUID"),
+                "{bad}: {e}"
+            );
+        }
+        let e = parse_args(&args(&["l", "--leave-out-vg"])).unwrap_err();
+        assert_eq!(e, "--leave-out-vg needs a value");
     }
 
     #[test]

@@ -221,7 +221,7 @@ fn is_on(l: &Layout, e: &Value, dev: &str, name: &str, n: &str) -> bool {
 
 /// The lists of what is mounted, or is by fstab, each with its fields for the
 /// device, for the device's name there and for the path.
-const MOUNTS: [(&str, [&str; 3]); 3] = [
+pub(crate) const MOUNTS: [(&str, [&str; 3]); 3] = [
     ("mounts", ["device", "source", "target"]),
     ("backup_sources", ["device", "source", "path"]),
     ("fstab", ["resolves_to", "spec", "file"]),
@@ -401,7 +401,7 @@ fn holds_vdev(l: &Layout, disk: &Disk) -> bool {
 }
 
 /// Whether the system can't do without what is mounted at PATH.
-fn is_systems(path: &str) -> bool {
+pub(crate) fn is_systems(path: &str) -> bool {
     let in_top = |top: &str| {
         let rest = path.strip_prefix(top);
         rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))

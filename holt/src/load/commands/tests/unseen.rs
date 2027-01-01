@@ -275,6 +275,14 @@ const EXPORTED: &str = "volume group debvg was exported (vgexport) when the dump
 const TWICE: &str = "the source has 2 volume groups named debvg (UUID bkoLVM-0000-0000-0000-0000-0000-000012 on vda2; UUID bkoLVM-0000-0000-0000-0000-0000-000022 on vda2), and LVM won't make one while another of its name is active: the restore would stop there with the disks wiped; on the source, rename one of them (vgrename UUID NEWNAME), not the one that the system starts from, then dump and back up again";
 const PAST_THE_END: &str = "volume group debvg: its physical volume on vda2 takes 1.9 GiB (2001731584 bytes), and vda2 has 1.9 GiB (1999634432 bytes), so LVM won't make it again: the restore would stop there with the disks wiped; on the source, make the physical volume fit (pvresize) or vda2 bigger, then dump and back up again";
 
+/// PLAN's problems, without the way on that --leave-out-vg is (`leftvg`'s
+/// tests have that).
+fn refusals(plan: &Built) -> Vec<&str> {
+    let all = plan.problems.iter();
+    all.filter_map(|p| p.split("; or, if the source is gone, ").next())
+        .collect()
+}
+
 type Change = fn(&mut Value);
 
 /// One refusal, with or without an active volume, and with --accept-empty or
@@ -295,7 +303,7 @@ fn a_group_that_lvm_wont_make_is_refused() {
                     continue;
                 }
                 let plan = built_from(&v, args);
-                assert_eq!(plan.problems, [why], "active: {active}, {args:?}");
+                assert_eq!(refusals(&plan), [why], "active: {active}, {args:?}");
                 let problem = plan.coded_problems().into_iter().next().unwrap();
                 assert_eq!(problem.code.as_str(), "unsupported");
                 assert_eq!(problem.str_field("vg"), Some("debvg"));
@@ -303,7 +311,7 @@ fn a_group_that_lvm_wont_make_is_refused() {
         }
         let mut v = bare();
         change(&mut v);
-        assert_eq!(built_from(&v, &[]).problems, [why], "no volume");
+        assert_eq!(refusals(&built_from(&v, &[])), [why], "no volume");
     }
 }
 
@@ -334,8 +342,8 @@ fn only_a_run_that_makes_the_group_refuses_it() {
     exported(&mut v);
     for (stage, refuses) in [("partition", true), ("assemble", true), ("close", false)] {
         let args = [DEBVG_EMPTY, &["--only", stage]].concat();
-        let problems = built_from(&v, &args).problems;
-        assert_eq!(problems.contains(&EXPORTED.to_string()), refuses, "{stage}");
+        let plan = built_from(&v, &args);
+        assert_eq!(refusals(&plan).contains(&EXPORTED), refuses, "{stage}");
     }
 }
 

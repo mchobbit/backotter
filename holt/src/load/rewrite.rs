@@ -27,6 +27,7 @@
 //! (`reformat::work_out`), exactly as load did.
 
 use super::layout::mounts_btrfs;
+use super::leftvg::{self, Line};
 use super::reformat::{self, Change};
 use crate::json::Value;
 use crate::mounts;
@@ -2171,8 +2172,9 @@ impl Run<'_> {
 }
 
 pub fn main(args: &[String]) -> u8 {
-    let usage = "usage: bko-holt rewrite LAYOUT TARGET [--check] --reformat MOUNT=TYPE...";
+    let usage = "usage: bko-holt rewrite LAYOUT TARGET [--check] --reformat MOUNT=TYPE... | --nofail fstab SPEC FILE | --nofail crypttab NAME DEVICE...";
     let (mut pos, mut check, mut reformats) = (Vec::new(), false, Vec::new());
+    let mut lines = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -2184,6 +2186,16 @@ pub fn main(args: &[String]) -> u8 {
                     return 2;
                 }
             },
+            // --leave-out-vg's (load/leftvg.rs).
+            "--nofail" => {
+                let mut word = || it.next().map_or("", String::as_str);
+                let words = [word(), word(), word()];
+                let Some(line) = Line::of_words(words).filter(|_| !words.contains(&"")) else {
+                    eprintln!("{usage}");
+                    return 2;
+                };
+                lines.push(line);
+            }
             s => pos.push(s.to_string()),
         }
     }
@@ -2229,6 +2241,14 @@ pub fn main(args: &[String]) -> u8 {
             run.check_bls_paths(c, &layout);
         } else {
             run.rewrite(c, &layout, btrfs_left);
+        }
+    }
+    for table in ["fstab", "crypttab"] {
+        if !lines.is_empty() {
+            let path = run.at(&format!("/etc/{table}"));
+            run.edit(&path, |text| {
+                Ok(leftvg::with_nofail(text, table, &lines, as_dumped))
+            });
         }
     }
     print!("{}", run.log);
@@ -4119,6 +4139,55 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         }
         // No temporary file left beside it.
         assert_eq!(std::fs::read_dir(format!("{root}/etc")).unwrap().count(), 1);
+    }
+
+    /// --leave-out-vg's lines: in place, the same after a second run, and an
+    /// odd byte elsewhere stays.  Without them nothing is written.
+    #[test]
+    fn nofail_is_written_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let t = crate::testutil::TempDir::new("rewrite-nofail");
+        let root = t.path().join("root");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        let (fstab, crypttab) = (root.join("etc/fstab"), root.join("etc/crypttab"));
+        std::fs::write(&fstab, b"# caf\xe9\n/dev/vg/a /srv ext4 defaults 0 2\n").unwrap();
+        std::fs::write(&crypttab, "safe /dev/vg/b none luks\n").unwrap();
+        let layout = t.path().join("l.json");
+        std::fs::write(&layout, crate::load::layout::sample::bios_mbr()).unwrap();
+        let before = std::fs::metadata(&fstab).unwrap();
+        let run = |more: &[&str]| {
+            let at = [&layout, &root].map(|p| p.to_str().unwrap());
+            let args = at.iter().chain(more).map(ToString::to_string);
+            main(&args.collect::<Vec<_>>())
+        };
+        assert_eq!(run(&[]), 0);
+        let untouched = std::fs::metadata(&fstab).unwrap();
+        assert_eq!(untouched.modified().unwrap(), before.modified().unwrap());
+        let lines = [
+            "--nofail",
+            "fstab",
+            "/dev/vg/a",
+            "/srv",
+            "--nofail",
+            "crypttab",
+            "safe",
+            "/dev/vg/b",
+        ];
+        for _ in 0..2 {
+            assert_eq!(run(&lines), 0);
+            assert_eq!(
+                std::fs::read(&fstab).unwrap(),
+                b"# caf\xe9\n/dev/vg/a /srv ext4 defaults,nofail 0 2\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&crypttab).unwrap(),
+                "safe /dev/vg/b none luks,nofail\n"
+            );
+        }
+        assert_eq!(std::fs::metadata(&fstab).unwrap().ino(), before.ino());
+        for bad in [&["--nofail"][..], &["--nofail", "passwd", "a", "b"]] {
+            assert_eq!(run(bad), 2);
+        }
     }
 
     /// Change C as --reformat /=btrfs of an ext4 / makes it (Ubuntu's, with

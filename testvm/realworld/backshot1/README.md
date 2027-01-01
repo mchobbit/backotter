@@ -3974,26 +3974,37 @@ A testbed whose conf has `TYPIST` and `TYPIST_SERIAL` has a Raspberry Pi
 plugged in as a USB keyboard, and the Pi can type the passphrase in place of
 the person.  x13, a100 and g3 each have their own (`root@x13keyboard.local`,
 `root@a100keyboard.local`, `root@g3keyboard.local`; their files and set-up:
-`typist/`; to press other keys with them: `docs/usb-keyboards.md`).
-BackShot1All uses it by itself.  By hand, with `wait-host` or `restart`:
+`typist/`; to press other keys with them: `docs/usb-keyboards.md`).  It types by
+itself, by hand and in BackShot1All, in the steps that wait for the installed
+system's next boot: `wait-host`, `restart`, `cycle`, `reboot-other`, and `reboot`
+of the installed system.
 
-    BS1_TYPE_KEY=drive backshot1 --on x13 restart
+| `BS1_TYPE_KEY` | What the Pi types |
+|---|---|
+| not set | the drive's passphrase, if the system that restarted had a LUKS volume or an encrypted ZFS pool (from the stick: a LUKS volume only) |
+| `drive` | the drive's passphrase, whatever the disk looked like: for ZFS encryption restored from the stick, which the stick can't see |
+| `NAME` | the file `NAME` in `~/.ssh/backshot1`, whatever the drive has: for a volume that still has an older passphrase |
+| `no` | nothing |
 
-`drive` means the passphrase in the drive's `keys/disk-passphrase`, which a
+The drive's passphrase is the one in the drive's `keys/disk-passphrase`, which a
 restored or newly installed volume opens with (exceptions: the limits, below).
-Just before the restart, the driver looks in `~/.ssh/backshot1` for a file named `*disk-passphrase` with the
-same bytes (the first by name, if several have them), and the Pi types that
-file.  If there is none, or the drive's key can't be read, the restart goes on,
-nothing is typed and a person is asked.  In place of `drive`, the name of a file
-in `~/.ssh/backshot1` has the Pi type that file, whatever the drive has: for a
-volume that still has an older passphrase.
+Just before the restart, the driver looks in `~/.ssh/backshot1` for a file named
+`*disk-passphrase` or `*-recovery-key` with the same bytes (the first by name,
+if several have them), and the Pi types that file.  If there is none, or the drive's key can't be read, the restart goes on
+and nothing is typed.
 
-Without `BS1_TYPE_KEY`, and in every other step, nothing is typed.
-
-- **When.**  `wait-host` sleeps 30 s, then starts its wait.  The Pi types 60 s
-  into the wait, then every 120 s, at most 5 times (`TYPIST_DELAY`,
-  `TYPIST_EVERY`, `TYPIST_TRIES`).  Each try is Ctrl+U, the passphrase and
-  Enter.  So a boot with two prompts takes two tries.
+- **When.**  `wait-host` sleeps 30 s, then starts its wait.  Where a prompt is
+  expected (an attended run, or `BS1_TYPE_KEY` is set), the Pi types 60 s into
+  the wait.  Where the system should open by itself (`BS1_TYPE_LATE=yes` says so
+  when `BS1_TYPE_KEY` is set), it types after 210 s: in BackShot1All's run of
+  2026-12-31 such systems were up within 2 min.  Then it types every 120 s, at
+  most 5 times (`TYPIST_DELAY`, `TYPIST_EVERY`, `TYPIST_TRIES`).  Each try is
+  Ctrl+U, the passphrase and Enter.  So a boot with two prompts takes two tries.
+  Unless `BS1_WAIT_HOST` is set, the wait is then at least 20 min.
+- **`cycle`** goes by the run's own `unlock.txt`.  `none`: nothing is typed.
+  `drive` or `own`: late, as above.  `attended`: early; but first it checks, before it
+  wipes anything, that the Pi is there and has the key.  If not, it refuses the
+  run, as it always did.
 - **Never into a system that is up.**  Each try comes after a look for the
   system by SSH, and after a ping and an SSH probe of its name and of the
   address it had before the restart.
@@ -4004,7 +4015,12 @@ Without `BS1_TYPE_KEY`, and in every other step, nothing is typed.
   nothing is typed.
 - **What it says.**  `TYPIST=typed N`, `TYPIST=failed N WHY` (the Pi or the PC
   didn't take the keys; tried again) or `TYPIST=gave-up WHY`: then a person
-  types, and the wait goes on as usual.
+  types, and the wait goes on as usual.  If the Pi can't type where no prompt is
+  expected, only a line on stderr says so.
+- **A typed passphrase isn't a pass for the drive's key.**  `verify` still fails a
+  volume that the key should have opened and didn't.  There is one exception: an
+  old run that mounts its drive as XFS, with no such XFS there (families D, E, P,
+  Z and N, from mybig512).  That volume counts as not checked (`n/a`).
 - **The passphrase** goes to the Pi on SSH's standard input, and is in no
   command line, environment, log or state file.  Nor is its hash, by which the
   files are compared; only the file's name is kept.  The file must be printable
@@ -4028,6 +4044,10 @@ Its limits:
   nothing shows when the installer ends, and keys typed into an installer
   could change what it does.
 - The FreeBSD lanes have no such look, so nothing is typed there.
+- `bs1-d7` has the Pi type late if the lent key didn't open the restored system,
+  so that the system comes up and the key is taken back.  The run still fails, as
+  the lent key is what it tests.  A `g3-d7.conf` from before 2027-01-01 has no
+  `TYPIST`: `bs1-d7 conf` writes it anew.
 
 ## BackShot1All
 
@@ -4109,10 +4129,10 @@ machine.  By hand, once, before the import:
 11 rows are `waiting` and skipped: 9 whose OS branch isn't merged, RHEL
 and FreeBSD (its own lane, run by hand: bs1-all.md, "The FreeBSD block";
 "FreeBSD: the a100-bsd lane" above).  Typed waits aren't in the
-minutes.  Rows that need a person (`attended`, `unlock` attended or
+minutes.  Rows with a typed boot (`attended`, `unlock` attended or
 `first_boot_typed`) come first in each lane, put there by the driver
 (stable: rows.json's order otherwise; "Attended runs go first"); `dry-run`
-says how many.
+says how many, and at which ones a person types, not the Pi.
 
 **Before a start.**
 

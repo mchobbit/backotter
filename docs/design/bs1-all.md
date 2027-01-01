@@ -202,8 +202,9 @@ rule), no edit of what load writes.
 Per row, rows.json's `unlock` says which way:
 
 - `mybig512-label`: an old run whose `unlock.txt` says `drive` (families B, D,
-  E, G, N, P, S, Z): relabel, hands-free. A failure to unlock at A's first boot
-  parks the row (wait-host gives up); the fixer then decides between a fix and
+  E, G, N, P, S, Z): relabel, hands-free. If A's first boot
+  asks all the same, the lane's Pi types mybig512's key, which the drive has then
+  (below). With no Pi, the row parks (wait-host gives up); the fixer then decides between a fix and
   "typed once" (the row's `unlock` becomes `attended`, by the session's edit of
   rows.json and a requeue).
 - `attended`: typed at the restored boot (family A, the ZFS keystore). The label
@@ -331,6 +332,9 @@ first boot.
   too: they also go to the laptop.
 - When it has its conf, give the ten rows its `lane`, and clear the `waiting`
   of those that nothing else holds up. Until then they keep `lane` g3.
+- g3 has a Pi that types since 2027-01-01, so its prompts no longer need to be
+  seen, but for the two installers' (`bs-alma`, `bs-centos`). The rows wait all
+  the same until the user says otherwise.
 - Don't give g3 a new row that needs typing, nor a system's first restore: if
   the restored system doesn't start, nobody sees why.
 
@@ -377,7 +381,9 @@ on a row that needs nobody. `start` writes the order to the run's state:
 `mybig512-label` row turned "typed once" after it parked, which is requeued
 when the fixer is done; and Guix LUKS (GRUB may ask), a `mybig512-label` row,
 which rows.json keeps right after the attended block. `dry-run` prints how
-many rows of each lane need a person.
+many rows of each lane have a typed boot, that the lane's Pi types there, and
+the rows where a person must all the same (the kexec installers). The order is
+the same with a Pi: if it can't type, a person is asked, early.
 
 - **a100:** Ubuntu 26.10's ZFS keystore (typed once at A; Q8 makes B
   hands-free), Manjaro's GRUB cryptodisk (two prompts at A's and at B's boot),
@@ -874,7 +880,9 @@ The loop:
      that says attended parks at `A.cycle` or `B.cycle` before cycle runs:
      cycle refuses that run ("restore it by hand"), and the row's mode
      should be steps (its unlock attended too if someone types). That was
-     lib-gnomeos-x13's case (2026-12-23).
+     lib-gnomeos-x13's case (2026-12-23). On a lane with a Pi the half runs by
+     its steps instead, and the journal says so: after an A that the Pi typed at,
+     B's backup says attended.
    - After every `reboot`/`restart` into a system whose boot is typed (an
      attended row's restored boot, a bootstrap's first boot), the driver runs
      `wait-host` with `BS1_WAIT_HOST=2700` and, if the system hasn't
@@ -889,14 +897,23 @@ The loop:
      `restart` of a typed boot also get `BS1_TYPE_KEY=drive`: backshot1 finds
      the file in `~/.ssh/backshot1` that matches the drive's
      `keys/disk-passphrase`, and gives up at once if none does. That holds for
-     a library row with import `copy` too: nobody types at the rows that are
-     lent mybig512's key (`mybig512-label`), and every other restored volume
-     gets the drive's own key, not its source's. The driver
+     a library row with import `copy` too: a restored volume gets the key that
+     is on the drive, which is mybig512's for a `mybig512-label` row and the
+     drive's own for any other. The driver
      reads the step's log for backshot1's `TYPIST=` lines: `typed N` becomes
      `TYPED`, and `gave-up WHY` becomes `NEED-PASSPHRASE` at once; the 90 s
      don't count there. `wait-install` stays a person's: nothing shows when the
-     installer ends, and the keys might go into it. Such a row still counts as
-     one that needs a person, so the order is the same.
+     installer ends, and the keys might go into it.
+   - **A boot that should open by itself** (`wait-host`, `restart` or `cycle` of
+     any other row) gets `BS1_TYPE_KEY=no` if the row's `unlock` is `none`. On an
+     encrypted one, a lane with a Pi adds `BS1_TYPE_KEY=drive BS1_TYPE_LATE=yes`:
+     should it ask, the Pi types from 4 min after the restart (2027-01-01: Void,
+     PikaOS and Devuan stood at their prompt until wait-host gave up). The
+     journal's `TYPED` then ends in "at a boot that should have needed no one",
+     and the row's last line names those steps. `NEED-PASSPHRASE` comes only if
+     all the Pi's tries failed. `verify` judges the unlock as strictly as before,
+     but for the old runs that look for an XFS drive (README.md, "The Pi that
+     types").
    - Before each `phase1` and `bootstrap`: `drive-info` FREE_MIB at least
      4096 (plus the inputs' size for a bootstrap), else WAIT-USER; the REST
      store's free space at least 200 GiB, else WAIT-USER: on Bigfoot
@@ -1056,9 +1073,8 @@ succeeds. Now per row, not per run:
   other USB stick; nobody else's session on the three machines. The REST
   login's password on Bigfoot (`~/.ssh/backshot1/rest-password`), Bigfoot
   on its UPS, and the Mac driving none of the three testbeds.
-- **At the start:** type the disk passphrase when a push asks: an old
-  library run's is mybig512's, a bootstrap's the testbed's own
-  `keys/disk-passphrase`; the push says which. About 13 prompts on a100 and 11 on
+- **At the start:** the Pis type the disk passphrases. Type one only when a push
+  asks; the push says which. Without the Pis, about 13 prompts on a100 and 11 on
   x13, none on g3, at 11 and 11 typed boots (rows.json's `prompts` per
   typed boot, 1 where a row has none, counted over the typed boots `dry-run`
   prints; 2026-12-27).

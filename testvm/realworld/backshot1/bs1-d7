@@ -538,6 +538,10 @@ drive_key() {
 # install stages it on the drive for plan and phase2 (stage_key).  Exit 3
 # when no key here is the backup's, before g3 is asked anything.
 ROWKEY_STAGE=no
+# TYPE_KEY: that key for backshot1's BS1_TYPE_KEY, should the lent key not open
+# the restored system: the Pi then types it, late, so that g3 comes up and the
+# lent key is taken back with nobody there.  UNLOCK=drive is asked all the same.
+TYPE_KEY=drive
 row_key() {
     [[ -s $DKEY && $DRIVE_SUM =~ ^[0-9a-f]{64}$ ]] || die "internal: row_key before drive_key"
     local rec=$RUNS_ROOT/$ORIGIN/$RUNNAME f out res k sum cands=()
@@ -555,7 +559,7 @@ row_key() {
     fi
     [[ -n $k && $sum =~ ^[0-9a-f]{64}$ && -s $out ]] || { rm -f "$out"; die "internal: ROWKEY named no key"; }
     rm -f "$DKEY"
-    DKEY=$out DKEY_SUM=$sum ROWKEY_STAGE=yes
+    DKEY=$out DKEY_SUM=$sum ROWKEY_STAGE=yes TYPE_KEY=${k##*/}
     say "$ROW's key: $k (sha256 ${sum:0:8}...), not the drive's (${DRIVE_SUM:0:8}...): staged on the drive for phase2"
 }
 # stage_key: from the stick, before plan (install, ROWKEY_STAGE=yes): the
@@ -2562,7 +2566,7 @@ install)
     key_check
     lend
     bs1 reboot </dev/null || die "reboot failed"
-    BS1_WAIT_HOST=${BS1_WAIT_HOST:-900} bs1 wait-host </dev/null || die "the restored $ROW didn't come up (an unlock prompt?)"
+    BS1_TYPE_KEY=$TYPE_KEY BS1_TYPE_LATE=yes BS1_WAIT_HOST=${BS1_WAIT_HOST:-900} bs1 wait-host </dev/null || die "the restored $ROW didn't come up (an unlock prompt?)"
     locate
     [[ $WHERE == host ]] || die "g3 isn't up on the restored system"
     scrub_here || die "the key partition couldn't be zeroed (above): bs1-d7 restore-label"
@@ -2726,7 +2730,7 @@ roundtrip)
     snaps before-lend
     lend
     bs1 reboot </dev/null || die "reboot failed"
-    BS1_WAIT_HOST=${BS1_WAIT_HOST:-900} bs1 wait-host </dev/null || die "the restored $ROW didn't come up (an unlock prompt?)"
+    BS1_TYPE_KEY=$TYPE_KEY BS1_TYPE_LATE=yes BS1_WAIT_HOST=${BS1_WAIT_HOST:-900} bs1 wait-host </dev/null || die "the restored $ROW didn't come up (an unlock prompt?)"
     locate
     [[ $WHERE == host ]] || die "g3 isn't up on the restored system"
     scrub_here || die "the key partition couldn't be zeroed (above): bs1-d7 restore-label"

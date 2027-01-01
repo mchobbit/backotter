@@ -337,8 +337,8 @@ class TestDryRun(Base):
         p = self.bs1all("dry-run", "--rows", str(rows), check=0)
         out = p.stdout
         self.assertIn("== lane x13", out)
-        self.assertIn("A.cycle: backshot1 --on x13 cycle x-1 1 --erase-serial 214532A60C34 --hold", out)
-        self.assertIn("B.cycle: backshot1 --on x13 cycle <RUN of phase1> 1 --erase-serial 214532A60C34 --hold --load-wipes", out)
+        self.assertIn("A.cycle: BS1_TYPE_KEY=no backshot1 --on x13 cycle x-1 1 --erase-serial 214532A60C34 --hold", out)
+        self.assertIn("B.cycle: BS1_TYPE_KEY=no backshot1 --on x13 cycle <RUN of phase1> 1 --erase-serial 214532A60C34 --hold --load-wipes", out)
         self.assertIn("label: backshot1 --on x13 drive-label mybig512", out)
         self.assertIn("backshot1 --on <RUN>/confs/x13-mybig512.conf put-run --if-missing m-1", out)
         self.assertIn("BS1_WAIT_HOST=2700 BS1_TYPE_KEY=drive backshot1 --on a100 wait-host", out)
@@ -376,7 +376,8 @@ class TestDryRun(Base):
             lw = " --load-wipes" if h == "B" else ""
             self.assertIn(f"{h}.plan: backshot1 --on x13 plan {r}{lw}", lines)
             self.assertIn(f"{h}.phase2: backshot1 --on x13 phase2 {r}{lw}", lines)
-            self.assertIn(f"{h}.wait-host: backshot1 --on x13 wait-host", lines)
+            self.assertIn(f"{h}.wait-host: BS1_TYPE_KEY=drive BS1_TYPE_LATE=yes backshot1 --on x13 wait-host   "
+                          "# x13keyboard types if it asks", lines)
             self.assertIn(f"{h}.verify: backshot1 --on x13 verify {r}", lines)
 
     def test_dry_run_of_the_two_kexec_rows(self):
@@ -439,16 +440,16 @@ class TestDryRun(Base):
             return re.findall(r"^  ((?:lib|bs)-[a-z0-9-]+): ", block, re.M)
         self.assertEqual(order("x13", out), ["lib-a1", "bs-t", "lib-f", "bs-fb", "lib-u1", "lib-m", "lib-u2"])
         self.assertEqual(order("a100", out), ["lib-b2", "lib-b1"])
-        self.assertRegex(out, r"lane x13 .*: 7 rows, est\. \d+ min; the first 4 need a person")
+        self.assertRegex(out, r"lane x13 .*: 7 rows, est\. \d+ min; the first 4 have a typed boot, where x13keyboard types, "
+                              r"a person if it can't\n")
         self.assertIn("bs-w (x13): waiting: its OS branch", out)
         only = self.bs1all("dry-run", "--rows", str(rows), "--lanes", "x13", "--only", "lib-u2", "bs-fb", "lib-a1",
                            check=0).stdout
         self.assertEqual(order("x13", only), ["lib-a1", "bs-fb", "lib-u2"])
 
     def test_real_rows_need_a_person_first(self):
-        """The committed rows.json: every lane's queue starts with all its rows that need a person, in
-        rows.json's order, and the rest keep theirs (the Aeon canary right after Guix).  g3 has none that
-        need a person: it is for hands-free rows only (user, 2026-12-31: its screen can't be relied on)."""
+        """The committed rows.json: every lane's queue starts with all its rows with a typed boot, in
+        rows.json's order, and the rest keep theirs (the Aeon canary right after Guix).  g3 has none: it is for hands-free rows only (user, 2026-12-31: its screen can't be relied on)."""
         sys.path.insert(0, str(DRIVER.parent))
         try:
             from importlib.machinery import SourceFileLoader
@@ -972,10 +973,11 @@ class TestRun(Base):
         self.assertFalse([c for c in self.calls("x13") if "x-1" in c["args"]])
 
     def test_attended_baseline_parks_a_cycle_half(self):
-        """backshot1 cycle refuses a run whose baseline/unlock.txt says attended ("restore it by hand"),
+        """With no Pi to type: backshot1 cycle refuses a run whose baseline/unlock.txt says attended ("restore it by hand"),
         as lib-gnomeos-x13's does (backed up before unlock_mode knew its TPM2 token).  A cycle half parks
         before cycle runs, saying what to change, by the controller's record: A's, and B's from its
         phase 1; steps mode runs such a run; a cycle row whose baselines say own runs as ever."""
+        self.no_typist()
         rows = self.rows([lib("lib-x", "x13", "x-1", X13, unlock="own"),
                           lib("lib-s", "x13", "s-1", X13, unlock="own", mode="steps"),
                           lib("lib-o", "x13", "o-1", X13, unlock="own"),

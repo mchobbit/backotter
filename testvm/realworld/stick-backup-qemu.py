@@ -1360,9 +1360,9 @@ def main() -> int:
             end = time.monotonic() + 900
             while time.monotonic() < end:
                 if "Saving this PC's files" in vm.root("cat /run/q9.out", 30).stdout:
-                    time.sleep(8)
+                    time.sleep(2)
                     out = vm.root("cat /run/q9.out", 30).stdout
-                    killed = "RESULT" not in out
+                    killed = "Checking the backup" not in out
                     vm.kill()
                     with open(f"{w}/Q9.out", "a") as f:
                         f.write("### the killed run, as far as it got\n" + out)
@@ -3519,7 +3519,7 @@ def q37(a: argparse.Namespace, res: Results) -> None:
         state = closed_state(vm)
         rc, out = feed_tool(vm, case, g, "--password-file /run/sbk-pw", "printf 'YES\\n'")
         expect_checks(res, case, g, rc, out, "PARTIAL", None, [])
-        res.check(case, f"  {path}: left out" in out, f"{g}: the result lists {path}")
+        res.check(case, f"  {path}: I/O error (os error 5)\n" in out, f"{g}: the result lists {path}, and why")
         closed_checks(vm, res, case, g, state)
         facts = get_facts(vm, case, g, absent=path)
         facts_checks(res, case, g, facts, "PARTIAL")

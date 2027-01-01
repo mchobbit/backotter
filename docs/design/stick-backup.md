@@ -188,8 +188,8 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
   every 4 seconds on a terminal, else a line a minute.  It comes from
   rustic-bko's `--json-progress`, through `bko-store progress`; with a
   rustic-bko that hasn't got it there is no such line.  With it rustic-bko
-  leaves read errors out of its own log, so `progress` adds them there, as
-  rustic-bko would: the PARTIAL list is read from that log.
+  leaves read errors out of its own log, so `progress` adds them there, each
+  with its cause: the PARTIAL list is read from that log.
 - **A run that wrote nothing** ends `STOPPED: why.` and "Nothing was written",
   not `RESULT: FAIL`; its exit status is still 1.
 - **`RESULT: FAIL.`** is kept for a run that wrote to the stick, and says

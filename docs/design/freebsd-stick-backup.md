@@ -47,6 +47,8 @@ How sure each statement is:
    Ctrl-C at the question stops it too, and the result says "stopped by you
    (Ctrl-C)", as anywhere else in the run.
 4. The confirm screen names the disks and says what happens to partition 4.
+   Where it is longer than the screen it stops at each page, and then says the
+   disks, the stick and partition 4 once more, above the question.
    Type `YES`.  Until here nothing has been written.
 5. The backup runs, then the read-back check.
 6. The result is `PASS`, `PARTIAL` or `FAIL`, and one line says where the
@@ -820,7 +822,11 @@ changed, it would be a password that nobody knows.
 `bko-unchecked`.  Then `check --read-data`, `system.json` read back and
 compared byte for byte, and `bko-holt snapshot-layout`.  Only then does the
 tag go.  The slice is unmounted and mounted again before the check, so that
-it reads the stick and not memory **[inferred to be enough]**.
+it reads the stick and not memory: on a store of 436 MiB the check read
+443 MiB from the stick, by QEMU's count, and a pack damaged there failed it
+**[lab]**.  While either step runs, a line says how far it is, every 4 s.  Once
+it ended well that line says all of it, "100%"; the check's numbers there are
+rustic-bko's own, so one that had read less couldn't say so.
 
 rustic-bko ends with 0 when a folder has a name whose file isn't there, and
 only warns.  So its warnings are read as well: that one is a file missing by
@@ -857,6 +863,20 @@ stops before the first write there too.
 What it holds on to: a lock, so that no second run starts (exit 2); it is held
 too while a command of a killed run still works.  A run after a killed one
 first unmounts and closes what that one left.
+
+**On a terminal**, as Linux does it:
+
+- Long lines are folded at words, to the terminal's width, or 80 columns where
+  it doesn't say; never within the name of a device, a path or a command to
+  type.  The log, a file and a pipe get them whole.
+- A confirm screen longer than the terminal stops at each page ("Enter: go
+  on").  Then this PC, its disks, the stick and its partition 4 come once more,
+  so that they are on the screen with the question; so many disks that even
+  that is too long are named without their models.  A terminal that doesn't say
+  how high it is (a serial line) gets no pages.
+- Keys typed ahead answer no question: they are dropped before the `YES`, each
+  page and each numbered question.  Answers that come through a pipe count.
+- The stick is named as the PC's disks are: `/dev/da0`, model, size and serial.
 
 **Which PC is it?**  The folder on the stick is the install ID if the PC has
 one, else `root-` and UFS's own ID, or the **pool's** GUID on ZFS.  Linux
@@ -1248,6 +1268,8 @@ disks, and that nothing of the PC is left open.
 | `dry` | dry runs with right and wrong options; a second run at the same time; "yes" for `YES` | the whole stick is the same byte for byte; the second run is refused |
 | `small` | a stick of 4.2 GiB, and one of 8.1 GiB that is too full | the first is refused; the second gets the menu of W13 |
 | `wrong` | a wrong password, also after a new image | the stick is the same byte for byte; then a good backup |
+| `check` | the check's bytes by QEMU's count; then a pack changed on the stick, its time kept | 443 MiB read of the 436 MiB stored, twice; then FAIL: "the backup doesn't read back from the stick" |
+| `pages` | a terminal of 20 rows and 80 columns; Enter and `YES` typed ahead | PASS: the page and the question wait for a key of their own; the disks, the stick and partition 4 stand above the question; no line is wider than 80 columns, and no password shows |
 | `unread` | a file on a bad block | named, PARTIAL |
 | `gone` | a folder with a name whose file isn't there | named, PARTIAL, though rustic-bko ends with 0 |
 | `fullstick` | a first run fills the stick; then `/data` is left out.  A run that had room by the estimate is killed after 45 s, and run again; then its snapshots are deleted | FAIL, and why; then a good backup (PARTIAL).  The killed run's stored files are used, and it isn't called too large.  The store without snapshots is left as it is; the commands on the screen set it aside, and the next run is good |
@@ -1301,6 +1323,10 @@ ZFS (UEFI), `gone`, `pull`, `stops` and `fullstick` were run again.  In
 file on partition 4 changed, and its four commands, typed as they stand, made
 way for a new first backup.  Only words on the screen changed after that, and `fullstick` ran once
 more (`a5784c00d`).
+
+On 2027-01-01, after the words, pages and last lines were changed
+(`5d3c4609a`), `check`, `pages`, `stops` and `dry` passed; `wrong` passed one
+small change earlier (`850fdf7f6`).
 
 Not checked: a real stick and a real PC; a disk of more than 16 GiB; a
 source with GELI (step 8); a stick that can't be told to write out its memory;

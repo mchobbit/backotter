@@ -10,7 +10,10 @@ in /mnt/bko-ram.  `prepare` makes WORK/base.img, IMG with the two programs and
 bko-stick-backup in it; every case needs it.  The guests' images (VMS, default
 ~/backotter-work/vms) are only read: each case works on an overlay.
 
-Cases: full:GUEST:MODE (two backups, one with a folder left out, then a
+Cases: check (by QEMU's count, the check at a backup's end reads from the stick
+as much as the store holds, and a pack damaged on the stick is found by it);
+pages (a terminal of 20 rows: folded lines, pages, and keys typed ahead);
+full:GUEST:MODE (two backups, one with a folder left out, then a
 restore onto a blank disk, booted, its files compared; MODE bios or uefi);
 dry, wrong, small, unread, gone, pull, stops, two, partial, degraded, fullstick.
 In each the PC's disks have 0 writes, by QEMU's count.  Exit 1 when a case
@@ -165,12 +168,17 @@ class Bench:
 
 class Talk:
     """bko-stick-backup at the console, as a person has it."""
+    settled: list[Vm] = []
 
-    def __init__(self, v: Vm, args: str = "", first: str = "") -> None:
+    def __init__(self, v: Vm, args: str = "", first: str = "", size: str = "rows 0 columns 1000") -> None:
         self.v = v
         v.con.buf = b""
-        # (As the console does first: bko-rescue on the PC's own screen has looked at the stick's backups, mounted.)
-        v.con.send(f"bko-holt store release --all >/dev/null 2>&1; {first} sh -c 'echo $$ >/tmp/pid; exec bko-stick-backup {args}'; echo DO'NE':$?\n")
+        # (1000 columns: no line that a case looks for is folded.)
+        # (As the console does first: bko-rescue on the PC's own screen looks at the stick's backups, and leaves them
+        # mounted.  At the first run since the start it may still be at it.)
+        times = "1" if v in Talk.settled else "1 2 3 4 5 6"
+        Talk.settled.append(v)
+        v.con.send(f"for i in {times}; do [ $i = 1 ] || sleep 2; bko-holt store release --all >/dev/null 2>&1; done; stty {size}; {first} sh -c 'echo $$ >/tmp/pid; exec bko-stick-backup {args}'; echo DO'NE':$?\n")
 
     def wait(self, pat: str, timeout: float = 300) -> str:
         """What came up to PAT, or the end of the run."""
@@ -462,6 +470,91 @@ def case_wrong(b: Bench) -> None:
         check(len(snaps(v)) == 2, "the older backup is gone")
         v.poweroff()
     was.unlink()
+
+
+def stick_read(v: Vm) -> int:
+    """The bytes that the guest has read from the stick, by QEMU's count."""
+    return next(d["stats"]["rd_bytes"] for d in v.qmp("query-blockstats") if d.get("device") == "stick")
+
+
+def checked(v: Vm, new: bool) -> tuple[int, str, int]:
+    """A backup: its status, what it said, and the bytes that its check read from the stick."""
+    t = Talk(v)
+    said = t.answer(ASK, PW)
+    if new:
+        said += t.answer(ASK, PW)
+    said += t.answer(YES, "YES")
+    said += t.wait("Checking the backup", 1800)
+    a = stick_read(v)
+    said += t.wait("Reading back what a restore needs", 1800)
+    n = stick_read(v) - a
+    rc = int(said.rsplit("DONE:", 1)[1]) if "DONE:" in said else None
+    if rc is None:
+        rc, end = t.end()
+        said += end
+    return rc, said, n
+
+
+def case_check(b: Bench) -> None:
+    """The check at a backup's end reads everything from the stick itself, and finds damage."""
+    pc, s = b.planted("freebsd15-ufs", "check"), b.stick("check")
+    packs = f"find {AT}/backotter/machines/*/repo/data -type f"
+    with b.vm(s, [pc]) as v:
+        for new in (True, False):
+            rc, out, n = checked(v, new)
+            repo(v)
+            whole = sum(map(int, v.ok(f"{packs} | xargs stat -f %z").split()))
+            print(f"{n} bytes read from the stick by the check, {whole} in the store's packs", flush=True)
+            check(rc == 0 and n >= whole > 100 << 20, f"{rc}: {n} of {whole}: {tail(out)}")
+            # The last line of each step has all of it: "366 MiB of 366 MiB".  (The second time, saving is over at once.)
+            ends = re.findall(r"  100% \((.+?) of (.+?)\) *\n", out)
+            check(len(ends) >= 1 + new and all(a == b for a, b in ends) and " left \n" not in re.sub(" +", " ", out), f"the steps' last lines: {ends}: {tail(out)}")
+            v.ok(f"umount {AT}")
+        repo(v)
+        v.ok(f"mount -u -o rw {AT}; f=$({packs} | xargs ls -S | head -1); touch -r $f /tmp/was; "
+             f"echo 'sixteen bad bytes' | dd of=$f bs=1 seek=1000000 conv=notrunc 2>/dev/null; touch -r /tmp/was $f; umount {AT}")
+        rc, out, _ = checked(v, False)
+        print(tail(out, 900), flush=True)
+        check(rc == 1 and "doesn't read back from the stick" in out, f"a damaged pack: {rc}: {tail(out)}")
+        unwritten(v)
+        v.poweroff()
+
+
+def case_pages(b: Bench) -> None:
+    """A terminal of 20 rows and 80 columns: folded lines, pages, and keys typed ahead."""
+    pc, s = b.planted("freebsd15-ufs", "pages"), b.stick("pages")
+    page = r"-- Enter: go on --$"
+    with b.vm(s, [pc]) as v:
+        t = Talk(v, size="rows 20 columns 80")
+        said = t.answer(ASK, PW) + t.wait(ASK)
+        v.con.send(PW + "\n")
+        v.con.send("\nYES\nYES\n")      # Before the confirm screen is there.
+        more = t.wait(page)
+        check(re.search(page, more) is not None, f"no page: {tail(more)}")
+        check(PW not in said + more, "a password typed at once shows on the screen")
+        time.sleep(5)
+        check(not v.con.buf.strip(), f"a key typed ahead answered the page: {v.con.buf[-300:]!r}")
+        v.con.send("\n")
+        again = t.wait("(?:" + page + "|" + YES + ")")
+        while re.search(page, again):
+            more += again
+            v.con.send("\n")
+            again = t.wait("(?:" + page + "|" + YES + ")")
+        time.sleep(5)
+        check(not v.con.buf.strip(), f"YES typed ahead started the backup: {v.con.buf[-300:]!r}")
+        print(more + again, flush=True)
+        last = again[again.index("Once more, before you type YES"):]
+        for w in ("/dev/vtbd0 (", "The stick: /dev/da0 (QEMU ", ", serial ", "Partition 4 ", "Type YES"):
+            check(w in last, f"{w!r} isn't above the question: {last}")
+        check(last.count("\n") < 20, "the last page is higher than the terminal")
+        v.con.send("YES\n")
+        rc, end = t.end()
+        print(tail(end, 900), flush=True)
+        check(rc == 0, f"{rc}: {tail(end)}")
+        for x in (said + more + again + end).splitlines():
+            # (How far a step is writes over itself.)
+            check(len(x) <= 80 or "echo DO" in x or re.match(r" +\d+% \(", x), f"wider than 80 columns: {x}")
+        v.poweroff()
 
 
 def case_unread(b: Bench) -> None:

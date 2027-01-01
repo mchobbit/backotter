@@ -58,6 +58,9 @@ Both are local clock times, and each works without the other.
 - **Which night.**  `--stop-at` is the next such time, `--stop-starts` the last one
   before it.  So times past midnight work, and so do the nights when summer time
   begins or ends.  A new batch whose start time has passed is refused.
+- **One exact moment** is `@EPOCH` (seconds), for a program that calls `t2 batch`: on
+  the night when summer time ends, 02:30 comes twice.  A later resume doesn't
+  repeat it.
 - **A resume** the same night keeps the times.  After `--stop-at`, the same clock
   times hold again for the next night, so the rest can run.  A HoltTest2 run that
   was stopped keeps its stop: its resume only collects the results.

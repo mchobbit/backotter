@@ -68,8 +68,16 @@ class Clock(Paris):
             self.assertEqual(self.f(s["at_t"])[-5:], "04:30")
             self.assertEqual(s["at_t"] - s["starts_t"], 3600)
 
+    def test_one_exact_moment(self):
+        now = self.t("2027-10-31 01:45") + 3600                            # 02:45, the first of the two
+        self.assertGreater(B.clock_near(B.time.strftime("%H:%M", B.time.localtime(now + 1800)), now) - now, 0)
+        s = B.stop_times("now", f"@{int(now + 1800)}", now)
+        self.assertEqual((s["starts_t"], s["at_t"]), (now, now + 1800))
+        self.assertEqual(B.resumed_stop(s, None, None, now + 60), s)
+        self.assertEqual(B.resumed_stop(s, None, None, now + 86400), {})    # not the next night's
+
     def test_bad_times_refused(self):
-        for x in ("24:00", "3", "03:60", "soon", ""):
+        for x in ("24:00", "3", "03:60", "soon", "", "@1", "@x"):
             with self.assertRaises(B.Usage):
                 B.clock_near(x, 0)
 
@@ -247,6 +255,21 @@ class Stop(E.Base):
         self.assertEqual((r.returncode, "a stop time holds for t2 and cmd entries only" in r.stderr), (2, True))
         r = self.t2(self.file("cmd a -- true\n"), "--dirty-ok", "--stop-at", "4.30")
         self.assertEqual((r.returncode, "HH:MM" in r.stderr), (2, True))
+
+    def test_why_an_entry_was_refused(self):
+        self.assertEqual(B.refusal("plan\nt2: one\nt2: preflight refuses: cage: no /mnt/bko-ram\n"),
+                         "preflight refuses: cage: no /mnt/bko-ram")
+        self.assertEqual((B.refusal("so\n"), B.refusal("")), ("so", None))
+
+    def test_who_drives(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            lk = B.DriverLock(d)
+            self.assertIsNone(lk.held())
+            lk.acquire("B1")
+            self.assertEqual(B.DriverLock(d).held()["batch"], "B1")
+            lk.release()
+            self.assertIsNone(lk.held())
 
     def test_plan_says_it(self):
         r = self.t2(self.file("cmd a -- true\n"), "plan", "--stop-starts", "03:30", "--stop-at", "04:30")

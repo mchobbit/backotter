@@ -108,15 +108,20 @@ def env_f(name, default):
 # --- the stop time (BATCH.md, "A stop time") -------------------------------------------------------------
 
 CLOCK_RE = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)\Z")
+EPOCH_RE = re.compile(r"@(\d{9,11})\Z")   # a program's own way to name one moment: a clock time comes twice when summer time ends
 STOP_KEEP_S = 12 * 3600            # a resume keeps its batch's own stop times this long past the last of them
 
 
 def clock_near(hhmm, now, after=True):
     """The epoch time of the next (AFTER) or the last local HH:MM from NOW: by the local calendar,
-    so it is right past midnight and on the nights when summer time begins or ends."""
+    so it is right past midnight and on the nights when summer time begins or ends.  @EPOCH is that
+    moment itself, wherever NOW is."""
+    m = EPOCH_RE.match(str(hhmm))
+    if m:
+        return float(m.group(1))
     m = CLOCK_RE.match(str(hhmm))
     if not m:
-        raise Usage(f"a stop time is HH:MM, local time, not {hhmm!r}")
+        raise Usage(f"a stop time is HH:MM, local time, or @EPOCH, not {hhmm!r}")
     d = time.localtime(now)
     ts = [time.mktime((d.tm_year, d.tm_mon, d.tm_mday + k, int(m.group(1)), int(m.group(2)), 0, 0, 0, -1))
           for k in (-2, -1, 0, 1, 2)]
@@ -139,7 +144,8 @@ def stop_times(starts, at, now):
 
 def resumed_stop(old, starts, at, now):
     """A resume's stop times: those it was given, else its batch's own (OLD) while their night
-    lasts (up to --stop-at; with --stop-starts alone, STOP_KEEP_S past it), else the same clock times again, from NOW."""
+    lasts (up to --stop-at; with --stop-starts alone, STOP_KEEP_S past it), else the same clock times again, from NOW (an
+    @EPOCH was for once: none)."""
     if starts or at:
         return stop_times(starts, at, now)
     old = old or {}
@@ -148,6 +154,8 @@ def resumed_stop(old, starts, at, now):
     end = old.get("at_t") or (old.get("starts_t") or 0) + STOP_KEEP_S
     if now < end:
         return old
+    if any(str(old.get(k) or "").startswith("@") for k in ("starts", "at")):
+        return {}                      # (one moment, and it is past: no time of any other night)
     return stop_times(None if old.get("starts") == "now" else old.get("starts"), old.get("at"), now)
 
 
@@ -281,6 +289,11 @@ class DriverLock:
         write_json(self.info, {"batch": batch, "pid": os.getpid(), "start": utc_now()})
         return self
 
+    def held(self):
+        """The holder's record ({} when it has none yet) while another process holds it, else None."""
+        from . import run as runmod
+        return (read_json(self.info) or {}) if runmod._probe(self.path) else None
+
     def rename(self, batch):
         """The holder's batch id, once it is known (cmd_file takes the lock before make_dir)."""
         if self.fd is not None:
@@ -376,6 +389,13 @@ def status_of(entry, rc):
     if entry.kind == "cmd":
         return "PASS" if rc == 0 else "FAIL"
     return {0: "PASS", 1: "FAIL", 2: "REFUSED", 3: "ERROR", 127: "ERROR"}.get(rc, "FAIL")
+
+
+def refusal(tail):
+    """Why a t2 that exited 2 says it refused: its last own line in TAIL (the entry's log), or None."""
+    lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    own = [ln[4:] for ln in lines if ln.startswith("t2: ")]
+    return (own or lines or [None])[-1]
 
 
 def retry_shaped(status, rows=None):
@@ -1016,7 +1036,7 @@ class Driver:
                      e.id)
             self._rows.pop(e.id, None)
             return
-        self.finish(e, status, rc)
+        self.finish(e, status, rc, refusal(tail) if status == "REFUSED" else None)
 
     def died_starting(self, e, rc):
         """The batch's SIGINT reached E's t2 while Python was still starting: that is exit 1 ("Fatal

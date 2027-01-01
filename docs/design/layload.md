@@ -87,6 +87,7 @@ The audit of each layer against the Linux image's real tools is
 | `mount` | Mounts the target tree under the target directory | mounts only |
 | `restore` | Runs the archiver (rustic-bko, `--repo`) to restore a snapshot into the target tree; without `--repo`, the administrator restores by hand | the target tree, by the archiver |
 | `boot` | Fixes up the restored system, rebuilds the initramfs, installs the boot loader, adds missing UEFI boot entries | the restored system, NVRAM |
+| `snapshots` | (Only where the system has btrfs snapshots that it starts without, and no plan has it yet: live-first.md.)  Makes those | subvolumes |
 | `close` | Unmounts, exports pools, deactivates VGs, closes LUKS, stops md arrays | nothing on disk |
 
 `plan` and `status` never write.  Every other stage is a dry run that prints

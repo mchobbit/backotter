@@ -118,6 +118,16 @@ Then once, for the whole stage: zero the secrets; the boot menu again, where gru
 
 ### 3.4 Status, events, exit status
 
+**Built in slice 5** (`load/snapstage.rs`, `status.rs`), all but the two points on "due" and exit 7, which are slice 8's. Different from the plan, or added to it:
+
+- Status reads a list in a mount of its own, which no other program sees and which ends with the program that reads it: read-only, with `rescue=nologreplay`, so nothing is written to the btrfs, not even the end of its journal. Tried by hand on kernel 7.3.4, as root: beside the same btrfs mounted read-write, and on one left by a power cut. Not tried in the rescue image.
+- `booted` counts if each list **that is there** has it. Close deletes the lists one by one, so a cut between two leaves only some.
+- No list at all, with the restored tree mounted: the row is done. A system restored by an older load has none, and nothing says that one is missing.
+- A list that still can't be read once the containers are open: no Go on, with the reason.
+- Also taught the new name: `keys_done_late` (or `--through close` after a complete restore asks for the keys again), `restored_nothing`, the check of `--repo-file`, `keptwipe.rs`, `kernelfs.rs`.
+- `--repo` is asked for only by `--only snapshots`. Without `--repo` a plan has no steps of the stage, so `--through close` has nothing to run there.
+- The check for hibernation (3.3) looks at swap partitions and volumes, not at a swap file.
+
 - A row `snapshots`: done; "3 of 14 missing" with names; "not made yet". No row where the plan lacks the stage. `all_done: false`; `next: snapshots` while the tree is up, `mount` once it is closed, as today (status.rs:1842-1850).
 - **With `booted` in all lists, the rows `restore` and `boot` read done.** Otherwise text mode's own advice after a restart, `--only open` and then `--through close` (exec.rs:4279), runs both again: `--through` goes by the rows
   (exec.rs:1989-1992), and the restore row says "Partly: opened here" (status.rs:1401-1417). `resume.stages` leaves both out as well, in both of its ways (status.rs:2090-2109, 2384-2401; the second takes every stage from `next` on).
@@ -256,6 +266,11 @@ From slice 5's first half, left for this one:
 - A read-only flag, a quota or a mount for one that was deleted since: these steps are plain `btrfs` commands and would fail. They must look first whether the subvolume is there.
 - `list-booted` goes by `boot.done` alone, not by whose it is: exec checks that it is these targets' before the stage begins.
 - A top level that is itself read-only: its flag has to be off before `list-begin`, not only in the stage.
+From its second half:
+- `has_snapshots_stage` (commands.rs) goes: until now only tests turn the stage on. `Built::late` has all late ones, without `--repo` too.
+- `snapshots.done` has to hold `status::restore_mark_text`: status takes no other text for the mark of these targets.
+- A read-back after the stage passes whatever its row says (exec.rs): the run itself has to name what is missing, and end with 7.
+- The end text of a run that stops after boot, where the stage is still to come.
 Tests: `late_tests.rs` moved to the new stage; each kind of failure ends with 7 and close done; a failed live one still ends restore; a stop in the stage, then `--through close`, makes only the rest; no step of it lacks the late mark; a scenario with a late one in a read-only live subvolume, and one with a read-only top level; two btrfs's, stopped in the second: both lists are there; plans of all systems without late snapshots are the same bytes.
 **Changes restore output: second comparison, and the guest tests of section 6.**
 

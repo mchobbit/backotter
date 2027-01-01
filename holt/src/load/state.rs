@@ -58,7 +58,7 @@ impl State {
         Ok(Some(list))
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         // (A last line without its end was cut off.)
         let (text, _) = text.rsplit_once('\n')?;
         let mut lines = text.lines();

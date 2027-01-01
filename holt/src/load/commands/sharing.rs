@@ -425,6 +425,31 @@ impl Builder<'_> {
         (!plan.shared.is_empty() || !plan.filled.is_empty()).then(|| plan.clone())
     }
 
+    /// Each btrfs's snapshots that the system starts without: its UUID, their paths and
+    /// their places in the restored tree.
+    pub(super) fn late_snapshots(&mut self) -> Vec<Late> {
+        let layout = self.layout;
+        let mut out = Vec::new();
+        for fs in layout.arr(&["storage", "btrfs"]) {
+            let uuid = fs.get_str("uuid").unwrap_or_default();
+            let Some(plan) = self.late_plan(uuid) else {
+                continue;
+            };
+            if self.btrfs_dev(uuid, Some(fs)).is_none() {
+                continue;
+            }
+            let all = Snapshots::of(fs, uuid, "", &plan, self.live_shared(fs, &plan)).all;
+            let late = all.iter().filter(|x| !x.is_live).map(|x| Late {
+                fs: uuid.to_string(),
+                name: Some(x.path.to_string()),
+                at: Some(x.at.to_string()),
+                ..Late::default()
+            });
+            out.extend(late);
+        }
+        out
+    }
+
     /// The step that makes the contents of the snapshot X exact from the backup.
     fn fill(&mut self, prefix: &[String], top: &str, x: &Making<'_>) -> Cmd {
         // autorewritten

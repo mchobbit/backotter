@@ -90,7 +90,12 @@ fn id_now(opts: &Options, sys: &Sys) -> Result<String, String> {
     }
     // Runs that copy nothing come here too, for status's rows (`--only
     // mount`), but only these stages are worth a question.
-    let asks = |s: &Stage| matches!(s, Stage::Plan | Stage::Status | Stage::Restore);
+    let asks = |s: &Stage| {
+        matches!(
+            s,
+            Stage::Plan | Stage::Status | Stage::Restore | Stage::Snapshots
+        )
+    };
     if !opts.stages().iter().any(asks) {
         return Err("this run copies nothing".into());
     }

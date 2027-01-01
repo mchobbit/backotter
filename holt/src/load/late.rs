@@ -457,13 +457,16 @@ pub enum State {
     Inexact,
     /// The backup hasn't got it: nothing to try again.
     NotInBackup,
+    /// Its stage, which comes after boot, is still to make it (load/snapstage.rs).
+    NotMadeYet,
 }
 
 /// Their words in JSON.
-const STATES: [(State, &str); 3] = [
+const STATES: [(State, &str); 4] = [
     (State::Incomplete, "incomplete"),
     (State::Inexact, "inexact"),
     (State::NotInBackup, "not-in-backup"),
+    (State::NotMadeYet, "not-made-yet"),
 ];
 
 /// One of them: its path from the top level, where the restored tree should
@@ -584,6 +587,18 @@ impl Missing {
 }
 
 impl Lacks {
+    /// LATE, one of `commands::Built::late`, that no stage has failed on.
+    pub fn not_made_yet(late: &Late) -> Self {
+        let name = late.name.as_deref().unwrap_or_default();
+        Self {
+            path: late.name.clone(),
+            state: State::NotMadeYet,
+            at: late.at.clone(),
+            text: format!("{name}: not made yet"),
+            ..Self::default()
+        }
+    }
+
     fn of(f: &Failed) -> Self {
         // autorewritten
         let kept = f.left.as_ref().and_then(|l| l.kept.clone());

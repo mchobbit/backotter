@@ -29,6 +29,7 @@ use super::layout::Layout;
 use super::reposecrets::{Given, RepoSecrets};
 use super::snapid;
 use super::snapshots::{self, Left};
+use super::snapstage;
 use super::status::{self, State};
 use super::treestate;
 use super::{
@@ -1822,6 +1823,10 @@ fn run_core(
     // target, started from two terminals, wiped and wrote into each other.
     let lock = (opts.commit && commit_ok).then(|| Lock::take(sys));
     let p = plan::check(layout, opts, sys);
+    // (--only has asked for it: there it says that there is nothing to do.)
+    let has = |s: &Stage| opts.only.is_some() || !snapstage::is_absent(*s, &p.built);
+    let stages: Vec<Stage> = stages.iter().copied().filter(has).collect();
+    let stages = &stages[..];
     let counts: Vec<(&str, usize)> = stages
         .iter()
         .map(|s| (s.name(), p.built.stage(*s).len()))
@@ -2036,6 +2041,13 @@ fn run_core(
                 return fail_with(out, err, &format!("{}: {e}", s.name()));
             }
         }
+        if snapstage::is_absent(s, &p.built) {
+            let why = "every btrfs snapshot is restored with the system, or there is none";
+            out += &format!("# ---- {}: nothing to do: {why}\n", s.name());
+            let skip = jsonout::event("skip").set("stage", s.name());
+            ev.emit(skip.set("state", "nothing").set("why", why).build());
+            continue;
+        }
         // --through skips what's done already; --only does what it's told.
         if opts.through.is_some() {
             let (st, why) = state_of(layout, opts, sys, s);
@@ -2141,6 +2153,17 @@ fn run_core(
             );
             return fail_with(out, err, &format!("boot: {text}"));
         }
+        // Till then nothing is worth more than what the system needs to start.
+        if s == Stage::Snapshots
+            && opts.commit
+            && !matches!(state_of(layout, opts, sys, Stage::Boot).0, State::Done | State::Nothing)
+        {
+            let text = "the live system comes first, and its boot stage hasn't ended well: run that first";
+            let (code, none) = (FailureCode::CommitRefused, FailFacts::default());
+            let f = jsonout::failed_event(Some(s.name()), None, code, None, &none, text, log_at);
+            ev.fail(f, t0);
+            return fail_with(out, err, &format!("{}: {text}", s.name()));
+        }
         wiped |= s == Stage::Partition && !opts.erase.is_empty();
         let cmds = p.built.stage(s);
         out += &format!("# ---- {} ----\n", s.name());
@@ -2217,6 +2240,10 @@ fn run_core(
                 };
                 again.extend(x);
                 way = run;
+                if again.is_empty() && !b.late.is_empty() {
+                    again.extend(snapstage::hibernated(layout, opts, sys));
+                    way = "this again then".into();
+                }
                 "mounted"
             }
             Stage::Restore => {
@@ -2374,7 +2401,7 @@ fn run_core(
         // where it stays, this stage hasn't begun.  Close takes it off before
         // its own commands, as what is under it can't be closed before that,
         // and Start again's partition stage can't wipe it (audit r2rerun-3).
-        if matches!(s, Stage::Restore | Stage::Boot | Stage::Close) {
+        if matches!(s, Stage::Restore | Stage::Boot | Stage::Snapshots | Stage::Close) {
             if let Err(e) = unmount_leftovers(s, layout, sys, &mut log) {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
@@ -2398,6 +2425,7 @@ fn run_core(
         // status's Go on doesn't skip it (audit review P-1).
         if matches!(s, Stage::Assemble | Stage::Format) {
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
+            let _ = forget_mark(sys, &status::snapshots_done_marker());
         }
         // Haiku (RT14): what's on the targets from here is format's, not
         // as the partition stage left them (`status::format_began_marker`,
@@ -3166,7 +3194,8 @@ fn run_core(
             );
             log_line(&mut log, &format!("note: {note}"));
             err += &format!("bko-holt load: {note}\n");
-        } else if !matches!(st, State::Done | State::Nothing) {
+        // (A snapshot that is missing is no failure of its stage: the run names it.)
+        } else if s != Stage::Snapshots && !matches!(st, State::Done | State::Nothing) {
             let msg = format!(
                 "{} ran, but the disks don't show it done: {}{}",
                 s.name(),
@@ -3336,7 +3365,7 @@ fn run_core(
     let missing = left_out.unwrap_or_else(|| status::missing_snapshots(layout, &p.mapping, sys));
     if let Some(m) = missing.filter(|_| opts.commit) {
         let is_booted = sys.exists(&status::boot_marker());
-        let text = missing_text(&m, is_booted);
+        let text = missing_text(&m, is_booted, !p.built.late.is_empty());
         log_line(&mut log, &format!("WARNING: {text}"));
         for l in text.lines() {
             err += &format!("bko-holt load: WARNING: {l}\n");
@@ -3360,7 +3389,7 @@ fn run_core(
 /// A --through run that restored nothing, though its stages reach the
 /// restore (audit mut-10b, residual 2 of mut-1's text-mode gate): every
 /// stage that makes or fills the disks (partition, assemble, format,
-/// restore) was skipped as done already (SKIPPED, of STAGES), and this
+/// restore, snapshots) was skipped as done already (SKIPPED, of STAGES), and this
 /// session has no record of a restore onto these targets (no partition
 /// record, restore.started not this layout's).  That is the source's
 /// own disk as found, unchanged, with no --erase, which text mode takes as
@@ -3379,7 +3408,13 @@ fn restored_nothing(
     skipped: &[(Stage, State)],
 ) -> Option<String> {
     opts.through?;
-    let making = [Stage::Partition, Stage::Assemble, Stage::Format, Stage::Restore];
+    let making = [
+        Stage::Partition,
+        Stage::Assemble,
+        Stage::Format,
+        Stage::Restore,
+        Stage::Snapshots,
+    ];
     if !stages.contains(&Stage::Restore)
         || making
             .iter()
@@ -4287,8 +4322,8 @@ fn mark_left(sys: &Sys, marks: &[(String, String)], p: &plan::Planned) -> Result
 }
 
 /// What a run says at its end of the snapshots M; IS_BOOTED: the boot stage is
-/// done.
-fn missing_text(m: &Missing, is_booted: bool) -> String {
+/// done; HAS_STAGE: they have a stage of their own, after that.
+fn missing_text(m: &Missing, is_booted: bool, has_stage: bool) -> String {
     let what = if is_booted {
         "the system is restored and complete"
     } else {
@@ -4314,6 +4349,8 @@ fn missing_text(m: &Missing, is_booted: bool) -> String {
         } else {
             "\nThe boot and close stages are still to come."
         }
+    } else if is_booted && has_stage {
+        MAKE_LATER
     } else if is_booted {
         "\nThey are still in the backup.  To try them again, while this system stays on: --only open (where the disks are encrypted, or hold LVM, RAID or a pool), then this load again with --through close.  It keeps the snapshots that are whole."
     } else {
@@ -4324,6 +4361,9 @@ fn missing_text(m: &Missing, is_booted: bool) -> String {
     }
     text
 }
+
+/// What to do about snapshots that are missing where they have a stage of their own.
+const MAKE_LATER: &str = "\nThe system can be started without them, and they are still in the backup.  To make them, now or later: in this rescue system, --only open (where the disks are encrypted, or hold LVM, RAID or a pool), then this load again with --through close.  It makes only those that are missing, and leaves the system itself as it is then.  If you have started that system, shut it down before (don't hibernate it).  A snapshot that the system mounts may be there unfinished: what you change in it is lost when it is made.";
 
 /// M, for `status::missing_snapshots`.  A mark that can't be written ends nothing: the
 /// run says it all the same.
@@ -4343,6 +4383,7 @@ fn whole_snapshots() -> String {
 /// Removes the marks of a copy begun on P's targets.
 fn forget_copy(sys: &Sys, p: &plan::Planned) {
     let _ = forget_mark(sys, &status::snapshots_failed_marker());
+    let _ = forget_mark(sys, &status::snapshots_done_marker());
     let _ = forget_mark(sys, &status::restore_started_marker());
     for m in status::disk_marked(status::COPIED, &p.mapping, &p.system, sys) {
         let _ = forget_mark(sys, &m);
@@ -7481,9 +7522,11 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert_eq!(stages, Stage::WRITING.map(Stage::name));
+        // (No snapshots stage: this plan has none.)
+        let all = Stage::WRITING.into_iter().filter(|s| *s != Stage::Snapshots);
+        assert!(stages.iter().copied().eq(all.clone().map(Stage::name)), "{stages:?}");
         let p = plan::check(&lay, &opts_of(&a), &s);
-        for st in Stage::WRITING {
+        for st in all {
             assert_eq!(
                 start.u64_at(&["stage_commands", st.name()]),
                 Some(p.built.stage(st).len() as u64),

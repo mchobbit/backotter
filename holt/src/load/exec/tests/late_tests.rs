@@ -86,6 +86,8 @@ impl Restore {
             } else if text.contains(" 1a2b3c4d /mnt/bko-target") {
                 self.t.file("/mnt/bko-target/etc/fstab", "");
                 self.t.file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+            } else if text.contains("cryptsetup open") {
+                std::fs::copy(self.t.p("/inside"), self.t.p("/dev/mapper/cryptroot")).unwrap();
             }
             let (code, out) = if self.fails.iter().any(|x| text.contains(x)) {
                 (Some(1), "no such luck".to_string())
@@ -1201,3 +1203,6 @@ fn a_nested_one_that_comes_back_as_a_directory_is_said() {
         }
     }
 }
+
+#[path = "snapstage_tests.rs"]
+mod snapstage_tests;

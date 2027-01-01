@@ -4,8 +4,8 @@
 //! `plan` runs every check and prints every command the writing stages will
 //! run, and `status` reports what's on the target disks and which stage
 //! comes next; neither writes anything.  The writing stages (partition,
-//! assemble, format, mount, restore, boot, close) make the same checks, run
-//! those commands with --commit (else print them), and read the disks back
+//! assemble, format, mount, restore, boot, snapshots, close) make the same
+//! checks, run those commands with --commit (else print them), and read the disks back
 //! after each stage (exec.rs).
 //!
 //! `restore` runs the archiver (rustic-bko) between `mount` and `boot`;
@@ -82,6 +82,7 @@ pub mod snapcore;
 pub(crate) mod snapid;
 pub(crate) mod space;
 pub mod snapshots;
+pub(crate) mod snapstage;
 pub mod state;
 pub mod status;
 pub mod steamos;
@@ -166,11 +167,14 @@ pub enum Stage {
     Mount,
     Restore,
     Boot,
+    /// Makes the btrfs snapshots that the system starts without.  Only a plan that has
+    /// some has it (`commands::Built::late`).
+    Snapshots,
     Close,
 }
 
 impl Stage {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Plan,
         Self::Status,
         Self::Partition,
@@ -180,16 +184,18 @@ impl Stage {
         Self::Mount,
         Self::Restore,
         Self::Boot,
+        Self::Snapshots,
         Self::Close,
     ];
     /// The stages that change something, in the order they run.
-    pub const WRITING: [Self; 7] = [
+    pub const WRITING: [Self; 8] = [
         Self::Partition,
         Self::Assemble,
         Self::Format,
         Self::Mount,
         Self::Restore,
         Self::Boot,
+        Self::Snapshots,
         Self::Close,
     ];
 
@@ -204,6 +210,7 @@ impl Stage {
             Self::Mount => "mount",
             Self::Restore => "restore",
             Self::Boot => "boot",
+            Self::Snapshots => "snapshots",
             Self::Close => "close",
         }
     }
@@ -492,6 +499,8 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
   restore    the archiver restores the backup into it (needs --repo;
              without it, restore by hand and go on with --only boot)
   boot       after the restore: initramfs, boot loader, UEFI entries
+  snapshots  the btrfs snapshots that the system starts without, if it
+             has any (needs --repo); a later run makes those missing
   close      unmount, export pools, close containers, stop arrays
 
   --through STAGE   run the writing stages up to and including STAGE

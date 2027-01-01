@@ -160,6 +160,9 @@ pub struct KeyAsk {
 
 pub struct Built {
     pub stages: Vec<(Stage, Vec<Cmd>)>,
+    /// The snapshots that the snapshots stage makes, each with its btrfs, path and
+    /// place, without --repo too.  None: the plan has no such stage.
+    pub late: Vec<super::late::Late>,
     pub problems: Vec<String>,
     pub notes: Vec<String>,
     /// The coded ones among them (codes.rs), each with its text as it is
@@ -320,7 +323,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let format = b.format_and_marks();
     let mount = b.mount();
     b.misread_problems(&[&partition, &assemble, &format], &mount);
-    let restore = b.restore();
+    let mut restore = b.restore();
     let boot = b.boot();
     b.lost_keyslot_notes();
     let close = b.close();
@@ -336,21 +339,46 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let nowhere = b.nowhere_problem(&all);
     b.landing_notes();
     let space = b.space(&format, &restore);
+    let (mut late, mut snapshots) = (Vec::new(), Vec::new());
+    if has_snapshots_stage() {
+        late = b.late_snapshots();
+        let is_its = |c: &mut Cmd| c.late.as_ref().is_some_and(|l| !l.is_live);
+        snapshots = restore.extract_if(.., is_its).collect();
+    }
+    let mut stages = vec![
+        (Stage::Partition, partition),
+        (Stage::Assemble, assemble),
+        (Stage::Format, format),
+        (Stage::Mount, mount),
+        (Stage::Restore, restore),
+        (Stage::Boot, boot),
+        (Stage::Snapshots, snapshots),
+        (Stage::Close, close),
+    ];
+    stages.retain(|(s, cmds)| *s != Stage::Snapshots || !cmds.is_empty());
     Built {
-        stages: vec![
-            (Stage::Partition, partition),
-            (Stage::Assemble, assemble),
-            (Stage::Format, format),
-            (Stage::Mount, mount),
-            (Stage::Restore, restore),
-            (Stage::Boot, boot),
-            (Stage::Close, close),
-        ],
+        stages,
+        late,
         thin_snapshots,
         nowhere,
         space,
         ..b.into_built()
     }
+}
+
+/// Whether the snapshots that the system starts without are made in a stage of their
+/// own, after boot.  Not yet: slice 8 of docs/design/live-first.md moves their steps
+/// there.  Until then only tests turn it on, with the restore stage's steps as they are.
+fn has_snapshots_stage() -> bool {
+    #[cfg(test)]
+    return SNAPSHOTS_STAGE.get();
+    #[cfg(not(test))]
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SNAPSHOTS_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) struct Builder<'a> {
@@ -542,6 +570,7 @@ impl<'a> Builder<'a> {
         // autorewritten
         Built {
             stages: vec![],
+            late: vec![],
             problems: self.problems,
             notes: self.notes,
             codes: self.codes,

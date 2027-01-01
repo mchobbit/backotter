@@ -10,6 +10,7 @@ use super::commands;
 use super::late::Missing;
 use super::layout::Layout;
 use super::snapid;
+use super::snapstage::Seen;
 use super::target;
 use super::{EXIT_OK, EXIT_PLAN_PROBLEMS, Options, RUN_DIR, Stage};
 use crate::json::{Obj, Value};
@@ -525,6 +526,12 @@ pub fn snapshots_failed_marker() -> String {
     format!("{RUN_DIR}/snapshots.failed")
 }
 
+/// Holds `restore_mark_text` once this session's snapshots stage has made all of that
+/// plan's snapshots.
+pub(crate) fn snapshots_done_marker() -> String {
+    format!("{RUN_DIR}/{}", super::state::DONE)
+}
+
 /// The btrfs snapshots that this session's restore of LAYOUT onto MAPPING's
 /// targets left out.
 pub(crate) fn missing_snapshots(
@@ -1027,8 +1034,11 @@ pub(crate) struct Reading<'a> {
     /// (`restore_left_unfinished`): `next_stage` names the first of
     /// mount, restore and boot not done even once close's row reads done.
     pub left_unfinished: bool,
-    /// The btrfs snapshots that this session's restore left out.
+    /// The btrfs snapshots that this session's restore left out, and those that the
+    /// snapshots stage is still to make.
     pub missing: Option<Missing>,
+    /// What is known of the snapshots stage; None: the plan has none.
+    pub snapshots: Option<Seen>,
     /// A target's raw device (a partition, or a disk with no table)
     /// carries its md, LUKS, LVM or ZFS label with the layout's
     /// identifier, as close's row reads them: an assemble stage made it
@@ -1393,6 +1403,18 @@ pub(crate) fn read_as<'a>(
     if let Some(m) = &mut missing {
         m.due = m.is_failure() && (m.due || !tree_up && sys.exists(&boot_marker()));
     }
+    // With a stage of their own, that has them, and the lists on the disks say more.
+    let made = |node: &str| !bad.contains(&format!("{node} (btrfs)"));
+    let is_live = boot_done_here(layout, &mapping, sys)
+        && restore_complete(layout, &mapping, &system, opts, sys);
+    let snapshots = Seen::of(&built, &made, (snapshots_done(layout, &mapping, sys), is_live), opts, sys);
+    if let Some(seen) = &snapshots {
+        missing = seen.missing(missing);
+    }
+    // The live system is complete: neither its restore nor its boot stage is run again,
+    // which would undo what was changed there since.
+    let is_complete = { snapshots.as_ref() }
+        .is_some_and(|s| s.is_booted || !tree_up && (s.is_due || s.is_done));
     let other = marked.then(|| other_snapshot(&mapping, &system, opts, sys));
     // Text mode's `--only open` of an earlier session's restore (a power cut
     // in the copy, then a restart): its files are there, how many can't be
@@ -1414,7 +1436,9 @@ pub(crate) fn read_as<'a>(
             (Stage::Restore, State::Done, format!("{why}: with --repo, --only restore copies what is missing"))
         }
     });
-    if let Some((snap, sure)) = other.flatten() {
+    if is_complete {
+        out.push((Stage::Restore, State::Done, String::new()));
+    } else if let Some((snap, sure)) = other.flatten() {
         out.push((
             Stage::Restore,
             State::Partly,
@@ -1468,7 +1492,7 @@ pub(crate) fn read_as<'a>(
             } else {
                 State::Unknown
             },
-            if let Some(m) = missing.as_ref().filter(|_| restored) {
+            if let Some(m) = missing.as_ref().filter(|_| restored && snapshots.is_none()) {
                 m.text()
             } else if marked {
                 unsure_snapshot(&mapping, &system, opts, sys).unwrap_or_default()
@@ -1486,15 +1510,19 @@ pub(crate) fn read_as<'a>(
     } else {
         out.push((
             Stage::Boot,
-            if booted {
+            if booted || is_complete {
                 State::Done
             } else if tree_up {
                 State::NotDone
             } else {
                 State::Unknown
             },
-            if booted { String::new() } else { unseen.into() },
+            if booted || is_complete { String::new() } else { unseen.into() },
         ));
+    }
+    if let Some(seen) = &snapshots {
+        let (state, why) = seen.row(missing.as_ref(), restored);
+        out.push((Stage::Snapshots, state, why));
     }
 
     // close: nothing of ours left open, after everything was made.
@@ -1685,6 +1713,7 @@ pub(crate) fn read_as<'a>(
         .filter(|s| unfinished_here(*s, layout, &mapping, sys))
         .collect();
     let left_unfinished = missing.as_ref().is_some_and(|m| m.due)
+        || snapshots.as_ref().is_some_and(|s| s.is_due)
         || restore_left_unfinished(layout, &mapping, &system, &out, opts, sys);
     Reading {
         rows: out,
@@ -1700,6 +1729,7 @@ pub(crate) fn read_as<'a>(
         unfinished,
         left_unfinished,
         missing,
+        snapshots,
         assembled_seen: assembled_seen && !sys.exists(&restore_started_marker()),
     }
 }
@@ -1753,6 +1783,13 @@ fn left_in_run(layout: &Layout, system: &target::System) -> Vec<String> {
     all
 }
 
+/// Whether the snapshots stage made all in this session, for LAYOUT on MAPPING's
+/// targets: the live system is complete then too.
+fn snapshots_done(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool {
+    sys.read(&snapshots_done_marker())
+        .is_some_and(|t| t == restore_mark_text(layout, mapping))
+}
+
 /// Whether this session's marks say its restore of LAYOUT onto these
 /// targets began and didn't reach the end of its boot stage (audit list A,
 /// entry 1).  Once the tree is closed, close's row reads done and the
@@ -1786,6 +1823,7 @@ fn restore_left_unfinished(
     let here = |path: String| sys.read(&path).is_some_and(|t| t == mark);
     let complete = restore_complete(layout, mapping, system, opts, sys);
     let booted = boot_done_here(layout, mapping, sys)
+        || snapshots_done(layout, mapping, sys)
         || rows
             .iter()
             .any(|r| r.0 == Stage::Boot && r.1 == State::Nothing);
@@ -1839,7 +1877,7 @@ fn next_stage(
         return Some(
             before_close()
                 .find(|r| {
-                    matches!(r.0, Stage::Mount | Stage::Restore | Stage::Boot)
+                    matches!(r.0, Stage::Mount | Stage::Restore | Stage::Boot | Stage::Snapshots)
                         && !matches!(r.1, State::Done | State::Nothing)
                 })
                 .map_or(Stage::Mount, |r| r.0),
@@ -1942,7 +1980,8 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
     // (After a boot stage here, a repair without a copy: nothing to say.)
     let unsure = next.is_none()
         && !copy_marked(&restore_done_marker(), layout, &r.mapping, sys)
-        && !boot_done_here(layout, &r.mapping, sys);
+        && !boot_done_here(layout, &r.mapping, sys)
+        && !snapshots_done(layout, &r.mapping, sys);
     if unsure {
         out += "# This system has no record of the copy: it restarted since, or the files were restored by hand.  Whether they all came back can't be seen from here.  If a power cut or a crash stopped the restore, go on with --only open, --only mount, then --through close with --repo, which copies what is missing; or start again: --only partition with --erase, then --through close\n";
     }
@@ -2085,8 +2124,9 @@ pub fn json_run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, Stri
 /// (J14): open, then mount unless the tree is up, restore unless this
 /// session's copy is complete (its mark, COMPLETE: the row can't see a
 /// closed tree) or seen, boot unless this session's boot ran (BOOTED) on
-/// that copy or its row is done or nothing, and close.  Never assemble or
-/// format: what they made is opened.
+/// that copy or its row is done or nothing, the snapshots stage where the
+/// plan has it and it isn't done, or restore runs, and close.  Never
+/// assemble or format: what they made is opened.
 fn resume_stages_opening(
     rows: &[(Stage, State, String)],
     complete: bool,
@@ -2103,6 +2143,10 @@ fn resume_stages_opening(
         if !marked && !matches!(st(s), Some(State::Done | State::Nothing)) {
             out.push(s.name());
         }
+    }
+    let snapshots = st(Stage::Snapshots);
+    if snapshots.is_some_and(|x| x != State::Done || out.contains(&Stage::Restore.name())) {
+        out.push(Stage::Snapshots.name());
     }
     out.push(Stage::Close.name());
     out
@@ -2163,7 +2207,11 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .filter(|(d, t)| target::load_wrote(layout, d, t, sys))
         .map(|(_, t)| t.b.name.as_str())
         .collect();
-    let booted = boot_done_here(layout, &r.mapping, sys);
+    let boot_mark = boot_done_here(layout, &r.mapping, sys);
+    let seen = r.snapshots.as_ref();
+    let is_done = seen.is_some_and(|s| s.is_done);
+    let is_due = seen.is_some_and(|s| s.is_due);
+    let booted = boot_mark || is_done;
     let started = restore_started_here(layout, sys);
     let complete = restore_complete(layout, &r.mapping, &r.system, opts, sys);
     // This session's copy complete and its boot run (both marks; a
@@ -2173,7 +2221,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     let by_hand = anew::left(&r.mapping, &r.system, sys).booted;
     // (Nor is a restore whose snapshots are to be tried again.)
     let copied = complete && r.missing.as_ref().is_none_or(|m| !m.due);
-    let finished = copied && booted || by_hand;
+    let finished = copied && booted && !is_due || by_hand || is_done;
 
     let stages: Vec<Value> = if ok {
         r.rows
@@ -2199,8 +2247,9 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     }
     if ok && next.is_none() && !booted && sys.exists(&opened_marker()) {
         next = Some(
-            [Stage::Mount, Stage::Restore, Stage::Boot]
+            [Stage::Mount, Stage::Restore, Stage::Boot, Stage::Snapshots]
                 .into_iter()
+                .filter(|s| row(*s).is_some())
                 .find(|s| !matches!(row(*s), Some(State::Done | State::Nothing)))
                 .unwrap_or(Stage::Close),
         );
@@ -2221,7 +2270,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .set("partitioned", recorded.clone())
         .set("restore_started", started)
         .set("restore_complete", complete)
-        .set("boot", booted)
+        .set("boot", boot_mark)
         .set(
             "snapshot",
             there.as_ref().filter(|x| x.1).map(|x| x.0.as_str()),
@@ -2273,7 +2322,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         opts,
         &r,
         sys,
-        !opening && !booted && !keys_done && (started || assembled),
+        !opening && !booted && !is_due && !keys_done && (started || assembled),
     );
     if opening {
         why.extend(lost_key_problems(layout, opts, &r.built, sys).into_iter().map(|p| p.text));
@@ -2297,6 +2346,18 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     }
     if !ok {
         why.insert(0, "the disks can't all be matched to the layout".into());
+    }
+    if let Some(of) = seen.and_then(|s| s.other.as_deref()) {
+        let of = short_snapshot(of);
+        why.push(format!("the restore on these disks is of another backup ({of}), and isn't finished"));
+    }
+    // Whether the system is complete, and maybe in use since, only the lists on the
+    // disks tell after a restart: Go on opens those first, and is asked for again.
+    let is_earlier = !started && (!unrecorded.is_empty() || sys.exists(&opened_marker()));
+    let unseen = seen.and_then(|s| s.unseen.as_deref());
+    let unseen = unseen.filter(|_| ok && refused.is_empty() && is_earlier && !finished);
+    if let Some(unseen) = unseen.filter(|_| !opening) {
+        why.push(format!("whether the system there is complete, and in use since, can't be seen: {unseen}"));
     }
     why.extend(r.untold_paths().iter().map(|path| {
         format!("{path}: every stage is done, but only status can tell that what is on it is this session's restore, and any other run is refused; to start again, run --only partition with --erase {path}, which wipes it first")
@@ -2380,6 +2441,8 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     let go_on = why.is_empty();
     let runs: Vec<&str> = if !go_on {
         Vec::new()
+    } else if opening && unseen.is_some() {
+        vec![Stage::Open.name()]
     } else if opening {
         resume_stages_opening(&r.rows, copied, booted)
     } else {
@@ -2389,12 +2452,19 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         // `resume_stages_opening` skips it (audit review P-1).  Boot's own
         // check (the restored tree's marker file) still stands, and a
         // later assemble or format stage takes restore.done away.
+        // Nor is boot run again where only the snapshots are to be made.
         let copied = next == Some(Stage::Mount) && copied;
         next.map_or_else(Vec::new, |n| {
+            let copies = n <= Stage::Restore && !copied && !is_due;
             Stage::WRITING
                 .iter()
                 .filter(|s| **s >= n)
-                .filter(|s| !(copied && **s == Stage::Restore))
+                .filter(|s| match **s {
+                    Stage::Restore => !copied && !is_due,
+                    Stage::Boot => !is_due,
+                    Stage::Snapshots => row(**s).is_some_and(|st| copies || st != State::Done),
+                    _ => true,
+                })
                 .map(|s| s.name())
                 .collect()
         })
@@ -2402,7 +2472,8 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     let resume = Obj::new()
         .set("go_on", go_on)
         .set("why", why)
-        .set("stages", runs);
+        .set("stages", runs)
+        .set_some("ask_again", (go_on && opening && unseen.is_some()).then_some(true));
 
     // What of the layout is open now (as close reads it).
     let containers: Vec<Value> = r

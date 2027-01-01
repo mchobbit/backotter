@@ -1,7 +1,11 @@
 # A nightly rotation for the intensive tests
 
-**DRAFT, 2027-01-01. For the user to approve. Nothing here is built, scheduled
-or started.**
+**DRAFT, 2027-01-01. Nothing of the rotation is built, scheduled or started.**
+
+**Who does what (user, 2027-01-01).** The stuck-job fault (decision 2, build
+step 1) is fixed from the Mac. The user plans to ask the Claude on Bigfoot to
+build and schedule the rotation. No Mac session builds or schedules it. The
+other decisions in section 8 are still open.
 
 ## 1. Recommendation
 
@@ -9,7 +13,7 @@ or started.**
    measured minutes.** That is 15 to 17 guests (test systems) a night, and
    every guest once a week. Expect it to finish between about 22:50 and 00:10.
 2. **First fix the fault that made the last full run so long.** One test job
-   waited 8 hours for memory while five of the six hosts had nothing left to
+   waited 8 hours for room on the RAM disk while five of the six hosts had nothing left to
    do. Without that fault, the whole farm list should fit in one night.
 3. **Drive it from Bigfoot with a plain timer, not with Claude.** A night with
    no failure costs no tokens: you get one phone message.
@@ -45,11 +49,12 @@ ImgTest2All `t2i-20270101T0209-da6f`. Times are UTC; add 1 hour for local time.
 - Without the stuck job it would have taken about 4.5 hours.
 - GuestTest2's minutes include about 330 minutes of waiting for room.
 
-**Why the job waited.** It asks for 9 GB of RAM disk and 4 GB of memory, 13 in
-all. Clementi's ceiling is 13.1. The RAM disk was empty, but the job still
-waited 29,310 seconds. The likely cause is that live free memory stayed just
-under 13 GB; I did not prove this. Clementi had already taken the job from the
-queue, so no other host could run it.
+**Why the job waited.** It needs 9 GB of RAM disk, which is all that Clementi
+can ever give one job. From 19:57 no other test was running there, but 8.9 MB
+of leftover files stayed on the RAM disk. The free room then rounded down to
+8.9 GB, so the job never fitted. Clementi's SSD had over 200 GB free, but the
+script chose between RAM disk and SSD only once, at the start. The job began
+when those leftovers went, at 01:34.
 
 ### The longest single jobs
 
@@ -364,7 +369,7 @@ and 6.
 
 | # | Step | Size | Needs |
 |---|---|---|---|
-| 1 | Stuck jobs: a job that waits 30 minutes on an otherwise idle host goes back to the queue, or works on the SSD | Small | Decision 2 |
+| 1 | Stuck jobs: a job that has waited 30 minutes for the RAM disk goes back to the queue if the SSD has room, and then works there. Done from the Mac (`ht1-queue.sh`). | Small | Approved |
 | 2 | `t2 batch`: accept a clean copy at a commit of `main`; add a stop time | Small to medium | Decision 1 |
 | 3 | The picker: read the ledger, choose the guests, write the night's batch file; a `plan` mode that starts nothing | Medium | Decisions 1, 3 |
 | 4 | The report: compare each test with its own last result; count log lines apart; phone message | Small | Step 2 |
@@ -384,7 +389,7 @@ change.
    alternatives are 12 a night (a 10-night cycle), or everything in one night
    once a week.
 2. **Fix the stuck-job fault first, whatever you decide on the rest?**
-   Recommended: yes.
+   **Answer (user, 2027-01-01): yes, fix it first.**
 3. **Use "tested longest ago" as the order, with fixed and changed guests moved
    up?** Recommended: yes.
 4. **Drive it from Bigfoot, with a timer and no Claude, from 22:00 to 04:30?**

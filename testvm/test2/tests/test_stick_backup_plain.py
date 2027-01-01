@@ -598,7 +598,7 @@ class ChosenOut(stacks.LibBase):
         last = text[text.index("STEP=done RESULT=PASS REASON=\n"):]
         fns = "".join(stacks.function(text, n) for n in (
             "left_text", "vol_size", "gaps_words", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
-            "restore_whys", "excl_text", "result_lines", "finish"))
+            "restore_whys", "excl_text", "stick_gone", "stick_full", "log_to_ram", "why_fail", "result_lines", "finish"))
         exe(self.t / "bin" / "lsblk", '#!/bin/bash\necho 4294967296\n')
         (self.t / "work" / "warnings.txt").write_text("")
         r = self.run_bash("""OWN_MNT=no S0_PENDING=no ON_STICK=yes HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=yes EXCL=() DEGRADED=() LEFT_EMPTY=()

@@ -199,6 +199,13 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
 - **A command that fails** is named with its exit status and its own reason
   (rustic-bko's message and its cause, else its last line); the log has the
   command whole.
+- **Ctrl-C** (or a signal) says "Stopping...", ends the command that runs,
+  closes the disks and ends like any other stop, with the reason "stopped by
+  you (Ctrl-C)".  A second Ctrl-C meanwhile does nothing.
+- **A full stick, a stick that is pulled out** are said as that, with what to
+  do; what the command said is in the log.  What the log on the stick can't
+  take any more goes to the one in RAM.  A stick that is pulled out after the
+  result but before the last line gets a WARNING to put it back and run again.
 - After a run the whole log is also in RAM, in
   `/run/backotter/stick-backup/<stamp>/run.log`.
 

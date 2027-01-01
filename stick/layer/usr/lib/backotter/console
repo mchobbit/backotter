@@ -176,6 +176,7 @@ run_backup() {
     echo
     "$BACKUP"
     rc=$?
+    stty sane 2>/dev/null   # a run stopped at a password left the echo off
     [[ ${1:-} != boot ]] || : >"$BOOT_MARK/ended"
     result_screen "$rc"
 }

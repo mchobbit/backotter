@@ -58,13 +58,25 @@ stick_lock() {
 # (step's second argument), what goes wrong and what is asked (tell, warn);
 # the log gets those and all the rest: say, step and run, with the times.
 PLAIN=no
-# (Ctrl-C reaches the whole pipe: the log still gets a stopped command's last words.)
-to_log() { if [[ $PLAIN == yes ]]; then (trap '' INT; exec cat >>"$LOG"); else tee -a "$LOG"; fi; }
+# (Ctrl-C reaches the whole pipe: the log still gets a stopped command's last
+# words.)  LOG_REST: a file in RAM for what a full or missing stick's log no
+# longer takes.
+LOG_REST=
+to_log() {
+    if [[ $PLAIN == yes ]]; then
+        (
+            trap '' INT
+            { cat >>"$LOG"; } 2>/dev/null || [[ -z $LOG_REST ]] || cat >>"$LOG_REST"
+        )
+    else
+        tee -a "$LOG"
+    fi
+}
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | to_log; }
 # tell TEXT: for the person: on the screen as it is; in the log with the time.
 tell() {
     printf '%s\n' "${1:-}"
-    [[ -z ${1:-} ]] || printf '%s %s\n' "$(date -u +%H:%M:%S)" "$1" >>"$LOG"
+    [[ -z ${1:-} ]] || printf '%s %s\n' "$(date -u +%H:%M:%S)" "$1" | PLAIN=yes to_log
 }
 # warn TEXT: a problem or a question's words: on the screen in every program.
 warn() { if [[ $PLAIN == yes ]]; then tell "$1"; else say "$1"; fi; }

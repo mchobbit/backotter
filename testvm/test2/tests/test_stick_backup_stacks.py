@@ -392,7 +392,7 @@ class Unreadable(LibBase):
     def warned(self, lines, snippet):
         (self.t / "work" / "warnings.txt").write_text("".join("\t".join(x) + "\n" for x in lines))
         t = SCRIPT.read_text()
-        fns = "".join(function(t, n) for n in ("partial_words", "partial_list", "partial_rest", "lacks", "result_partial", "restore_whys", "result_lines", "finish"))
+        fns = "".join(function(t, n) for n in ("partial_words", "partial_list", "partial_rest", "lacks", "result_partial", "restore_whys", "stick_gone", "stick_full", "log_to_ram", "why_fail", "result_lines", "finish"))
         r = self.run_bash(snippet, extra=fns)
         return r.returncode, r.stdout.split("REASON=")[0]
 
@@ -427,7 +427,7 @@ sync() { :; }
         t = SCRIPT.read_text()
         read = re.search(r'^"\$STOREPY" warnings "\$WORK/layout.json".*?^fi\n', t, re.M | re.S).group(0)
         ends = re.search(r"^\[\[ -z \$\(lacks\) \]\] \|\| RESULT=PARTIAL$", t, re.M).group(0)
-        fns = "".join(function(t, n) for n in ("lacks", "result_partial", "restore_whys", "excl_text", "result_lines", "finish"))
+        fns = "".join(function(t, n) for n in ("lacks", "result_partial", "restore_whys", "excl_text", "stick_gone", "stick_full", "log_to_ram", "why_fail", "result_lines", "finish"))
         fakes = 'die() { echo "DIED: $*"; exit 1; }\nsystemctl() { echo "systemctl $*"; }\n'
         run = fakes + self.FINISH.replace("POWEROFF=no", "POWEROFF=yes").replace("RESULT=PARTIAL", "RESULT=PASS") + (
             f"STACKED=no NO_IGNORE=0 LEFT_EMPTY=() NAME=BKOBACKUP STAMP=s MDIR= WROTE=yes ON_STICK=yes PARTIAL=0 RESTORE= STOREPY={BIN}/bko-store\n"

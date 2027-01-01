@@ -77,11 +77,13 @@ class Split(stacks.LibBase):
 class Base(stacks.LibBase):
     FNS = ("left_text", "vol_size", "gaps_words", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
            "restore_whys", "excl_text", "listed", "confirm_screen", "holt_kept", "why_in", "failed_words", "far_run", "time_words",
-           "how_long", "reopen", "excl_bytes", "result_lines", "finish")
+           "how_long", "reopen", "excl_bytes", "stopped", "stop_traps",
+           "stick_gone", "stick_full", "log_to_ram", "why_fail", "result_lines", "finish")
     STATE = f"""PLAIN=yes ENDS=$$ OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=() LEFT_EMPTY=()
 SNAP_ID= SNAP_CHECKED=no PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=BKOBACKUP
 STAMP=s MDIR= WROTE=no STORING=no RESULT=FAIL NEW_PART=no NEW_REPO=no HALF= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= OLD_AT= OLD_WHAT=
 OLD_BKO=no PARTNO=4 P4=/dev/sdb4 STICK_ID=x mid=m TAGQ=() INTERNAL=(vda nvme0n1) EXTERNALS=() RAWS=() RAW_ALL=0 HDR_FILES=() SRC_DOC=doc
+SYSFS=/sys LOG_REST= BK=/b
 host=love os="Ubuntu 26.04" used={10 * GIB} room={50 * GIB} GIB={GIB} STOREPY={stacks.BIN}/bko-store
 declare -A CAND=([/home]={2 * GIB})
 sync() {{ :; }}
@@ -250,6 +252,52 @@ trap finish EXIT; say before; must {cmd}""")
             self.assertIn(f"Don't rely on this backup: {want}\n", r.stdout)
             self.assertNotIn(cmd, r.stdout, "the command whole is for the log")
             self.assertIn(f"this failed: {cmd}", (self.t / "work" / "run.log").read_text())
+
+
+class Stops(Base):
+    """Ctrl-C, a full stick, a stick that is pulled out."""
+
+    def test_ctrl_c(self):
+        for sig, who in (("INT", "you (Ctrl-C)"), ("TERM", "a signal (TERM)"), ("HUP", "a signal (HUP)")):
+            r = self.go(f"trap finish EXIT; stop_traps; STEP='the step'; kill -{sig} $$; sleep 1; echo WENT ON")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(f"\nStopping...\n\nSTOPPED: stopped by {who}.\nNothing was written", r.stdout)
+            self.assertNotIn("WENT ON", r.stdout)
+            self.assertIn("interrupted during: the step", (self.t / "work" / "run.log").read_text())
+        self.assertNotIn('die "interrupted during', TEXT)
+
+    def test_stopped_while_it_saves(self):
+        r = self.go("WROTE=yes STORING=yes; trap finish EXIT; stop_traps; df() { echo 0; }; kill -INT $$; sleep 1")
+        self.assertIn("RESULT: FAIL.  Don't rely on this backup: stopped by you (Ctrl-C).\nWhat it stored so far stays", r.stdout)
+
+    DISK = "mkdir -p $SYSFS/class/block/sdb; STICK=sdb WROTE=yes STORING=yes BK=/b OWN_MNT=no REASON='rustic-bko failed (exit 1)'\n"
+
+    def test_a_full_stick(self):
+        full = ("RESULT: FAIL.  Don't rely on this backup: the stick is full.  Use a larger stick, or run this again and leave a "
+                "folder out (--exclude FOLDER).\n")
+        for how in ("df() { printf 'Avail\\n4096\\n'; }", "df() { printf 'Avail\\n9999999999\\n'; }; echo 'Error: No space left on device (os error 28)' >>$LOG"):
+            r = self.go(f"SYSFS={self.t}/sys; {self.DISK}{how}; trap - EXIT; finish")
+            self.assertIn(full, r.stdout)
+            self.assertIn("what stopped this: rustic-bko failed (exit 1)", (self.t / "work" / "run.log").read_text())
+            (self.t / "work" / "run.log").unlink()
+        r = self.go(f"SYSFS={self.t}/sys; {self.DISK}df() {{ printf 'Avail\\n9999999999\\n'; }}; trap - EXIT; finish")
+        self.assertIn("this backup: rustic-bko failed (exit 1).\n", r.stdout)
+
+    def test_a_stick_pulled_out(self):
+        gone = "LOG_REST=$WORK/rest ON_STICK=yes MDIR=/b/m; echo old >>$LOG; rmdir $SYSFS/class/block/sdb; trap - EXIT; finish"
+        r = self.go(f"SYSFS={self.t}/sys; {self.DISK}{gone}")
+        self.assertIn("RESULT: FAIL.  Don't rely on this backup: the stick isn't there any more.  Leave it in until the result; "
+                      "the next run repairs what this one left on it.\n", r.stdout)
+        self.assertIn(f"Logs: {self.t}/work (in RAM", r.stdout)
+        self.assertRegex((self.t / "work" / "run.log").read_text(), r"(?s)^.*old\n.*what stopped this: rustic-bko failed")
+        r = self.go(f"SYSFS={self.t}/sys; {self.DISK}WROTE=no; {gone}")
+        self.assertIn("STOPPED: the stick isn't there any more.  Leave it in until the result.\nNothing was written", r.stdout)
+
+    def test_a_log_that_the_stick_no_longer_takes_goes_on_in_ram(self):
+        r = self.run_bash(f"PLAIN=yes LOG=/dev/full LOG_REST={self.t}/rest; say one; tell two; run echo three; LOG=/nowhere/x; say four")
+        self.assertEqual((r.stdout.split("REASON=")[0], r.stderr), ("two\n", ""))
+        rest = (self.t / "rest").read_text()
+        self.assertIn(" four\n", rest)
 
 
 class Passwords(Base):

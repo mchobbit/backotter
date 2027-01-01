@@ -1320,6 +1320,50 @@ reopen() {
     LOG=$on ON_STICK=yes
 }
 
+# stopped SIGNAL: Ctrl-C (INT), or a signal from outside.  (bash runs this
+# once the command that runs has ended; Ctrl-C ends that too.)
+stopped() {
+    local who="a signal ($1)"
+    trap '' INT TERM HUP
+    [[ $1 != INT ]] || who="you (Ctrl-C)"
+    [[ ! -t 0 ]] || stty echo 2>/dev/null
+    tell
+    tell "Stopping..."
+    say "interrupted during: $STEP"
+    die "stopped by $who"
+}
+stop_traps() { trap 'stopped INT' INT; trap 'stopped TERM' TERM; trap 'stopped HUP' HUP; }
+
+# stick_gone: whether the stick was pulled out.  stick_full: whether it is
+# full: partition 4 has no room left, or the command that failed last says so.
+stick_gone() { [[ -n $STICK && ! -e $SYSFS/class/block/$STICK ]]; }
+stick_full() {
+    local b
+    b=$(df -B1 --output=avail "$BK" 2>/dev/null | tail -n 1 | tr -dc 0-9)
+    [[ -n $b && $b -lt 16777216 ]] || tail -n 60 "$LOG" 2>/dev/null | grep -q "No space left on device"
+}
+
+# log_to_ram: the stick's run.log, whole, as the one in RAM.
+log_to_ram() { { cp "$LOG" "$WORK/run.log.new" && mv "$WORK/run.log.new" "$WORK/run.log"; } 2>/dev/null; }
+
+# why_fail: a FAIL's reason in words that say what to do, where it is one of
+# these two; the log keeps the other.
+why_fail() {
+    [[ $RESULT == FAIL ]] || return 0
+    if stick_gone; then
+        # Nothing of the stick is written or read any more: the log goes on in
+        # RAM, with what can still be had of it.
+        [[ $ON_STICK == no ]] || log_to_ram
+        LOG=$LOG_REST ON_STICK=no RAW_DIRTY=no
+        say "the stick /dev/$STICK is gone; what stopped this: $REASON"
+        REASON="the stick isn't there any more.  Leave it in until the result"
+        [[ $WROTE == no ]] || REASON+="; the next run repairs what this one left on it"
+    elif [[ $STORING == yes && $SNAP_CHECKED == no && $REASON != "stopped by "* ]] && stick_full; then
+        say "the stick is full; what stopped this: $REASON"
+        REASON="the stick is full.  Use a larger stick, or run this again and leave a folder out (--exclude FOLDER)"
+    fi
+}
+
 # result_lines: the last screen: how it ended, and where the log is.
 result_lines() {
     local w=${REASON%.} tg
@@ -1361,9 +1405,11 @@ result_lines() {
 
 finish() {
     local rc=$?
-    trap - EXIT INT TERM HUP
+    trap - EXIT TERM HUP
+    trap '' INT     # a second Ctrl-C doesn't leave the disks open
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
+    why_fail
     if [[ $S0_PENDING == yes ]]; then
         if restore_sector0; then
             say "sector 0 put back as it was"
@@ -1432,12 +1478,14 @@ finish() {
     # stick is unmounted: until then nothing can say that all of it is there.
     result_lines >"$WORK/result.txt"
     # (The whole log in RAM too, for a look without mounting the partition.)
-    [[ $ON_STICK == no ]] || cp "$LOG" "$WORK/run.log" 2>/dev/null
+    [[ $ON_STICK == no ]] || log_to_ram
+    [[ ! -s $LOG_REST ]] || cat "$LOG_REST" >>"$WORK/run.log"
     LOG=/dev/null
     if [[ $OWN_MNT == yes ]]; then
         if findmnt -rn "$BK" >/dev/null; then
             btrfs filesystem sync "$BK" >/dev/null 2>&1
-            if ! umount "$BK"; then
+            if ! umount "$BK" 2>"$WORK/umount.err"; then
+                cat "$WORK/umount.err" >>"$WORK/run.log"
                 [[ $RESULT == FAIL ]] || { RESULT=FAIL REASON="the stick's partition $PARTNO can't be unmounted"; result_lines >"$WORK/result.txt"; }
             fi
         fi
@@ -1449,6 +1497,9 @@ finish() {
     [[ $PW_OURS == yes && -n $PW ]] && rm -f "$PW"
     rm -f -- "$WORK/readback/password"
     cat "$WORK/result.txt"
+    if [[ $RESULT != FAIL ]] && stick_gone; then
+        echo "WARNING: the stick was taken out before it said that it has written everything out of its own memory.  Put it back, and run this again."
+    fi
     case $RESULT in
         PASS | PARTIAL)
             echo "You can turn this PC off now, and then take the stick out."
@@ -1468,8 +1519,8 @@ stick_lock bko-stick-backup
 mkdir -p -m 700 "$WORK"
 ENDS=$$
 trap finish EXIT
-trap 'die "interrupted during: $STEP"' INT TERM HUP
-LOG=$WORK/run.log
+stop_traps
+LOG=$WORK/run.log LOG_REST=$WORK/run-rest.log
 : >"$LOG" || die "can't write $LOG"
 # rustic-bko's empty profile (holt-json.md, open question 5's open point,
 # approved 2026-12-10 by the user): each of its runs reads this one alone,
@@ -2141,7 +2192,7 @@ if [[ $NEW_PART == yes ]]; then
         say "sgdisk rewrote sector 0 (the hybrid MBR): putting the saved copy back"
         restore_sector0 && S0_PENDING=no
     fi
-    trap 'die "interrupted during: $STEP"' INT TERM HUP
+    stop_traps
     # The PARTUUIDs map first, before anything below can stop the run: -G is
     # on the stick now, and without the map one_stick would take this boot's
     # live-media= for another stick's until the next boot.

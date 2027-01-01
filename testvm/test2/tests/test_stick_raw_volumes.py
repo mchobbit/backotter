@@ -311,7 +311,7 @@ class Shell(Base):
     def sh(self, snippet, stdin="", tty=False, **env):
         t, x = self.t, self.TEXT
         funcs = between(x, "# vol_size BYTES", "# partial_words: what a PARTIAL")
-        funcs += "".join(function(x, n) for n in ("estimate", "raw_room", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial", "restore_whys", "excl_bytes", "excl_text", "far_run", "result_lines"))
+        funcs += "".join(function(x, n) for n in ("estimate", "raw_room", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial", "restore_whys", "excl_bytes", "excl_text", "far_run", "stick_gone", "stick_full", "log_to_ram", "why_fail", "result_lines"))
         funcs += between(x, "FITS=()\n", "# A new repository's estimate needs no password")
         if tty:
             funcs = funcs.replace("[[ -t 0 ]]", "true").replace("! -t 0 ]]", "1 == 2 ]]")
@@ -671,7 +671,7 @@ candidates() {{ :; }}
     def finish(self, setup):
         r = self.sh(function(self.TEXT, "finish") + f"""
 release_mnt() {{ :; }}
-S0_PENDING=no OWN_MNT=no HDR_DIR= RAW_DIRTY=no DEGRADED=() STICK= PW_OURS=no PW= POWEROFF=no WROTE=yes SNAP_CHECKED=yes RESULT=PASS
+S0_PENDING=no OWN_MNT=no HDR_DIR= RAW_DIRTY=no DEGRADED=() STICK= PW_OURS=no PW= POWEROFF=no WROTE=yes SNAP_CHECKED=yes STORING=yes LOG_REST= RESULT=PASS
 trap - EXIT
 {setup}
 finish""")

@@ -6,8 +6,8 @@ n=$1; shift
 log=${LATE_LOG:-/run/bko-holt/log/load.log}
 "$@" & load=$!
 while kill -0 "$load" 2>/dev/null; do
-    # (Each filling step is logged as it begins, with the archiver's --exact.)
-    if [ "$(sed -n '/^==== stage snapshots$/,$p' "$log" 2>/dev/null | grep -c ' fill .* --exact')" -ge "$n" ]; then
+    # (Each filling step is logged as it begins; one that is skipped has a line too.)
+    if [ "$(sed -n '/^==== stage snapshots$/,$p' "$log" 2>/dev/null | grep -v '^skipped ' | grep -c ' btrfs-snapshot fill ')" -ge "$n" ]; then
         sleep 1
         echo b > "${LATE_SYSRQ:-/proc/sysrq-trigger}"
         exit 0

@@ -464,6 +464,13 @@ class Gone(Case):
             with self.subTest(rel=rel):
                 self.lacks(rel, 0)
 
+    def test_the_menu_of_snapshots_that_came_back(self):
+        """grub-btrfs's goes only with the snapshots."""
+        menu, slot = "boot/grub/grub-btrfs.cfg", {".snapshots/1/snapshot": row(DIR)}
+        self.lacks(menu, 1, others=slot)
+        rc, out = self.compare({menu: row(), **slot}, {})
+        self.assertNotIn(menu, [x.removeprefix("missing: ") for x in out.splitlines()])
+
     def test_a_steam_client_that_updated_itself(self):
         """What the update removes, and only of a client that did: its
         package/ has another manifest, or one of another channel."""

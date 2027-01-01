@@ -5483,6 +5483,12 @@ class FsBootStage(unittest.TestCase):
         src[script] = meta("file")
         self.excused(src, {}, gone=[cfg])
         self.excused(src, {cfg: {"sha256": "cd", "mtime": 2}})
+        # Garuda: its snapshots came back, and the menu of them didn't.
+        src[".snapshots/1/snapshot"] = meta("dir")
+        self.excused(src, {}, gone=[cfg])
+        src[".snapshots/1/snapshot/etc"] = meta("dir")
+        self.counts(f"missing: 1: {cfg}", src, {}, gone=[cfg])
+        self.excused(src, {cfg: {"sha256": "cd", "mtime": 2}})
 
     def test_another_systems_grub_on_the_esp(self):
         """Two bootloader-ids: the one whose GRUB is this system's package's is this system's."""

@@ -48,8 +48,18 @@ load_step() {
     echo "$*" >> "$T/args"; echo "load $name -> $want"; echo "$name" > "$T/last"
 }
 vm_reboot() { echo "reboot ${REBOOT_SECS:-} ${2:+with: $2}"; echo booted > "$T/last"; }
+# (Its boot ID is the same until the third time somebody asks after the cut began.)
+boot_id() {
+    local n=$(($(cat "$T/asked" 2>/dev/null) + 1)); echo $n > "$T/asked"
+    [[ -n ${NO_CUT:-} || $n -le 3 ]] && echo old && return
+    echo new; echo booted > "$T/last"
+}
 sshk() {
     case $* in
+        *"setsid -f sh /root/late-cut.sh"*) echo "cut with: ${*: -1}" >> "$T/cuts" ;;
+        *boot_id*"grep "*) boot_id; [[ -z ${NO_CUT:-} ]] || echo "late-cut: load ended, exit 0, before it filled its snapshot 3" ;;
+        *boot_id*) boot_id ;;
+        *"tail -n 2 /run/late-cut.log"*) echo "late-cut: load ended, exit 0, before it filled its snapshot 3" ;;
         *"--only plan"*) cat "$T/plan" ;;
         *"--only status --json"*) cat "$T/status-$(cat "$T/last")" ;;
         *"--only open --json"*) echo '{}'; echo open > "$T/last" ;;
@@ -83,7 +93,7 @@ class Loop(unittest.TestCase):
     def run_loop(self, **env):
         own = "".join(function(LIB, n) for n in ("ht_status_read", "ht_load_stages"))
         own += "".join(function(HT1, n) for n in ("goon_of", "resume_again", "resume_goon", "resume_reboot", "resume_rebooted",
-                                                 "late_pack", "late_missing", "late_stage"))
+                                                 "late_pack", "late_missing", "late_cut", "late_stage"))
         body = between(HT1, "    local repo=(--repo /mnt/share/repo", "    # The decoy was never a target")
         r = subprocess.run([BASH, "-c", STUBS + own + "rebuild() {\n    local map=(--map vda=vdb)\n" + body + "}\nrebuild\n"],
                            capture_output=True, text=True, env=dict({"PATH": os.environ["PATH"], "T": str(self.t)}, **env))
@@ -164,16 +174,26 @@ class Loop(unittest.TestCase):
             r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=dict({"PATH": os.environ["PATH"], "T": str(self.t)}, **env))
             self.assertEqual((r.stdout, r.stderr), (said, ""), (kept, env))
 
+    def run_cut(self, **env):
+        (self.t / "asked").unlink(missing_ok=True)
+        return self.run_loop(HT_LATE_CUT="3", **env)
+
+    def test_a_cut_that_never_comes(self):
+        """Load has ended, so the machine won't restart: it fails at once."""
+        ran, out = self.run_cut(NO_CUT="1")
+        self.assertIn("FAIL the cut in snapshot 3 never came: late-cut: load ended, exit 0", out)
+        self.assertEqual((ran[-1], (self.t / "asked").read_text()), ("boot -> 0", "2\n"))
+
     def test_cut(self):
         self.goes_on("booted", ["open"], ask_again=True)
         self.goes_on("open", ["mount", "snapshots", "close"])
-        ran, out = self.run_loop(HT_LATE_CUT="3")
+        ran, out = self.run_cut()
         self.assertEqual(ran[-4:], ["boot -> 0", "mount-2 -> 0", "snapshots-2 -> 0", "close-2 -> 0"], out)
-        self.assertRegex(out, r"reboot 3600 with: setsid -f sh /root/late-cut.sh 3 bko-holt load .* --only snapshots --commit <")
+        self.assertRegex((self.t / "cuts").read_text(), r"^cut with: setsid -f sh /root/late-cut.sh 3 bko-holt load .* --only snapshots --commit <.*\n$")
         self.assertNotIn("FAIL", out)
         for stages in (["mount", "restore", "boot", "snapshots", "close"], ["mount", "close"]):
             self.goes_on("booted", ["open"] + stages)
-            ran, out = self.run_loop(HT_LATE_CUT="3")
+            ran, out = self.run_cut()
             self.assertIn("FAIL after the cut, Go on should make the other snapshots, without restore or boot", out)
             self.assertEqual(ran[-1], "boot -> 0")
 
@@ -219,10 +239,13 @@ class Cut(unittest.TestCase):
     def go(self, n, steps):
         with tempfile.TemporaryDirectory(prefix="ht1-cut-") as t:
             log, sysrq = os.path.join(t, "load.log"), os.path.join(t, "sysrq")
-            fill = 'echo "bko-holt snapshot-step fill /top @s/{0} 270 --run rustic restore --exact"; sleep 0.3; '
+            # (A line of a real load.log, but for its tail.)
+            fill = ('echo "RUSTIC_STRICT_EXIT=true /mnt/share/bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/052e12b1 @/.snapshots/{0}/snapshot 270 --late '
+                    '--from latest:/mnt/src/.snapshots/{0}/snapshot --read-back --run /usr/bin/rustic -r /mnt/share/repo --no-progress"; sleep 0.3; ')
             with open(log, "w") as f:
                 f.write("==== stage restore\n" + fill.format("x") * 3 + "\n")
-            load = "{ echo '==== stage snapshots'; " + "".join(fill.format(i) for i in range(steps)) + "} >> " + log
+            skipped = "echo \"skipped (its snapshot isn't there): bko-holt btrfs-snapshot fill /top @s/9 279 --late\"; sleep 0.3; "
+            load = "{ echo '==== stage snapshots'; " + skipped + "".join(fill.format(i) for i in range(steps)) + "} >> " + log
             r = subprocess.run(["sh", str(HOLT / "late-cut.sh"), str(n), "sh", "-c", load], capture_output=True, text=True,
                                env={"PATH": os.environ["PATH"], "LATE_LOG": log, "LATE_SYSRQ": sysrq}, timeout=30)
             return r.returncode, os.path.exists(sysrq) and Path(sysrq).read_text(), r.stdout

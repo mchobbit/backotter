@@ -5894,6 +5894,23 @@ PY
     [[ -z $why ]] || { bad "status --json after the snapshots stage: missing should be ${*:-none}: $why"; return 1; }
     ok "status --json after the snapshots stage: missing: ${*:-none}"
 }
+# Runs the stage under late-cut.sh until the machine has restarted.  (Not vm_reboot, which
+# would wait the whole hour too where load has ended without the cut.)
+late_cut() {
+    local id now end
+    id=$(TMO=20 sshk "$rkey" cat /proc/sys/kernel/random/boot_id) && [[ -n $id ]] || { harness "the rescuer doesn't answer before the cut"; return 1; }
+    TMO=20 sshk "$rkey" "setsid -f sh /root/late-cut.sh $HT_LATE_CUT $RHOLT load /mnt/share/layout.json $* ${repo[*]} --only snapshots --commit </dev/null >/run/late-cut.log 2>&1"
+    # (As long as the whole stage may take: the snapshots before the Nth are made in full.)
+    end=$((SECONDS + 3600))
+    while ((SECONDS < end)); do
+        now=$(TMO=8 sshk "$rkey" 'cat /proc/sys/kernel/random/boot_id; grep "^late-cut: load ended" /run/late-cut.log' 2>/dev/null)
+        [[ -z $now || ${now%%$'\n'*} == "$id" ]] || return 0
+        [[ $now != *"late-cut: load ended"* ]] || break
+        sleep 1
+    done
+    bad "the cut in snapshot $HT_LATE_CUT never came: $(TMO=20 sshk "$rkey" 'tail -n 2 /run/late-cut.log' | tr '\n' ' ')"
+    return 1
+}
 # The snapshots stage of a run with HT_LACKS or HT_LATE_CUT (phase_rebuild's
 # map and repo).  GOON: the stages that finish the rebuild after the cut, else
 # none.
@@ -5901,9 +5918,7 @@ late_stage() {
     GOON=()
     if [[ -n ${HT_LATE_CUT:-} ]]; then
         gput "$rkey" "$HERE/late-cut.sh" /root/late-cut.sh || { harness "late-cut.sh didn't get into the rescuer"; return 1; }
-        # (As long as the whole stage may take: the snapshots before the Nth are made in full.)
-        REBOOT_SECS=3600 vm_reboot "$rkey" "setsid -f sh /root/late-cut.sh $HT_LATE_CUT $RHOLT load /mnt/share/layout.json $* ${repo[*]} --only snapshots --commit </dev/null >/run/late-cut.log 2>&1" ||
-            { bad "the cut in snapshot $HT_LATE_CUT never came: $(sshk "$rkey" 'tail -n 2 /run/late-cut.log' | tr '\n' ' ')"; return 1; }
+        late_cut "$@" || return 1
         HT_LATE_CUT=
         resume_rebooted "$@" || return 1
         [[ ${GOON[*]} != again ]] || resume_again "$@" || return 1

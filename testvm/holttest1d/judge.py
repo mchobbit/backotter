@@ -626,6 +626,8 @@ BOOT_STAGE = [
     (r"^boot/grub2?/(locale/[^/]+\.mo|" + GRUB_PLATFORM + r"/[^/]+)$", _WRITTEN | {"missing"}, GRUB_WHY),
     (r"^boot/grub2?/grubenv$", {"mtime", "atime", "extra"}, GRUB_WHY),
     (r"^boot/grub2/install\.sh$", {"content", "mtime", "atime"}, "load names the new disk, by its /dev/disk/by-id name, in drakx's install.sh (Mageia, PCLinuxOS)"),
+    # Gone only where no snapper snapshot of the source came back: load keeps the
+    # backup's menu for those that it makes after boot (boot_stage_holds).
     (r"^boot/grub2?/grub-btrfs\.cfg$", _WRITTEN | {"missing"}, "update-grub's 41_snapshots-btrfs lists the restored snapshots again (openMamba), or takes its menu away where load left them out (BigLinux's Timeshift)"),
     (r"^boot/loader(/entries(/[^/]+)?)?$", _WRITTEN, "grub2-mkconfig rewrites Fedora's BLS entries' options lines"),
     (r"^boot/(initrd\.img-[^/]+|initramfs-[^/]+|initrd-[^/]+)$", _WRITTEN, "the boot stage rebuilds every initramfs (Alpine's have no .img; openSUSE's are initrd-VERSION)"),
@@ -842,7 +844,8 @@ def boot_stage_holds(kind, p, before, after, copies):
         return "boot/grub2/grub.cfg" in before
     name = re.sub(r"^boot/grub2?/", "", p)
     if name == "grub-btrfs.cfg":
-        return "etc/grub.d/41_snapshots-btrfs" in after
+        # (An empty .snapshots/N/snapshot is a --reformat's, which leaves them out.)
+        return "etc/grub.d/41_snapshots-btrfs" in after and not (kind == "missing" and any(IN_SLOT.search(q) for q in before.keys() & after.keys()))
     if name == "install.sh":
         return "boot/grub2/i386-pc" in before
     if kind == "missing":

@@ -804,9 +804,10 @@ accept_empty_confirm; read -r e; echo "NEXT=$e"
         self.assertEqual([l.split("\t")[0] for l in r.stdout.splitlines()], [snap(1)["id"]], r.stderr)
 
     def test_words_for_a_folder_and_a_volume(self):
-        r = subprocess.run([BASH, "-c", function(self.TEXT, "left_words") + "left_words /home; left_words v/a"], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([BASH, "-c", function(self.TEXT, "left_words") + "left_words /home; left_words v/a; left_words /boot/efi"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.stdout, "This backup left out the contents of /home: it comes back as an empty folder.\n"
-                                   "This backup left out the volume v/a: it comes back EMPTY.\n")
+                                   "This backup left out the volume v/a: it comes back EMPTY.\n"
+                                   "This backup holds no files of /boot/efi: the restore puts only a boot loader in it.\n")
 
 
 @unittest.skipUnless(BASH, "needs bash")

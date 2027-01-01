@@ -227,7 +227,7 @@ source_doc() { case $2 in degraded) printf 'degraded:0\\tthe array is degraded\\
 wire() {{ local tgt dev; {block}
 }}; wire; confirm_screen; printf 'TAG %s\\n' "${{GAPS[@]}}" """).stdout
         self.assertIn("NOT saved, so this backup will be PARTIAL:\n  what is in /boot/efi (UUID=E1, on a disk that this PC has lost): it isn't open here, "
-                      "and a restore gives it back EMPTY\n\nNever saved, and that is no fault:\n  /dev/vda3 (swap): swap: nothing to back up\n"
+                      "and a restore puts only a boot loader in it\n\nNever saved, and that is no fault:\n  /dev/vda3 (swap): swap: nothing to back up\n"
                       "  on another computer (mounted at /net) (nas:/x)\n  what is in swap\n", out)
         self.assertIn("  this PC's fstab mounts UUID=D1 at /data when it is there, and it isn't\n====", out)
         # A drive without a disc is no news.

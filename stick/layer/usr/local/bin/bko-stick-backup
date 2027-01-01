@@ -838,7 +838,9 @@ lacks() {
         echo "what is in the partition $(LEFT_EMPTY=("$p") && empty_text): you left it out (--leave-empty), and a restore gives it back empty"
     done
     for e in ${GAPS[@]+"${GAPS[@]}"}; do
-        echo "what is in ${e%%$'\t'*} (${e#*$'\t'}): it isn't open here, and a restore gives it back EMPTY"
+        p="and a restore gives it back EMPTY"
+        [[ ${e%%$'\t'*} != @(/boot/efi|/efi) ]] || p="and a restore puts only a boot loader in it"
+        echo "what is in ${e%%$'\t'*} (${e#*$'\t'}): it isn't open here, $p"
     done
     [[ -z $RESTORE ]] ||
         sed -n $'s/^refused\t/a restore will REFUSE it as it is: /p; s/^ask\t/a restore will need a decision: /p' "$WORK/warnings.txt"

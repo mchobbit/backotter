@@ -3194,8 +3194,9 @@ def facts_checks(res: Results, case: str, who: str, f: dict, expect: str, want_e
               and all(t in (f.get("result") or "") for t in deg),
               f"{who}: one degraded:NAME tag per degraded array or pool ({deg or 'none'}), in restorable.json and RESULT")
     part = [t for t in tags if t.startswith("partial:")]
-    # A volume left out (excluded:VG/LV) is PARTIAL too, with no path unread.
-    volume = [t for t in tags if t.startswith("excluded:") and not t.startswith("excluded:/")]
+    # A volume left out (excluded:VG/LV) is PARTIAL too, with no path unread, and a file system
+    # that isn't open, here one on a lost disk (not-open:PATH beside its excluded:PATH).
+    volume = [t for t in tags if t.startswith("excluded:") and (not t.startswith("excluded:/") or "not-open:" + t[9:] in tags)]
     if expect == "PARTIAL" and volume and not part:
         res.check(case, all(t.split(":", 1)[1] in (f.get("result") or "") for t in volume), f"{who}: RESULT names {volume}")
     elif expect == "PARTIAL":
@@ -3426,16 +3427,17 @@ def q35(a: argparse.Namespace, res: Results) -> None:
 
 def q36(a: argparse.Namespace, res: Results) -> None:
     """Q36: D2, degraded: ubuntu26-raid and ubuntu26-zfsmirror with their second disk left
-    out, then with their first (the one fstab's /boot/efi is on): PASS with the warning, the
-    degraded:NAME tag, the disks unchanged."""
+    out: PASS; then with their first, the one fstab's /boot/efi is on: PARTIAL, naming it.  The
+    warning, the degraded:NAME tag, the disks unchanged."""
     for g, words, drop in (
             ("ubuntu26-raid", r"WARNING: the RAID array \S+ \(\S+\) is degraded", (1,)),
             ("ubuntu26-zfsmirror", r"WARNING: the ZFS pool \S+ is (DEGRADED|degraded)", (1,)),
             ("ubuntu26-raid", r"WARNING: the RAID array \S+ \(\S+\) is degraded", (0,)),
             ("ubuntu26-zfsmirror", r"WARNING: the ZFS pool \S+ is (DEGRADED|degraded)", (0,))):
         m = JANITOR.mark("Q36")
-        facts, out = stack_run(a, res, "Q36", g, drop=drop)
+        facts, out = stack_run(a, res, "Q36", g, drop=drop, expect="PARTIAL" if drop == (0,) else "PASS")
         who = f"{g}-drop{drop[0]}"
+        res.check("Q36", ("  what is in /boot/efi (" in out) == (drop == (0,)), f"{who}: /boot/efi is named only when its disk is the lost one")
         res.check("Q36", re.search(words, out) is not None, f"{who}: the warning before the backup ({words!r})")
         res.check("Q36", "backed up from a DEGRADED array or pool" in out, f"{who}: the warning again after the result")
         res.check("Q36", any(t.startswith("degraded:") for t in facts.get("tags") or []), f"{who}: tagged degraded:NAME")
@@ -4324,7 +4326,9 @@ def rt_backup(a: argparse.Namespace, res: Results, case: str, g: str, drop: tupl
         def during(vm: VM, names: list[str]) -> None:
             esps.update(esp_record(vm, res, case, f"{who} (the source)"))
     return stack_run(a, res, case, g, drop=drop, during=during, stick_base=f"{w}/rt-stick0.qcow2",
-                     want_extra=dict(STACKS).get(g, ()))
+                     want_extra=dict(STACKS).get(g, ()),
+                     # (fstab's /boot/efi is on the first disk.)
+                     expect="PARTIAL" if 0 in drop else "PASS")
 
 
 def q40(a: argparse.Namespace, res: Results) -> None:

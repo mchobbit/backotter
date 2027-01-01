@@ -6,6 +6,7 @@ of screen and through its failures, with a lua command or Debian's liblua5.4 (a 
 without either that test is skipped, and says so on stderr.  boot-test.py runs it in the image as well, there
 with FreeBSD's own core.lua."""
 
+import ast
 import base64
 import ctypes.util
 import gzip
@@ -61,7 +62,15 @@ PICTURE = (LOADER / "backotter-picture.lua").read_text()
 def rows(which):
     """[(letter, title)] of backotter.lua's M.WHICH."""
     block = re.search(rf"^M\.{which} = {{\n(.*?)^}}", MENU, re.M | re.S)[1]
-    return re.findall(r'\{ key = "(.)", title = "([^"]+)" \}', block)
+    found = re.findall(r'\{ key = "(.)", title = "([^"]+)"(?:, text = "[^"]+")? \}', block)
+    assert len(found) == block.count("{"), block
+    return found
+
+
+def texts():
+    """The first screen's rows as the text versions show them."""
+    words = dict(re.findall(r'\{ key = "(.)", title = "[^"]+", text = "([^"]+)" \}', MENU))
+    return [f"[{k.upper()}] {words.get(k, t)}" for k, t in rows("first")]
 
 
 class Art(unittest.TestCase):
@@ -112,14 +121,35 @@ class Menu(unittest.TestCase):
     def test_every_row_has_its_own_letter_and_an_action(self):
         letters = [k for k, _ in rows("first") + rows("options")]
         self.assertEqual(len(letters), len(set(letters)))
-        self.assertEqual(sorted(letters), sorted("borvmscptq"))
+        self.assertEqual(sorted(letters), sorted("rbovmscpteq"))
         actions = re.findall(r"^\t(.) = function\(\)", MENU[MENU.index("local ACTIONS = {"):], re.M)
         self.assertEqual(sorted(letters), sorted(actions))
 
     def test_the_pictures_show_the_same_rows(self):
-        self.assertEqual([t for _, t in rows("first")], [t for _, t, _ in MAKE.FIRST])
+        # The first screen's pictures have the titles of the Linux stick's menu: the next test.
         self.assertEqual(rows("options"), [(k, t) for k, _, t, _ in MAKE.OPTIONS])
         self.assertEqual(sorted(re.findall(r'^\t\{ "[^"]+", "([^"]+)", "([^"]+)" \}', MENU, re.M)), sorted(MAKE.CONSOLES))
+
+    def test_the_first_screen_has_the_linux_stick_s_rows(self):
+        titles = [t for _, t in rows("first")]
+        self.assertEqual(titles, ["Restore this PC", "Back up this PC", "Other Options..."])
+        # The same as text in what makes the Linux menu, in what tests it, and in Hello's pictures (once they are here).
+        linux = re.findall(r"""^ {4}(?:entry "|echo ['"]submenu \\?")([^"\\]+)""", (STICK / "make-img.sh").read_text(), re.M)
+        self.assertEqual(titles, linux[:3])
+        self.assertEqual(titles, [t for _, t in BT.TOP_ITEMS])
+        hello = STICK / "art" / "grub_menus.py"
+        if hello.exists():
+            first = re.search(r"^FIRST_ROWS = (\(.*?\)\))$", hello.read_text(), re.M | re.S)[1]
+            self.assertEqual(titles, [t for _, t in ast.literal_eval(first)])
+
+    def test_the_second_card_ends_no_lower_than_the_first(self):
+        # So a screen that has room for the first menu has it for Other Options.
+        places = (LOADER / "backotter-places.lua").read_text()
+        size = {p.stem: struct.unpack(">II", p.read_bytes()[16:24])[1] for p in (LOADER / "images").glob("*card*.png")}
+        for s, first, second in re.findall(r"scale = (\d+),.*? card = (\d+),.*? options = (\d+),", places):
+            self.assertLessEqual(int(second) + size[f"options-card{s}"], int(first) + size[f"card{s}"])
+        # Text: the last row stands above the ledge.
+        self.assertLess(10 + len(rows("options")), int(re.search(r"WIDTH, LEDGE, COUNT, KEYS = \d+, (\d+)", MENU)[1]) - 1)
 
     def test_every_picture_that_a_screen_needs_is_there(self):
         have = {p.stem for p in (LOADER / "images").iterdir()}
@@ -197,7 +227,8 @@ class Image(unittest.TestCase):
 
 class BootTest(unittest.TestCase):
     TOP = b"Consoles: serial port\r\nLoading /boot/loader.conf\r\n\x1b[H\x1b[J"
-    ROWS = b"\x1b[12;2H\x1b[0;30;43m > [B] Start BackOtter  \x1b[14;2H\x1b[0;37m   [O] Other Options...\x1b[16;2H   [R] Restart"
+    ROWS = (b"\x1b[12;2H\x1b[0;30;43m > [R] Restore this PC  \x1b[14;2H\x1b[0;37m   [B] Back up this PC to this stick"
+            b"\x1b[16;2H   [O] Other Options...")
 
     def verdict(self, log, test_copy=False):
         name, ok, detail = BT.loader_menu_check(log, test_copy)
@@ -206,8 +237,8 @@ class BootTest(unittest.TestCase):
 
     def test_loader_menu(self):
         self.assertTrue(self.verdict(self.TOP + self.ROWS)[0])
-        ok, detail = self.verdict(self.TOP + self.ROWS.replace(b"[R] Restart", b""))
-        self.assertEqual((ok, detail), (False, "not on the serial line: [R] Restart"))
+        ok, detail = self.verdict(self.TOP + self.ROWS.replace(b"[B] Back up this PC to this stick", b""))
+        self.assertEqual((ok, detail), (False, "not on the serial line: [B] Back up this PC to this stick"))
         self.assertFalse(self.verdict(self.TOP + b"  Welcome to FreeBSD  ")[0])
         self.assertFalse(self.verdict(self.TOP + self.ROWS + b"BackOtter's boot screen stopped: x")[0])
         ok, detail = self.verdict(b"---<<BOOT>>---\r\nCopyright (c)")
@@ -236,7 +267,7 @@ class BootTest(unittest.TestCase):
         self.assertLess(max(map(len, script.splitlines())), 300)
 
     def test_its_words_are_the_menu_s(self):
-        self.assertEqual(list(BT.LOADER_ROWS), [f"[{k.upper()}] {t}" for k, t in rows("first")])
+        self.assertEqual(list(BT.LOADER_ROWS), texts())
 
 
 if __name__ == "__main__":

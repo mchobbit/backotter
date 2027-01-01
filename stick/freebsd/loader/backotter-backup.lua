@@ -1,34 +1,41 @@
--- BackOtter rescue stick (FreeBSD): the entry "Back up this PC to this stick"
--- in FreeBSD's own menu (docs/design/freebsd-stick-backup.md, "How the menu
--- entry works").  local.lua loads this file, after loader.conf and before the
--- menu, on BIOS and UEFI.
+-- BackOtter rescue stick (FreeBSD): what starts a backup of this PC to the
+-- stick (docs/design/freebsd-stick-backup.md, "How the menu entry works").
+-- M.boot() is the row "Back up this PC" of BackOtter's boot screen
+-- (backotter.lua).  M.install() gives FreeBSD's own menu, which comes only when
+-- the boot screen can't, an entry that does the same; local.lua calls it.
 --
--- Normally nobody sees that menu: BackOtter's boot screen comes in its place
--- and has no such entry (provisional; the user decides whether it gets one).
--- FreeBSD's menu comes when the boot screen can't.
---
--- The entry boots the same system with bko.stick-backup=1 in the kernel's
+-- Either boots the same system with bko.stick-backup=1 in the kernel's
 -- environment, which BackOtter's console reads (stick/bsd/console).  The
--- default, by Enter or when the countdown ends, stays the rescue.  Whatever
--- goes wrong here leaves FreeBSD's own menu as it is: the stick still boots.
+-- default, by Enter or when the countdown ends, stays the rescue.
 
-local ok, why = pcall(function()
-	local core = require("core")
+local core = require("core")
+
+local M = {}
+
+-- Comes back only if it didn't boot.  The next start, from a menu or with
+-- "boot" at the loader's prompt, is then the rescue and no backup.
+function M.boot()
+	loader.setenv("bko.stick-backup", "1")
+	core.setSingleUser(false)
+	local ok, err = pcall(core.boot)
+	loader.unsetenv("bko.stick-backup")
+	if not ok then
+		error(err, 0)
+	end
+end
+
+-- The entry in FreeBSD's menu.  If this fails, that menu stays as it is: the
+-- stick still boots.
+function M.install()
 	local color = require("color")
 	local menu = require("menu")
 
 	local backup = {
 		entry_type = core.MENU_ENTRY,
-		name = "Back up this " .. color.highlight("P") ..
-		    "C to this stick",
-		func = function()
-			loader.setenv("bko.stick-backup", "1")
-			core.setSingleUser(false)
-			core.boot()
-			-- It didn't boot: the next choice isn't a backup.
-			loader.unsetenv("bko.stick-backup")
-		end,
-		alias = {"p", "P"},
+		-- B and R are taken in this menu.
+		name = "Back " .. color.highlight("u") .. "p this PC to this stick",
+		func = M.boot,
+		alias = {"u", "U"},
 	}
 
 	-- (The loader's Lua has no table library.)
@@ -53,7 +60,6 @@ local ok, why = pcall(function()
 	loader.setenv("loader_menu_multi_user_prompt", "BackOtter rescue")
 	-- For checks.sh: the entry is in FreeBSD's menu.  Not that anybody sees it.
 	loader.setenv("bko.stick-hidden-entry", "1")
-end)
-if not ok then
-	print("BackOtter: no menu entry for the backup: " .. tostring(why))
 end
+
+return M

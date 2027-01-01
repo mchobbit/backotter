@@ -41,16 +41,15 @@ LOADER = os.path.join(os.path.dirname(HERE), "freebsd", "loader")
 DIGESTS = os.path.join(HERE, "freebsd-boot.sha256")
 PLACES = "backotter-places.lua"
 
-FIRST = (("play", "Start BackOtter", "Restore this PC from a backup"),
-         ("options", "Other Options...", "More ways to start"),
-         ("reboot", "Restart", "Restart this PC"))
-# Letter, icon, title, what stands at its right: backotter.lua has the same rows.
+# Other Options: letter, icon, title, what stands at its right.  backotter.lua has the same rows.  The first screen's
+# are the Linux stick's, with Hello's words and icons (grub_menus.FIRST_ROWS, hello.SUBTITLES, hello.TILES).
 OPTIONS = (("v", "menu", "Show more messages", "switch"),
            ("m", "shield", "Safe mode", "switch"),
            ("s", "shell", "Maintenance shell", None),
            ("c", "screen", "Console", "console"),
            ("p", "prompt", "FreeBSD loader prompt", None),
            ("t", "text", "Plain text screen", None),
+           ("e", "reboot", "Reboot", None),
            ("q", "back", "Back", None))
 CONSOLES = (("video-both", "screen, copy on serial"), ("serial-both", "serial, copy on screen"), ("video", "screen only"),
             ("serial", "serial only"))
@@ -93,10 +92,11 @@ def draw(where):
         import numpy as np
         from PIL import Image, ImageFilter
 
+        import grub_menus
         import hello
         import hello_layout as at
         from grub_pieces import DRAWING, LATO, QUICKSAND, encode_indexed, keycap
-        from painter import Group, Lin, T, ell, line, opaque, poly, rgb, rr, spl, straight
+        from painter import Group, Lin, T, ell, line, opaque, rgb, rr, spl, straight
         if DRAWING:
             raise ImportError(DRAWING)
     except ImportError as e:
@@ -163,10 +163,7 @@ def draw(where):
     # --- The menu ---------------------------------------------------------------------------------
     def icon(g, kind):
         w = 3.8
-        if kind == "play":
-            g.fill(poly((-9, -14), (15, 0), (-9, 14)), "#FFFFFF")
-            g.stroke(poly((-9, -14), (15, 0), (-9, 14)), "#FFFFFF", 5)
-        elif kind == "shield":
+        if kind == "shield":
             g.stroke(spl([(0, -18, 0), (8, -13.5), (16, -12, 0), (15, 3), (0, 18, 0), (-15, 3), (-16, -12, 0), (-8, -13.5)]), "#FFFFFF", w)
             g.stroke(line((-6.5, 0), (-1.5, 5.5), (7, -5.5)), "#FFFFFF", w)
         elif kind == "shell":           # a spanner
@@ -233,12 +230,12 @@ def draw(where):
         save(f"title{s}", hello.drawn((-14, 0, 460, 72), s, lambda g: g.text(0, 50, "Other Options", bold, 62, ink, track=-12), ink))
         paper("card", at.card_height(3), s)
         paper("options-card", count * STEP - (STEP - SLIM) + 2 * at.PAD_Y, s)
-        for i, (kind, title, more) in enumerate(FIRST):
-            def words(g, kind=kind, title=title, more=more):
+        for i, (kind, title) in enumerate(grub_menus.FIRST_ROWS):
+            def words(g, kind=kind, title=title):
                 y = at.PAD + at.ROW / 2
-                tile(g, at.PAD + 62, y, 68, kind, {"play": hello.ORANGE, "options": hello.BROWN, "reboot": hello.SLATE}[kind])
+                tile(g, at.PAD + 62, y, 68, kind, hello.TILES[kind])
                 g.text(134, y - (4 if small else 3), title, bold, 40 if small else 36, ink)
-                g.text(135, y + (30 if small else 28), more, lato, 26 if small else 22, sub)
+                g.text(135, y + (30 if small else 28), hello.SUBTITLES[kind], lato, 26 if small else 22, sub)
                 g.stroke(line((586, y - 10), (596, y), (586, y + 10)), "#7F6049", 3.6)
             for t in "ns":
                 save(f"first-{i + 1}{t}-{s}", row(s, at.ROW, at.PAD, 24, (-1, 0, 1)[i], words, t == "s"))

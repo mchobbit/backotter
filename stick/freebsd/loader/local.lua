@@ -8,7 +8,9 @@ if not ok then
 	print("BackOtter's boot screen can't start: " .. tostring(err))
 end
 -- FreeBSD's menu, for when it comes, gets the entry that backs this PC up to the stick.
-ok, err = pcall(require, "backotter-backup")
+ok, err = pcall(function()
+	require("backotter-backup").install()
+end)
 if not ok then
 	print("BackOtter: no entry for the backup in FreeBSD's menu: " .. tostring(err))
 end

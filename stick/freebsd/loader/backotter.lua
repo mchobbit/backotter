@@ -10,16 +10,18 @@
 
 local core = require("core")
 local config = require("config")
+local backup = require("backotter-backup")
 
 local M = {}
 local CSI = "\027["
 
 -- What a row does is in ACTIONS, by its first letter.  Every row has one, and test_freebsd_boot_screen.py
--- checks that the pictures show the same.
+-- checks that the pictures show the same.  The first screen's rows are the Linux stick's.  TEXT is the title in the
+-- text versions, which have no second line for a row.
 M.first = {
-	{ key = "b", title = "Start BackOtter" },
+	{ key = "r", title = "Restore this PC" },
+	{ key = "b", title = "Back up this PC", text = "Back up this PC to this stick" },
 	{ key = "o", title = "Other Options..." },
-	{ key = "r", title = "Restart" },
 }
 M.options = {
 	{ key = "v", title = "Show more messages" },
@@ -28,6 +30,7 @@ M.options = {
 	{ key = "c", title = "Console" },
 	{ key = "p", title = "FreeBSD loader prompt" },
 	{ key = "t", title = "Plain text screen" },
+	{ key = "e", title = "Reboot" },
 	{ key = "q", title = "Back" },
 }
 
@@ -305,7 +308,7 @@ local function text_row(kind, i)
 		key = "Esc"
 	end
 	local _, state = M.state(row)
-	local title = row.title
+	local title = row.text or row.title
 	if row.key == "t" and plain_wanted then
 		title = "Screen with pictures"
 	end
@@ -427,7 +430,7 @@ end
 
 -- One key: "up", "down", "enter", "esc", "back", "next", "space", a letter or a digit; "" for others.
 -- An arrow key is ESC [ A; ESC with nothing after it is the Esc key.  A "[" alone is an arrow key whose ESC got
--- lost: its last byte must not count as the letter B, which starts.
+-- lost: its last byte must not count as the letter B, which starts a backup.
 local function read_key()
 	local c = next_byte()
 	if c == 27 or c == 91 then		-- ESC, "["
@@ -504,7 +507,9 @@ local function text_start(kind)
 	    "Loading it from the stick. This can take a minute.\n\n")
 end
 
+-- Before every start.  None is a backup but the row's own, whatever was tried before.
 local function start()
+	loader.unsetenv("bko.stick-backup")
 	each(function(kind)
 		if kind == "picture" then
 			picture.start()
@@ -538,24 +543,29 @@ local function boot()
 end
 
 local ACTIONS = {
-	b = function()
+	r = function()
 		core.setSingleUser(false)
 		return boot()
+	end,
+	b = function()
+		start()
+		backup.boot()			-- comes back only if it failed
+		return failed()
 	end,
 	s = function()
 		core.setSingleUser(true)
 		return boot()
 	end,
-	r = function()
+	e = function()
 		each(text_clear, text_clear)
-		print("Restarting...")
+		print("Rebooting...")
 		loader.perform("reboot")
 	end,
 	o = function()
 		open(options)
 	end,
 	q = function()
-		open(M.first, 2)
+		open(M.first, #M.first)		-- to Other Options, the last row
 	end,
 	v = function()
 		core.setVerbose()

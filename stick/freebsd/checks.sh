@@ -99,7 +99,8 @@ check ttyv1-root-shell 'ps -ax -o tt= -o user= -o comm= | awk "\$1 == \"v1\" && 
 check sshd-off-at-boot 'test "$(sysrc -n sshd_enable)" = NO && ! service sshd onestatus >/dev/null 2>&1 && ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1'
 check remote-access '/usr/local/lib/backotter/remote-access >/tmp/ra.out 2>&1 || { tail -n 3 /tmp/ra.out; exit 1; }; out=$(sh /tmp/bko-ssh.sh backotter whoami); test "$out" = backotter || { echo "$out" | tail -n 3; exit 1; }; echo "password login over SSH works"'
 check root-ssh-refused 'out=$(sh /tmp/bko-ssh.sh root "echo logged-in"); case $out in *logged-in*) echo "root logged in"; exit 1 ;; *"Permission denied"*) echo "refused, even with the right password" ;; *) echo "$out"; exit 1 ;; esac'
-# Only that FreeBSD's own menu, which nobody sees while BackOtter's boot screen works (loader-menu), has the entry.
+# That FreeBSD's own menu, which nobody sees while BackOtter's boot screen works, has the entry for a backup.  The boot
+# screen's own row is looked at by loader-menu and boot-screen.
 check hidden-backup-entry 'test "$(kenv -q bko.stick-hidden-entry)" = 1 || { echo "the menu of FreeBSD, behind the boot screen, has no entry for the backup"; exit 1; }; echo ok'
 check stick-backup-item 'test -z "$(kenv -q bko.stick-backup)" && grep -q "5) Back up this PC to this stick" /usr/local/lib/backotter/console && test -x /usr/local/bin/bko-stick-backup && echo ok'
 check marker 'm=$(/usr/libexec/flua /tmp/bko-json.lua /.disk/backotter.json image_id platform base.os base.release zfs.version "#zfs.features") || exit 1; set -- $m; test "$2" = freebsd && test "$6" -gt 0 && echo "$1 $2 $3 $4 zfs $5 $6 features"'

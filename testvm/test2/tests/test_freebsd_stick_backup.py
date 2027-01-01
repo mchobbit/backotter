@@ -94,13 +94,16 @@ MENU = { welcome = { entries = function() return { { name = "one" }, { name = "t
 if arg[2] == "broken" then MENU = {} end
 local lib = table
 table = nil
-dofile(arg[1])
+local M = dofile(arg[1])
+local ok = pcall(M.install)
 table = lib
-if arg[2] == "broken" then print("went on") os.exit(0) end
+if arg[2] == "broken" then print(ok and "no error" or "went on") os.exit(0) end
 local e = MENU.welcome.entries()
 print(#e, e[1].name, e[2].name, e[3].name, #MENU.welcome.entries(), env["bko.stick-backup"])
 e[2].func()
 print(booted[1], env["bko.stick-backup"], table.concat(e[2].alias), env.loader_menu_multi_user_prompt)
+-- The boot screen's row is the same function.
+print(M.boot == e[2].func, env.single)
 """
 
 
@@ -125,14 +128,16 @@ class Loader(unittest.TestCase):
         self.assertNotRegex(code, r"\b(table|os|debug|coroutine|utf8|math|package)\.")
         self.assertRegex(code, r"\bpcall\(with_backup\)")
 
-    def test_the_boot_screen_has_no_such_row_and_the_words_say_so(self):
-        # Provisional (docs/design/freebsd-stick-backup.md, "How the menu entry works").
+    def test_the_boot_screen_has_the_row_and_the_words_say_so(self):
         screen = rd("stick", "freebsd", "loader", "backotter.lua")
-        self.assertNotIn("Back up", screen)
+        # One function starts a backup, for both menus.
+        self.assertIn("backup.boot()", screen)
+        self.assertEqual(re.findall(r"\w+\(\"bko\.stick-backup\"[^)]*\)", screen), ['unsetenv("bko.stick-backup")'])
         hook = rd("stick", "freebsd", "loader", "local.lua")
-        self.assertLess(hook.index('require("backotter")'), hook.index('require, "backotter-backup"'))
+        self.assertLess(hook.index('require("backotter")'), hook.index('require("backotter-backup").install()'))
         readme = " ".join(rd("stick", "config-partition", "README.txt").split())
-        self.assertIn('On its first screen press Tab and then s, for the shell. Type menu there, and press Enter. Then '
+        self.assertIn('Choose "Back up this PC" in the first menu.', readme)
+        self.assertIn('on its first screen press Tab and then s, for the shell. Type menu there, and press Enter. Then '
                       'choose item 5, "Back up this PC to this stick"', readme)   # (freebsd-menus-qemu.py item5)
         self.assertRegex(rd("rescue", "src", "app", "strings.rs"), r"s: shell")
         self.assertIn("alias menu='$BKO_MENU'", rd("stick", "bsd", "console"))
@@ -143,7 +148,7 @@ class Loader(unittest.TestCase):
             return subprocess.run([LUA, "-", self.path, *args], input=FAKE, capture_output=True, text=True, timeout=30)
         r = run()
         self.assertEqual(r.stdout.splitlines(), ["3\tone\tBack up this PC to this stick\ttwo\t3\tnil",
-                                                 "1\tnil\tpP\tBackOtter rescue"], r.stderr)
+                                                 "1\tnil\tuU\tBackOtter rescue", "true\tfalse"], r.stderr)
         self.assertIn("went on", run("broken").stdout)
 
 

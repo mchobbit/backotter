@@ -10,16 +10,19 @@ IMG: a --test image (its first console is the serial port).  BINS: a folder
 with bko-holt, bko-rescue and rustic-bko for FreeBSD.  WORK: a folder in
 /mnt/bko-ram.  `prepare` makes WORK/test.img, IMG with the programs, the
 console and the loader's files of this tree in it, with BackOtter's boot
-screen put aside: then FreeBSD's own menu comes, the only one with the entry
+screen put aside: then FreeBSD's own menu comes, with its entry for a backup
 (docs/design/freebsd-stick-backup.md, "How the menu entry works").  Only the
-case item5 has the boot screen in its place, as a user's stick.  The guests' images
+cases row and item5 have the boot screen in its place, as a user's stick.  The guests' images
 (VMS, default ~/backotter-work/vms) are only read, through overlays.
 
 Cases (MODE: bios or uefi):
   menu:MODE      the loader's menu on the serial console: the default is the
-                 rescue; P starts the backup there, once per boot
-  item5:MODE     the stick as users have it: BackOtter's boot screen comes and
-                 has no row for a backup; the way that the README gives does:
+                 rescue; U starts the backup there, once per boot
+  row:MODE       the stick as users have it: BackOtter's boot screen comes, and
+                 its row "Back up this PC" starts the backup on the first
+                 console, once per boot, up to its password question
+  item5:MODE     the same stick, whose countdown runs out: the rescue and no
+                 backup.  Then the other way that the README gives:
                  bko-rescue's shell, menu, item 5
   screen:MODE    the same as menu with the release image's loader.conf, on the screen
                  (WORK/screen-MODE-*.ppm): the serial
@@ -205,47 +208,74 @@ def case_menu(b: Bench, mode: str) -> None:
         t = Seen(v).to(AUTOBOOT, 120)
         t = plain(re.sub(r"(?s)(.)\1", r"\1", t) if "AAuuttoo" in t else t)
         print(t[-1500:], flush=True)
-        for w in ("BackOtter rescue", "Back up this", "to this stick"):   # (The P is in another colour.)
+        for w in ("BackOtter rescue", "this PC to this stick"):   # (The u is in another colour.)
             check(w in t, f"{w!r} isn't in the loader's menu")
         t = Seen(v).to(BACKUP + b"|" + BT.RESCUE_FIRST, 240)
         check("backing this PC up" not in t, "the default entry started a backup")
         v.cut()
-    with b.vm(st, [pc], mode) as v:   # P: the backup, here, and once.
-        loader(v, "p")
-        s = Seen(v)
-        s.to(BACKUP, 240)
-        s.answer(ASK, "\x03", 300)     # Ctrl-C at the password.
-        t = s.answer(OTHER, "")
-        print(t, flush=True)
-        t = s.answer(MENU6, "1")
-        check("  Enter: start bko-rescue\n" in t and "5) Back up this PC to this stick\n  6) Restore a backup" in t, t)
-        s.answer(BT.PROMPT.pattern, "kenv bko.stick-hidden-entry; kenv bko.stick-backup; sysctl -n kern.console; ls /var/run/backotter/boot-backup; ps -axo tt,command | grep '[b]ackotter/console'")
-        t = s.answer(rb"backotter/console[^\n]*\n(?:[^\n]*\n)*?[^\n]*[$#] $",
-                     "(BKO_CONSOLE_LIB=1 . /usr/local/lib/backotter/console; shutdown() { echo EN''D; }; echo WORK''ING; sleep 4; result_screen 0; echo BA''CK)")
-        print(t, flush=True)
-        s.answer(rb"WORKING", "\nr", enter=False)   # Typed while a backup runs: a line, and half a one.
-        s.answer(rb"m: menu $", "m")
-        t = s.to(rb"BACK")
-        check("END" not in t, f"what was typed during the backup answered the result screen: {t}")
-        s.answer(BT.PROMPT.pattern, "exit")
-        s.answer(MENU6, "")
-        s.to(BT.RESCUE_FIRST, 120)
-        unwritten(v)
-        v.cut()
+    with b.vm(st, [pc], mode) as v:   # U: the backup, here, and once.
+        loader(v, "u")
+        once(v)
+    untouched(st)
+
+
+def untouched(st: Path) -> None:
     with st.open("rb") as f:
         f.seek(4 << 30)
         check(not f.read(1 << 20).strip(b"\0"), "partition 4 was written to")
+
+
+def row_screen(v: Vm) -> str:
+    """BackOtter's boot screen, up to its countdown; what the serial line got.  On
+    UEFI the firmware's own console is there too, each letter twice perhaps."""
+    t = Seen(v).to(rb"S+t+a+r+t+i+n+g+ +i+n+ +\d", 300)
+    for w in BT.LOADER_ROWS:
+        check(w in plain(t) or w in plain(re.sub(r"(?s)(.)\1", r"\1", t)), f"{w!r} isn't on BackOtter's boot screen: {plain(t)[:3000]}")
+    return t
+
+
+def case_row(b: Bench, mode: str) -> None:
+    pc, st = b.pc("freebsd15-ufs", f"row-{mode}"), b.stick(f"row-{mode}", b.make_whole())
+    with b.vm(st, [pc], mode) as v:
+        print(plain(row_screen(v))[-1500:], flush=True)
+        v.con.send("b")
+        t = once(v)
+        check("Starting BackOtter" in plain(t), f"not by BackOtter's boot screen: {plain(t)[:1500]}")
+    untouched(st)
+
+
+def once(v: Vm) -> str:
+    """A backup that a loader's menu started: here, on the first console, up to its
+    password; once per boot; nothing written.  What came before it."""
+    s = Seen(v)
+    before = s.to(BACKUP, 240)
+    s.answer(ASK, "\x03", 300)     # Ctrl-C at the password.
+    t = s.answer(OTHER, "")
+    print(t, flush=True)
+    t = s.answer(MENU6, "1")
+    check("  Enter: start bko-rescue\n" in t and "5) Back up this PC to this stick\n  6) Restore a backup" in t, t)
+    s.answer(BT.PROMPT.pattern, "kenv bko.stick-hidden-entry; kenv bko.stick-backup; sysctl -n kern.console; ls /var/run/backotter/boot-backup; ps -axo tt,command | grep '[b]ackotter/console'")
+    t = s.answer(rb"backotter/console[^\n]*\n(?:[^\n]*\n)*?[^\n]*[$#] $",
+                 "(BKO_CONSOLE_LIB=1 . /usr/local/lib/backotter/console; shutdown() { echo EN''D; }; echo WORK''ING; sleep 4; result_screen 0; echo BA''CK)")
+    print(t, flush=True)
+    s.answer(rb"WORKING", "\nr", enter=False)   # Typed while a backup runs: a line, and half a one.
+    s.answer(rb"m: menu $", "m")
+    t = s.to(rb"BACK")
+    check("END" not in t, f"what was typed during the backup answered the result screen: {t}")
+    s.answer(BT.PROMPT.pattern, "exit")
+    s.answer(MENU6, "")
+    s.to(BT.RESCUE_FIRST, 120)
+    unwritten(v)
+    v.cut()
+    return before
 
 
 def case_item5(b: Bench, mode: str) -> None:
     pc, st = b.pc("freebsd15-ufs", f"item5-{mode}"), b.stick(f"item5-{mode}", b.make_whole())
     with b.vm(st, [pc], mode) as v:
         s = Seen(v)
-        t = s.to(BT.RESCUE_FIRST, 300)   # The countdown runs out.
-        flat = plain(t)
-        for w in BT.LOADER_ROWS:
-            check(w in flat or w in plain(re.sub(r"(?s)(.)\1", r"\1", t)), f"{w!r} isn't on BackOtter's boot screen: {flat[:3000]}")
-        for w in ("Back up this", "Autoboot in", "Welcome to FreeBSD", "BackOtter: no", "can't start", "stopped:"):
+        flat = plain(row_screen(v) + s.to(BT.RESCUE_FIRST, 300))   # The countdown runs out.
+        for w in ("backing this PC up", "Autoboot in", "Welcome to FreeBSD", "BackOtter: no", "can't start", "stopped:"):
             check(w not in flat, f"{w!r} is on the screen before bko-rescue")
         time.sleep(1)
         v.con.send("\ts")
@@ -255,9 +285,7 @@ def case_item5(b: Bench, mode: str) -> None:
         s.answer(ASK, "\x03", 300)       # The backup's password: enough, Ctrl-C.
         unwritten(v)
         v.cut()
-    with st.open("rb") as f:
-        f.seek(4 << 30)
-        check(not f.read(1 << 20).strip(b"\0"), "partition 4 was written to")
+    untouched(st)
 
 
 def gone(v: Vm, secs: int = 150) -> bool:
@@ -288,7 +316,7 @@ def case_screen(b: Bench, mode: str) -> None:
             key("x")
             time.sleep(1)
         shot(v, b, f"screen-{mode}-loader")
-        key("p")
+        key("u")
         s = Seen(v)
         t = s.to(MENU6, 300)
         check("The backup is running on ttyv0." in t, plain(t))
@@ -394,7 +422,7 @@ def case_full(b: Bench, guest: str, mode: str) -> None:
     n = f"full-{guest}-{mode}"
     pc, st = b.pc(guest, n), b.stick(n)
     with b.vm(st, [pc], mode) as v:
-        loader(v, "p")
+        loader(v, "u")
         Seen(v).to(BACKUP, 240)
         t = dialog(v, new=True)
         print(t[-2500:], flush=True)
@@ -470,7 +498,7 @@ def main() -> int:
             traceback.print_exc(file=sys.stdout)
             print(f"FAIL {c} ({time.monotonic() - t0:.0f} s)", flush=True)
             bad += 1
-        if name in ("menu", "screen"):   # (A full case's stick is for `older`.)
+        if name in ("menu", "row", "item5", "screen"):   # (A full case's stick is for `older`.)
             for f in b.work.glob(f"{name}-*"):
                 if f.suffix in (".raw", ".qcow2"):
                     f.unlink()

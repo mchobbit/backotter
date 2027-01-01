@@ -391,7 +391,7 @@ install -m 755 in/bko-holt root/usr/local/bin/
 install -m 755 in/bko-rescue root/usr/local/bin/
 install -m 755 in/bko-stick-backup root/usr/local/bin/
 install -m 644 in/backotter.json root/.disk/
-# backotter-backup.lua (installed above) adds the entry "Back up this PC to this
+# backotter-backup.lua (installed above) also adds the entry "Back up this PC to this
 # stick" to FreeBSD's own menu, which must be the one it was written for.
 grep -q '^menu.welcome = {' root/boot/lua/menu.lua ||
     die "the loader's menu isn't the one backotter-backup.lua adds an entry to"

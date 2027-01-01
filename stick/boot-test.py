@@ -488,7 +488,7 @@ ENTRY_ID = re.compile(r"""--id(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s{}]+))""")
 KERNEL_START = re.compile(rb"EFI stub: |Linux version \d|Decompressing Linux|Booting the kernel")
 ESCAPES = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|[()][0-9A-Za-z]|[=>78DEHMc])")
 # The first screen of BackOtter's menu in FreeBSD's loader (stick/freebsd/loader/backotter.lua).
-LOADER_ROWS = ("[B] Start BackOtter", "[O] Other Options...", "[R] Restart")
+LOADER_ROWS = ("[R] Restore this PC", "[B] Back up this PC to this stick", "[O] Other Options...")
 COUNTDOWN = re.compile(rb"executed automatically in (\d+) ?s")
 # --boot-env's first boot, under BIOS and UEFI (NOISE_MODES; amd64): what a COM port with nothing
 # on it may bring while GRUB counts down (a break read as a NUL, a stray space).  Never a key that

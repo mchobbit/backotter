@@ -31,6 +31,7 @@
     "testvm/test2/gate/holt-test.sh",
     "tree:holt/tests/corpus/**",
     "tree:holt/tests/fixtures/**",
+    "tree:holt/src/scenarios/**",
     "holt/**",
     "docs/design/holt-json.md",
     "docs/audit-ledger.md",

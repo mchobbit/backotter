@@ -6,8 +6,10 @@
 #                         [--wipe-old-backups] [--poweroff] [--dry-run]
 #        (as root, from the stick's shell; docs/design/stick-backup.md)
 #
-# On its first run it adds a fourth partition, BKOBACKUP, on the stick's free
-# space and formats it btrfs; later runs reuse it.  Then it backs the installed
+# On its first run it adds a fourth partition, BKOBACKUP, from 5 GiB into the
+# stick to its end (the first 5 GiB are the image's, whatever its size, so that
+# a later, bigger image can go in front of the backups), and formats it btrfs;
+# later runs reuse it, wherever it starts.  Then it backs the installed
 # system up with rustic-bko into backotter/machines/<install-id>/repo on that
 # partition (the one layout every backup location uses,
 # docs/design/backup-store.md), each snapshot carrying the machine's
@@ -48,9 +50,10 @@
 #                         restore gives it back EMPTY, and the run ends PARTIAL
 #   --try-anyway          goes ahead, without a terminal, when the estimate says
 #                         it won't fit (on a terminal the menu offers it)
-#   --wipe-old-backups    formats partition 4 over what an earlier partition 4
-#                         left where it would go (a stick the image was written
-#                         to again): the only way past that refusal
+#   --wipe-old-backups    makes partition 4 although an earlier partition 4 is
+#                         still on the stick (one the image was written to
+#                         again), whose backups are then lost: the only way
+#                         past that refusal
 #   --dry-run             makes every check and says what it would do; writes
 #                         nothing at all
 #   --poweroff            shuts the machine down after "Done"
@@ -128,9 +131,13 @@ LOGDIR=$WORK LOG=/dev/null STEP=starting RESULT=FAIL REASON= THIS=bko-stick-back
 NAME=BKOBACKUP PARTNO=4 MARK=backotter-backup.json
 SRC_SNAP=/mnt/bko-src               # the path the snapshots hold, as bko-realworld-1a's
 PROFILE= PW= PW_OURS=no DRY=no POWEROFF=no WROTE=no NEW_PART=no NEW_REPO=no ON_STICK=no
-TRY=no WIPE=no HALF= OLD_AT= OLD_WHAT= OLD_BKO=no OLD_SB= OLD_USED= S0_PENDING=no SAVED=
+TRY=no WIPE=no HALF= OLDS=() S0_PENDING=no SAVED=
 STICK_ID= IMAGE_ID= P4= MDIR= SNAP_BYTES= HOME_REAL=
 REPO= host= STORE= OLD_MDIR= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= SNAP_ID= SNAP_CHECKED=no SYSID= SNAPHOST=
+# DECISION(stick-first-5-gib): partitions 1 to 3, the image, are allotted the stick's first 5 GiB; partition 4 starts there.
+# Alternative: right after partition 3, where a bigger image would be written over the backups.  User, 2027-01-01.
+IMAGE_GIB=5
+P4_MIN=268435456        # the smallest partition 4 it makes, 256 MiB: mkfs.btrfs needs about 110
 GIB=1073741824
 # The raw volumes and raw partitions (stick-backup.md, "Raw volumes"): RAWS,
 # those to store, bko-store raw-list's lines; RAW_ALL and RAW_NEW, the room
@@ -1039,48 +1046,147 @@ excl_text() {
     echo "$t"
 }
 
-# What an earlier partition 4 may have left where this run's would go: a stick
-# the image was written to again has no partition 4 in its GPT, but the old
-# btrfs is still there.  Sets OLD_AT (bytes), OLD_WHAT and OLD_BKO; for a btrfs
-# found only by a superblock's mirror, OLD_SB (the mirror: 1 or 2) and
-# OLD_USED (its bytes in use).
-probe_old() {   # probe_old FIRST_SECTOR PARTITIONS_END_SECTOR
-    local off=$(($1 * SECTOR)) t found
-    t=$(blkid -p -O "$off" -s TYPE -o value "/dev/$STICK" 2>/dev/null)
-    if [[ -n $t ]]; then
-        OLD_AT=$off OLD_WHAT=$t
-        [[ $t == btrfs && $(blkid -p -O "$off" -s LABEL -o value "/dev/$STICK" 2>/dev/null) == "$NAME" ]] && OLD_BKO=yes
-        return 0
-    fi
+# What an earlier partition 4 may have left on the stick: one the image was
+# written to again has no partition 4 in its GPT, but the old btrfs is still
+# there.  It started at AFTER_IMAGE, the first MiB after partition 3 (until
+# 2027), or at FIRST, 5 GiB in; or elsewhere, when that image had another size.
+# Adds to OLDS, for each one found, "AT WHAT LABEL MIRROR USED": where it starts
+# (bytes), its type, "bko" when it is labelled BKOBACKUP (else "-"); and for a
+# btrfs found only by a superblock's mirror, which one (1 or 2) and the bytes in
+# use (else 0 and 0).  MIRROR is "gone" for one that a bigger image took every
+# superblock of: the GPT's backup, which the image written again leaves at the
+# stick's end, still names it.
+probe_old() {   # probe_old FIRST_SECTOR AFTER_IMAGE_SECTOR PARTITIONS_END_SECTOR
+    local first=$(($1 * SECTOR)) after=$(($2 * SECTOR)) end=$((total * SECTOR)) off t l line found last=
+    for off in "$after" "$first"; do
+        [[ $off != "$last" && $off -lt $end ]] || continue      # the two can be one place
+        last=$off
+        t=$(blkid -p -O "$off" -s TYPE -o value "/dev/$STICK" 2>/dev/null)
+        [[ -n $t ]] || continue
+        l=-
+        [[ $t == btrfs && $(blkid -p -O "$off" -s LABEL -o value "/dev/$STICK" 2>/dev/null) == "$NAME" ]] && l=bko
+        OLDS+=("$off $t $l 0 0")
+    done
     # Partitions start on a MiB, and a btrfs has its superblock 64 KiB in,
     # mirrored at 64 MiB and 256 GiB: each is the superblock with its own
     # offset (bytenr, at 0x30).  A larger earlier image put its partition 4
-    # later, up to 4 GiB here.  The image's tail (xorriso's padding and the
-    # backup GPT) can reach past FIRST_SECTOR: written again over an old
+    # later, up to 4 GiB past FIRST here.  The image's tail (xorriso's padding
+    # and the backup GPT) can reach past AFTER_IMAGE: written again over an old
     # partition 4 that started there, it takes the first superblock, and a
-    # smaller earlier image's partition 4 started before FIRST_SECTOR, under
-    # the image; there only a mirror past the image's partitions is left.
+    # smaller earlier image's partition 4 started before AFTER_IMAGE, under the
+    # image; there only a mirror past the image's partitions is left: the one
+    # at 64 MiB when it started at most that far before, else the one at 256
+    # GiB.  That far back only a btrfs labelled BKOBACKUP counts: any other is
+    # what the stick held before it was a BackOtter stick.
     found=$(python3 -c '
 import os, sys
-dev, start, end, keep, size = sys.argv[1], *map(int, sys.argv[2:])
+dev, label = sys.argv[1:3]
+after, stop, keep, size, sector = map(int, sys.argv[3:8])
+known = set(map(int, sys.argv[8:]))
 fd = os.open(dev, os.O_RDONLY)
-for off in range(max(start - (64 << 20), 0), end, 1 << 20):
+num = lambda b: int.from_bytes(b, "little")
+for off in range(1 << 20, stop, 1 << 20):
+    if off in known:
+        continue
     for mirror, at in ((0, 1 << 16), (1, 1 << 26), (2, 1 << 38)):
+        if off + at < keep or off + at + 4096 > size:
+            continue
+        try:
+            sb = os.pread(fd, 4096, off + at)
+        except OSError:     # a bad spot: the mirrors, and the other places, still count
+            continue
+        if sb[64:72] == b"_BHRfS_M" and num(sb[0x30:0x38]) == at:
+            ours = sb[0x12b:0x22b].split(b"\0")[0] == label.encode()
+            if ours or off >= after - (64 << 20):
+                print(off, "btrfs", "bko" if ours else "-", mirror, num(sb[0x78:0x80]) if mirror else 0)
+                known.add(off)
+                break
+try:
+    head = os.pread(fd, 92, size - sector)
+    at, count, each = num(head[72:80]) * sector, num(head[80:84]), num(head[84:88])
+    table = os.pread(fd, count * each, at) if head[:8] == b"EFI PART" and count * each <= 1 << 20 else b""
+except OSError:
+    table = b""
+for i in range(0, len(table), each) if table else ():
+    off = num(table[i + 32:i + 40]) * sector
+    # (Its second superblock past the image, and none found: it was never formatted.)
+    if table[i + 56:i + 128].decode("utf-16-le", "replace").split("\0")[0] == label and off + (1 << 26) < keep and off not in known:
+        print(off, "btrfs", "bko", "gone", 0)' "/dev/$STICK" "$NAME" "$after" \
+        "$(( (total - 2048) * SECTOR < first + 4 * GIB ? (total - 2048) * SECTOR : first + 4 * GIB ))" \
+        "$(($3 * SECTOR))" "$end" "$SECTOR" ${OLDS[@]+"${OLDS[@]%% *}"} 2>>"$LOG") ||
+        die "can't look for older backups on the stick (see the log), so this leaves it alone"
+    while read -r line; do
+        [[ -z $line ]] || OLDS+=("$line")
+    done <<<"$found"
+}
+
+# old_text "AT WHAT LABEL MIRROR USED": what probe_old found, in words.
+old_text() {
+    local at what label sb used place
+    read -r at what label sb used <<<"$1"
+    if [[ $at -eq $((first * SECTOR)) ]]; then
+        place="where partition $PARTNO would go"
+    elif [[ $at -ge $((last_end * SECTOR)) ]]; then
+        place="after the image's partitions"
+    else
+        place="under the image's partitions"
+    fi
+    if [[ $sb == gone ]]; then
+        echo "an earlier bko-stick-backup partition (named $NAME) at byte $at, which only the old partition table at the stick's end still lists: a bigger image was written over its start, and it can't be opened any more.  Parts of the OLD BACKUPS may still be on the stick"
+    elif [[ $label == bko && $sb != 0 ]]; then
+        echo "an earlier bko-stick-backup partition's btrfs (labelled $NAME) at byte $at, which the stick's partition table no longer lists: the image was written to the stick again, over the start of it and its first superblock.  The OLD BACKUPS ARE STILL ON THE STICK, and can most likely be read through the superblock's mirror"
+    elif [[ $label == bko ]]; then
+        echo "an earlier bko-stick-backup partition's btrfs (labelled $NAME) at byte $at, which the stick's partition table no longer lists (was the image written to it again?): the OLD BACKUPS ARE STILL ON THE STICK"
+    elif [[ $sb != 0 ]]; then
+        echo "a btrfs at byte $at, $place, whose first superblock was overwritten (by the image written again?) but not its mirror"
+    else
+        echo "a $what filesystem at byte $at, $place"
+    fi
+}
+
+# old_copy "AT WHAT LABEL MIRROR USED": how to copy it off the stick.
+old_copy() {
+    local at sb used
+    read -r at _ _ sb used <<<"$1"
+    if [[ $sb == gone ]]; then
+        echo "No command can copy them off: if you need them, stop here, and ask somebody who recovers data"
+    elif [[ $sb != 0 ]]; then
+        # Verified (Q20): btrfs restore reads the files through mirror 1 from a
+        # read-only loop device, into a folder that must exist.
+        echo "To copy its files off first (this writes nothing to the stick): mkdir -p DIR && l=\$(losetup -r -f --show -o $at /dev/$STICK) && btrfs restore -u $sb \$l DIR, with DIR a folder on another disk that has $(( (used + GIB - 1) / GIB )) GiB free"
+    else
+        echo "To copy it off first: mount -o ro,offset=$at /dev/$STICK /mnt"
+    fi
+}
+
+# What is left of the btrfses in OLDS after --wipe-old-backups: partition 4
+# starts 5 GiB in, so an older one's superblocks may lie before it, where
+# nothing overwrites them, and the next image written to the stick would find
+# "old backups" again that are long gone.  Zeroes them, each only if it still is
+# one, and none before KEEP, the end of the image's partitions.
+forget_olds() {
+    python3 -c '
+import os, sys
+dev, keep, size = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+fd = os.open(dev, os.O_RDWR)
+for off in map(int, sys.argv[4:]):
+    for at in (1 << 16, 1 << 26, 1 << 38):
         if off + at < keep or off + at + 4096 > size:
             continue
         sb = os.pread(fd, 4096, off + at)
         if sb[64:72] == b"_BHRfS_M" and int.from_bytes(sb[0x30:0x38], "little") == at:
-            print(off, mirror, int.from_bytes(sb[0x78:0x80], "little"),
-                  sb[0x12b:0x22b].split(b"\0")[0].decode("utf-8", "replace"))
-            sys.exit()' "/dev/$STICK" "$off" "$(( (total - 2048) * SECTOR < off + 4 * GIB ? (total - 2048) * SECTOR : off + 4 * GIB ))" \
-        "$(($2 * SECTOR))" "$((total * SECTOR))")
-    if [[ -n $found ]]; then
-        read -r OLD_AT OLD_SB OLD_USED t <<<"$found"
-        OLD_WHAT=btrfs
-        [[ $OLD_SB != 0 ]] || OLD_SB= OLD_USED=
-        [[ $t == "$NAME" ]] && OLD_BKO=yes
-    fi
-    return 0
+            os.pwrite(fd, bytes(4096), off + at)
+            print("zeroed the old btrfs superblock at byte", off + at)
+os.fsync(fd)' "/dev/$STICK" "$((last_end * SECTOR))" "$((total * SECTOR))" "${OLDS[@]%% *}"
+}
+
+# The GPT's backup to the stick's end, and partition 4 from $first to there.
+# -G: new disk and partition GUIDs, this stick's own.  Every stick written from
+# one IMG has the IMG's, and GRUB tells casper which stick it booted by
+# partition 1's (docs/design/ro-boot.md, "Two sticks").
+add_p4() {
+    run sgdisk -e "/dev/$STICK" &&
+        run sgdisk -a "$align" -n "$PARTNO:$first:0" -t "$PARTNO:8300" -c "$PARTNO:$NAME" -G "/dev/$STICK"
 }
 
 # Makes a mounted, empty or new btrfs at $BK this stick's: the marker first,
@@ -1349,36 +1455,37 @@ while read -r n start size name _; do
     fi
 done <"$WORK/table-before.txt"
 align=$((1048576 / SECTOR))
-first=$(( (last_end + align - 1) / align * align ))     # where sgdisk -a 2048 puts partition 4
+# Partition 4 starts at 5 GiB (IMAGE_GIB), however small the image, so that a
+# bigger one fits in front of it.  Before 2027 it started at after_image, the
+# first MiB after partition 3: sticks that have it there keep it there.  An image
+# that itself ends past 5 GiB leaves only after_image.
+after_image=$(( (last_end + align - 1) / align * align ))
+first=$((IMAGE_GIB * GIB / SECTOR)) starts="$IMAGE_GIB GiB into the stick"
+[[ $after_image -le $first ]] || first=$after_image starts="right after the image, which ends past $IMAGE_GIB GiB"
 
 if [[ -z $p4_line ]]; then
     NEW_PART=yes
     # The backup GPT and some slack at the end.
     room=$(( (total - first - 2048) * SECTOR ))
     [[ $room -gt 0 ]] || room=0
-    say "no partition $PARTNO yet: $((room / 1048576)) MiB free after partition $cfg_no"
-    probe_old "$first" "$last_end"
-    if [[ -n $OLD_AT ]]; then
-        if [[ $OLD_BKO == yes && -n $OLD_SB ]]; then
-            what="an earlier bko-stick-backup partition's btrfs (labelled $NAME) at byte $OLD_AT, which the stick's partition table no longer lists: the image was written to the stick again, over the start of it and its first superblock.  The OLD BACKUPS ARE STILL ON THE STICK, and can most likely be read through the superblock's mirror"
-        elif [[ $OLD_BKO == yes ]]; then
-            what="an earlier bko-stick-backup partition's btrfs (labelled $NAME) at byte $OLD_AT, which the stick's partition table no longer lists (was the image written to it again?): the OLD BACKUPS ARE STILL ON THE STICK"
-        elif [[ -n $OLD_SB ]]; then
-            what="a btrfs at byte $OLD_AT, where partition $PARTNO would go, whose first superblock was overwritten (by the image written again?) but not its mirror"
-        else
-            what="a $OLD_WHAT filesystem at byte $OLD_AT, where partition $PARTNO would go"
+    say "no partition $PARTNO yet: it would start $starts, with $((room / 1048576)) MiB from there to the stick's end"
+    probe_old "$first" "$after_image" "$last_end"
+    if [[ ${#OLDS[@]} -gt 0 ]]; then
+        if [[ $WIPE != yes ]]; then
+            what=
+            for old in "${OLDS[@]}"; do
+                what+="$([[ -z $what ]] && echo "the stick holds" || echo "  It also holds") $(old_text "$old").  $([[ -n $what ]] || echo "This won't format over it.  ")$(old_copy "$old")."
+            done
+            die "$what  To overwrite $([[ ${#OLDS[@]} -eq 1 ]] && echo it || echo "them all"), run again with --wipe-old-backups"
         fi
-        if [[ -n $OLD_SB ]]; then
-            # Verified (Q20): btrfs restore reads the files through mirror 1 from a
-            # read-only loop device, into a folder that must exist.
-            copy="To copy its files off first (this writes nothing to the stick): mkdir -p DIR && l=\$(losetup -r -f --show -o $OLD_AT /dev/$STICK) && btrfs restore -u $OLD_SB \$l DIR, with DIR a folder on another disk that has $(( (OLD_USED + GIB - 1) / GIB )) GiB free"
-        else
-            copy="To copy it off first: mount -o ro,offset=$OLD_AT /dev/$STICK /mnt"
-        fi
-        [[ $WIPE == yes ]] ||
-            die "the stick holds $what.  This won't format over it.  $copy.  To overwrite it, run again with --wipe-old-backups"
-        say "--wipe-old-backups: partition $PARTNO will be formatted over $what"
+        for old in "${OLDS[@]}"; do
+            say "--wipe-old-backups: partition $PARTNO will be formatted over $(old_text "$old")"
+        done
     fi
+    # Nothing left out, and no --try-anyway, makes room on a stick this small:
+    # said before anything is unlocked, and before the first write.
+    [[ $room -ge $P4_MIN ]] ||
+        die "the stick hasn't room: backups start $starts, since the space before that is kept for the rescue system, and this stick ($(hsize $((total * SECTOR)))) has $((room / 1048576)) MiB after it.  Use a bigger stick (16 GB or more)"
 else
     read -r p4_start p4_size p4_name <<<"$p4_line"
     [[ $p4_name == "$NAME" ]] || die "the stick's partition $PARTNO is named '$p4_name', not $NAME: it isn't bko-stick-backup's, so this leaves it alone"
@@ -1390,12 +1497,16 @@ else
     } || die "the kernel doesn't see the stick's partition $PARTNO"
     p4_type=$(blkid -p -s TYPE -o value "$P4")
     p4_label=$(blkid -p -s LABEL -o value "$P4")
-    if [[ -z $p4_type && $p4_start -eq $first ]]; then
-        # Named and placed as this run would, and nothing on it: a first run
-        # stopped between the GPT and the format.
+    # A stopped first run's partition is where this run would put it, or where
+    # one before 2027 did.
+    placed=no
+    [[ $p4_start -ne $first && $p4_start -ne $after_image ]] || placed=yes
+    if [[ -z $p4_type && $placed == yes ]]; then
+        # Named and placed as a first run does, and nothing on it: one stopped
+        # between the GPT and the format.
         HALF=nofs
         room=$(( (p4_size - 2048) * SECTOR ))
-        say "partition $PARTNO ($P4) is named $NAME, starts where this run would put it and holds nothing: a stopped run's, to finish"
+        say "partition $PARTNO ($P4) is named $NAME, starts where a first run puts it and holds nothing: a stopped run's, to finish"
     else
         [[ $p4_type == btrfs && $p4_label == "$NAME" ]] ||
             die "$P4 holds ${p4_type:-no filesystem} labelled '$p4_label', not a btrfs labelled $NAME: this leaves it alone"
@@ -1403,7 +1514,7 @@ else
         # Read-only, and no log replay: this writes nothing yet.
         run mount -t btrfs -o ro,rescue=nologreplay "$P4" "$BK" || die "can't mount $P4"
         if [[ ! -e $BK/$MARK ]]; then
-            [[ $p4_start -eq $first && -z $(ls -A "$BK") && -z $(btrfs subvolume list "$BK" 2>&1) ]] ||
+            [[ $placed == yes && -z $(ls -A "$BK") && -z $(btrfs subvolume list "$BK" 2>&1) ]] ||
                 die "$P4 has no /$MARK and isn't empty: it isn't provably bko-stick-backup's, so this leaves it alone"
             HALF=empty
             say "partition $PARTNO ($P4) is an empty btrfs labelled $NAME with no marker: a stopped run's, to finish"
@@ -1416,7 +1527,7 @@ else
         say "partition $PARTNO ($P4) is this stick's: $((room / 1048576)) MiB free"
     fi
 fi
-[[ $WIPE == no || -n $OLD_AT ]] || say "--wipe-old-backups: nothing to wipe"
+[[ $WIPE == no || ${#OLDS[@]} -gt 0 ]] || say "--wipe-old-backups: nothing to wipe"
 
 # ---- 2. The source -----------------------------------------------------------------
 
@@ -1652,6 +1763,7 @@ check_room() {
         done <"$WORK/candidates.txt"
         short="the stick hasn't room: the estimate is $((need / 1048576)) MiB, and it has $((room / 1048576)) MiB"
         [[ -z $raws ]] || short+=" (the estimate counts${raws# +})"
+        [[ $NEW_PART == no ]] || short+=" (backups start $starts: the space before that is kept for the rescue system)"
         if [[ ! -t 0 ]]; then
             if [[ $TRY == yes ]]; then
                 say "$short; --try-anyway: going ahead (if the stick fills up the backup stops, the repository stays consistent, and the internal disks are never touched)"
@@ -1774,8 +1886,11 @@ STEP="waiting for confirmation"
     lsblk -o NAME,SIZE,FSTYPE,LABEL,MODEL,SERIAL "/dev/$STICK"
     echo
     if [[ $NEW_PART == yes ]]; then
-        echo "Partition $PARTNO will be CREATED on the stick's free space ($((room / GIB)) GiB) and formatted btrfs."
-        [[ -z $OLD_AT ]] || echo "--wipe-old-backups: it will be formatted OVER $([[ $OLD_BKO == yes ]] && echo "the OLD BACKUPS (a btrfs labelled $NAME)" || echo "a $OLD_WHAT filesystem") at byte $OLD_AT."
+        echo "Partition $PARTNO will be CREATED, $starts, up to its end ($((room / GIB)) GiB), and formatted btrfs."
+        for old in ${OLDS[@]+"${OLDS[@]}"}; do
+            read -r old_at old_what old_label _ <<<"$old"
+            echo "--wipe-old-backups: it will be formatted OVER $([[ $old_label == bko ]] && echo "the OLD BACKUPS (a btrfs labelled $NAME)" || echo "a $old_what filesystem") at byte $old_at."
+        done
     elif [[ -n $HALF ]]; then
         echo "Partition $PARTNO ($P4) is there, unfinished: this will finish the partition a stopped run left ($([[ $HALF == nofs ]] && echo "format it btrfs" || echo "mark its empty btrfs as this stick's"))."
     else
@@ -1915,10 +2030,7 @@ if [[ $NEW_PART == yes ]]; then
     # sgdisk's sector 0 (no bootable entry) would break booting by BIOS.
     trap '' INT TERM HUP
     S0_PENDING=yes
-    # -G: new disk and partition GUIDs, this stick's own.  Every stick written
-    # from one IMG has the IMG's, and GRUB tells casper which stick it booted
-    # by partition 1's (docs/design/ro-boot.md, "Two sticks").
-    run sgdisk -e "/dev/$STICK" && run sgdisk -a 2048 -n "$PARTNO:0:0" -t "$PARTNO:8300" -c "$PARTNO:$NAME" -G "/dev/$STICK"
+    add_p4
     rc=$?
     # sgdisk rewrites the protective MBR to cover the whole stick (the
     # xorriso image's has a second, bootable entry the BIOS boots through):
@@ -1971,7 +2083,11 @@ if [[ $NEW_PART == yes ]]; then
     # Rehearsals only: a first run stopped between the GPT and the format.
     [[ ${BKO_STICK_BACKUP_TEST_STOP:-} != after-partition ]] || die "test hook: stopping after adding partition $PARTNO"
     # No -f unless asked: mkfs.btrfs then refuses to format over a filesystem.
-    [[ -z $OLD_AT ]] || mkfs_opts+=(-f)
+    if [[ ${#OLDS[@]} -gt 0 ]]; then
+        must forget_olds
+        blockdev --flushbufs "/dev/$STICK"
+        mkfs_opts+=(-f)
+    fi
 fi
 if [[ $NEW_PART == yes || $HALF == nofs ]]; then
     step "formatting partition $PARTNO"

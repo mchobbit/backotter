@@ -18,7 +18,8 @@ stick's root is in RAM; not in Q25 and Q26, whose restore the image's console
 started), and every run is driven over SSH with --password-file in the
 stick's RAM, or typed on the serial console (Q21-Q26).
 
-  Q6  a 4 GiB stick: refused for room, nothing written
+  Q6  a 4 GiB stick, all of it the image's first 5 GiB: refused for room, nothing
+      written
   Q7  a foreign partition 4 on the stick: refused, nothing written
   Q5  the LUKS guest (LUKS_GUEST_DIR, its disks as stacks-spike.py attaches them): its
       passphrase typed at the prompt (stdin piped from its file in the stick's RAM),
@@ -46,9 +47,9 @@ stick's RAM, or typed on the serial console (Q21-Q26).
       GUIDs), the other not: each, booted beside the other, backs up to
       itself (the grown one beside the other both ungrown and grown), the
       boot's live-media= names its partition 1, and the other holds no writes
-  Q20 a used stick with the image written over it again, the image's tail over
-      the old partition 4's first superblock (zeros added up to it when this
-      image's tail stops short): refused, naming the superblock's mirror; the
+  Q20 a used stick with a bigger image written over it, as far as the old
+      partition 4's first superblock (this image, then zeros up to there):
+      refused, naming the superblock's mirror; the
       copy-off command it prints, run as printed, copies the repository onto
       another disk, where it checks clean (--read-data); nothing written to the
       stick; --wipe-old-backups passes
@@ -61,7 +62,7 @@ stick's RAM, or typed on the serial console (Q21-Q26).
       (Q21's stick): a snapshot added; "m" on the result screen returns to the
       menu; then a --dry-run on tty3 (a VT): the keyboard note is the line
       right before its password prompt (on ttyS0, in Q21, Q22 and Q24, none)
-  Q23 Q6's 4 GiB stick booted from the backup entry: "the stick hasn't room",
+  Q23 an 8 GiB stick booted from the backup entry: "the stick hasn't room",
       the password, Stop at its menu; the result screen, Enter shows the menu;
       nothing written
   Q24 "no" at the confirm screen of the run at boot: "nothing was changed",
@@ -312,6 +313,7 @@ OVMF = "/usr/share/OVMF"
 CODE = "OVMF_CODE_4M.fd"
 VARS = "OVMF_VARS_4M.fd"
 SGDISK = shutil.which("sgdisk") or "/sbin/sgdisk"
+P4_START = 5 << 30      # where bko-stick-backup makes partition 4 (its IMAGE_GIB)
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR"]
 PW = "correct horse battery staple 7"
@@ -1224,7 +1226,7 @@ def main() -> int:
     # Each case's files go as it ends (jan.done), each base after its last case.
     if case("Q6"):
         refused_case(a, res, "Q6", overlay(f"{w}/q6-stick.qcow2", f"{w}/small-base.qcow2"),
-                     overlay(f"{w}/q6-internal.qcow2", guest), r"the stick hasn't room")
+                     overlay(f"{w}/q6-internal.qcow2", guest), r"the stick hasn't room: backups start 5 GiB into the stick")
         jan.done(("Q6",), "q6-*.qcow2")
     if case("Q23"):
         q23(a, res, guest)
@@ -1445,12 +1447,12 @@ def q10(a: argparse.Namespace, res: Results, guest: str) -> None:
     finally:
         vm.kill()
         vm.console.close()
-    # Room: the image's ~1.2 GiB, plus what the system uses without /home,
+    # Room: the image's 5 GiB, plus what the system uses without /home,
     # plus the margin; not enough with /home.
     used = int(re.findall(r"^(\d+)$", homes, re.M)[-1])
     without = used - (6 << 30)
     need_without = without + without // 10 + (4 << 30)
-    size = ((1300 << 20) + need_without + (3 << 30)) >> 20 << 20   # qemu-img wants whole sectors
+    size = (P4_START + need_without + (3 << 30)) >> 20 << 20   # qemu-img wants whole sectors
     stick = overlay(f"{w}/q10-stick.qcow2", f"{w}/q10-base.qcow2")
     qimg("resize", "-q", stick, str(size))
     log(f"Q10: guest uses {used >> 20} MiB, {without >> 20} without /home; stick {size >> 20} MiB")
@@ -1508,6 +1510,9 @@ def first_run_checks(vm: VM, res: Results, case: str, out: str) -> None:
     sec0 = subprocess.run(["sha256sum", f"{w}/image-sector0"], capture_output=True, text=True).stdout.split()[0]
     res.check(case, sec0 in r.stdout, "sector 0 is the image's, byte for byte")
     res.check(case, re.search(r"^\s*4\s.*BKOBACKUP", r.stdout, re.M) is not None, "partition 4 BKOBACKUP in the GPT")
+    m = re.search(r"^\s*4\s+(\d+)\s", r.stdout, re.M)
+    res.check(case, m is not None and int(m.group(1)) * 512 == P4_START,
+              f"partition 4 starts 5 GiB into the stick (sector {m.group(1) if m else '?'})")
     res.check(case, "No problems found" in r.stdout, "sgdisk -v finds no problems")
     sid = re.search(r'"stick_id": "([0-9a-f-]{36})"', r.stdout)
     res.check(case, sid is not None and r.stdout.count(sid.group(1)) >= 2, "stick_id in stick.json and backotter-backup.json")
@@ -1608,10 +1613,9 @@ def q12(a: argparse.Namespace, res: Results, guest: str) -> None:
 
 
 def q20(a: argparse.Namespace, res: Results, guest: str) -> None:
-    """A used stick with the image written over it again, over the old partition
-    4's first superblock: the 2026-12-06 image's tail (xorriso's padding and the
-    backup GPT) runs 0.19 MiB past the MiB where partition 4 starts, so it takes
-    the superblock 64 KiB in, and only its mirror (64 MiB in) is left.  Refused,
+    """A used stick with an image written over it again that reaches over the old
+    partition 4's first superblock, 64 KiB in (this image, then zeros up to there,
+    as one of 5 GiB and a little more would): only its mirror (64 MiB in) is left.  Refused,
     naming the mirror; the copy-off command the refusal prints copies the
     repository onto another disk, where it checks clean; nothing written to the
     stick; --wipe-old-backups passes."""
@@ -1630,7 +1634,7 @@ def q20(a: argparse.Namespace, res: Results, guest: str) -> None:
     sfdisk = shutil.which("sfdisk") or "/sbin/sfdisk"
     j = json.loads(subprocess.run([sfdisk, "-J", raw], capture_output=True, text=True, check=True).stdout)
     end = max(p["start"] + p["size"] for p in j["partitiontable"]["partitions"]) * 512
-    p4 = (end + (1 << 20) - 1) >> 20 << 20
+    p4 = max((end + (1 << 20) - 1) >> 20 << 20, P4_START)
     sb_end = p4 + (64 << 10) + 4096
     subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -q -s {raw} 0 {size}", used], check=True, capture_output=True)
     if size < sb_end:
@@ -2049,11 +2053,14 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
 
 
 def q23(a: argparse.Namespace, res: Results, guest: str) -> None:
-    """Q6's 4 GiB stick from the backup entry: the room refusal, at a terminal (where
+    """An 8 GiB stick from the backup entry (3 GiB after the image's 5: a partition 4, but
+    less than any estimate): the room refusal, at a terminal (where
     bko-stick-backup offers its folder menu: Stop), then the menu; nothing written."""
     w = a.work
     internal = overlay(f"{w}/q23-internal.qcow2", guest)
-    vm, stick = serial_vm(a, "Q23", "Q23", f"{w}/q23-base.qcow2", f"{w}/small-base.qcow2", ENTRY_BACKUP_SERIAL, internal)
+    eight = overlay(f"{w}/q23-eight.qcow2", f"{w}/small-base.qcow2")
+    qimg("resize", "-q", eight, "8G")
+    vm, stick = serial_vm(a, "Q23", "Q23", f"{w}/q23-base.qcow2", eight, ENTRY_BACKUP_SERIAL, internal)
     try:
         i, _ = vm.expect(r"the stick hasn't room", MENU, FAIL_SCREEN, timeout=900)
         if not res.check("Q23", i == 0, "started at boot, it finds the stick hasn't room"):
@@ -2873,7 +2880,7 @@ def q15(a: argparse.Namespace, res: Results, guest: str) -> None:
         used = int(next(g for g in m.groups() if g)) << 20 if m else 6 << 30
     finally:
         vm.stop()
-    size = ((1300 << 20) + used + used // 10 + (4 << 30) + (512 << 20)) >> 20 << 20
+    size = (P4_START + used + used // 10 + (4 << 30) + (512 << 20)) >> 20 << 20
     qimg("resize", "-q", stick, str(size))
     log(f"Q15: guest uses {used >> 20} MiB; stick {size >> 20} MiB")
     vm = VM(a, "Q15", [usb("stick", stick), nvme(internal)])

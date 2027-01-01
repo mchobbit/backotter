@@ -20,7 +20,7 @@ The user's order (2026-12-31): 11 issues at a time, the most serious first, on t
 |---|---|---|---|
 | 1 | 1-11 | high | done 2026-12-31 |
 | 2 | 12-22 | medium | done 2027-01-01 |
-| 3 | 23-33 | medium | waiting |
+| 3 | 23-33 | medium | done 2027-01-01 |
 | 4 | 34-44 | medium | waiting |
 | 5 | 45-55 | medium and low | waiting |
 | 6 | 56-66 | low | waiting |
@@ -623,6 +623,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/load/fit.rs:3378` · correctness · older than the rewrite · review id 14-1
 
+**State:** fixed in batch 3, commit c3e73591b.
+
 **Problem:** `largest_lv`, which chooses the LV that --fit / --fit-largest shrinks, accepts any filesystem type in FS_SIZED or FS_FILLS. It never asks `btrfs_devices(c) > 1`. The two other ways into `resize_fs` do ask and refuse with `multi_device`: `resize_content` (line 2461, a partition or LUKS) and `grow_lv` (line 3800, fill-lv). docs/design/layload.md gives the rule as 'btrfs on one device'.
 
 **Why it matters:** State: sda2 holds a VG whose largest LV (100 GB) is one device of a btrfs raid1; the other device is sdb1 (500 GB); 95 GB is in use; the VG has no free extents. The target for sda is 30 GB smaller. `data_fits` takes the mount's figures for the whole filesystem (about 300 GB in size, 205 GB free), so 'free >= need' passes and the LV is cut to 70 GB. A raid1 on 70 + 500 GB holds only 70 GB. load/space.rs adds up both devices and halves the sum (285 GB), so it doesn't catch it. The disks are erased, and the restore then runs out of space. The other way round, a size verdict (Strict::Yes) compares this one device's new size with the live data of the whole filesystem, so it can call a disk too small when the data would fit. `resize_fs` also writes this device's size into `total_bytes`, which is the whole filesystem's.
@@ -637,6 +639,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 24. GNOME OS plan says --removable makes no UEFI entry, but the boot stage still makes them
 
 `holt/src/load/gnomeos.rs:377` · correctness · older than the rewrite · review id 14-2
+
+**State:** fixed in batch 3, commit 5a6eedb81.
 
 **Problem:** `gnomeos_notes` pushes 'with --no-nvram or --removable no UEFI entry is made' when either flag is given. `gnomeos_boot` skips `efi_entries()` only for `no_nvram` (`if self.layout.uefi() && !self.opts.no_nvram`). Neither `efi_entries` nor `entries_to_make` looks at `opts.removable`, and the option parser doesn't turn --removable into --no-nvram.
 
@@ -653,6 +657,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/load/layout.rs:1667` · edge-case · older than the rewrite · review id 15-1
 
+**State:** fixed in batch 3, commit 3c3a73255. Where fstab names the log, the fix of issue 3 already refused it; this refuses it where fstab doesn't, too.
+
 **Problem:** `drop_disks` checks md arrays, volume groups, dm devices and btrfs for spanning kept and left-out disks, and adds a problem if they do. For `storage.xfs_external_logs` it only deletes the record when `log_device` is on a left-out disk. It never looks at `filesystem_device`, so an XFS on a kept disk loses its log record with no problem and no note. The comment in `only_pools` (lines 1982-1985) says that XFS structures spanning both sides are refused.
 
 **Why it matters:** Example: sda has an XFS /srv. nvme0n1 has a partition that is a log device (SLOG) of the ZFS pool `tank`, and another that holds the external log of /srv. The user runs load with `--pools rpool`. nvme0n1 is left out as a disk of `tank`, and the record of /srv's log is deleted. `format_xfs` then finds no log and passes None, so mkfs.xfs makes an internal log. fstab still says `logdev=/dev/nvme0n1p2`, and `mount_options` passes that option on. The kernel refuses logdev= on an XFS with an internal log, so the mount stage fails after the disks were overwritten. If fstab's line isn't mounted by load, the restored system fails on it at boot. `--leave-out-disk` isn't affected in the same way: unmakeable.rs line 334 refuses a disk that holds such a log.
@@ -667,6 +673,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 26. `load --only plan` exits 0 where a plain plan, or the run it plans, is refused
 
 `holt/src/load/plan.rs:1373` · correctness · older than the rewrite · review id 16-1
+
+**State:** fixed in batch 3, commit 29b1305fd.
 
 **Problem:** check_listed makes `planned` (the options with `--only plan` taken off) so that `--only plan` reports what the planned run is refused for. It passes `planned` only to only_copy_problems, zfslost::problems and the `writes` closure. `wipes` (line 1373) and stale_pool_problems (line 1442) still get `opts`. target::partition_runs returns false for any `--only` other than partition, so both act as if nothing were erased.
 
@@ -683,6 +691,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/load/reformat.rs:1120` · correctness · older than the rewrite · review id 17-2
 
+**State:** fixed in batch 3, commit 9d2573492.
+
 **Problem:** check_swap_files picks swap files with `under(file, mount)`, a plain path-prefix test. It ignores that another filesystem may be mounted between MOUNT and the file. For `/` every swap file on the machine matches. The same file already has the right test, `holds`, which takes the longest fstab mount above the path, and swap_files uses it.
 
 **Why it matters:** Example: / is XFS on sda3, /data is ext4 on sda4 with /data/swap, and the system hibernates into it (resume_offset= is set). `--reformat /=ext4` is refused with "the system hibernates into the swap file /data/swap on it, and resume_offset= would no longer match", though /data is not reformatted. docs/design/reformat.md says "A swap file elsewhere ... is fine". Without hibernation the plan gives a false note that the swap file "is on it".
@@ -697,6 +707,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 28. The --reformat check fails a system that boots only from unified kernel images
 
 `holt/src/load/rewrite.rs:1611` · edge-case · older than the rewrite · review id 17-1
+
+**State:** fixed in batch 3, commit 9d2573492.
 
 **Problem:** For a mkinitcpio, dracut or initramfs-tools source, check_initramfs treats an empty image list as an error: "no initramfs image found under /boot or the ESP to check". initramfs_images only collects files named initramfs-*, initrd.img-* and initrd-*, plus initrd*/initramfs files two directories below a boot directory. It never looks at EFI/Linux/*.efi, where mkinitcpio's default_uki and fallback_uki presets put the only images. work_out doesn't refuse or mention such a source.
 
@@ -713,6 +725,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/load/target.rs:520` · edge-case · older than the rewrite · review id 19-1, flow-holt-1
 
+**State:** fixed in batch 3, commit c3e73591b.
+
 **Problem:** `scan` matches each mount to a disk by the mount's device number or by `resolve_name(m.source)`. A btrfs on several devices shows one source and an anonymous device number, so its other disks match nothing. A bcachefs source reads `/dev/sda2:/dev/sdb2`, which `resolve_name` turns into no device's name, so none of its disks match. These filesystems leave no `holders` in sysfs either. `hard_use`, `in_use`, `holds_root` and `boot_medium` therefore stay empty for those disks. `holds_on`, `mounted_where` and `other_uses` in the same file have the same gap. The dump side already handles this: `report.rs` `devices_of`/`multi_device` reads `/sys/fs/btrfs/*/devices` and splits the bcachefs source.
 
 **Why it matters:** Example: the backup is on a btrfs RAID1 over sda and sdb, mounted at /mnt/backup, with `--repo /mnt/backup/repo`. The plan refuses sda (`backup_drive`), but gives sdb `refused: null` and `erase_needed: true`, so bko-rescue offers half of the user's backup as a disk to erase. With bcachefs both disks are offered. With `--erase /dev/sdb` the plan passes. The only thing that stops it is `wipefs`'s exclusive open failing with 'Device or resource busy' in the partition stage. By then any target earlier in the order has been wiped, and the message doesn't say why. The same happens to the second disk of a running system whose / is on such a filesystem.
@@ -727,6 +741,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 30. Saved item 3: off Linux a kept log or cache device is taken for the pool's only copy
 
 `holt/src/load/unbacked.rs:2015` · correctness · older than the rewrite · review id saved-3
+
+**State:** fixed in batch 3, commit 3c3a73255.
 
 **Problem:** In `pool_now`, when the search finds nothing off Linux, the scan's word (`scanned`) is taken for every wiped target. That includes a disk that held a log or cache of the same pool itself on the source. The search just before it leaves such disks out (`twin`).
 
@@ -743,6 +759,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/load/unmakeable.rs:789` · correctness · older than the rewrite · review id 20-1
 
+**State:** fixed in batch 3, commit 29b1305fd.
+
 **Problem:** In never_warning, the (None, None) arm (any system whose backup isn't its own tree) always says that load refuses the layout "unless it is run by hand and told to leave that disk out (--leave-out-disk N)". The same arm calls needed(l, n), but only to decide whether to add start_without's sentence. When needed() gives a reason, load rejects --leave-out-disk for that disk, so the advice can't work.
 
 **Why it matters:** Example: a Linux source with / on a filesystem made on the whole disk sda, and a boot sector there that ends in 55AA with no partition entry (or a volume group whose PV is such a whole disk). never() returns the 'MBR with no partition' reason, and clear_mbr() is None because the content isn't an md 1.2 member. The dump then warns: 'refuses this layout unless it is run by hand and told to leave that disk out (--leave-out-disk sda)'. At restore time Layout::leave_out_disks calls unmakeable::leave_out, which returns Err("the system's / is on it"), and load stops. The user may keep this backup in the belief that it can be restored with that option, and learn otherwise only after the source is gone. The plan's own text (way_out, line 945) and the extended-partition warning (line 747, 'unless the system needs nothing on that disk') both handle this case.
@@ -758,6 +776,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/mounts.rs:697` · edge-case · older than the rewrite · review id 22-3
 
+**State:** fixed in batch 3, commit 1584f85dc.
+
 **Problem:** parse_dmcrypt puts a line that take_setting can't read into `other` and goes on. When that line is a target= or swap= (it has a `$`, a backquote or a backslash), no entry is started, so the source=, key= and options= lines after it are stored in the entry before (entries.last_mut()).
 
 **Why it matters:** /etc/conf.d/dmcrypt: target=data, source=UUID=A, key=/etc/k1, then target="$NAME", source=UUID=B, key=/etc/k2. The dump records one entry, `data` with source B and key /etc/k2. Container A then has no key entry, so load gives it no key slot for /etc/k1 and the restored system stops at a passphrase prompt; B is recorded under the wrong name. load's note says only that the target line is "restored as it is, not checked", not that the entry before it is wrong.
@@ -772,6 +792,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 33. A key file written as -kFILE in geli flags is lost, and a p in its path is read as -p
 
 `holt/src/other/geli.rs:220` · edge-case · older than the rewrite · review id 22-2
+
+**State:** fixed in batch 3, commit 1584f85dc.
 
 **Problem:** keyfiles() handles joined flags by looking at letters anywhere in the word: `no_pass |= a.contains('p')`, and a key file is taken only when the word ends in 'k', from the next word. geli takes its options with getopt, so `-k/etc/geli/da1.key` is valid: the file is the rest of the word. Also, the joined branch adds the file without the check for duplicates that the plain `-k` branch has.
 
@@ -2560,6 +2582,10 @@ These fixes change what a restore writes, in the set-ups named.
 - 18: GRUB_ENABLE_CRYPTODISK=yes: a keyslot that GRUB can open is kept.
 - 19: fstab lines with norecovery, rescue= and the like: load mounts without those words.
 - 21: XFS with an external log under 64 MiB: made, failed before.
+- 27: --reformat onto btrfs, with a swap file whose fstab line has its own path as the second field: made again without copy-on-write. A system that hibernates into a swap file on another filesystem: restored, was refused.
+- 28: --reformat of a system that boots only from unified kernel images: the boot stage ends, failed before.
+- 32: OpenRC's conf.d/dmcrypt with a target= or swap= line that can't be read: the volume before it gets a keyslot for its own key file, not for the next one's; the unread volume gets none.
+- 33: FreeBSD, GELI: a key file in rc.conf's flags as -k/FILE, or in single quotes, is used; one that the flags name twice is used twice.
 
 ### Choices for the user (the code has the first one)
 
@@ -2568,6 +2594,8 @@ These fixes change what a restore writes, in the set-ups named.
 - 10: while an unreadable leftover pack is in the repository, damaged backups are kept and a prune is refused; or they are forgotten as before.
 - 16: a btrfs limit that the files already exceed is set, with a warning; or it is left out, as for ZFS.
 - 21: an XFS of one whole group and a last one under 16 MiB, with a small external log, comes back as one group, with a note; or it is refused before the wipe.
+- 24: on GNOME OS --removable still makes the UEFI entries, and a note says so; or it leaves them out, as on ZimaOS and Puppy.
+- 30: off Linux, an old data disk that now stands where the pool's log was isn't asked about, if it has no serial number and its partition has the log's start and size; or load compares the device's own GUID, and then asks about a log from an earlier restore too.
 
 ### Faults seen beside the issues, not fixed
 
@@ -2584,3 +2612,12 @@ Found by reading, not proved, unless it says otherwise.
 - nilfs2's `cp=N` and bcachefs's `nochanges` in fstab, as in issue 19.
 - puppy.rs `frugal_dirs` and boot.rs `esp_inventory` skip names that aren't UTF-8, without a message.
 - Two bko-rescue tests (`..._keeps_the_log_pending`) fail when TMPDIR is in /mnt/bko-ram (shown; the base has it too).
+- report.rs, `multi_device` and `device_of`: under mdev a source /dev/mapper/NAME isn't matched in sysfs, so the dump doesn't find the other disks of such a btrfs.
+- target.rs, `scan`: a btrfs mounted through a loop device, or with /dev/root as its source, isn't tied to its disks.
+- An XFS whose log the dump didn't find, and that fstab doesn't name: load makes the log inside without a word.
+- Issue 25's refusal also comes where --reformat makes another type of that XFS, so that the log doesn't matter.
+- KDE Linux and SteamOS: no note says what --removable does there.
+- reformat.rs, `holds`: a swap file reached through a bind mount of the reformatted filesystem isn't made again for btrfs.
+- --reformat: where EFI/Linux has only another system's .efi file and the restored system has no image of its own, the check passes, with a log line.
+- FreeBSD's `geli_groups`: a key file named only there is missed, and the dump doesn't warn.
+- A GELI key file `-` (standard input) counts as a file, and a single-quoted rc.conf value is cut at a # inside it.

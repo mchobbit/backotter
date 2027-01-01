@@ -15,8 +15,10 @@
 #
 #   avlinux-bootstrap-qemu.sh TEST_IMG ISO TOOLS_DIR WORK_DIR [PORT]
 #
-# Written on 2026-12-28 and not run yet: what it expects of an installed AV
-# Linux comes from reading the image and from MX's rehearsal.
+# Passed on Cinqcent on 2026-12-28, in two runs (docs/design/av-linux.md).  The
+# first passed the install and the boots, then failed bs1-verify on root's new
+# mail alone, which bs1-manifest expects since 2265d7323.  The second, of the
+# bs1 step alone, passed.  No testbed has run avlinux-bootstrap.sh yet.
 #
 # TEST_IMG is a rescue image from "make-img.sh --test" (copied, never
 # written); ISO is AVL_MXe-25.3.1-E-XFCE4_x64.iso (on Cinqcent in
@@ -82,7 +84,8 @@
 # nobody had seen when this was written.  The failed units, the words before
 # BOOT_IMAGE= on the kernel's command line (its own CONFIG_CMDLINE), zram (its
 # unit is masked in the image), ConnMan's state, whether a name can be looked
-# up, /boot's free space.
+# up, /boot's free space.  On 2026-12-28: no failed unit, the kernel's own words
+# first, zram off, ConnMan online, /boot 31 % used.
 #
 # DISK_DIR=DIR (the run's own) puts the NVMe disk's image and bs1-qemu.py's
 # work (its overlay of that disk, which the restore fills, its drive and its
@@ -110,7 +113,8 @@
 # WORK_DIR /mnt/bko-ram/avlinux-wt and DISK_DIR=/bkoscratch/avlinux-wt/rehearse
 # (never /bkoscratch itself), from the ~/backotter-work/avlinux-wt copy of this
 # branch (rsync'd there: never sync-hosts), on a host that has the ISO and that
-# `testvm/pick-host --reserve 11 12` gives.  Estimates, scaled from MX's: in
+# `testvm/pick-host --reserve 11 12` gives.  That was enough on 2026-12-28.  The
+# parts are estimates, scaled from MX's: in
 # WORK_DIR ~8 GB (the stick's copy, the drive with the ISO), in memory QEMU's 8
 # GiB and its overhead, in DISK_DIR ~50 GB (the installed disk, the restored
 # one, the repository, another copy of the stick: encrypted, so nothing is

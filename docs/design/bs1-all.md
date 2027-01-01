@@ -309,8 +309,9 @@ testbed has sets it aside with `waiting`:
   merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
   ZimaOS up offline only (`cycle-offline`), which bs1-all doesn't drive, and
   its row isn't filled in yet; rhel needs bko-holt support, a rehearsal and
-  the user's DVD; avlinux is on its OS branch (`os/avlinux`), paused by the user
-  before its QEMU rehearsal (2026-12-28), so its script was never run; FreeBSD
+  the user's DVD; avlinux is on its OS branch (`os/avlinux`): its QEMU
+  rehearsal (2026-12-28) and HoltTest1 (2027-01-01) passed, and it waits for the
+  merge into main and the user's go for a testbed; FreeBSD
   (`bs-freebsd`) stays `waiting` in rows.json, as
   bs1-all doesn't drive the a100-bsd lane (its own stick, UFS drive and
   driver path): its four rows run by hand in a sitting of their own ("The

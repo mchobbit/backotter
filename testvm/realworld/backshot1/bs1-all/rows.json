@@ -1931,7 +1931,7 @@
     "luks-uuid"
    ],
    "est_min": 65,
-   "notes": "Not run yet, neither in QEMU nor on a testbed (docs/design/av-linux.md). It should need typing once, at the first boot before adopt. Every figure is an estimate, scaled from MX's run for a bigger ISO and system: install 20 (with the ISO copy), first boot + stage + adopt + restart 8, R 14, B 14, margin 9.",
+   "notes": "The rehearsal passed in QEMU on 2026-12-28 (docs/design/av-linux.md); not run on a testbed yet. Typed once, at the first boot before adopt. Every figure is still an estimate, scaled from MX's run for a bigger ISO and system: install 20 (with the ISO copy), first boot + stage + adopt + restart 8, R 14, B 14, margin 9.",
    "mode": "cycle",
    "halves": [
     "I",
@@ -1939,7 +1939,7 @@
     "B"
    ],
    "first_boot_typed": true,
-   "waiting": "os/avlinux isn't merged into main, and its bootstrap was never run: the user paused it before the QEMU rehearsal (2026-12-28); it waits for the rehearsal, the gate (docs/os-branches.md) and the user's go for a testbed"
+   "waiting": "os/avlinux isn't merged into main, and no testbed has run it: its QEMU rehearsal (2026-12-28) and HoltTest1 (2027-01-01) passed; it waits for the merge into main and the user's go for a testbed"
   },
   {
    "id": "bs-lmde7",

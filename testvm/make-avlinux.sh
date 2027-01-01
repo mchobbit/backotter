@@ -11,7 +11,9 @@
 # QEMU, through realworld/avlinux-bootstrap-qemu.sh's AVL_GUEST mode, onto the
 # farm's virtio disk, but not adopted by BackShot1; then made a farm guest.
 #
-# Written on 2026-12-28 and not run yet.
+# It built avlinux25luks on Cinqcent on 2027-01-01, all its checks ok: the
+# install took 427 s, the guest 13 GiB on disk.  HoltTest1 passed on it that day
+# (run avl1, docs/design/av-linux.md).
 #
 # Usage: ./make-avlinux.sh NAME ISO TEST_IMG WORK_DIR
 #   e.g. ./make-avlinux.sh avlinux25luks \

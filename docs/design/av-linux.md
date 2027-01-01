@@ -1,12 +1,12 @@
 # AV Linux 25 in BackOtter
 
-**Status (2026-12-28):** the user chose full support, by docs/os-branches.md,
-on branch `os/avlinux`. The image was downloaded with the user's OK, and its
-checksum and signature are good. It was read, not run. **Its os-release is
-Debian 13's, word for word, so bko-holt accepts AV Linux today and needs no
-row.** The scripts and tests are written and reviewed. **None of the scripts has
-been run.** The QEMU rehearsal and the HoltTest wait for the user's go-ahead,
-and so does any laptop.
+**Status (2027-01-01):** the user chose full support, by docs/os-branches.md,
+on branch `os/avlinux`. **Both tests in QEMU have passed:** the rehearsal of the
+installation and of BackShot1 (2026-12-28), and HoltTest1 on a private guest
+(2027-01-01). **Nobody has run any of this on real hardware.** Two things are
+open: the user's approval of HoltTest1's comparison, and the BackShot1 run on a
+testbed. AV Linux's os-release is Debian 13's, word for word, so bko-holt
+accepts it and needs no row.
 
 ## The image, as read on 2026-12-28
 
@@ -36,7 +36,7 @@ it. A file is read with `unsquashfs -cat iso/antiX/linuxfs PATH`.
 | Network | ConnMan 1.44-3. No NetworkManager | NetworkManager |
 | ufw | installed, **off** (`ENABLED=no`) | on |
 | SSH | openssh-client only | the same |
-| zram | `PERCENT=50` in the image. The unit `zramswap.service` is masked (`/dev/null`), so under systemd zram very probably stays off, whatever the installer writes. To be seen in the rehearsal | on, by the init script |
+| zram | `PERCENT=50` in the image. The unit `zramswap.service` is masked (`/dev/null`), so under systemd zram stays off, whatever the installer writes. The rehearsal showed it | on, by the init script |
 | Units for a live session | `live-*.service` and `persist-autosave` are enabled. `live-setup` has a condition on `/live/linux` | not looked at |
 | Login | LightDM, `autologin-user=demo`. The live user is `demo`, uid 1000 | the same |
 | 12-hour clock | the skel's `xfce4-panel.xml` has no `%H`, so the installer's edit changes nothing | changes one line |
@@ -53,7 +53,7 @@ line, without a keyscript. MX has never been tested with that one (mx.md,
 Still not known: how AV Linux behaves with Secure Boot on (its kernel is
 unsigned, so it shouldn't start), and its place on DistroWatch.
 
-## What was made, and what must still be shown
+## What was made, what was shown, and what is still open
 
 | File | What it does |
 |---|---|
@@ -61,46 +61,101 @@ unsigned, so it shouldn't start), and its place on DistroWatch.
 | `testvm/realworld/avlinux-bootstrap-qemu.sh` | The rehearsal: that installation in QEMU, then BackShot1's backup, wipe and restore |
 | `testvm/make-avlinux.sh` | Makes the private guest `avlinux25luks` for HoltTest1. Not registered, not published |
 | `holt/src/scenarios/avlinux.rs` | Four unit tests of bko-holt's dump and plan for this system |
-| `bs-avlinux` in `rows.json` | BackShot1All's row, set aside (`waiting`) until the rehearsal and the user's go-ahead |
+| `bs-avlinux` in `rows.json` | BackShot1All's row, set aside (`waiting`) until the branch is merged into `main` and the user names a testbed |
 
 bko-holt's own dump and load code is unchanged, so no restore's output changes.
 Only a comment on the Debian 13 row was added.
 
-Tests so far: the scripts' unit tests pass on the Mac and on Cinqcent, and
-bko-holt's whole suite passes. `t2 self-test` isn't green on the Mac, for two
-files this branch doesn't touch: `test_ht1_programs.py` (the Mac's awk; it fails
-on `main` too) and `test_console_launcher.py` (it hung, so it has no result).
+Unit tests: the scripts' tests passed on the Mac and on Cinqcent on 2026-12-28.
+bko-holt's whole suite passes after the merge 586b47edd (6,580 tests in its main
+part). On 2026-12-28 `t2 self-test` wasn't green on the Mac, for two files this
+branch doesn't touch: `test_ht1_programs.py` (the Mac's awk; it failed on `main`
+too) and `test_console_launcher.py` (it hung, so it had no result).
 
-### What the rehearsal must show
+### The rehearsal: passed on 2026-12-28
 
-These come from reading the image and from MX's runs. Nobody has seen them:
+It ran on Cinqcent, with 11 GiB of RAM disk and 12 GiB of memory reserved.
+bko-holt was built from 89bf06e5b with Rust 1.94.1.
 
-1. The installation works from start to end, and fits in the memory and in
-   `/boot`.
+**First run.** The installation and the boots passed, with 70 checks ok. Then
+BackShot1's verify failed one check: `added: var/mail/mail`. The restore was
+exact. The mail came from the source: anacron's cron.daily ran there between the
+manifest and the end of the backup, and exim delivered its output to root's
+mail. bs1-manifest now expects that mail (2265d7323). It doesn't check the text
+of new mails. A missing mail still fails.
+
+**Second run, of the backup, wipe and restore alone: PASS** (exit 0). The mail
+came again and was accepted.
+
+What the two runs showed:
+
+1. The installation works from start to end, and fits in the memory. `/boot` is
+   31 % full.
 2. The system starts from the firmware's entry "AVL-MXe", and the passphrase
-   prompt appears. The guest must ask on its serial port.
-3. sshd, avahi-daemon, ConnMan, the display manager and cron are active.
-4. The ESP holds the files we expect, which are those MX's installer made.
-5. zram stays off, and the kernel's own words stand first in `/proc/cmdline`.
-   These are only noted, and fail nothing.
-6. If the firmware ever uses its fallback loader, a second entry called
-   "MX Linux" may appear, since that is the name in the image's shim.
+   opens the disk.
+3. sshd, avahi-daemon, ConnMan, the display manager and cron are active. No unit
+   failed, and ConnMan is online.
+4. The ESP holds the files we expected, which are those MX's installer made.
+5. zram is off, and the kernel's own words stand first in `/proc/cmdline`.
 
-### Commands, once the user says go
+### The private guest: built on 2027-01-01
+
+`make-avlinux.sh` made `avlinux25luks` on Cinqcent, and all its checks were ok.
+The rescue image was `backotter-live-linux-dev.20261231.c81f22b-amd64.img`.
+
+- The installation took 427 s. The guest takes 13 GiB on disk.
+- The firmware booted `\EFI\AVL-MXe\shimx64.efi`.
+- The initramfs asked for the passphrase on the serial port.
+- root's SSH answered 25 s after power-on.
+
+### HoltTest1 run avl1: PASS on 2027-01-01
+
+It ran on Cinqcent in about 7.5 minutes. bko-holt was built from the merge
+586b47edd (sha256 `8ec81854b944...`) with Rust 1.95.0. rustic-bko was round
+rel23's.
+
+| | Result |
+|---|---|
+| Files | 0 differences. 342 more come from the boot stage, and are expected |
+| Dumps | 0 differences, 18 ignored, of 764 fields |
+| Boot | The restored disk booted by itself, through the source's firmware entry "AVL-MXe" |
+| Backup | 5.1 GiB |
+| Peak use | 21.3 GiB of RAM disk, of 23 reserved, and 2.5 GiB of memory |
+
+The 342 are bko-holt's own log (2), the rebuilt initramfs, GRUB's files in
+`/boot/grub` and on the ESP, and folder times. Only one file's content changed:
+the initramfs, `/boot/initrd.img-7.3.6-1-liquorix-amd64`.
+
+The report is `cinqcent:/bkoscratch/holttest1d/avl1/avlinux25luks/report.txt`.
+The run had `HT_NO_T2_ROW=1`, so Test2's ledger has no row for it.
+
+### What is still open
+
+1. **The user's approval of the restore's comparison**, in the report above.
+2. **The BackShot1 run on a real testbed.** The user names the testbed and the
+   disk's serial, since the run erases that disk. Somebody must type the
+   passphrase once, at the first boot. So it needs a laptop: x13 or a100, not g3.
+3. **A second firmware entry, "MX Linux".** If the firmware ever uses its
+   fallback loader, such an entry may appear, since that is the name in the
+   image's shim. Neither test showed this, so we don't know.
+
+### Commands, for a repeat
 
 First merge `origin/main` into the branch (clean merges only). Copy the
 worktree to `~/backotter-work/avlinux-wt` on the host: never `sync-hosts.sh`
 from this branch. Build bko-holt and rustic-bko from the commit under test.
 Check with `ss` that ports 3067 and 3068 are free.
-`--reserve 11 12` is an estimate; only Chopin and Cinqcent can take it.
 
 ```
 avlinux-bootstrap-qemu.sh TEST_IMG ISO TOOLS_DIR WORK_DIR [PORT]
 make-avlinux.sh avlinux25luks ISO TEST_IMG WORK_DIR/avlinux25luks
 ```
 
-Each runs under `cmp-run.sh --reserve 11 12`, with absolute paths. HoltTest1
-then finds the guest through `HT_GUEST_DIR`, whose last part must be
+Each runs under `cmp-run.sh --reserve 11 12`, with absolute paths. Only Chopin
+and Cinqcent can take that.
+
+HoltTest1 needs more RAM disk and less memory: `--reserve 23 4`, as measured in
+run avl1. It finds the guest through `HT_GUEST_DIR`, whose last part must be
 `avlinux25luks`. The scripts' own headers say the rest.
 
 ---
@@ -110,6 +165,8 @@ then finds the guest through `HT_GUEST_DIR`, whose last part must be
 A study only: when it was written, no code had been changed, no image
 downloaded and nothing run. The table above answers most of what it calls "not
 confirmed". The user chose approach F, full support, over its recommendation.
+What it says was never tested or looked at is as of that day: the tests above
+have since covered the Liquorix kernel, systemd and the one LUKS volume.
 
 **Recommendation: rely on the Debian 13 row, as MX Linux and antiX do, and
 check that this is right. Don't add a row, a farm guest or a laptop run.**

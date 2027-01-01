@@ -343,13 +343,14 @@ impl Builder<'_> {
         ))
     }
 
-    /// The restore on a system whose msdosfs (FreeBSD's FAT: the ESP at
-    /// /boot/efi) is mounted in the tree: msdosfs refuses every change to
-    /// its root directory's owner, mode and times (EINVAL, even to what it
-    /// has), which has no directory entry to keep them in, so the archiver's
-    /// strict exit fails on those three alone.  Such a root shows what its
-    /// mount options give it, the source's as well.  The restore passes when
-    /// its only errors are those, and fails as before otherwise.
+    /// The restore on a system whose msdosfs (FreeBSD's FAT, `DragonFly`'s
+    /// msdos: the ESP at /boot/efi) is mounted in the tree: msdosfs refuses
+    /// every change to its root directory's owner, mode and times (EINVAL,
+    /// even to what it has), which has no directory entry to keep them in, so
+    /// the archiver's strict exit fails on those three alone.  Such a root
+    /// shows what its mount options give it, the source's as well.  The
+    /// restore passes when its only errors are those, and fails as before
+    /// otherwise.
     pub(super) fn msdosfs_roots_spared(&self, restore: Cmd) -> Vec<Cmd> {
         // autorewritten
         const REFUSED: [&str; 4] = [
@@ -358,9 +359,13 @@ impl Builder<'_> {
             "chmod failed",
             "setting file times failed",
         ];
+        let fat = match self.fam {
+            Some(crate::other::Family::DragonFly) => "msdos",
+            _ => "msdosfs",
+        };
         let fstab = self.layout.arr(&["storage", "fstab"]).iter();
         let roots: Vec<String> = fstab
-            .filter(|e| e.get_str("type") == Some("msdosfs") && e.get_str("resolves_to").is_some())
+            .filter(|e| e.get_str("type") == Some(fat) && e.get_str("resolves_to").is_some())
             .filter_map(|e| {
                 let f = s(e, "file")?;
                 Some(self.fstab_real_mount_point(e, &f).unwrap_or(f))

@@ -47,7 +47,7 @@
                   "chimera-uefi", "chimera-zfs", "vanilla3", "pikaos4", "pikaos4-luks", "microos",
                   "solus49", "slackware15", "slackware15-uefi", "guix15", "guix15-bios", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "leap16", "pclinuxos", "pclinuxos-bios", "mageia10", "mageia10-luks", "tinyhat64", "kdelinux", "steamos3", "deepin25", "gnomeos51", "gnomeos51-tpm", "peppermint", "sparky", "openkylin", "qubes43"],
       "BSD": ["freebsd15", "freebsd15-mirror", "freebsd15-geli", "freebsd15-geli-bios", "freebsd15-geli-ufs", "freebsd14", "ghostbsd26", "ghostbsd26-zfs", "hardenedbsd15",
-              "hardenedbsd15-zfs", "netbsd11", "alpinebsd", "openbsd8", "dragonfly6"]
+              "hardenedbsd15-zfs", "netbsd11", "alpinebsd", "openbsd8", "dragonfly6", "dragonfly6-uefi"]
     },
     "no_family": ["devuan6"],
     "family_variants": {

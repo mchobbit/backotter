@@ -230,15 +230,18 @@ impl Builder<'_> {
             let whole = (!Self::leftover_under_table(&self.layout.v, d))
                 .then_some((&d.name, &d.content))
                 .into_iter();
-            let parts = d.parts.iter().map(|p| (&p.name, &p.content));
+            let device = self.layout.device(&d.name);
+            let is_labelled =
+                |name: &str| device.is_some_and(|v| crate::other::dfly::is_labelled(v, name));
+            let parts = d.parts.iter().filter(|p| !is_labelled(&p.name));
+            let parts = parts.map(|p| (&p.name, &p.content));
             for (name, content) in whole.chain(parts) {
                 if !content.is_null() {
                     out.push((name.clone(), content.clone()));
                     out.extend(crate::other::geli::inner_leaf(self.layout, name));
                 }
             }
-            let labels = self.layout.device(&d.name);
-            let labels = labels.map_or(&[][..], |v| v.arr_at(&["label_partitions"]));
+            let labels = device.map_or(&[][..], |v| v.arr_at(&["label_partitions"]));
             out.extend(labels.iter().filter_map(name_and_content));
         }
         // Not a thin pool's own devices (its data and metadata LVs, the pool,

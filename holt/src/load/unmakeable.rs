@@ -27,7 +27,7 @@ use super::commands::Builder;
 use super::layout::{Disk, Layout};
 use super::{rewrite, trial, unbacked, writetable};
 use crate::json::Value;
-use crate::other::{Family, softraid};
+use crate::other::{Family, dfly, softraid};
 use crate::report::human;
 use crate::{rawpart, store, wholedisk};
 
@@ -270,16 +270,14 @@ fn is_elsewhere(fam: Family, n: &str) -> bool {
             "ada", "da", "nda", "nvd", "vtbd", "xbd", "mmcsd", "sdda", "aacd", "amrd", "idad",
             "ipsd", "mfid", "mfisyspd", "mlxd", "twed", "cd", "fd", "md",
         ],
-        Family::DragonFly => &[
-            "ad", "da", "nvme", "vbd", "vkd", "mmcsd", "aacd", "amrd", "idad", "ipsd", "mfid",
-            "mlxd", "twed", "acd", "cd", "fd", "md",
-        ],
+        Family::DragonFly => &["acd", "cd", "fd", "md"],
         Family::NetBsd => &["wd", "sd", "ld", "xbd", "cd", "fd", "md"],
         Family::OpenBsd => &["sd", "wd", "cd", "fd", "rd"],
         _ => &[],
     };
     let driver = driver(n);
     drives.contains(&driver)
+        || (fam == Family::DragonFly && dfly::DISK_DRIVERS.contains(&driver))
         || matches!(driver, "fuse" | "puffs")
         || n.starts_with("zvol/")
         || n.starts_with("ramdisk/")
@@ -340,6 +338,9 @@ fn needed(l: &Layout, n: &str) -> Option<String> {
     }
     if let Some((p, why)) = unplaced(l).iter().find(|(p, _)| is_systems(p)) {
         return Some(format!("the system's {p} may be on it ({why})"));
+    }
+    if has_only_esp(l, n) {
+        return Some("the only EFI system partition is on it".to_string());
     }
     boots_alone(l, n).then(|| "the boot loader's first sector is on no other disk".to_string())
 }
@@ -409,6 +410,19 @@ fn is_systems(path: &str) -> bool {
         || ["/boot", "/usr", "/etc"].into_iter().any(in_top)
 }
 
+/// Whether L's system is a `DragonFly` that was started by UEFI, and N alone
+/// of its disks has an EFI system partition.
+fn has_only_esp(l: &Layout, n: &str) -> bool {
+    if l.str_at(&["firmware", "mode"]) != Some("uefi")
+        || Family::of_layout(&l.v) != Some(Family::DragonFly)
+    {
+        return false;
+    }
+    let has_esp = |d: &&Value| arr(d, &["partitions"]).iter().any(unbacked::is_esp);
+    let mut disks = l.arr(&["storage", "disks"]).iter().filter(has_esp);
+    disks.next().is_some_and(|d| s(d, "name") == Some(n)) && disks.next().is_none()
+}
+
 /// Whether N alone of L's disks has a boot loader's first sector, and the
 /// system wasn't started by UEFI, as far as the dump says.
 fn boots_alone(l: &Layout, n: &str) -> bool {
@@ -452,12 +466,18 @@ fn start_without(l: &Layout, n: &str) -> Option<String> {
 }
 
 /// Whether --leave-out-disk may leave out the disk N of L, of a system that
-/// is no tree of its own: only one load can't make, and the system doesn't
-/// need.  The note that says what comes of it, or why not.
+/// is no tree of its own: only one load can't make, or whose partitions a
+/// `DragonFly` dump doesn't have right (`dfly::unread`), or that had something
+/// mounted that load refuses the layout for (`dfly::has_refused`: a backup
+/// drive), and the system doesn't need.  The note that says what comes of it,
+/// or why not.
 pub(crate) fn leave_out(l: &Layout, n: &str) -> Option<Result<String, String>> {
     // autorewritten
     let mut disks = l.arr(&["storage", "disks"]).iter();
-    why(&l.v, disks.find(|d| s(d, "name") == Some(n))?)?;
+    let disk = disks.find(|d| s(d, "name") == Some(n))?;
+    if dfly::unread(&l.v, disk).is_none() && !dfly::has_refused(l, n) {
+        why(&l.v, disk)?;
+    }
     if let Some(need) = needed(l, n) {
         return Some(Err(need));
     }

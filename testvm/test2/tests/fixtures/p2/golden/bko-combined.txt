@@ -114,7 +114,7 @@ fresh: 90 of 90 checks have no PASS by a run of their own in 14 days (90 never h
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 HoltTest2 plan: bko-holt code d79d7c1 (not built), rustic-bko bko-bin, base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 147 of 147 cells, est. 1212.0 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
+due: 148 of 148 cells, est. 1226.9 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   holt:aerynos                       any      holt:new  no PASS yet  13.9 gm  tsv
   holt:alpine324                     any      holt:new  no PASS yet  1.4 gm  tsv
   holt:alpine325                     any      holt:new  no PASS yet  1.6 gm  tsv
@@ -139,6 +139,7 @@ due: 147 of 147 cells, est. 1212.0 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   holt:deepin25                      any      holt:new  no PASS yet  7.3 gm  tsv
   holt:devuan6                       any      holt:new  no PASS yet  6.3 gm  tsv
   holt:dragonfly6                    any      holt:new  no PASS yet  2.0 gm  tsv
+  holt:dragonfly6-uefi               any      holt:new  no PASS yet  14.9 gm  tsv
   holt:elementary8                   any      holt:new  no PASS yet  12.3 gm  tsv
   holt:elementary8-luks              any      holt:new  no PASS yet  15.3 gm  tsv
   holt:endeavouros                   any      holt:new  no PASS yet  8.5 gm  tsv
@@ -263,11 +264,11 @@ due: 147 of 147 cells, est. 1212.0 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0
   holt:debian13-stack+json           any      holt:new  no PASS yet  5.0 gm  default
   holt:freebsd15-geli+json           any      holt:new  no PASS yet  5.0 gm  default
 current: 0
-fresh: 147 of 147 cells have no PASS by a run of their own in 14 days (147 never had one)
+fresh: 148 of 148 cells have no PASS by a run of their own in 14 days (148 never had one)
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 GuestTest2 plan: base BASE, ledger 0 rows (not pulled), facts chopin 05:00Z cinqcent 05:00Z
-due: 121 of 121 guests, est. 1004.3 gm, ~N wall, 60.5 GB (chopin 30.5, cinqcent 30.0)
+due: 122 of 122 guests, est. 1014.2 gm, ~N wall, 61.0 GB (chopin 30.5, cinqcent 30.5)
   guest:aeon                 any      new       no PASS yet  4.4 gm  tsv
   guest:aerynos              any      new       no PASS yet  2.8 gm  tsv
   guest:alpine324            any      new       no PASS yet  15.3 gm  tsv
@@ -293,6 +294,7 @@ due: 121 of 121 guests, est. 1004.3 gm, ~N wall, 60.5 GB (chopin 30.5, cinqcent 
   guest:debian14             any      new       no PASS yet  3.5 gm  tsv
   guest:devuan6              any      new       no PASS yet  8.4 gm  tsv
   guest:dragonfly6           any      new       no PASS yet  13.7 gm  tsv
+  guest:dragonfly6-uefi      any      new       no PASS yet  9.9 gm  tsv
   guest:elementary8          any      new       no PASS yet  8.9 gm  tsv
   guest:elementary8-luks     any      new       no PASS yet  4.7 gm  tsv
   guest:endeavouros          any      new       no PASS yet  8.3 gm  tsv
@@ -391,7 +393,7 @@ due: 121 of 121 guests, est. 1004.3 gm, ~N wall, 60.5 GB (chopin 30.5, cinqcent 
   guest:zorin18              any      new       no PASS yet  3.4 gm  tsv
 current: 0
 note: not in any spec: gnomeos51, gnomeos51-tpm
-fresh: 121 of 121 guests have no PASS by a run of their own in 14 days (121 never had one)
+fresh: 122 of 122 guests have no PASS by a run of their own in 14 days (122 never had one)
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written
 ImgTest2: nothing due (7 not-runnable); base BASE
@@ -404,4 +406,4 @@ not runnable: img:illumos (illumos/bko-holt 9f334a07f8e8: no PASS at its digest;
 not runnable: img:haiku (haiku/bko-holt bb9e1e37dcbe: no PASS at its digest; run t2 HoltTest2 haiku6; haiku/bko-rescue 4d0fbd6ccdac: no PASS at its digest (no holt:haiku6+rescue PASS at it); run t2 HoltTest2 haiku6+rescue; haiku/rustic-bko f0ca9138481d: no PASS at its digest; run t2 SticTest2 ROUND haiku6)
 fresh: 7 of 7 images have no PASS by a run of their own in 14 days (7 never had one)
 sweep: SweepTest2 never ran, due now
-combined: 371 due, 2942.6 gm, 30507 s wall, 67.0 GB, ['gate:selftest'] left over
+combined: 373 due, 2967.4 gm, 30737 s wall, 67.5 GB, ['gate:selftest'] left over

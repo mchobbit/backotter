@@ -656,6 +656,92 @@ class Older(Compare):
         src["generated"] = "2026-12-30T00:00:00Z"
         self.differs(src, dst, "os.distrib_id")
 
+    def key_file_pair(self, slots=(6, 5)):
+        """A LUKS2 container with a passphrase's slot and the key file's (1), by
+        their kdf_time, as an old bko-holt dumped it and as load restored it:
+        slot 1 at slot 0's cost (nitrux-7.0.0-20261215-205248, x13, 2027-01-01)."""
+        src, dst = self.restored("debian13-hostile", "2026-12-15T20:52:49Z")
+        src.update(keyboard=dst["keyboard"], time=dst["time"])
+        src["storage"]["sys_tz_minuteswest"] = -60
+        made = []
+        for d, times in ((src, slots), (dst, (slots[0], slots[0]))):
+            for b in d["storage"]["btrfs"]:
+                b.setdefault("top_level", None)
+            c = next(p["content"] for p in disk(d)["partitions"] if p["name"] == "vda2")
+            uuid = c["uuid"]
+            c.clear()
+            c.update(type="crypto_LUKS", version="2", uuid=uuid, tokens=[], keyslots=[
+                {"id": str(i), "kdf": "argon2id", "kdf_hash": None, "kdf_time": t, "kdf_memory": 1048576, "kdf_cpus": 4, "kdf_iterations": None}
+                for i, t in enumerate(times)])
+            made.append(c)
+        made[1].update(format_id="a" * 16, crypttab_key_file={"key_file": "/keyfile1.bin", "slot": 1})
+        return src, dst, *made
+
+    COST = "the cost of a key file's LUKS key slot, "
+    SLOT = "storage.disks.0.partitions.1.content.keyslots."
+
+    def test_a_key_files_slot_at_anothers_cost(self):
+        src, dst, a, b = self.key_file_pair()
+        out = self.same(src, dst, self.COST, self.LACKS)
+        self.assertIn(": /dev/vda2 slot 1 kdf_time 5 -> 6\n", out)
+        # The slot that asks for the least memory is the one load takes, a token's never.
+        a["keyslots"].append(dict(a["keyslots"][0], id="2", kdf_memory=65536, kdf_time=9))
+        b["keyslots"].append(dict(a["keyslots"][2]))
+        self.differs(src, dst, self.SLOT + "1.kdf_time")
+        b["keyslots"][1].update(kdf_memory=65536, kdf_time=9)
+        self.assertIn("kdf_time 5 -> 9, kdf_memory 1048576 -> 65536", self.same(src, dst, self.COST, self.LACKS))
+        for c in (a, b):
+            c["tokens"] = [{"id": "0", "type": "systemd-tpm2", "keyslots": ["2"]}]
+        self.differs(src, dst, self.SLOT + "1.kdf_")
+
+    def test_a_key_slots_cost_is_else_a_difference(self):
+        def third(src, dst, a, b):
+            b["keyslots"][1]["kdf_time"] = 4                        # no slot's of the source: a benchmark's
+        def passphrase(src, dst, a, b):
+            b["keyslots"][1]["kdf_time"] = 5
+            b["keyslots"][0]["kdf_time"] = 5                        # not the key file's slot
+        def other_slot(src, dst, a, b):
+            b["crypttab_key_file"]["slot"] = 0
+        def other_file(src, dst, a, b):
+            b["crypttab_key_file"]["key_file"] = "/other.bin"
+        def opens_nothing(src, dst, a, b):
+            del b["crypttab_key_file"]
+        def pinned(src, dst, a, b):
+            for d in (src, dst):
+                d["storage"]["crypttab"][0]["options"] = ["luks", "key-slot=1"]
+        def newer(src, dst, a, b):
+            a["format_id"] = "b" * 16
+            src["generated"] = "2026-12-30T00:00:00Z"
+        for change in (third, passphrase, other_slot, other_file, opens_nothing, pinned, newer):
+            with self.subTest(change.__name__):
+                src, dst, a, b = self.key_file_pair()
+                change(src, dst, a, b)
+                out = self.run_tool(src, dst).stdout
+                self.assertNotIn("allowed: " + self.COST, out)
+                slot = 0 if change is passphrase else 1
+                self.assertIn(f"DIFF {self.SLOT}{slot}.kdf_time: ", out)
+        # Its record there, the source's bko-holt told load the slot.
+        src, dst, a, b = self.key_file_pair()
+        a["crypttab_key_file"] = dict(b["crypttab_key_file"])
+        self.differs(src, dst, self.SLOT + "1.kdf_time")
+
+    def test_initramfs_tools_conf_d(self):
+        """MODULES from initramfs.conf alone, until 2026-12-25 (the same run)."""
+        src, dst = self.restored("debian13-hostile", "2026-12-15T20:52:49Z")
+        src["storage"]["sys_tz_minuteswest"] = -60
+        rule = "initramfs-tools' settings, of which the source's older bko-holt read initramfs.conf alone: modules most -> dep"
+        dst["boot"]["initramfs"]["modules"] = "dep"
+        self.same(src, dst, rule, self.LACKS)
+        dst["boot"]["initramfs"]["generator"] = "dracut"
+        self.differs(src, dst, "boot.initramfs.generator")
+        dst["boot"]["initramfs"].update(generator="initramfs-tools", modules=None)
+        self.differs(src, dst, "boot.initramfs.modules")
+        # A source of a bko-holt that read conf.d too.
+        src, dst = pair("debian13-hostile")
+        src["generated"] = "2026-12-30T00:00:00Z"
+        dst["boot"]["initramfs"]["modules"] = "dep"
+        self.differs(src, dst, "boot.initramfs.modules")
+
     def test_what_a_disk_holds_itself(self):
         """A FAT on the disk itself, an MBR with nothing but its code: a dump of
         2026-12-23 has neither's field, and is told by tool.features."""

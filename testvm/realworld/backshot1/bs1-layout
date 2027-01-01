@@ -564,13 +564,13 @@ def holders(v, at="", out=None):
     return out
 
 
-def new_fields(both):
-    """A field of ADDED that the source's dump is too old to have: it has none
-    anywhere, and either every dump since that day has one, or it was made by
-    that day, or with a bko-holt from before it.  The bko-holt's age (a run's
-    may be days old: guix, of 2026-11-26, has neither of 2026-11-24's) is told
-    by the fields that every newer dump has: the ones missing, and the ones
-    there."""
+def dump_age(both):
+    """The day by which the source's bko-holt was made, as far as the dump tells;
+    the fields of ADDED that it has nowhere and may be too old for, each (day,
+    path); and every field of the restored system's (holders').  The bko-holt's
+    age (a run's may be days old: guix, of 2026-11-26, has neither of
+    2026-11-24's) is told by the fields that every newer dump has: the ones
+    missing, and the ones there."""
     src, dst = both
     old, now = map(holders, both)
     there = {p.rpartition(".")[0] for p in old}     # (what a field is of: a reformat's new btrfs says nothing)
@@ -578,8 +578,64 @@ def new_fields(both):
     lacks = [(day, every, p) for day, every, field in ADDED for p in now
              if day >= since and p not in old and p.rpartition(".")[0] in there and re.fullmatch(field, p)]
     made = min([str(src.get("generated") or "9999")[:10], *(day for day, every, _ in lacks if every)])
+    return made, [(day, p) for day, _, p in lacks], now
+
+
+KDF = ("kdf", "kdf_hash", "kdf_time", "kdf_memory", "kdf_cpus", "kdf_iterations")
+
+
+def key_file_cost(both):
+    """A LUKS2 key slot of crypttab's key file, at another slot's cost: a dump from
+    before 2026-12-25 doesn't say which slot that file opens, and load then takes
+    the cost of the slot that asks for the least memory, the first on a tie
+    (key_file_keyslot_cost; docs/design/nitrux.md, "Key-file keyslot cost";
+    nitrux-7.0.0-20261215-205248, x13, 2027-01-01).  Only the slot that the
+    restored system's dump says the file opens, and only at just that cost."""
+    if dump_age(both)[0] > "2026-12-25":
+        return []
     out = []
-    for day, _, p in lacks:
+    old = {path(x): x for x in devices(both[0])}
+    for y in devices(both[1]):
+        a, b = (x.get("content") or {} for x in (old.get(path(y)) or {}, y))
+        key = b.get("crypttab_key_file") or {}
+        if not (a.get("type") == b.get("type") == "crypto_LUKS" and str(a.get("version")) == str(b.get("version")) == "2"
+                and a.get("uuid") == b.get("uuid")) or a.get("crypttab_key_file"):
+            continue
+        if not any(x.get("resolves_to") == old[path(y)].get("name") and x.get("key_file") == key.get("key_file")
+                   and not any(str(o).startswith("key-slot=") for o in x.get("options") or [])
+                   for x in rows(both[0], "storage", "crypttab")):
+            continue
+        tokens = {str(k) for t in rows(a, "tokens") for k in t.get("keyslots") or []}
+        free = [k for k in rows(a, "keyslots") if str(k.get("id")) not in tokens]
+        had, has = ([k for k in rows(c, "keyslots") if str(k.get("id")) == str(key.get("slot"))] for c in (a, b))
+        if len(had) != 1 or len(has) != 1 or had[0] not in free:
+            continue
+        least = min(free, key=lambda k: k.get("kdf_memory") or 0)
+        cost, took, now = ({f: k.get(f) for f in KDF} for k in (had[0], least, has[0]))
+        if now == took != cost:
+            has[0].update(cost)
+            out.append(f"{path(y)} slot {key['slot']} " + ", ".join(f"{f} {cost[f]} -> {now[f]}" for f in KDF if cost[f] != now[f]))
+    return out
+
+
+def initramfs_conf_d(both):
+    """initramfs-tools' MODULES and COMPRESS: a bko-holt from before 2026-12-25 read
+    initramfs.conf alone, and not the conf.d files that overrule it (Nitrux's has
+    MODULES=dep, over initramfs.conf's most: nitrux-7.0.0-20261215-205248).  What
+    those files hold is bs1-verify's file comparison's to check."""
+    src, dst = (get(d, "boot", "initramfs") or {} for d in both)
+    if not src.get("modules") or not dst.get("modules") or dump_age(both)[0] > "2026-12-25":
+        return []
+    return [x for k in ("modules", "compress") if src.get(k) and dst.get(k) for x in drop(both, "boot", "initramfs", k)]
+
+
+def new_fields(both):
+    """A field of ADDED that the source's dump is too old to have: it has none
+    anywhere, and either every dump since that day has one, or it was made by
+    that day, or with a bko-holt from before it (dump_age)."""
+    made, lacks, now = dump_age(both)
+    out = []
+    for day, p in lacks:
         if day < made:
             continue
         *_, of, k = ("", *p.split("."))
@@ -646,6 +702,8 @@ RULES = (
     (puppy_boot, "Puppy's own at each boot"),
     (grub_remade, "GRUB's files made again by load, with more"),
     (vitruvian_menu, "VitruvianOS's own GRUB menu made Debian's by load"),
+    (key_file_cost, "the cost of a key file's LUKS key slot, which the source's older bko-holt didn't record as its"),
+    (initramfs_conf_d, "initramfs-tools' settings, of which the source's older bko-holt read initramfs.conf alone"),
     (new_fields, "fields the source's older bko-holt didn't record"),
     (ufs_settings, "a UFS's settings, which the source's older bko-holt didn't record"),
     (kept_header, "the dump's warning about the LUKS2 header"),

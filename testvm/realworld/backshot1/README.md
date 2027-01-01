@@ -4540,6 +4540,12 @@ out by a rule too: `ADDED` in `bs1-layout` has each one since 2026-11-16 with
 its day (`keyboard` and `time`: 2026-12-07).  A field that the source's
 `bko-holt` could have written, or that only the source has, stays a difference.
 **A change of `holt/src` that adds a field to the dump adds it to `ADDED`.**
+Two rules are for values that a `bko-holt` from before 2026-12-25 had otherwise
+(Nitrux on x13, 2027-01-01).  `key_file_cost`: it didn't record which LUKS2 key
+slot crypttab's key file opens, so load gives that slot the cost of the one that
+asks for the least memory; only just that cost is allowed.  `initramfs_conf_d`:
+it read `MODULES` and `COMPRESS` from `initramfs.conf` alone, not from `conf.d`;
+the file comparison checks those files themselves.
 A FreeBSD UFS's settings (`tunefs`), which older dumps have as `{}`, have a
 rule of their own, `ufs_settings`: ACLs that are on after the restore are said
 in its line, as `NOTE`.

@@ -6,6 +6,13 @@
 
 use crate::json::Value;
 
+/// The smallest `-i` worth a try. An inode is 128 bytes, so below this the
+/// rounds that newfs works a group's inodes out in (calcipg) never settle:
+/// it refuses most such, and the others get fewer inodes than some above.
+const LEAST_DENSITY: u64 = 128;
+/// From this `-i` up, a bigger one never makes more inodes. Below it those
+/// rounds may not have settled yet, and it can: each is to be tried.
+const STEADY_DENSITY: u64 = 512;
 /// newfs's largest `-i`: it reads the number as an int.
 const MOST_DENSITY: u64 = i32::MAX as u64;
 /// The cylinders per group newfs starts from without `-c` (DESCPG).
@@ -153,8 +160,18 @@ impl Newfs {
     /// The `-i` that gives groups of CYLINDERS each INODES: a power of two
     /// where there is one, as people give it, else the middle of those that do.
     fn density(&self, cylinders: u64, inodes: u64) -> u64 {
-        let first = |at_most: u64| least(1, MOST_DENSITY, |d| self.inodes(cylinders, d) <= at_most);
+        let first = |at_most: u64| {
+            least(STEADY_DENSITY, MOST_DENSITY, |d| {
+                self.inodes(cylinders, d) <= at_most
+            })
+        };
         let (from, end) = (first(inodes), first(inodes.saturating_sub(1)));
+        if end == STEADY_DENSITY {
+            let mut small = (LEAST_DENSITY..STEADY_DENSITY).rev();
+            return small
+                .find(|d| self.inodes(cylinders, *d) == inodes)
+                .unwrap_or(STEADY_DENSITY);
+        }
         let round = from.next_power_of_two();
         if round < end {
             round
@@ -212,16 +229,14 @@ pub(super) fn density_words(
     }
     let option = |flag: &str, n: u64| [flag.to_string(), n.to_string()];
     let all = newfs.all_cylinders();
-    // The fewest cylinders that make no more groups than the source's.
+    // The fewest cylinders that make no more groups than the source's, and
+    // those that make one more, where newfs left out the last.
     let fewest = all.div_ceil(count);
+    let one_more = all.div_ceil(count.saturating_add(1));
+    let too_many = least(1, MOST_CYLINDERS, |c| newfs.header(c, inodes) > newfs.block);
     let tries = match recorded {
         Some(c) => c..=c,
-        // (One group more than it has, where newfs left out the last.)
-        None => {
-            all.div_ceil(count.saturating_add(1))..=least(1, MOST_CYLINDERS, |c| {
-                newfs.header(c, inodes) > newfs.block
-            })
-        }
+        None => one_more..=too_many,
     };
     for c in tries.rev().filter(|c| (1..=MOST_CYLINDERS).contains(c)) {
         let density = newfs.density(c, inodes);
@@ -230,9 +245,19 @@ pub(super) fn density_words(
         }
     }
     // Its -c wasn't newfs's own.
-    let c = recorded.unwrap_or(fewest).clamp(1, MOST_CYLINDERS);
-    let density = newfs.density(c, inodes);
-    if same(newfs.groups(density, Some(c))) {
+    let (tries, left_out) = match recorded {
+        Some(c) => (c..=c, 0..0),
+        None => (
+            fewest..=too_many.min(all.div_ceil(count.saturating_sub(1).max(1))),
+            one_more..fewest,
+        ),
+    };
+    let tries = tries.chain(left_out.rev());
+    for c in tries.filter(|c| (1..=MOST_CYLINDERS).contains(c)) {
+        let density = newfs.density(c, inodes);
+        if !same(newfs.groups(density, Some(c))) {
+            continue;
+        }
         let unsure = recorded.is_none() && count > 1 && all.div_ceil(c + 1) == count;
         let note = unsure.then(|| format!("this dump doesn't say how big the cylinder groups of this UFS are (an older bko-holt made it).  The new one gets as many groups ({count}) with as many inodes ({inodes} each), but the groups may be a little smaller or bigger than the source's"));
         return ([option("-i", density), option("-c", c)].concat(), note);
@@ -240,17 +265,21 @@ pub(super) fn density_words(
     // No such groups: at least as many inodes.
     let wanted = count.saturating_mul(inodes);
     let enough = |g: Groups| g.count * g.inodes >= wanted;
-    let density = least(1, MOST_DENSITY, |d| {
+    let too_few = least(STEADY_DENSITY, MOST_DENSITY, |d| {
         newfs.groups(d, None).is_some_and(|g| !enough(g))
-    }) - 1;
-    let most = newfs.groups(density.max(1), None).filter(|g| enough(*g));
-    let note = match most.or(by_default) {
+    });
+    let mut below = ((too_few - STEADY_DENSITY).max(LEAST_DENSITY)..too_few).rev();
+    let most = below.find_map(|d| {
+        let made = newfs.groups(d, None).filter(|g| enough(*g));
+        made.map(|g| (d, g))
+    });
+    let note = match most.map(|(_, g)| g).or(by_default) {
         g if same(g) => None,
         Some(g) => Some(format!("{} groups of {} inodes, {} in all", g.count, g.inodes, g.count * g.inodes)),
         None => Some("what newfs makes by default".to_string()),
     }
     .map(|new| format!("this UFS had {count} cylinder groups of {inodes} inodes, {wanted} in all, and bko-holt knows no options of DragonFly's newfs that make the same: the new one gets {new}"));
-    let words = most.map_or(vec![], |_| option("-i", density).to_vec());
+    let words = most.map_or(vec![], |(density, _)| option("-i", density).to_vec());
     (words, note)
 }
 
@@ -259,10 +288,10 @@ mod tests {
     use super::*;
     use crate::json::Obj;
 
-    /// What `newfs -N` of `DragonFly` 6.4 said, of the 17,745 lines this was
+    /// What `newfs -N` of `DragonFly` 6.4 said, of the 35,985 lines this was
     /// compared with: 512-byte sectors, -b, -f, -a, -i (0: none), -c (0: none),
     /// then the groups' count, cylinders and inodes (0: refused).
-    const NEWFS: [[u64; 9]; 26] = [
+    const NEWFS: [[u64; 9]; 34] = [
         [2097152, 16384, 2048, 7, 0, 0, 6, 89, 21632],
         [2097152, 16384, 2048, 7, 65536, 0, 5, 105, 3328],
         [2097152, 16384, 2048, 7, 2048, 0, 12, 46, 41344],
@@ -285,6 +314,15 @@ mod tests {
         [16777216, 16384, 2048, 7, 0, 0, 47, 89, 22016],
         [41943040, 8192, 1024, 7, 1048576, 16, 640, 16, 64],
         [1048576000, 16384, 4096, 7, 262144, 22, 11637, 22, 256],
+        // So small a -i that a bigger one can make more inodes.
+        [2097152, 16384, 2048, 7, 129, 0, 8, 64, 39296],
+        [2097152, 16384, 2048, 7, 150, 0, 73, 7, 42752],
+        [2097152, 16384, 2048, 7, 200, 0, 85, 6, 37632],
+        [131072, 16384, 2048, 7, 200, 0, 5, 7, 41984],
+        [2097152, 32768, 4096, 7, 165, 9, 57, 9, 59136],
+        [2097152, 65536, 8192, 7, 201, 0, 18, 28, 172_544],
+        [3000000, 16384, 2048, 7, 155, 4, 183, 4, 25344],
+        [41943040, 8192, 8192, 1, 240, 0, 3413, 3, 16960],
         // Refused: -c with more than fits, or too few cylinders.
         [524288, 16384, 2048, 7, 16384, 105, 0, 0, 0],
         [1048576, 16384, 2048, 7, 65536, 300, 0, 0, 0],
@@ -398,6 +436,15 @@ mod tests {
                 "-i 2048",
             ),
             (GIB, 512, [8192, 1024, 15], [21, 2560, 51200], "-i 20075"),
+            // A -i below 256: a bigger one can make more inodes.
+            (GIB, 512, [16384, 2048, 7], [73, 42752, 7168], "-i 210"),
+            (GIB, 512, [16384, 2048, 7], [85, 39680, 6144], "-i 173"),
+            (GIB, 512, [16384, 2048, 7], [73, 38400, 0], "-i 250"),
+            (GIB >> 4, 512, [16384, 2048, 7], [5, 41984, 7168], "-i 201"),
+            (GIB, 4096, [32768, 4096, 3], [64, 50176, 4096], "-i 202"),
+            (GIB, 512, [16384, 2048, 7], [85, 37632, 6144], "-i 201 -c 6"),
+            // (Its last group left out: 512 cylinders make 74 of 7.)
+            (GIB, 512, [32768, 4096, 3], [73, 44544, 0], "-i 193 -c 7"),
             // -c.
             (
                 GIB,
@@ -444,6 +491,13 @@ mod tests {
         );
         assert!(
             note.ends_with("gets 6 groups of 10368 inodes, 62208 in all"),
+            "{note}"
+        );
+        // newfs -s 2000000 -i 150.
+        let (more, note) = of(&content(70, 42240, 7168));
+        assert_eq!(more, "-i 230");
+        assert!(
+            note.ends_with("gets 73 groups of 40576 inodes, 2962048 in all"),
             "{note}"
         );
         // No newfs makes so many: its default, and the note says so.

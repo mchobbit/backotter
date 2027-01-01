@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# NOT REHEARSED: no Soplos image was ever downloaded, so this has never run
-# (realworld/soplos-bootstrap.sh's header says what to check first).
+# REHEARSED: on 2027-01-01, on Copland, it built all six guests below with
+# soplos-linux-tyron-2027.01.iso (sha256 653e55bd7186...), each in some 4 to 7
+# minutes.  No restore of them has run yet.
 #
 # Build a private Soplos Linux test guest (docs/design/soplos-support.md,
 # section 7), installed on the farm's virtio disk by Soplos's own installer,
@@ -16,7 +17,8 @@
 # from "make-img.sh --test"; the Soplos image's facts have no default.  The
 # scratch is in TMPDIR, ADD_SSH_KEY as in the rehearsal.
 #
-# Results, in WORK_DIR (DISK is soplos-LOADER-FIRMWARE-plain|luks.qcow2):
+# Results, in WORK_DIR (DISK is soplos-LOADER-FIRMWARE-plain|luks.qcow2; give
+# WORK_DIR that name less .qcow2, as HoltTest's HT_GUEST_DIR wants it):
 #   DISK                 40 GiB (sparse), snapshot "fresh-install" taken after
 #                        the check boot
 #   uefi-vars.fd         UEFI: its variable store, with the installer's entry
@@ -104,9 +106,11 @@ while ((SECONDS < end)); do
     sleep 5
 done
 [[ $up == yes ]] || die "the guest never answered on SSH; see check-boot-serial.log"
+# The image's two units of VirtualBox fail on any other machine (soplos-bootstrap-qemu.sh, boot).
 timeout 600 "${ssh_root[@]}" 'exec 2>&1; s=$(systemctl is-system-running --wait); f=$(systemctl --failed --no-legend --plain)
     echo "state: $s"; echo "failed: $f"; uname -r; cat /proc/cmdline; findmnt -R /; lsblk -f; find /boot -type f | sort
-    [ "$s" = running ] && [ -z "$f" ] && grep -qx ID=soplos /etc/os-release && [ ! -e /root/tester-password ]' </dev/null >check-boot.txt ||
+    case $s in running|degraded) ;; *) exit 1 ;; esac
+    ! echo "$f" | grep -vE "^(vboxadd(-service)?\.service .*)?$" && grep -qx ID=soplos /etc/os-release && [ ! -e /root/tester-password ]' </dev/null >check-boot.txt ||
     { cat check-boot.txt >&2; die "the check boot isn't right"; }
 timeout 60 "${ssh_root[@]}" 'sync; systemctl poweroff' </dev/null 2>/dev/null || :
 for _ in $(seq 60); do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 2; done

@@ -1,6 +1,6 @@
 """soplos-bootstrap.sh (testvm/realworld: Soplos Linux by its own installer's
-helper, from the rescue stick), its QEMU rehearsal and make-soplos.sh.  None of
-them has run: no Soplos image was downloaded.  Here: the arguments, the
+helper, from the rescue stick), its QEMU rehearsal and make-soplos.sh.  Their
+headers say what has run.  Here, without a Soplos image: the arguments, the
 arithmetic of the five layouts, the plan, the comparison with the helper's dry
 run (a made-up log in the shape of the installer's source at 95c06396), the
 refusal of a wrong disk with fake tools, no secret in a log or on a command
@@ -111,9 +111,10 @@ class Arguments(unittest.TestCase):
             for never in ("https://", "http://", "wget", "curl -"):
                 self.assertNotIn(never, text)
 
-    def test_the_headers_say_not_rehearsed(self):
+    def test_the_headers_say_what_was_rehearsed(self):
         for text in (TEXT, QTEXT, MAKE.read_text()):
-            self.assertTrue(text.splitlines()[1].startswith("# NOT REHEARSED"))
+            self.assertTrue(text.splitlines()[1].startswith("# REHEARSED"))
+        self.assertIn("# Never run on a real machine.", TEXT)
 
 
 class Layouts(Base):
@@ -390,6 +391,51 @@ class Order(unittest.TestCase):
         for tool in (r"^\s*wipefs\b", r"^\s*sfdisk\b", r"^\s*mkfs", r"luksFormat (?!--type)", r"\bof=", r"blkdiscard"):
             self.assertNotRegex(CODE.replace("' luksFormat '", ""), re.compile(tool, re.M))
 
+    def test_its_mounts_are_in_a_namespace_of_its_own(self):
+        # Before the first mount, or the rescue's polkitd gets a copy of it.
+        ns = CODE.index('exec unshare --mount --propagation private bash "$0" "$@"')
+        self.assertLess(ns, CODE.index("\nfind_disk\nrefuse_disk\n"))
+        self.assertLess(ns, CODE.index("\nmount -t tmpfs"))
+        # And the end asks the kernel, which knows every namespace.
+        self.assertLess(CODE.index("teardown || die"), CODE.index('blockdev --rereadpt "$DISK"'))
+        self.assertLess(CODE.index('die "something still holds $DISK"'), CODE.index("echo BKO-SOPLOS-INSTALL-OK"))
+
+    def test_no_pid_namespace(self):
+        # systemd takes one for a container: bootctl then takes the ext4 /boot
+        # for the loader's partition, and makes no boot entry.
+        self.assertNotIn("--pid", CODE)
+        # So "udevadm settle" is told to wait in the chroot, in the live root only.
+        self.assertIn('SYSTEMD_IGNORE_CHROOT=1 exec /usr/bin/udevadm.bko "$@"', CODE)
+        self.assertEqual(CODE.count("SYSTEMD_IGNORE_CHROOT"), 1)
+        self.assertNotIn('"$T/usr/bin/udevadm', CODE)
+        # And what the installer leaves running is stopped, also when this script is.
+        self.assertRegex(CODE, r"(?m)^trap 'set \+e; \(stop_left\); teardown' EXIT$")
+        for f in ("session", "in_target"):
+            self.assertRegex(CODE, rf"(?m)^{f}\(\) {{ contained chroot ")
+
+    def test_what_is_left_running_is_stopped_by_its_namespace(self):
+        # A fake readlink: sleep's PID is in the namespace, no other is.
+        with tempfile.TemporaryDirectory() as t:
+            Path(t, "ns").write_text("mnt:[7]\n")
+            r = bash(f"""W={t}
+die() {{ echo "died: $*"; exit 1; }}
+in_ns() {{ [[ $1 == 'mnt:[7]' ]] || echo wrong; ! kill -0 "$P" 2>/dev/null || echo "$P"; }}
+readlink() {{ echo 'mnt:[1]'; }}
+exec 3>&1
+""" + vit.function("stop_left", TEXT) + """
+sleep 60 & P=$!; disown
+stop_left
+! kill -0 "$P" 2>/dev/null && echo gone
+[[ ! -e $W/ns ]] && echo forgotten
+stop_left && echo nothing
+readlink() { echo 'mnt:[7]'; }; echo 'mnt:[7]' >"$W/ns"; stop_left
+""")
+        said = r.stdout.splitlines()
+        self.assertIn("left running, now stopped (TERM):", said[0])
+        self.assertIn("sleep 60", said[0])
+        self.assertEqual(said[1:4], ["gone", "forgotten", "nothing"], r)
+        self.assertIn("died: that wasn't a mount namespace of its own", said[4])
+
     def test_apt_says_yes(self):
         for line in re.findall(r"apt-get .*install", CODE):
             self.assertIn("apt-get -y", line)
@@ -457,6 +503,26 @@ class Rehearsal(unittest.TestCase):
                     r = subprocess.run([BASH, "-c", script], capture_output=True, text=True,
                                        env=dict(os.environ, W=t, SAID=said, RC=str(rc), WORDS=w))
                 self.assertEqual((r.returncode, r.stdout.split(), r.stderr), (0, [want, "refused:", "a", "case"], ""), (w, rc, said))
+
+    def test_only_the_two_virtualbox_units_may_fail(self):
+        line = re.search(r"^ *(bad=\$\(grep .*)$", QTEXT, re.M).group(1)
+        two = "vboxadd-service.service loaded failed failed x\nvboxadd.service         loaded failed failed x\n"
+        for text, want in (("", ""), (two, ""), (two + "ssh.service loaded failed failed x\n", "ssh.service loaded failed failed x "),
+                           ("vboxadd-other.service loaded failed\n", "vboxadd-other.service loaded failed "),
+                           ("vboxaddXservice loaded\n", "vboxaddXservice loaded ")):
+            with tempfile.TemporaryDirectory() as t:
+                Path(t, "first-failed.txt").write_text(text)
+                r = subprocess.run([BASH, "-c", 'set -euo pipefail\n' + line + '\nprintf %s "$bad"', "_", "first"],
+                                   capture_output=True, text=True, env=dict(os.environ, W=t))
+            self.assertEqual((r.returncode, r.stdout), (0, want), text)
+
+    def test_a_guest_s_check_boot_lets_only_those_two_fail(self):
+        pattern = re.search(r'! echo "\$f" \| grep -vE "(\^\(vboxadd[^"]*)" && grep -qx ID=soplos', MAKE.read_text()).group(1)
+        two = "vboxadd-service.service loaded failed failed x\nvboxadd.service loaded failed failed x\n"
+        for text, want in (("\n", 1), (two, 1), (two + "ssh.service loaded failed failed x\n", 0),
+                           ("vboxadd-other.service loaded failed\n", 0), ("vboxaddXservice loaded\n", 0)):
+            r = subprocess.run(["grep", "-vE", pattern.replace("\\$", "$")], input=text, capture_output=True, text=True)
+            self.assertEqual(r.returncode, want, text)
 
     def test_serial_console_words(self):
         # GRUB's own default words come after them; the other loaders end with them.

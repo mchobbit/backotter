@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# NOT REHEARSED: this rehearsal itself has never run (no Soplos image was
-# downloaded; soplos-bootstrap.sh's header).
+# REHEARSED: which layouts passed, with which image and when, is in
+# soplos-bootstrap.sh's header.
 #
 # Rehearse soplos-bootstrap.sh in QEMU: the rescue stick installs Soplos
 # Linux onto a blank disk with Soplos's own installer, then that disk starts
@@ -22,8 +22,7 @@
 #   restart  the same again
 #
 # With LUKS, console-boot.py types the passphrase at a prompt on the serial
-# console, where the console= words should bring it.  Unproved: if Plymouth
-# keeps it on the screen, use omarchy/type-luks-passphrase.py instead.
+# console, where the console= words bring it.
 #
 # make-soplos.sh's mode: SOPLOS_GUEST=1 gives the disk virtio instead of NVMe,
 # takes the random password off the disk into keys/tester-password, and stops
@@ -196,7 +195,7 @@ vm_off backotter 'sudo -n systemctl poweroff'
 
 # boot NAME: the disk alone, and what must hold each time it starts.
 boot() {
-    local t0=$SECONDS root=${P}$ROOTN f=$W/$1-facts.txt
+    local t0=$SECONDS root=${P}$ROOTN f=$W/$1-facts.txt bad
     echo "== $1: the disk alone"
     vm "$1"
     if ! wait_ssh root 600; then
@@ -208,9 +207,18 @@ boot() {
     on root 'systemctl --failed --no-legend --plain' >"$W/$1-failed.txt" 2>&1 || true
     on root 'cat /usr/lib/os-release /proc/cmdline /etc/fstab /etc/crypttab /etc/kernel/cmdline /etc/kernel/entry-token; uname -r; efibootmgr -v;
              findmnt -R /; swapon --show; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTTYPE,UUID; sfdisk -d '"$DISK"'; bootctl status --no-pager;
-             find /boot -type f ! -path "*/grub/*" | sort; dpkg-query -W "grub-*" shim-signed systemd-boot limine limine-soplos avahi-daemon' >"$f" 2>&1 || true
+             find /boot -type f ! -path "*/grub/*" | sort; dpkg-query -W "grub-*" shim-signed systemd-boot limine limine-soplos avahi-daemon;
+             for c in /etc/limine-soplos/install.conf $(find /boot -name "*.conf" -o -path "*/efi/*" -name grub.cfg); do echo "== $c"; cat "$c"; done;
+             echo "== images and boot sector"; find /boot \( -name "initrd*" -o -name "limine*" -o -iname "*.efi" \) -type f -exec sha256sum {} +;
+             df -h /boot /boot/*/; head -c 512 '"$DISK"' | od -A x -t x1z' >"$f" 2>&1 || true
     check "the boot finished: $(cat "$W/$1-state.txt")" grep -qxE 'running|degraded' "$W/$1-state.txt"
-    check "no unit failed: $(tr '\n' ' ' <"$W/$1-failed.txt")" test ! -s "$W/$1-failed.txt"
+    # These two fail on every machine but VirtualBox's, by the image itself: it
+    # has the Guest Additions 7.2.10 in /opt, in no package, with both units
+    # enabled, and no headers of its kernel (2027.01, seen 2027-01-01: "Kernel
+    # headers not found for target kernel 7.4.0-soplos-v1", then "unable to load
+    # vboxguest kernel module"; "VirtualBox Additions module not loaded!").
+    bad=$(grep -vE '^vboxadd(-service)?\.service ' "$W/$1-failed.txt" | tr '\n' ' ' || true)
+    check "no unit failed but the image's two of VirtualBox: $bad" test -z "$bad"
     check "os-release says ID=soplos; hostname $HOST" on root "grep -qx ID=soplos /usr/lib/os-release && test \$(cat /proc/sys/kernel/hostname) = $HOST"
     # GRUB puts GRUB_CMDLINE_LINUX_DEFAULT ("quiet splash") after them.
     check "the kernel's words have the serial console" on root 'grep -qE "console=tty0 console=ttyS0,115200n8( .*)?$" /proc/cmdline'

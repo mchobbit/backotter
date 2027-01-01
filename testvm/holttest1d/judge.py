@@ -6314,6 +6314,30 @@ def judge_ucfde(args):
 
 
 # t2-only-end
+# t2-only: random-swap
+def random_swaps(dump):
+    """The names of the swaps that crypttab opens with a new random key at each boot."""
+    return {e.get("name") for e in (dump.get("storage") or {}).get("crypttab") or []
+            if e.get("key_file") in ("/dev/urandom", "/dev/random") and "swap" in (e.get("options") or [])}
+
+
+def random_swap_why(k, a, b, names):
+    """Why K, the UUID of a swap made anew at each boot under a random key (or
+    its by-uuid link), may differ: NAMES are random_swaps of both dumps.  Its
+    name, size, label and container are compared, and so is a link that isn't
+    its own UUID's."""
+    m = re.match(r"^(storage\.dm_devices\.\d+)\.(content\.uuid|links\.\d+)$", k)
+    if not m:
+        return None
+    for d in (a, b):
+        if d.get(m.group(1) + ".dm.dm_name") not in names or d.get(m.group(1) + ".dm.crypt_type") != "PLAIN" \
+                or d.get(m.group(1) + ".content.type") != "swap" or not d.get(m.group(1) + ".content.uuid") \
+                or d.get(k) not in (d[m.group(1) + ".content.uuid"], f"/dev/disk/by-uuid/{d[m.group(1) + '.content.uuid']}"):
+            return None
+    return "a swap under a random key (crypttab) is made anew at each boot"
+
+
+# t2-only-end
 def main():
     if sys.argv[1] == "parrot":
         judge_parrot(*sys.argv[2:4])
@@ -6525,6 +6549,10 @@ def main():
 # t2-only: luksunread
         if not why and luks_at:
             why = luks_defaults_why(k, luks_at)
+# t2-only-end
+# t2-only: random-swap
+        if not why:
+            why = random_swap_why(k, a, b, random_swaps(src) & random_swaps(dst))
 # t2-only-end
         # A LUKS header's format_id (probe/luks.rs: a hash of the salt
         # luksFormat wrote once) names the luksFormat that made it: load's

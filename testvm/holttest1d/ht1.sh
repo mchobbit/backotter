@@ -700,6 +700,26 @@ prep_key() {
     else sshk "$gkey" 'rm -f /run/ht-prep-pass'; fi
 }
 # t2-only-end
+# t2-only: target-bus
+# HT_TARGET_BUS=nvme (README "Comparison runs"): a source on a virtio disk restored onto an
+# NVMe disk and started there, as on another machine: a host-only initramfs, which has the
+# modules of the machine that it was made on alone, starts there only if load made it again
+# (docs/design/soplos-support.md, section 7).  The rescuer's own disk and the decoy (vdb)
+# stay virtio, so the target is nvme0n1 whatever order the kernel finds disks in.  The
+# restored dump is judged as cmp-bus.py writes it (dumps/dst-nvme.json is the dump itself),
+# with judge.py's --nvram-kept: the firmware's own entry for a disk names its bus.
+# A plain run of a guest with one virtio disk, by UEFI (SeaBIOS can't read an NVMe disk that
+# QEMU puts above 4 GiB), with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2
+# cell sets it.)
+TBUS=""
+if [[ -n ${HT_TARGET_BUS:-} ]]; then
+    [[ $HT_TARGET_BUS == nvme ]] || { echo "HT_TARGET_BUS: nvme or unset, not $HT_TARGET_BUS" >&2; exit 2; }
+    [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_TARGET_BUS goes with HT_NO_T2_ROW=1" >&2; exit 2; }
+    [[ -z $VARIANT && -z $RF_VARIANT && -z $JSON_RUN && -z $RESCUE && -z $ROLOG && -z $LUNREAD && ${#SDISKS[@]} == 0 && -z ${HT_REFORMAT:-} && -z ${HT_RESUME:-} && -z ${HT_POOLS:-} ]] ||
+        { echo "HT_TARGET_BUS goes with a plain run (no HT_VARIANT, HT_REFORMAT, HT_ROLOG, HT_KEEP_LUKS, HT_LOAD_ARGS, HT_SOURCE_DISKS, HT_POOLS or HT_RESUME)" >&2; exit 2; }
+    TBUS=nvme
+fi
+# t2-only-end
 # DELTA: how far the targets are from the source's disks.  FIT: load is given
 # --fit-largest FIT_PCT, so it fits the layout to them.  FITONLY: the run is a
 # refusal, and stops after plan.
@@ -1028,6 +1048,13 @@ if ((${#SDISKS[@]})); then
     export VM_MOUNT_WHOLE_DISKS=1
 fi
 # t2-only-end
+# t2-only: target-bus
+if [[ -n ${TBUS:-} ]]; then
+    [[ $SBUS == virtio && ${#imgs[@]} == 1 && ${#SBLK[@]} == 0 && $uefi == 1 && $GARCH == amd64 && -z $GTPM ]] ||
+        { echo "HT_TARGET_BUS: $G isn't an amd64 UEFI guest of one virtio disk of 512-byte sectors, with no TPM" >&2; exit 2; }
+    [[ " ${fw[*]} " == *" --disk-serials "* ]] || { echo "HT_TARGET_BUS: $G's vm-run-options give its disk no --disk-serials, which cmp-bus.py knows it by" >&2; exit 2; }
+fi
+# t2-only-end
 n=${#imgs[@]}
 src=() dst=() extra_src=() extra_dst=() map=() erase=()
 letters=(a b c d e f g h)
@@ -1163,6 +1190,9 @@ dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_
 [[ ${HT_SOURCE_PREP_KEY:-} != 1 || -n $gpass ]] || { echo "HT_SOURCE_PREP_KEY: $G has no passphrase" >&2; exit 2; }
 ((${#SDISKS[@]} == 0)) || { HT_BULK+=('blank-*.qcow2'); ht_note "set for a test: HT_SOURCE_DISKS=$HT_SOURCE_DISKS"; }
 [[ -z ${HT_SOURCE_PREP_KEY:-} ]] || ht_note "set for a test: HT_SOURCE_PREP_KEY=1"
+# t2-only-end
+# t2-only: target-bus
+[[ -z ${TBUS:-} ]] || ht_note "set for a test: HT_TARGET_BUS=$TBUS: the source's disk is virtio, the target and the restored boot's NVMe"
 # t2-only-end
 # A transactional-update guest's own history of slots (docs/design/aeon.md, M5).
 case $G in microos*|aeon*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/microos-tu.sh ;; esac
@@ -1412,6 +1442,9 @@ vdb_blank() {
     done
     return 2
 }
+# t2-only: target-bus
+[[ -z ${TBUS:-} ]] || eval "$(declare -f vdb_blank | sed 's,/dev/vdb,/dev/nvme0n1,')"
+# t2-only-end
 # rescuer_kernel (RKERN): the kernel and initrd in R/rescuer.qcow2, copied out
 # (R/rescuer-vmlinuz, R/rescuer-initrd), and RKARGS, the QEMU options that boot
 # them with that system's root, read-only until it remounts it.
@@ -5489,6 +5522,12 @@ phase_rebuild() {
         rescuer_kernel || { harness "rescuer setup: its kernel and initrd, to boot it by BIOS ($(tail -n 1 "$R/logs/rescuer-kernel.log"))"; return; }
         say "note: the rescuer is $(basename "$RESCUER_IMG")'s system booted by SeaBIOS on its own kernel: the Debian 13 rescuer's can't mount $G's XFS (metadir)"
     fi
+# t2-only: target-bus
+    if [[ -n ${TBUS:-} ]]; then
+        map=(--map "${SD[0]}=nvme0n1") erase=(--erase /dev/nvme0n1) decoy=/dev/vdb disks=(--disk "$R/decoy.qcow2")
+        RKARGS+=(-drive "if=none,id=ht1target,format=qcow2,file=${dst[0]}" -device nvme,drive=ht1target,serial=ht1target)
+    fi
+# t2-only-end
     if [[ $VARIANT == bs2 ]] && bs2_rescuer_resume; then :; else
     # The targets have the source's block sizes, and so has the decoy (its
     # first disk's): load refuses a target of another sector size before it
@@ -5997,6 +6036,9 @@ phase_verify() {
     # (uc24-fde's cell c: the same machine, ucfde_same_machine's copies.)
     [[ -z ${UCFDE:-} ]] || dvfw=(--tpm "$R/restored-same.tpm" --uefi-vars "$R/restored-same-vars.fd")
 # t2-only-end
+# t2-only: target-bus
+    [[ -z ${TBUS:-} ]] || dvfw+=(--disk-bus "$TBUS")
+# t2-only-end
     local t0=$SECONDS
     CONSOLE_KEY=$ckey vm_up "${dst[0]}" "$R/logs/restored-serial.log" --snapshot "${fw[@]}" "${dvfw[@]}" "${BS2_VFW[@]}" "${extra_dst[@]}"
     if ! vm_wait "$gkey"; then
@@ -6144,6 +6186,14 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
     local preboot=()
     ! steamos_is || [[ ! -s $R/logs/restored-steamos-origins.json ]] || preboot=(--steamos-preboot "$R/logs/restored-steamos-origins.json")
     ! steamos_is || [[ ! -s $R/logs/source-steamos-origins.json ]] || preboot+=(--steamos-source "$R/logs/source-steamos-origins.json")
+# t2-only: target-bus
+    if [[ -n ${TBUS:-} ]]; then
+        mv "$R/dumps/dst.json" "$R/dumps/dst-$TBUS.json"
+        python3 -I "$HERE/cmp-bus.py" "$jsrc" "$R/dumps/dst-$TBUS.json" > "$R/dumps/dst.json" 2> "$R/logs/cmp-bus.txt" ||
+            bad "the restored dump as on the source's bus: $(tail -n 1 "$R/logs/cmp-bus.txt")"
+        how=(--nvram-kept)
+    fi
+# t2-only-end
     # (--reformat first: --degraded has to come right before the dumps.)
     if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"

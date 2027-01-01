@@ -1828,7 +1828,8 @@ inside; the user approved the comparisons 2026-12-23).  No Test2 cell
 sets them: their lines are `# t2-only:` blocks (`redump`, `no-t2-row`,
 `key-file-from`, `new-passphrase`, `answer-prompt`, `bootunread`, `guest-key`, `probe`) in
 ht1.sh, ht1-bsd.sh, ht1-offline.sh and ht1-lib.sh, which key no cell
-(`testvm/test2/tests/test_ht1_cmp.py` tests them; `source-disks` in ht1.sh
+(`testvm/test2/tests/test_ht1_cmp.py` tests them; `target-bus` in ht1.sh and
+`random-swap` in judge.py are test_ht1_bus.py's; `source-disks` in ht1.sh
 and `whole-disks` in vm-mount are cmp-wd-test.py's).  ht1-offline.sh, which
 ht1.sh hands `redox`, `sculpt*` and `qubes*` before it reads them, takes
 `HT_NO_T2_ROW` and refuses the others (exit 2) before anything is made.
@@ -1953,6 +1954,21 @@ ht1.sh hands `redox`, `sculpt*` and `qubes*` before it reads them, takes
 - `HT_SOURCE_PREP_KEY=1` (as above, a guest with a passphrase): the
   passphrase is in the source's /run/ht-prep-pass, root's alone, during each
   round of the prep, for a container that is to open with it.
+- `HT_TARGET_BUS=nvme` (ht1.sh, a plain run of a UEFI guest with one virtio
+  disk that has a `--disk-serials` of its own; with `HT_NO_T2_ROW=1`): the
+  target in the rescuer is an NVMe disk, and the restored disk starts as one,
+  as on another machine.  A host-only initramfs, which has only the modules of
+  the machine that it was made on, starts there only if load made it again
+  (docs/design/soplos-support.md, section 7).  The rescuer's own disk and the
+  decoy stay virtio.  judge.py reads the restored dump as cmp-bus.py writes
+  it, with the disk's name and hardware fields as on the source's bus
+  (logs/cmp-bus.txt lists them; dumps/dst-nvme.json is the dump itself), and
+  with `--nvram-kept`: the firmware's own boot entries name the bus.  The
+  order of the boot entries is so not compared, but the entry that the
+  restored disk starts through is.
+- judge.py's `random-swap` block needs no setting: the UUID of a swap that
+  crypttab opens with /dev/urandom is new at each boot, so it isn't compared
+  (Soplos with LUKS2; no registered guest has one).
 - `cmp-wd.sh` (with cmp-wd-guest.sh and cmp-wd.py) is the whole-disk
   comparison's rig (2026-12-23): what is on a disk itself, over or under what
   is left of a partition table, through the BIOS rescuer, each side loading

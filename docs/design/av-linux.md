@@ -3,9 +3,8 @@
 **Status (2027-01-01):** the user chose full support, by docs/os-branches.md,
 on branch `os/avlinux`. **Both tests in QEMU have passed:** the rehearsal of the
 installation and of BackShot1 (2026-12-28), and HoltTest1 on a private guest
-(2027-01-01). **Nobody has run any of this on real hardware.** Two things are
-open: the user's approval of HoltTest1's comparison, and the BackShot1 run on a
-testbed. AV Linux's os-release is Debian 13's, word for word, so bko-holt
+(2027-01-01), whose comparison the user approved that day. **Nobody has run any
+of this on real hardware:** the BackShot1 run on a testbed is open. AV Linux's os-release is Debian 13's, word for word, so bko-holt
 accepts it and needs no row.
 
 ## The image, as read on 2026-12-28
@@ -128,14 +127,14 @@ the initramfs, `/boot/initrd.img-7.3.6-1-liquorix-amd64`.
 
 The report is `cinqcent:/bkoscratch/holttest1d/avl1/avlinux25luks/report.txt`.
 The run had `HT_NO_T2_ROW=1`, so Test2's ledger has no row for it.
+**The user approved this comparison on 2027-01-01.**
 
 ### What is still open
 
-1. **The user's approval of the restore's comparison**, in the report above.
-2. **The BackShot1 run on a real testbed.** The user names the testbed and the
+1. **The BackShot1 run on a real testbed.** The user names the testbed and the
    disk's serial, since the run erases that disk. Somebody must type the
    passphrase once, at the first boot. So it needs a laptop: x13 or a100, not g3.
-3. **A second firmware entry, "MX Linux".** If the firmware ever uses its
+2. **A second firmware entry, "MX Linux".** If the firmware ever uses its
    fallback loader, such an entry may appear, since that is the name in the
    image's shim. Neither test showed this, so we don't know.
 

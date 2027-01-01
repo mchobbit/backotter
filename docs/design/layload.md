@@ -360,7 +360,7 @@ of the first three may hold a restore:
 | `partition` | refused (`erase_required`), unless the disk is blank, or its table is load's and all that is in it is in `left` | wipes it |
 | `assemble`, `format` | refused (`remake_after_restore`) over anything that isn't in `left`; but an md array with the dump's UUID, its data and stripes where the dump has them, is made again, as it holds what it held, while its members agree | make it anew |
 | `mount` | refused while a file system there is "older": `format` is due; and while `assemble` or `format` stopped or failed: what it didn't come to may be missing | the same |
-| `restore` | refused (`other_snapshot`) where `copied` names another backup, and, on a disk this session's load made something on, where files are in the tree, or were as `boot` or `close` ended, and `copied` names none: they were copied by hand | the same: a copy deletes nothing |
+| `restore` | refused (`other_snapshot`) where `copied` names another backup, and, on a disk this session's load made something on, where files are in the tree, or were as `boot` or `close` ended, and `copied` names none: they were copied by hand; and (`tree_not_targets`) while a failed boot stage's mounts are still on the tree's /dev, /proc, /sys or /run: `close`, then `mount`, take them off | the same: a copy deletes nothing |
 | `open`, `boot`, `close` | make nothing | make nothing |
 
 An array's members agree when each that the dump has is there and their

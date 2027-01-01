@@ -51,7 +51,7 @@ enum Dir {
 
 /// The top directories of ROOT that the generic boot stage binds the
 /// rescue host's own onto for its chroot (`mount --rbind`).
-const HOST_BINDS: [&str; 4] = ["dev", "proc", "sys", "run"];
+pub(crate) const HOST_BINDS: [&str; 4] = ["dev", "proc", "sys", "run"];
 
 /// Whether P (under ROOT) is in one of ROOT's `HOST_BINDS`, or is one.
 fn in_host_bind(root: &Path, p: &Path) -> bool {

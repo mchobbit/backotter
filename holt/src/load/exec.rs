@@ -2330,6 +2330,19 @@ fn run_core(
                         way = "--only mount first".into();
                     }
                 }
+                // DECISION(restore-over-own-folders): where something is still mounted over
+                // the tree's /dev, /proc, /sys or /run, as by a boot stage that failed, the
+                // copy is refused until close and mount have run. Alternative: unmount it
+                // without asking. User, 2027-01-01.
+                if again.is_empty() {
+                    let over = over_the_tree(&opts.target, &b.mount_points, sys);
+                    if !over.is_empty() {
+                        let lost = !status::lost_key_problems(layout, opts, b, sys).is_empty();
+                        let (x, run) = over_problem(&opts.target, &over, b, lost);
+                        again.push(x);
+                        way = run;
+                    }
+                }
                 "copied"
             }
             _ => "made",
@@ -4436,6 +4449,52 @@ fn unmount_leftovers(
         }
     }
     left
+}
+
+/// The tree's folders that the boot stage binds this system's own onto
+/// (`logcopy::HOST_BINDS`) where something is mounted that the mount stage
+/// didn't: a boot stage that failed or was killed leaves them, and a copy would go
+/// into this system's /dev and /run.  Only these very places: Ubuntu Core's
+/// partitions are below /run.  (No such list on another kernel, whose boot stage
+/// binds nothing.)
+fn over_the_tree(target: &str, mount_points: &[String], sys: &Sys) -> Vec<String> {
+    let info = sys.read("/proc/self/mountinfo").unwrap_or_default();
+    let all = crate::mounts::parse_mountinfo(&info);
+    let places = super::logcopy::HOST_BINDS.iter().map(|d| format!("{target}/{d}"));
+    let over = |at: &String| {
+        let mut there = all.iter().filter(|m| m.target == *at);
+        if mount_points.contains(at) {
+            // (The first one is the backup's own file system.)
+            there.count() > 1
+        } else {
+            there.any(|m| !crate::mounts::hidden(&all, m))
+        }
+    };
+    places.filter(over).collect()
+}
+
+/// The restore stage's refusal for the places OVER (`over_the_tree`), and what to
+/// run first.  LOST: once closed, a container couldn't be opened again
+/// (`status::lost_key_problems`), so the places are unmounted alone.
+fn over_problem(target: &str, over: &[String], b: &Built, lost: bool) -> (Problem, String) {
+    let opens = b.stage(Stage::Open).iter().any(|c| !c.is_note());
+    let first = if lost {
+        let places: Vec<String> = over.iter().map(|p| super::shell_quote(p)).collect();
+        format!("umount --recursive {}", places.join(" "))
+    } else if opens {
+        "--only close, then --only open, then --only mount".into()
+    } else {
+        "--only close, then --only mount".into()
+    };
+    let way = format!("{first}, then this again");
+    let text = format!(
+        "something is still mounted at {}, probably this system's own folders, left there by a boot stage that failed or was stopped: the copy would write into them; run {way}",
+        over.join(", ")
+    );
+    let x = Problem::new(ProblemCode::TreeNotTargets, text)
+        .with("target", target)
+        .with("path", over[0].as_str());
+    (x, way)
 }
 
 /// The processes with the path AT, or one below it, in their arguments (a
@@ -8159,6 +8218,160 @@ mod tests {
                 && err.ends_with("nothing was copied; run --only mount first\n"),
             "{err}"
         );
+    }
+
+    /// `restored`'s mountinfo.
+    const TREE: &str = "36 35 253:19 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n";
+
+    /// What a boot stage that was killed leaves mounted on `TREE`.
+    fn with_own_folders() -> String {
+        let own = [
+            "50 36 0:6 / /mnt/bko-target/dev rw - devtmpfs udev rw",
+            "51 50 0:25 / /mnt/bko-target/dev/pts rw - devpts devpts rw",
+            "52 36 0:23 / /mnt/bko-target/proc rw - proc proc rw",
+            "53 36 0:22 / /mnt/bko-target/sys rw - sysfs sysfs rw",
+            "54 36 0:26 / /mnt/bko-target/run rw - tmpfs tmpfs rw",
+        ];
+        format!("{TREE}{}\n", own.join("\n"))
+    }
+
+    /// The boot stage binds the rescue system's /dev, /proc, /sys and /run into the
+    /// tree.  Where it failed or was killed they were still there, and a restore
+    /// stage run again wrote the backup's files into them.
+    #[test]
+    fn no_copy_into_this_systems_own_folders() {
+        let (t, s, l) = restored("load-exec-own-folders", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "")
+            .file("/proc/self/mountinfo", with_own_folders());
+        let lay = layout_of(&l);
+        let m = crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
+        let done = status::copy_mark_text(&lay, &m, Some("latest"));
+        let marks = [
+            (status::restore_started_marker(), done.as_str()),
+            (status::restore_done_marker(), &done),
+            (status::boot_started_marker(), "began"),
+        ];
+        for (f, text) in &marks {
+            t.file(f, *text);
+        }
+        let text = "something is still mounted at /mnt/bko-target/dev, /mnt/bko-target/proc, /mnt/bko-target/sys, /mnt/bko-target/run, probably this system's own folders, left there by a boot stage that failed or was stopped: the copy would write into them; run --only close, then --only mount, then this again";
+        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "restore", "--commit"];
+        for json in [false, true] {
+            let extra: &[&str] = if json { &["--json"] } else { &[] };
+            let a = [&a[..], extra].concat();
+            let (code, evs, err) = events_with(
+                &lay,
+                &a,
+                &s,
+                &[Stage::Restore],
+                &|_, _, _, _, _| panic!("nothing runs"),
+                &|| false,
+            );
+            assert_eq!(code, EXIT_PLAN_PROBLEMS, "{err}");
+            assert_eq!(names(&evs), ["start", "stage", "problems", "end"], "{err}");
+            let p = &evs[2].get_arr("problems").unwrap()[0];
+            let field = |k: &str| p.get_str(k);
+            assert_eq!(field("code"), Some("tree_not_targets"));
+            assert_eq!(field("text"), Some(text));
+            assert_eq!(field("target"), Some("/mnt/bko-target"));
+            assert_eq!(field("path"), Some("/mnt/bko-target/dev"));
+            assert!(
+                err.ends_with(&format!("bko-holt load: {text}\nbko-holt load: nothing was copied; run --only close, then --only mount, then this again\n")),
+                "{err}"
+            );
+            for (f, text) in &marks {
+                assert_eq!(s.read(f).as_deref(), Some(*text), "{f}");
+            }
+        }
+        // Once close and mount have run, it begins.
+        t.file("/proc/self/mountinfo", TREE);
+        let ran = std::cell::Cell::new(false);
+        let (_, _, err) = events_with(&lay, &a, &s, &[Stage::Restore], &|_, _, _, _, _| {
+            ran.set(true);
+            Err(StepFail::of_text("enough".into()))
+        }, &|| false);
+        assert!(ran.get() && !err.contains("still mounted"), "{err}");
+    }
+
+    /// `--through` after a failed boot stage doesn't copy again, so it isn't
+    /// refused.  (Nor are bko-rescue's Go on and Try again: status's `resume`.)
+    #[test]
+    fn a_complete_copy_goes_on_past_this_systems_folders() {
+        let (t, s, l) = restored("load-exec-own-folders-on", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "")
+            .file("/proc/self/mountinfo", with_own_folders());
+        let lay = layout_of(&l);
+        let m = crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
+        let done = status::copy_mark_text(&lay, &m, Some("latest"));
+        t.file(&status::restore_started_marker(), done.as_str())
+            .file(&status::restore_done_marker(), done.as_str());
+        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--through", "restore", "--commit"];
+        let (code, evs, err) = events_with(
+            &lay,
+            &a,
+            &s,
+            &[Stage::Mount, Stage::Restore],
+            &|_, _, _, _, _| panic!("nothing runs"),
+            &|| false,
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(names(&evs), ["start", "skip", "skip", "end"], "{err}");
+    }
+
+    /// Only what is mounted at the four places, and not by the mount stage.
+    #[test]
+    fn what_is_mounted_over_the_tree() {
+        let t = Tree::new("load-exec-over-tree");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let over = |mounts: &str, own: &[&str]| {
+            t.file("/proc/self/mountinfo", mounts);
+            let own: Vec<String> = own.iter().map(ToString::to_string).collect();
+            let all = over_the_tree("/mnt/bko-target", &own, &s);
+            all.join(" ").replace("/mnt/bko-target", "")
+        };
+        assert_eq!(over(&with_own_folders(), &["/mnt/bko-target"]), "/dev /proc /sys /run");
+        assert_eq!(over(TREE, &["/mnt/bko-target"]), "");
+        // Ubuntu Core's partitions, and another tree's folders.
+        let below = "40 1 8:1 / /mnt/bko-target/run/mnt/data rw - ext4 /dev/vdb5 rw\n41 1 0:6 / /mnt/bko-target2/dev rw - devtmpfs udev rw\n";
+        assert_eq!(over(below, &["/mnt/bko-target/run/mnt/data"]), "");
+        // The backup's own file system at /run, alone and under this system's.
+        let own = format!("{TREE}40 36 8:1 / /mnt/bko-target/run rw - ext4 /dev/vdb5 rw\n");
+        let places = ["/mnt/bko-target", "/mnt/bko-target/run"];
+        assert_eq!(over(&own, &places), "");
+        let bound = format!("{own}54 40 0:26 / /mnt/bko-target/run rw - tmpfs tmpfs rw\n");
+        assert_eq!(over(&bound, &places), "/run");
+        // Two boot stages', one on the other.
+        let twice = format!("{TREE}50 36 0:6 / /mnt/bko-target/dev rw - devtmpfs udev rw\n60 50 0:6 / /mnt/bko-target/dev rw - devtmpfs udev rw\n");
+        assert_eq!(over(&twice, &["/mnt/bko-target"]), "/dev");
+        // A tree mounted over all that: a copy doesn't reach them.
+        let again = format!("{}70 36 253:19 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n", with_own_folders());
+        assert_eq!(over(&again, &["/mnt/bko-target"]), "");
+        // Another kernel has no such list.
+        std::fs::remove_file(t.p("/proc/self/mountinfo")).unwrap();
+        let all = over_the_tree("/mnt/bko-target", &[], &s);
+        assert!(all.is_empty());
+    }
+
+    /// The commands the refusal names are those that work: a container is
+    /// closed by close too, and one that couldn't be opened again stays open.
+    #[test]
+    fn the_way_on_past_this_systems_folders() {
+        use crate::load::layout::sample;
+        let way = |l: &str, lost: bool| {
+            let (_t, s) = blank_rescue("load-exec-own-folders-way", 1 << 28);
+            let (lay, o) = (layout_of(l), opts_of(&["--map", "vda=vdb"]));
+            let p = crate::load::target::prepare(&lay, &o, &s);
+            let b = super::super::commands::build(&p.layout, &o, &p.mapping);
+            let over = ["/mnt/bko-target/dev", "/mnt/bko-target/run"].map(String::from);
+            let (x, way) = over_problem("/mnt/bko-target", &over, &b, lost);
+            assert!(x.text.ends_with(&format!("; run {way}")), "{x}");
+            way
+        };
+        let (plain, luks) = (sample::bios_mbr(), sample::luks_keyfile());
+        assert_eq!(way(&plain, false), "--only close, then --only mount, then this again");
+        assert_eq!(way(&luks, false), "--only close, then --only open, then --only mount, then this again");
+        let lost = "umount --recursive /mnt/bko-target/dev /mnt/bko-target/run, then this again";
+        assert_eq!(way(&luks, true), lost);
     }
 
     /// The checks asked again as a stage's turn comes give `problems` too,

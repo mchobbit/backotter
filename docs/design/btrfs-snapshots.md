@@ -241,9 +241,9 @@ and VM images, which snapper's default configs leave out of `/`.
 6. Sets `ro=true` on the read-only shared snapshots.  Nothing writes to them
    after this point.
 7. Quotas, if the source had them: `quota enable`, the higher-level qgroups
-   (snapper's `1/0`), the assignments and the limits.  A shared snapshot's
-   `0/ID` uses the ID it has here, asked for when the step runs.  Then one
-   `quota rescan -w`.
+   (snapper's `1/0`), the assignments and the shared snapshots' own limits.
+   A shared snapshot's `0/ID` uses the ID it has here, asked for when the step
+   runs.  Then one `quota rescan -w`.  Every other limit waits for `boot`.
 8. The atime list (`atimes before`), pruning the read-only shared snapshots.
    They can't change, so they don't need to be walked.
 
@@ -251,6 +251,17 @@ and VM images, which snapper's default configs leave out of `/`.
 - Its atime walks prune the same paths.  This takes away point 4's growth.
 - Its read-only loop skips the shared snapshots, which are already
   read-only.
+- At its end it sets the quota limits, with the top level mounted for that.
+  Files that share blocks on the source (reflinks, deduplicated files) are
+  written in full, so they can count for more here, and the restore would stop
+  at a limit ("Disk quota exceeded").  A limit that the files take up already is
+  set all the same, and a warning says so: btrfs accepts it, and then refuses
+  every write there.
+- Without shared snapshots, or without `--repo`, full quotas go on here too, before
+  the limits.  Simple quotas have their groups and members from `format`, as
+  they count only what is written while they are on.
+- So that a stage can run again, `restore` first takes off all limits that an
+  earlier attempt set, and `boot` those that it sets itself.
 
 snapper's `info.xml` files sit in `@/.snapshots/N/`, outside the snapshot
 subvolumes, so the main restore puts them back as before.  Nothing special

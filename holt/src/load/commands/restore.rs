@@ -382,6 +382,7 @@ impl Builder<'_> {
         // (load/ostree.rs).
         let mut out = self.ostree_absent_guards();
         out.extend(pre);
+        out.extend(self.limits_off_in(crate::load::Stage::Restore));
         out.extend(self.shared_ro_off());
         out.push(main);
         self.shared_snapshots(&prefix, &mut out);

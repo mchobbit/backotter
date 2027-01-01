@@ -393,10 +393,13 @@ pub(crate) struct Builder<'a> {
     /// The datasets (names here) whose readonly=on `ds_props` held back: set
     /// at the end of the boot stage (`load/zfs_be.rs`).
     pub(crate) readonly_later: Vec<String>,
-    /// Quotas and delegations of the datasets made (`zfs_be::rule_cmds`), set
-    /// at the end of the boot stage: a quota set earlier would count what the
-    /// restore writes.
+    /// Quotas and delegations of the datasets made (`zfs_be::rule_cmds`), and
+    /// each btrfs's quotas and limits (`quota_later`), set at the end of the
+    /// boot stage: a quota set earlier would count what the restore writes.
     pub(crate) rules_later: Vec<Cmd>,
+    /// What takes off the btrfs quota limits that an earlier attempt set,
+    /// before the restore or the boot stage writes (`quota_later`).
+    pub(crate) limits_off: Vec<(Stage, Cmd)>,
     /// What the source had mounted of ZFS, and where (`Builder::mounted`).
     pub(crate) zfs_mounted: std::cell::OnceCell<super::zfs_be::Mounted>,
     /// The inactive ZFS boot environments' datasets the dump has backup
@@ -507,6 +510,7 @@ impl<'a> Builder<'a> {
             not_made: BTreeMap::new(),
             readonly_later: vec![],
             rules_later: vec![],
+            limits_off: vec![],
             zfs_mounted: std::cell::OnceCell::new(),
             be_mounts: vec![],
             be_restored: vec![],

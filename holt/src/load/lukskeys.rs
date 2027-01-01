@@ -900,6 +900,7 @@ mod tests {
             not_made: BTreeMap::new(),
             readonly_later: vec![],
             rules_later: vec![],
+            limits_off: vec![],
             zfs_mounted: std::cell::OnceCell::new(),
             be_mounts: vec![],
             be_restored: vec![],

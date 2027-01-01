@@ -510,10 +510,12 @@ fn an_id_that_cant_be_kept() {
         parse(r#"[{"qgroupid": "0/258", "parents": [], "max_referenced": 1000}]"#).unwrap(),
     );
     filled(&v, "its qgroup 0/258 has a limit");
-    // (Format has quotas on then, as nothing takes an ID after it.)
+    // (Boot has quotas on then, as no snapshot is made.)
     let b = repo_plan(&v);
-    assert!(text(b.stage(Stage::Format)).contains("btrfs quota enable"));
-    assert!(!text(b.stage(Stage::Restore)).contains("btrfs quota enable"));
+    for stage in [Stage::Format, Stage::Restore] {
+        assert!(!text(b.stage(stage)).contains("btrfs quota enable"));
+    }
+    assert!(text(b.stage(Stage::Boot)).contains("btrfs quota enable"));
     let mut v = with(&by_path);
     arr(&mut v, &["storage", "fstab"]).retain(|l| l.get_str("file") != Some("/mnt/old"));
     filled(&v, "no line of fstab");
@@ -701,7 +703,7 @@ fn where_the_files_beside_it_are() {
 }
 
 /// A quota step is the snapshot's whose group it is, or whose nested subvolume's;
-/// a live subvolume's is the live system's.
+/// a live subvolume's limit waits for the boot stage.
 #[test]
 fn whose_quota_it_is() {
     let mut v = layout(
@@ -719,13 +721,19 @@ fn whose_quota_it_is() {
     fs.put("qgroups", parse(groups).unwrap());
     let b = repo_plan(&v);
     let limits = b.stage(Stage::Restore).iter();
-    let limits = limits.filter(|c| c.shell().contains("qgroup limit"));
+    let limits = limits.filter(|c| c.shell().contains(" --run btrfs qgroup limit"));
     let whose = |c: &Cmd| c.late.as_ref().map(|l| (l.kind, l.name.clone().unwrap()));
     let its = Some((Kind::Quota, "@/.snapshots/1/snapshot".to_string()));
-    assert_eq!(
-        limits.map(whose).collect::<Vec<_>>(),
-        [None, its.clone(), its]
-    );
+    assert_eq!(limits.map(whose).collect::<Vec<_>>(), [its.clone(), its]);
+    let live = format!("btrfs qgroup limit 7 0/257 {TOP}\n");
+    let has = |b: &Built, stage, what: &str| text(b.stage(stage)).contains(what);
+    assert!(!has(&b, Stage::Restore, &live) && has(&b, Stage::Boot, &live));
+    assert!(!has(&b, Stage::Boot, "quota enable"));
+    assert!(!has(&b, Stage::Boot, "0/258"));
+    // Without --repo the restore stage turns nothing on and makes no snapshot.
+    let b = plan(&v, &[]);
+    assert!(has(&b, Stage::Boot, "quota enable") && has(&b, Stage::Boot, &live));
+    assert!(!has(&b, Stage::Boot, "0/258") && !has(&b, Stage::Boot, "0/259"));
 }
 
 /// `copy` as before this: format makes it, from what it is a snapshot of, it is

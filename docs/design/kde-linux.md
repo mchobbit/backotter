@@ -289,7 +289,9 @@ is deferred past the restore (`if quota && plan.shared.is_empty()`,
 written. K3 makes `btrfs_quota` squota-aware: when the source has
 `simple_quota`, rely on `mkfs -O squota` alone, never run a full `quota
 enable`, never defer anything past the restore, and still replay
-higher-level qgroups and limits if any. A unit test covers it.
+higher-level qgroups and limits if any. A unit test covers it. (Since
+2027-01-01 the limits alone wait for the end of the boot stage:
+btrfs-snapshots.md, "What changes, stage by stage".)
 
 ### Detection
 

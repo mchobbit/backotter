@@ -176,6 +176,7 @@ impl Builder<'_> {
         first.extend(self.be_unmount_cmds());
         first.extend(self.tree_esp_unmount_cmds());
         first.extend(self.tree_esp_boot_efi_mount());
+        first.extend(self.limits_off_in(crate::load::Stage::Boot));
         let at = usize::from(out.first().is_some_and(Cmd::is_note));
         out.splice(at..at, first);
         out.append(&mut self.rules_later);

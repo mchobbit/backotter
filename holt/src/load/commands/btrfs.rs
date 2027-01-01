@@ -8,12 +8,13 @@ use super::datasets::KEYSTORE;
 use super::names::{num, s};
 use super::sharing::{LateMarks, default_subvolume};
 use crate::json::Value;
-use crate::load::RUN_DIR;
 use crate::load::late::Kind;
 use crate::load::layout::{Layout, may_mount_btrfs};
 use crate::load::shared::Plan;
 use crate::load::shtools::RUN;
+use crate::load::{RUN_DIR, Stage};
 use crate::mounts::last_value;
+use crate::report::human;
 use std::collections::BTreeMap;
 
 /// Where load mounts the top level (subvolid 5) of the btrfs UUID:
@@ -181,6 +182,37 @@ printf '%s\n' "$o" >&2; exit 1"#;
 /// with EEXIST: that is taken as made (Try again, Go on after a reboot: audit
 /// meta-3).  Any other failure fails.
 const MADE_ONCE: &str = r#"o=$(LC_ALL=C "$@" 2>&1) && exit 0; case $o in *'File exists'*) exit 0 ;; esac; printf '%s\n' "$o" >&2; exit 1"#;
+
+/// Sets a qgroup's limit, once the files are there: whose it is, the size in
+/// words and in bytes, its ID, `-e` for what it has alone, where the top level
+/// is, then the command.  btrfs takes a limit that is passed already, and then
+/// refuses every write: said.
+const LIMIT: &str = r#"who=$1; size=$2; max=$3; id=$4; kind=$5; top=$6; shift 7
+"$@" || exit
+groups=$(LC_ALL=C btrfs qgroup show -re --raw --sync "$top") || exit
+printf '%s\n' "$groups" | while read -r group used alone rest; do
+  [ "$group" = "$id" ] || continue
+  [ "$kind" != -e ] || used=$alone
+  [ "$used" -lt "$max" ] || printf '%s\n' "warning: $who: the source's limit, $size, is set, but its files take all of that here, as a restore writes files that shared room in full. Nothing more can be written there until you delete files or set a bigger limit: btrfs qgroup limit ${kind:+$kind }SIZE $id MOUNTPOINT" >&2
+done"#;
+
+/// Takes off the limits of the qgroups of the btrfs on a device, mounted at a
+/// place, that an earlier attempt set: of those with the IDs given, or of all.
+const LIMITS_OFF: &str = r#"dev=$1; top=$2; shift 2; ids=" $* "
+mkdir -p "$top" && mount -t btrfs -o subvolid=5,noatime "$dev" "$top" || exit
+LC_ALL=C btrfs qgroup show -re --raw "$top" 2>/dev/null | {
+  s=0
+  while read -r id used alone max max_alone rest; do
+    case $id in [0-9]*/[0-9]*) ;; *) continue ;; esac
+    case $ids in "  " | *" $id "*) ;; *) continue ;; esac
+    [ "$max" = none ] || btrfs qgroup limit none "$id" "$top" || s=1
+    [ "$max_alone" = none ] || btrfs qgroup limit -e none "$id" "$top" || s=1
+  done
+  exit $s
+}
+s=$?
+umount "$top" || exit
+exit $s"#;
 
 /// What becomes of the default subvolume.
 enum DefaultSubvolume {
@@ -384,48 +416,51 @@ fn made_later(plan: &Plan, id: &str) -> Option<(String, String)> {
     })
 }
 
-/// The step ARGV that makes a qgroup or a membership; AFTER: in the restore
-/// stage.
-fn made_once(argv: &[&str], after: bool) -> Cmd {
-    if after {
+/// The step ARGV that makes a qgroup or a membership; ONCE: where an earlier
+/// attempt may have made it.
+fn made_once(argv: &[&str], once: bool) -> Cmd {
+    if once {
         Cmd::script(MADE_ONCE, argv)
     } else {
         Cmd::new(argv)
     }
 }
 
-/// The steps that give the qgroup Q, ID, its places in others, and its limits.
-fn qgroup_steps(q: &Value, id: &str, top: &str, after: bool) -> Vec<Cmd> {
-    // autorewritten
+/// The steps that give the qgroup Q, ID, its places in others.
+fn qgroup_places(q: &Value, id: &str, top: &str, once: bool) -> Vec<Cmd> {
     let parents = q.arr_at(&["parents"]).iter().filter_map(Value::as_str);
-    let mut steps: Vec<Cmd> = parents
+    parents
         .map(|p| {
             let argv = ["btrfs", "qgroup", "assign", "--no-rescan", id, p, top];
-            made_once(&argv, after)
+            made_once(&argv, once)
         })
-        .collect();
-    if let Some(n) = num(q, "max_referenced") {
-        steps.push(Cmd::new(&[
-            "btrfs",
-            "qgroup",
-            "limit",
-            &n.to_string(),
-            id,
-            top,
-        ]));
-    }
-    if let Some(n) = num(q, "max_exclusive") {
-        steps.push(Cmd::new(&[
-            "btrfs",
-            "qgroup",
-            "limit",
-            "-e",
-            &n.to_string(),
-            id,
-            top,
-        ]));
-    }
-    steps
+        .collect()
+}
+
+/// The limits of the qgroup Q, ID: `-e` for the one of what it has alone, the
+/// bytes, and the command that sets it.
+fn qgroup_limits(q: &Value, id: &str, top: &str) -> Vec<(&'static str, u64, Cmd)> {
+    [("", "max_referenced"), ("-e", "max_exclusive")]
+        .into_iter()
+        .filter_map(|(kind, key)| {
+            let n = num(q, key)?;
+            let size = n.to_string();
+            let words = ["btrfs", "qgroup", "limit", kind, &size, id, top];
+            let words: Vec<&str> = words.into_iter().filter(|w| !w.is_empty()).collect();
+            Some((kind, n, Cmd::new(&words)))
+        })
+        .collect()
+}
+
+/// Whether the qgroup ID counted a subvolume of FS that is gone (`<stale>`):
+/// btrfs keeps such a level-0 group, but takes no place or limit for one that
+/// was never there.
+fn is_stale(fs: &Value, id: &str) -> bool {
+    let of = id.strip_prefix("0/").and_then(|n| n.parse::<u64>().ok());
+    let Some((of, subs)) = of.filter(|n| *n != 5).zip(fs.get_arr("subvolumes")) else {
+        return false;
+    };
+    !subs.iter().any(|v| v.get_u64("id") == Some(of))
 }
 
 /// The step C for the qgroup ID of the subvolume at PATH, by the ID that one
@@ -537,13 +572,17 @@ impl Builder<'_> {
         making.clear_shared(&plan, out);
         making.delete_placeholders(out);
         self.set_default(uuid, &default, fs, &list, &plan, out);
-        // With shared snapshots, full qgroups go on after the restore,
-        // which they would slow down, with the IDs those got.  Simple
-        // quotas are on from mkfs (-O squota) and count only extents
-        // written while on: nothing of them waits for the restore but the
-        // shared snapshots' own qgroups (btrfs_quota).
-        if quota && (plan.shared.is_empty() || self.btrfs_squota(fs)) {
-            self.btrfs_quota(fs, &top, &plan, None, out);
+        // Full qgroups go on after the restore, which they would slow down:
+        // in the restore stage with shared snapshots, with the IDs those
+        // got, else in the boot stage.  Simple quotas are on from mkfs (-O
+        // squota) and count only extents written while on: nothing of them
+        // waits for the restore but the shared snapshots' own qgroups
+        // (btrfs_quota), and every limit.
+        if quota {
+            if self.btrfs_squota(fs) {
+                self.btrfs_quota(fs, &top, &plan, None, out);
+            }
+            self.quota_later(uuid, dev, fs, &plan);
         }
         out.push(Cmd::new(&["umount", &top]));
     }
@@ -597,17 +636,20 @@ impl Builder<'_> {
     }
 
     /// Quotas, as the source had them: on, the higher-level qgroups
-    /// (snapper's 1/0), their members and limits.  A shared snapshot's
-    /// level-0 qgroup is by the ID it has here (`OF_ITS_GROUP`).
+    /// (snapper's 1/0), and their members.  A shared snapshot's level-0
+    /// qgroup is by the ID it has here (`OF_ITS_GROUP`), and gets its limits
+    /// too; the others' limits wait for the boot stage (`quota_later`).
     ///
     /// Simple quotas (docs/design/kde-linux.md, "Simple quotas") are on
     /// from `mkfs -O squota` and count only the extents written while they
     /// are: never a full `quota enable` (which would turn on full
     /// qgroups) and no rescan (simple quotas have none).  Their
-    /// higher-level qgroups, members and limits are made in the format
-    /// stage (AFTER false), but for the shared snapshots' level-0 qgroups,
-    /// which don't exist until the restore stage makes them (AFTER: how it
-    /// marks a snapshot's steps, but not a live subvolume's).
+    /// higher-level qgroups and members are made in the format stage, but for
+    /// the shared snapshots' level-0 qgroups, which don't exist until the
+    /// restore stage makes them.
+    ///
+    /// MARKS: in the restore stage, how it marks a snapshot's steps, but not a
+    /// live subvolume's.
     pub(super) fn btrfs_quota(
         &self,
         fs: &Value,
@@ -619,34 +661,28 @@ impl Builder<'_> {
         // autorewritten
         let after = marks.is_some();
         let squota = self.btrfs_squota(fs);
+        let once = after || !squota;
         let rescan = Cmd::new(&["btrfs", "quota", "rescan", "-w", top]);
         if !squota {
             out.push(Cmd::new(&["btrfs", "quota", "enable", top]));
             out.push(rescan.clone());
         }
-        // Not a Timeshift or nobara-updater snapshot's level-0 qgroup: its
-        // subvolume isn't made.
-        let not_made = self.not_made_ids(fs);
-        let not_made: Vec<String> = not_made.iter().map(|(i, _)| format!("0/{i}")).collect();
-        let qgroups = fs.arr_at(&["qgroups"]).iter();
-        let qgroups: Vec<(Option<&str>, &Value)> = qgroups
-            .map(|q| (q.get_str("qgroupid"), q))
-            .filter(|(id, _)| !id.is_some_and(|id| not_made.iter().any(|n| n == id)))
-            .collect();
-        let named = || qgroups.iter().filter_map(|(id, q)| Some(((*id)?, *q)));
-        // Higher-level qgroups (snapper's 1/0); then members and limits.
+        let qgroups = self.made_qgroups(fs);
+        // Higher-level qgroups (snapper's 1/0); then members.
         if !(squota && after) {
-            for (id, _) in named().filter(|(id, _)| !id.starts_with("0/")) {
-                out.push(made_once(&["btrfs", "qgroup", "create", id, top], after));
+            for (id, _) in qgroups.iter().filter(|(id, _)| !id.starts_with("0/")) {
+                out.push(made_once(&["btrfs", "qgroup", "create", id, top], once));
             }
         }
-        for (id, q) in named() {
+        for &(id, q) in &qgroups {
             let later = made_later(plan, id);
-            if squota && later.is_some() != after {
+            // (Without --repo nothing makes a shared snapshot.)
+            if (later.is_some() && !after) || (squota && later.is_none() && after) {
                 continue;
             }
-            let mut steps = qgroup_steps(q, id, top, after);
+            let mut steps = qgroup_places(q, id, top, once);
             if let (Some(marks), Some((snapshot, path))) = (marks, later) {
+                steps.extend(qgroup_limits(q, id, top).into_iter().map(|(_, _, c)| c));
                 for c in &mut steps {
                     *c = of_its_group(c, id, top, &path);
                 }
@@ -661,6 +697,106 @@ impl Builder<'_> {
         {
             out.push(rescan);
         }
+    }
+
+    /// The qgroups of FS that the restored system gets, with their IDs: not a
+    /// Timeshift or nobara-updater snapshot's level-0 one, whose subvolume
+    /// isn't made, nor one whose subvolume was gone (`is_stale`).
+    fn made_qgroups<'v>(&self, fs: &'v Value) -> Vec<(&'v str, &'v Value)> {
+        let not_made = self.not_made_ids(fs);
+        let not_made: Vec<String> = not_made.iter().map(|(i, _)| format!("0/{i}")).collect();
+        let qgroups = fs.arr_at(&["qgroups"]).iter();
+        qgroups
+            .filter_map(|q| Some((q.get_str("qgroupid")?, q)))
+            .filter(|(id, _)| !not_made.iter().any(|n| n == id) && !is_stale(fs, id))
+            .collect()
+    }
+
+    /// What waits for the end of the boot stage of the quotas of the btrfs
+    /// UUID on DEV, FS: every limit but a shared snapshot's own, and full
+    /// qgroups where the restore stage doesn't turn them on.  A limit counts
+    /// more here than on the source, as the restore writes files that share
+    /// blocks there (reflinks, deduplicated ones) in full, and would stop at
+    /// it; so a stage run again takes off those set before (`LIMITS_OFF`).
+    fn quota_later(&mut self, uuid: &str, dev: &str, fs: &Value, plan: &Plan) {
+        let top = btrfs_top(uuid);
+        let mut steps = Vec::new();
+        if !self.btrfs_squota(fs) && (plan.shared.is_empty() || self.opts.repo.is_none()) {
+            self.btrfs_quota(fs, &top, plan, None, &mut steps);
+        }
+        let all = fs.arr_at(&["qgroups"]).iter();
+        let stale: Vec<&str> = all
+            .filter_map(|q| q.get_str("qgroupid"))
+            .filter(|id| is_stale(fs, id))
+            .collect();
+        if !stale.is_empty() {
+            self.notes.push(format!(
+                "btrfs {uuid}: quota groups of subvolumes that were gone aren't made: {}",
+                stale.join(", ")
+            ));
+        }
+        // (The boot stage leaves those that the restore stage set.)
+        let (mut limited, mut its) = (false, vec![dev, &top]);
+        for (id, q) in self.made_qgroups(fs) {
+            let limits = qgroup_limits(q, id, &top);
+            limited |= !limits.is_empty();
+            if limits.is_empty() || made_later(plan, id).is_some() {
+                continue;
+            }
+            its.push(id);
+            let whose = id.strip_prefix("0/").and_then(|n| n.parse::<u64>().ok());
+            let mut subs = fs.arr_at(&["subvolumes"]).iter();
+            let path = subs
+                .find(|v| whose.is_some() && v.get_u64("id") == whose)
+                .and_then(path_of);
+            let who = match path {
+                Some(path) => format!("btrfs {uuid}: {path} (qgroup {id})"),
+                None => format!("btrfs {uuid}: qgroup {id}"),
+            };
+            for (kind, n, c) in limits {
+                let (size, max) = (human(n), n.to_string());
+                let args = [&who, &size, &max, id, kind, &top, RUN].map(String::from);
+                let args: Vec<String> = args.into_iter().chain(c.argv).collect();
+                steps.push(Cmd::script(LIMIT, &args).warns().why(format!(
+                    "{who}: the source's limit, once the files are there: they can take more room here than there"
+                )));
+            }
+        }
+        let mut off = |stage, args: &[&str]| {
+            let c = Cmd::script(LIMITS_OFF, args).why(format!(
+                "btrfs {uuid}: the quota limits that an earlier attempt set, off until the files are there (none on a first run)"
+            ));
+            self.limits_off.push((stage, c));
+        };
+        if limited {
+            off(Stage::Restore, &its[..2]);
+        }
+        if its.len() > 2 {
+            off(Stage::Boot, &its);
+        }
+        if steps.is_empty() {
+            return;
+        }
+        let mount = [
+            "mount",
+            "-t",
+            "btrfs",
+            "-o",
+            "subvolid=5,noatime",
+            dev,
+            &top,
+        ];
+        self.rules_later.push(Cmd::new(&["mkdir", "-p", &top]));
+        self.rules_later
+            .push(Cmd::new(&mount).why(format!("btrfs {uuid}: its quotas")));
+        self.rules_later.append(&mut steps);
+        self.rules_later.push(Cmd::new(&["umount", &top]));
+    }
+
+    /// The steps of STAGE that take limits off (`quota_later`).
+    pub(super) fn limits_off_in(&self, stage: Stage) -> Vec<Cmd> {
+        let its = self.limits_off.iter().filter(|(s, _)| *s == stage);
+        its.map(|(_, c)| c.clone()).collect()
     }
 
     /// The source's IDs of the btrfs `fs`'s snapshots that aren't made,

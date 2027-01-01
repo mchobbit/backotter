@@ -1264,6 +1264,10 @@ ones of ZFS 2.4 too), and what `zfs allow` permits are set once the files are
 there.  Files can take more room
 than on the source, where they were written before `compression` or `copies`
 was changed: a quota they are over already isn't set, and `load` says so.
+The limits of btrfs quota groups are set then too, as files that share blocks
+on the source are written in full.  One that the files take up already is set
+all the same, as btrfs accepts it, and `load` warns: nothing more can be
+written there until you delete files or set a bigger limit.
 A cache device, hot spare or part of a mirror that was dead or empty when the
 dump was made is left out of the new pool, and said; a hot spare that was
 standing in for a dead device takes its place for good.  A device counts as

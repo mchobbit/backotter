@@ -422,16 +422,18 @@ fn kdelinux_load_plan() {
     assert!(!format.contains("^squota"), "{format}");
     assert!(!format.contains("quota enable"), "{format}");
     assert!(!format.contains("quota rescan"), "{format}");
-    // Simple quotas: snapper's 1/0 and its limit in format; the home's
-    // qgroup assigned there, the shared snapshot's after the restore.
+    // Simple quotas: snapper's 1/0 in format; the home's qgroup assigned
+    // there, the shared snapshot's after the restore; the limit at boot's end.
     assert!(format.contains("btrfs qgroup create 1/0 "), "{format}");
     assert!(
         format.contains("btrfs qgroup assign --no-rescan 0/260 1/0 "),
         "{format}"
     );
+    assert!(!format.contains("qgroup limit"), "{format}");
+    let boot = text(Stage::Boot);
     assert!(
-        format.contains("btrfs qgroup limit 1073741824 1/0 "),
-        "{format}"
+        boot.contains("btrfs qgroup limit 1073741824 1/0 "),
+        "{boot}"
     );
     assert!(!format.contains("0/262"), "{format}");
     let restore = text(Stage::Restore);

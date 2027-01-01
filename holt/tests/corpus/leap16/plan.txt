@@ -80,9 +80,6 @@ btrfs subvolume create /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/
 mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/1
 btrfs subvolume create /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/1/snapshot
 btrfs subvolume set-default /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/1/snapshot
-btrfs quota enable /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
-btrfs quota rescan -w /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
-btrfs qgroup create 1/0 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 # vda3: swap
 mkswap -U bc000000-0000-4000-8000-000000000007 --pagesize 4096 /dev/sdq3
@@ -200,6 +197,13 @@ sh -c '[ ! -d /run/bko-holt/lvm-devices ] || { rm -rf /mnt/bko-target/etc/lvm/de
 bko-holt grub-meta back /mnt/bko-target /boot/grub2
 # the atimes this stage's reads changed, put back
 bash -c 'set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/dev/null); { if [ ! -f /run/bko-holt/atimes.before.dev.gz ]; then :; elif { [ -n "$tdev" ] && [ "$(find /mnt/bko-target/dev -maxdepth 0 -printf %D 2>/dev/null)" = "$tdev" ]; }; then gzip -dc /run/bko-holt/atimes.before.dev.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target/dev -xdev -printf '\''%D\t%A@\t%p\0'\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\'''\'' r; do if [ "${r%%$'\''\t'\''*}" = "$tdev" ]; then printf '\''%s\0'\'' "${r#*$'\''\t'\''}"; fi; done ) | LC_ALL=C sort -z); else printf '\''%s\n'\'' '\''atimes: /mnt/bko-target/dev: its atimes not put back: it is not on the restored file system now'\'' >&2; fi && if [ ! -f /run/bko-holt/atimes.before.run.gz ]; then :; elif { [ -n "$tdev" ] && [ "$(find /mnt/bko-target/run -maxdepth 0 -printf %D 2>/dev/null)" = "$tdev" ]; }; then gzip -dc /run/bko-holt/atimes.before.run.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target/run -xdev -printf '\''%D\t%A@\t%p\0'\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\'''\'' r; do if [ "${r%%$'\''\t'\''*}" = "$tdev" ]; then printf '\''%s\0'\'' "${r#*$'\''\t'\''}"; fi; done ) | LC_ALL=C sort -z); else printf '\''%s\n'\'' '\''atimes: /mnt/bko-target/run: its atimes not put back: it is not on the restored file system now'\'' >&2; fi && gzip -dc /run/bko-holt/atimes.before.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\''; find /mnt/bko-target/.snapshots/1/snapshot/.snapshots /mnt/bko-target/.snapshots/1/snapshot/boot/efi /mnt/bko-target/.snapshots/1/snapshot/boot/grub2/i386-pc /mnt/bko-target/.snapshots/1/snapshot/boot/grub2/x86_64-efi /mnt/bko-target/.snapshots/1/snapshot/home /mnt/bko-target/.snapshots/1/snapshot/opt /mnt/bko-target/.snapshots/1/snapshot/root /mnt/bko-target/.snapshots/1/snapshot/srv /mnt/bko-target/.snapshots/1/snapshot/usr/local /mnt/bko-target/.snapshots/1/snapshot/var -maxdepth 0 -printf '\''%A@\t%p\0'\''; } | LC_ALL=C sort -z); } | bko-holt atimes-back'
+mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+# btrfs bc000000-0000-4000-8000-000000000004: its quotas
+mount -t btrfs -o subvolid=5,noatime /dev/sdq2 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+btrfs quota enable /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+btrfs quota rescan -w /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+sh -c 'o=$(LC_ALL=C "$@" 2>&1) && exit 0; case $o in *'\''File exists'\''*) exit 0 ;; esac; printf '\''%s\n'\'' "$o" >&2; exit 1' sh btrfs qgroup create 1/0 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 
 # ---- close ----
 # the restored tree (umount-tree when nothing is mounted at /mnt/bko-target itself: close run again, or after a stop before the mount stage)

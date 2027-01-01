@@ -536,7 +536,7 @@ impl Builder<'_> {
             out.extend(steps);
         }
         out.extend(snapshots.ensure());
-        // (With no shared one, format's quotas are on.)
+        // (With no shared one, full quotas go on in the boot stage: quota_later.)
         let quota = fs.get_bool("quota_enabled") == Some(true) && !plan.shared.is_empty();
         if quota {
             let mut sync = [Cmd::new(&["btrfs", "subvolume", "sync", top])

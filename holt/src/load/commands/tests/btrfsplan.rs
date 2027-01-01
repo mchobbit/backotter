@@ -6,8 +6,8 @@ use super::{
 };
 use crate::json::Value;
 use crate::load::Stage;
-use crate::load::commands::Built;
 use crate::load::commands::btrfsplan::{NotMade, nobara_updater_snapshot, timeshift_snapshot};
+use crate::load::commands::{Built, Cmd};
 use crate::load::shared::Mount;
 
 const FROM_REPO: [&str; 4] = ["--repo", "/srv/repo", "--password-file", "/run/pw"];
@@ -54,36 +54,232 @@ fn with_quotas(v: &Value, other: &str) -> Value {
     changed(v, &quotas)
 }
 
-/// On once the placeholders are gone (257's), then the higher groups, each
-/// group's place in them and its limits, and the counting.
-#[test]
-fn quotas_come_back_with_their_groups_and_limits() {
-    // autorewritten
+/// The steps of STAGE that run btrfs's qgroup and quota commands, as
+/// `btrfs ...`, whatever script runs them.
+fn quota_steps(b: &Built, stage: Stage) -> Vec<String> {
+    let of = |c: &Cmd| {
+        let from = c.argv.iter().position(|w| w == "btrfs")?;
+        let words = c.argv[from..].join(" ");
+        (words.starts_with("btrfs quota ") || words.starts_with("btrfs qgroup ")).then_some(words)
+    };
+    b.stage(stage).iter().filter_map(of).collect()
+}
+
+/// `with_quotas` of a root and a /home, which has both limits, and 1/0 one.
+fn with_limits() -> Value {
     let subvolumes = [(256, "@rootfs"), (258, "@home")].map(|(id, p)| subvolume(id, p, 0, false));
     let mut v = with_quotas(&with_subvolumes(&subvolumes), "0/258");
     set(&mut v, "storage.btrfs.0.qgroups.1.max_exclusive", 500u64);
-    let format = format_text(&built_from(&v, &[]));
-    let quotas = format
-        .lines()
-        .skip_while(|l| !l.starts_with("btrfs subvolume delete "))
-        .filter(|l| l.starts_with("btrfs "))
-        .collect::<Vec<_>>();
+    set(&mut v, "storage.btrfs.0.qgroups.2.max_referenced", 9000u64);
+    v
+}
+
+/// At the end of the boot stage, as files that share blocks on the source are
+/// written in full: on, then the higher groups, each group's place in them, the
+/// counting, and the limits.
+#[test]
+fn quotas_come_back_with_their_groups_and_limits() {
+    let v = with_limits();
     let top = btrfs_top_dir();
+    for args in [&[][..], &FROM_REPO] {
+        let b = built_from(&v, args);
+        for stage in [Stage::Format, Stage::Mount, Stage::Restore] {
+            assert_eq!(quota_steps(&b, stage), [""; 0], "{stage:?}");
+        }
+        assert_eq!(
+            quota_steps(&b, Stage::Boot),
+            [
+                format!("btrfs quota enable {top}"),
+                format!("btrfs quota rescan -w {top}"),
+                format!("btrfs qgroup create 1/0 {top}"),
+                format!("btrfs qgroup assign --no-rescan 0/256 1/0 {top}"),
+                format!("btrfs qgroup assign --no-rescan 0/258 1/0 {top}"),
+                format!("btrfs quota rescan -w {top}"),
+                format!("btrfs qgroup limit 1000 0/258 {top}"),
+                format!("btrfs qgroup limit -e 500 0/258 {top}"),
+                format!("btrfs qgroup limit 9000 1/0 {top}"),
+            ]
+        );
+        // With the top level mounted for them, and nothing after them.
+        let boot = text(b.stage(Stage::Boot));
+        let (before, after) = boot.split_once("btrfs quota enable").unwrap();
+        assert!(
+            before.ends_with(&format!(
+                "mount -t btrfs -o subvolid=5,noatime /dev/vdb3 {top}\n"
+            )),
+            "{before}"
+        );
+        assert!(after.ends_with(&format!("\numount {top}\n")), "{after}");
+    }
+}
+
+/// A group whose subvolume was gone has a limit and a place that btrfs wouldn't
+/// take: left out, and said.
+#[test]
+fn a_group_of_a_subvolume_that_is_gone_is_left_out() {
+    let mut v = with_limits();
+    set(&mut v, "storage.btrfs.0.qgroups.1.qgroupid", "0/300");
+    let b = built_from(&v, &FROM_REPO);
+    let boot = quota_steps(&b, Stage::Boot).join("\n");
+    assert!(
+        !boot.contains("0/300") && boot.contains("limit 9000 1/0"),
+        "{boot}"
+    );
+    let said = |n: &String| n.contains("subvolumes that were gone aren't made: 0/300");
+    assert!(b.notes.iter().any(said), "{:?}", b.notes);
+}
+
+/// Simple quotas count only what is written while they are on: the groups and
+/// their members are made in the format stage, the limits set by the boot stage.
+#[test]
+fn limits_of_simple_quotas_wait_for_the_files() {
+    let mut v = with_limits();
+    set(
+        &mut v,
+        "storage.btrfs.0.features",
+        json(r#"["simple_quota"]"#),
+    );
+    let top = btrfs_top_dir();
+    let b = built_from(&v, &FROM_REPO);
     assert_eq!(
-        quotas,
+        quota_steps(&b, Stage::Format),
         [
-            format!("btrfs subvolume delete --commit-after {top}/.bko-holt-placeholder-257"),
-            format!("btrfs subvolume sync {top}"),
-            format!("btrfs quota enable {top}"),
-            format!("btrfs quota rescan -w {top}"),
             format!("btrfs qgroup create 1/0 {top}"),
             format!("btrfs qgroup assign --no-rescan 0/256 1/0 {top}"),
             format!("btrfs qgroup assign --no-rescan 0/258 1/0 {top}"),
-            format!("btrfs qgroup limit 1000 0/258 {top}"),
-            format!("btrfs qgroup limit -e 500 0/258 {top}"),
-            format!("btrfs quota rescan -w {top}"),
         ]
     );
+    assert_eq!(
+        quota_steps(&b, Stage::Boot),
+        [
+            format!("btrfs qgroup limit 1000 0/258 {top}"),
+            format!("btrfs qgroup limit -e 500 0/258 {top}"),
+            format!("btrfs qgroup limit 9000 1/0 {top}"),
+        ]
+    );
+}
+
+/// The restore and the boot stage run again: the limits that an earlier boot
+/// stage set are off before anything is written.
+#[test]
+fn a_stage_run_again_takes_the_limits_off_first() {
+    let off = |b: &Built, stage| {
+        let steps = b.stage(stage).iter();
+        let mut off = steps
+            .enumerate()
+            .filter(|(_, c)| c.shell().contains("limit none"));
+        let first = off.next().map(|(i, _)| i);
+        assert_eq!(off.count(), 0);
+        first
+    };
+    let b = built_from(&with_limits(), &FROM_REPO);
+    let main = b.stage(Stage::Restore).iter().position(|c| c.archiver);
+    assert!(off(&b, Stage::Restore).unwrap() < main.unwrap());
+    let atimes = b
+        .stage(Stage::Boot)
+        .iter()
+        .position(|c| c.shell().contains("atimes"));
+    assert!(off(&b, Stage::Boot).unwrap() < atimes.unwrap());
+    // Without limits there is nothing to take off.
+    let mut v = with_limits();
+    set(
+        &mut v,
+        "storage.btrfs.0.qgroups",
+        json(r#"[{"qgroupid": "0/256", "parents": []}]"#),
+    );
+    let b = built_from(&v, &FROM_REPO);
+    assert_eq!(
+        [off(&b, Stage::Restore), off(&b, Stage::Boot)],
+        [None, None]
+    );
+}
+
+/// Runs the step C with a btrfs that lists 0/258 with USED and ALONE bytes, and
+/// its limits as MAX has them, and a limit of 0/260; returns its exit status, what it says and what it
+/// ran.
+#[cfg(target_os = "linux")]
+fn run_with_btrfs(c: &Cmd, used: u64, alone: u64, max: &str) -> (Option<i32>, String, String) {
+    let dir = std::env::temp_dir().join(format!("bko-holt-quota-steps-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("log");
+    let tool = |name: &str, text: String| {
+        use std::os::unix::fs::PermissionsExt;
+        let at = dir.join(name);
+        std::fs::write(&at, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    for name in ["mount", "umount", "mkdir"] {
+        tool(name, format!("echo {name} >>{}", log.display()));
+    }
+    tool(
+        "btrfs",
+        format!(
+            r#"[ "$2" = show ] || {{ echo "$*" >>{}; exit 0; }}
+echo "Qgroupid    Referenced    Exclusive Max referenced Max exclusive   Path"
+echo "--------    ----------    --------- -------------- -------------   ----"
+echo "0/5              16384        16384           none          none   <toplevel>"
+echo "0/258 {used} {alone} {max} @home"
+echo "0/260 1 1 777 none snapshot""#,
+            log.display()
+        ),
+    );
+    let path = format!("{}:/usr/bin:/bin", dir.display());
+    let mut run = std::process::Command::new(&c.argv[0]);
+    let out = run.args(&c.argv[1..]).env("PATH", path).output().unwrap();
+    let ran = std::fs::read_to_string(&log).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    (out.status.code(), said, ran)
+}
+
+/// A limit that the files take up is set all the same, and said.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_limit_that_is_passed_is_said() {
+    let b = built_from(&with_limits(), &[]);
+    let of = |words: &str| {
+        let mut boot = b.stage(Stage::Boot).iter();
+        boot.find(|c| c.shell().contains(words)).unwrap()
+    };
+    for (words, used, alone, said) in [
+        ("limit 1000 0/258", 999, 999, false),
+        ("limit 1000 0/258", 1000, 0, true),
+        ("limit -e 500 0/258", 9999, 499, false),
+        ("limit -e 500 0/258", 9999, 501, true),
+    ] {
+        let c = of(words);
+        assert!(c.warns);
+        let (status, err, ran) = run_with_btrfs(c, used, alone, "1000 500");
+        assert_eq!(status, Some(0), "{err}");
+        assert_eq!(ran, format!("qgroup {words} {}\n", btrfs_top_dir()));
+        let warns = err.contains("warning: btrfs ") && err.contains(": @home (qgroup 0/258): ");
+        assert_eq!(warns, said, "{words} {used} {alone}: {err}");
+        let kind = if words.contains("-e") { "-e " } else { "" };
+        let bigger = format!(": btrfs qgroup limit {kind}SIZE 0/258 MOUNTPOINT\n");
+        assert_eq!(err.ends_with(&bigger), said, "{err}");
+    }
+    // The boot stage leaves the limit that isn't one of its own.
+    let off = of("limit none");
+    let b = built_from(&with_limits(), &FROM_REPO);
+    let mut restore = b.stage(Stage::Restore).iter();
+    let all_off = restore.find(|c| c.shell().contains("limit none")).unwrap();
+    let other = "qgroup limit none 0/260 TOP\n";
+    for (off, max, its) in [
+        (off, "none none", String::new()),
+        (off, "1000 none", "qgroup limit none 0/258 TOP\n".into()),
+        (off, "none 500", "qgroup limit -e none 0/258 TOP\n".into()),
+        (all_off, "none none", other.into()),
+        (
+            all_off,
+            "1000 none",
+            format!("qgroup limit none 0/258 TOP\n{other}"),
+        ),
+    ] {
+        let (status, err, ran) = run_with_btrfs(off, 1, 1, max);
+        assert_eq!((status, err.as_str()), (Some(0), ""));
+        let its = its.replace("TOP", &btrfs_top_dir());
+        assert_eq!(ran, format!("mkdir\nmount\n{its}umount\n"), "{max}");
+    }
 }
 
 const DEFAULT_SUBVOLUME: &str = "storage.btrfs.0.default_subvolume.id";
@@ -181,16 +377,17 @@ fn timeshift_snapshots_are_not_made() {
         assert_lacks!(format, never);
     }
     assert_burnt(&format, 258..=260);
-    assert_has!(
-        format,
-        format!("btrfs qgroup assign --no-rescan 0/256 1/0 {top}\n")
-    );
     let restore = text(b.stage(Stage::Restore));
     assert_lacks!(restore, "--exact");
     assert_lacks!(restore, "timeshift");
     let boot = text(b.stage(Stage::Boot));
     assert_lacks!(boot, "timeshift");
     assert_lacks!(boot, "ro true");
+    assert_has!(
+        boot,
+        format!("btrfs qgroup assign --no-rescan 0/256 1/0 {top}\n")
+    );
+    assert_lacks!(boot, "0/258");
 }
 
 #[test]
@@ -303,10 +500,6 @@ fn nobara_updater_snapshots_are_not_made() {
     );
     // (The source had no 257 either.)
     assert_burnt(&format, 257..=261);
-    assert_has!(
-        format,
-        format!("btrfs qgroup assign --no-rescan 0/256 1/0 {top}\n")
-    );
     assert_lacks!(format, "0/258");
     let restore = text(b.stage(Stage::Restore));
     let boot = text(b.stage(Stage::Boot));
@@ -317,6 +510,11 @@ fn nobara_updater_snapshots_are_not_made() {
     }
     assert_lacks!(restore, "--exact");
     assert_lacks!(boot, "ro true");
+    assert_has!(
+        boot,
+        format!("btrfs qgroup assign --no-rescan 0/256 1/0 {top}\n")
+    );
+    assert_lacks!(boot, "0/258");
 }
 
 /// Their recovery entries, restored with /boot, boot nothing now.

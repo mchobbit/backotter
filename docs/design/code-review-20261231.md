@@ -22,7 +22,7 @@ The user's order (2026-12-31): 11 issues at a time, the most serious first, on t
 | 2 | 12-22 | medium | done 2027-01-01 |
 | 3 | 23-33 | medium | done 2027-01-01 |
 | 4 | 34-44 | medium | done 2027-01-01 |
-| 5 | 45-55 | medium and low | waiting |
+| 5 | 45-55 | medium and low | done 2027-01-01; 51 is fixed on the branch feat/snapshots, commit 6e68a203c, not on this branch, and comes with that branch's merge |
 | 6 | 56-66 | low | waiting |
 | 7 | 67-77 | low | waiting |
 | 8 | 78-88 | low | waiting |
@@ -997,6 +997,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `backup/src/tree/build.rs:654` · edge-case · older than the rewrite · review id 05-1
 
+**State:** fixed in batch 5, commit 4d47e04db.
+
 **Problem:** When a mount point is missing in the tree, `new_stage` puts a tmpfs over its parent directory and makes that directory's own subdirectories again in it. Neither the copying nor `finish_stages` allows for one of those subdirectories being the mount point of another entry. (1) An entry that sorts after the missing one is bound onto the copied directory. `finish_stages` then calls `put_meta` on `/proc/self/fd/N/<dir>`. That path crosses into the read-only bind, so the unconditional chmod in `rootmeta::apply` gets EROFS and the build fails. (2) An entry that sorts before the missing one is bound already when `skeleton` reads the parent. `hold(<fd>/<name>)` crosses into that mount, so its files are taken for files of the parent, and the run is refused with `tree_stage`.
 
 **Why it matters:** Example: Proxmox VE with rpool mounted at /rpool, holding only the directories ROOT and data, and rpool/data mounted. The user runs `zfs receive -u rpool/backup`, so it has canmount=on, isn't mounted, and has no /rpool/backup directory. `coverage::zfs` adds it as an `Unmounted` entry. The entries sort as /rpool, /rpool/ROOT, /rpool/backup, /rpool/data. /rpool is staged for `backup`, `data` is copied, and rpool/data is bound on the copy. The run then ends with `Failed tree: /rpool/data: its own metadata can't be put on its stage in the tree: mode 0755: Read-only file system`. Setup never builds the tree, so it passes, and every later run fails. If the mounted sibling sorts first and holds a file, the refusal wrongly says that /rpool holds more than empty directories `on its own file system`.
@@ -1011,6 +1013,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 46. Mount paths chosen by ordinary users reach root's terminal and log with control characters
 
 `backup/src/tree/sources.rs:373` · security · older than the rewrite · review id 05-2
+
+**State:** fixed in batch 5, commit 4d47e04db.
 
 **Problem:** `select` puts a source's path and source name in its lines as they are, and `others.rs` line 305 does the same with `m.target` and `m.source`. `path_ok` refuses only NUL. The mount table's `\012` escapes were undone before, and the kernel doesn't escape ESC at all. The lines go through `Report::note` and `say`, which split at newlines and write the rest unfiltered to standard error and the log.
 
@@ -1029,6 +1033,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `mondo/src/layout/btrfs.rs:2407` · correctness · older than the rewrite · review id 31-1
 
+**State:** fixed in batch 5, commit 460e17735. A place that a later mount hid during the backup still stops `unpack`: see the last list.
+
 **Problem:** `passed_over` (and `idle`, line 1201) treat only `noauto` lines as ones that `load` leaves unmounted. bko-holt's rule changed in 0ecb62246: `unmounted_kind` in holt/src/load/unlisted.rs now also leaves out a line WITHOUT `noauto` when neither `storage.mounts` nor `backup_sources` has its place. The function that the comments name, `noauto_unmounted_kind`, no longer exists. mondo still writes such layouts: `by_hand` puts the place in `unheld`, so `not_shown` (line 2353) adds no mounts row and `sources` leaves it out.
 
 **Why it matters:** Input: fstab has `/` and `/data btrfs subvol=@x` (no `noauto`). During the backup /data was not mounted, and @x was mounted by hand at /mnt/x. This is the module's own test machine `not-mounted` (line 3493). The layout then has `backup_sources` for / and /mnt/x, and nothing for /data. `load` erases the disks and mounts only / and /mnt/x. `bko-mondo unpack --layout` calls `is_mounted`. `left_out` is false for /data because the line lacks `noauto`, so it stops with "isn't mounted" (exit 3). The disks are already erased and nothing is restored until somebody mounts /data by hand. `not_mounted` and `Plan::way` also count /data as mounted, so a subvolume mounted by hand below it can be called `Through(/data)` although `load` never mounts /data. The one test that compares with bko-holt's real plans (chance.rs line 863) is `#[ignore]`, so the drift isn't seen.
@@ -1043,6 +1049,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 48. An F2FS with only nocompress_extension= in fstab gets a feature list that mkfs.f2fs refuses
 
 `mondo/src/layout/mkfs.rs:297` · edge-case · older than the rewrite · review id 33-1
+
+**State:** fixed in batch 5, commit 460e17735.
 
 **Problem:** The row ("nocompress_extension", ["compression"]) adds the feature `compression` without `extra_attr`. The comment relies on `mount` always listing `compress_algorithm` beside it, which would add the other one. But `asked` also reads the options in fstab, where nothing guarantees a second option. The design says that each of these features comes "with `extra_attr`" (docs/design/mondo-layout.md, line 1008).
 
@@ -1061,6 +1069,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `rescue/src/app/disks.rs:573` · correctness · older than the rewrite · review id 36-1
 
+**State:** fixed in batch 5, commit a982ad791.
+
 **Problem:** full_load puts the Advanced choice (`--reformat MOUNT=TYPE`) into every plan, including the overview's plan and fit_refusal's second plan. bko-holt edits the layout for --reformat before it works out any size. The edited filesystem entry (holt/src/load/reformat.rs `content`) has no size_bytes, blocks or block_size, so fit.rs `resize_fs` refuses it with "the dump doesn't give the size of the ext4 on DEV". map_to is meant to drop the Advanced choice when a fit is agreed, but the user can never get as far as agreeing one.
 
 **Why it matters:** The largest partition is `/` on btrfs. The user maps the old disk, opens Review > Advanced and picks ext4 for `/`, then goes back to Disks to use a disk 5 % smaller. The row now says "too small: / can't be made smaller here" and can't be chosen, although the shrink works without the Advanced choice. On a bigger disk the grow offer is gone too. Nothing on the screen says that the Advanced choice is the cause.
@@ -1075,6 +1085,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 50. Backups made under another host name are hidden from the Snapshot screen without a word
 
 `rescue/src/app/mod.rs:2290` · edge-case · older than the rewrite · review id 36-2
+
+**State:** fixed in batch 5, commit a982ad791.
 
 **Problem:** For a machine chosen on the stick, the list keeps only snapshots whose hostname equals the one in the stick's system.json. bko-backup keeps one repository per machine and passes the current host name as `--host`, so a renamed machine has snapshots under two names in its own repository. The rest are dropped, and nothing says so. The first one left is still tagged "newest".
 
@@ -1091,6 +1103,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `rescue/src/app/restore.rs:1151` · edge-case · older than the rewrite · review id flow-rescue-2, 37-2
 
+**State:** fixed on the branch feat/snapshots, commit 6e68a203c, not on this branch; it comes with that branch's merge.
+
 **Problem:** replan_after_wipe turns Back on the 'couldn't plan' screen into Go::Stay while the restore has no `end` and no run. restore_screen then calls replan_after_wipe again at once, and the same screen returns. Back from the passphrase screen that keys_again opens loops in the same way.
 
 **Why it matters:** Go on runs its stages one by one. After the boot stage's keys_done, close needs a new plan. If that plan fails each time (for example a failing disk makes the probe exceed the 300 s limit, or bko-holt answers with an error), Try again and Back both lead to the same screen. The user never reaches Failure or Done, so close isn't run, the restore log isn't saved (restore_ended isn't called), and no Power off or Restart is offered. Only Shell is left. try_again and no_entry use the same Back-to-Stay rule safely, because their restore already has an end and Stay shows Failure.
@@ -1105,6 +1119,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 52. Done never says that the next start asks for the passphrase the user chose
 
 `rescue/src/app/restore.rs:1805` · correctness · older than the rewrite · review id 37-1
+
+**State:** fixed in batch 5, commit a982ad791.
 
 **Problem:** done() adds DONE_PASSPHRASE ("At the next start, type the passphrase you chose for the disks.") only if self.keys isn't empty. keys_wiped_now (line 1640) clears self.keys as soon as the run's keys_done event is read. bko-holt sends that event in every committed boot stage. So by the time Done is drawn, the list is always empty.
 
@@ -1125,6 +1141,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/d9.rs:1448` · correctness · older than the rewrite · review id 07-3
 
+**State:** fixed in batch 5, commit e7ac9919e.
+
 **Problem:** The watchdog thread loops until `done` is set, and `done` is set only after every worker was joined with `h.join().unwrap()`. If a worker panics outside a guarded parser call, that unwrap panics in the scope's closure before `done.store(true)`. std::thread::scope then waits for all its threads, and the watchdog never ends. The worker's own panic isn't printed either, because IN_D9 is set on that thread and the hook only stores it.
 
 **Why it matters:** Input: the temporary directory fills up during the sweep, so one of the file writes in sweep_dev (create, set_len, write_all_at, all with unwrap) fails with ENOSPC. `cargo test` then hangs with no message until someone kills it. The watchdog doesn't help: it only looks at calls that are running, and `since` is 0.
@@ -1140,6 +1158,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/easyos.rs:724` · edge-case · older than the rewrite · review id 07-1
 
+**State:** fixed in batch 5, commit e7ac9919e.
+
 **Problem:** fscrypt_dirs lists every directory of the working partition first and visits each one later. A directory that is gone by the time it is visited gives Ok(None) from dir_flags (NotFound is allowed there). Then subdirs' read_dir fails with NotFound, and that error goes into `unread`. check_fscrypt turns any `unread` entry into an FSCRYPT refusal. The comment in subdirs says that one that can't be looked at any more is gone, but that rule covers only the short gap between readdir and lstat, not the much longer wait in `todo`.
 
 **Why it matters:** Live EasyOS writes its session straight to this partition (.session/session1 is the overlay's upper). Example: a browser removes a cache or temporary directory under .session/session1/root after its parent was listed and before the walk reaches it. The dump then fails with "whether the working partition's ... has an fscrypt policy couldn't be read (... No such file or directory)", although nothing is encrypted. The walk covers the whole partition, so the gap can be long. Running the dump again may or may not work.
@@ -1154,6 +1174,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 55. A refused plan reads every container head again for each target disk
 
 `holt/src/load/anew.rs:819` · performance · older than the rewrite · review id 09-1
+
+**State:** fixed in batch 5, commit 7af114bd1.
 
 **Problem:** `problems` calls `stuck(...)` inside its loop over the targets. `stuck` calls `older`, which calls `known` and then `looked_at` for all assemble and format places of ALL targets. Each place is read with O_DIRECT: 8 MiB for a file system, 48 MiB for a container (`CONTAINER_HEAD`), and a mirror's half on top. The answer depends only on `p.stage`, not on the target, so each round after the first reads the same data for the same result.
 
@@ -2608,6 +2630,9 @@ These fixes change what a restore writes, in the set-ups named.
 - 28: --reformat of a system that boots only from unified kernel images: the boot stage ends, failed before.
 - 32: OpenRC's conf.d/dmcrypt with a target= or swap= line that can't be read: the volume before it gets a keyslot for its own key file, not for the next one's; the unread volume gets none.
 - 33: FreeBSD, GELI: a key file in rc.conf's flags as -k/FILE, or in single quotes, is used; one that the flags name twice is used twice.
+- 45: a new backup with a mount point missing beside a mounted one: made, failed before. Where a mounted neighbour held only directories, it has that mount's own, not copies of them.
+- 47: a Mondo backup with a btrfs line of fstab that wasn't mounted: `load` mounts it, and the files that the backup has from there go into it; `unpack` stopped before, after the wipe.
+- 48: a Mondo backup with an F2FS whose only compression option is nocompress_extension=: made with compression and extra_attr, failed before.
 
 ### Choices for the user (the code has the first one)
 
@@ -2619,6 +2644,8 @@ These fixes change what a restore writes, in the set-ups named.
 - 24: on GNOME OS --removable still makes the UEFI entries, and a note says so; or it leaves them out, as on ZimaOS and Puppy.
 - 30: off Linux, an old data disk that now stands where the pool's log was isn't asked about, if it has no serial number and its partition has the log's start and size; or load compares the device's own GUID, and then asks about a log from an earlier restore too.
 - 41: a backup drive that stays in use for 30 s puts the run off (exit 4, `target_busy`), which systemd doesn't count as a failure; or the run fails (exit 1).
+- 46: a tab or carriage return in a tool's message becomes a space in bko-backup's report; or those two are kept.
+- 50: where the stick's repository ID matches, every backup in it is listed with its host name, another machine's too if two share the repository; or only those under the stick's host name are, and the others are counted.
 
 ### Faults seen beside the issues, not fixed
 
@@ -2631,7 +2658,6 @@ Found by reading, not proved, unless it says otherwise.
 - GELI settings in files that the user named in `loader_conf_files` and the like are missed, and the dump doesn't warn.
 - openSUSE's shim with no NVRAM entry, or only the fallback path, in a stick backup: load could run `bootctl install` over the shim.
 - Gentoo's uki layout with the UKIs on an XBOOTLDR /boot is refused, with advice that doesn't help.
-- bko-mondo, signs.rs, `grub_opens` takes only `y`, as in issue 18 (done with a later bko-mondo batch).
 - nilfs2's `cp=N` and bcachefs's `nochanges` in fstab, as in issue 19.
 - puppy.rs `frugal_dirs` and boot.rs `esp_inventory` skip names that aren't UTF-8, without a message.
 - Two bko-rescue tests (`..._keeps_the_log_pending`) fail when TMPDIR is in /mnt/bko-ram (shown; the base has it too).
@@ -2664,3 +2690,12 @@ Found by reading, not proved, unless it says otherwise.
 - Issue 115 asks for "no marker" where .disk is a plain file; since issue 44 that is refused (`unreadable`) on purpose.
 - The checks of issues 41 and 43 against a real kernel run only as root (tests/target_root.rs; the unit tests `words_files`).
 - test2's test_holt.py: five tests fail in one process after test_gate_holt_pins.py, which leaves another host table behind; alone they pass (shown; the base has it too).
+- bko-mondo: a place that a later mount hid during the backup isn't mounted by bko-holt, and the layout doesn't say so, so `unpack --layout` stops after the disks are erased (shown with bko-holt's plans: 206 of 5022 made-up machines). To decide: follow bko-holt's rule, or refuse such a backup before the wipe.
+- bko-mondo: a `noauto` line of fstab that names a Timeshift snapshot which isn't there counts as hiding what is below its place, and `unpack` stops in the same way (shown, 1 of 5022). The ignored test `load_mounts_the_places_that_the_layout_has` fails until this and the one above are fixed.
+- bko-backup: four or more staged directories with nearly 256 directories each reach the limit of 1024 open files, and the run stops with that cause (shown).
+- bko-backup: a line break in the path of a file system in the tree can still split a line of the report in run/report.rs `capture_line`, run/mod.rs, snap/ (lvm.rs, lvm_live.rs, zfs.rs, mod.rs), tree/prepare.rs `walk_automounts` and tree/restorable.rs; a user's own FUSE mount doesn't get there.
+- EasyOS: a directory with an fscrypt policy that is moved during the dump to where the walk has already been is missed, and the dump doesn't say so.
+- puppy.rs, `count_upper` passes over every error below the top without a message, so its counts can be too low.
+- bko-rescue: Done can speak of a passphrase that no restored disk asks for, if the encrypted disk was left out on a second try after the wipe.
+- bko-rescue: on Done with snapshots missing and encrypted disks, the warnings no longer fit; only their number is there, and Warnings shows them.
+- bko-rescue: with one backup that can't be read, the list says "1 backups in the list couldn't be read".

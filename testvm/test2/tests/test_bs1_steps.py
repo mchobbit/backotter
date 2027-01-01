@@ -1795,6 +1795,34 @@ class XCheck(unittest.TestCase):
             self.assertEqual(got[0], "FAIL", bad)
             self.assertTrue(got[1].startswith("1 AVC denials"), got)
 
+    def test_selinux_bazzites_own_denial(self):
+        """tuned's chcon passes on Bazzite alone, and hides no other."""
+        (self.root / "etc/selinux").mkdir(parents=True)
+        (self.root / "etc/selinux/config").write_text("SELINUX=enforcing\n")
+        (self.root / "sys/fs/selinux").mkdir(parents=True)
+        (self.root / "sys/fs/selinux/enforce").write_text("1")
+        self.fake("ausearch", 'cat "$T/audit"\n')
+        own = ('type=AVC msg=audit(1798772918.683:202): avc:  denied  { mac_admin } for  pid=1331 comm="chcon" capability=33  '
+               "scontext=system_u:system_r:tuned_t:s0 tcontext=system_u:system_r:tuned_t:s0 tclass=capability2 permissive=0\n")
+
+        def verdict(os_id, text):
+            (self.root / "etc/os-release").write_text(f'NAME="x"\nID={os_id}\nVERSION_ID=44\n')
+            (self.t / "audit").write_text("----\ntime->Fri Jan  1 03:08:38 2027\n" + text)
+            return self.go("selinux")[1]["selinux"]
+
+        got = verdict("bazzite", own * 2)
+        self.assertEqual(got[0], "PASS", got)
+        self.assertIn("2 of the OS's own", got[1])
+        for other in ("fedora", "ultramarine"):
+            self.assertEqual(verdict(other, own * 2)[0], "FAIL", other)
+        for bad in (own.replace('"chcon"', '"cp"'), own.replace("mac_admin", "mac_override"), own.replace("capability=33", "capability=32"),
+                    own.replace("scontext=system_u:system_r:tuned_t", "scontext=system_u:system_r:init_t"),
+                    own.replace("tcontext=system_u:system_r:tuned_t", "tcontext=system_u:object_r:unlabeled_t"),
+                    own.replace("tclass=capability2", "tclass=file")):
+            got = verdict("bazzite", own * 2 + bad)
+            self.assertEqual(got[0], "FAIL", bad)
+            self.assertTrue(got[1].startswith("1 AVC denials"), got)
+
     def test_snapper(self):
         (self.run_ / "baseline/manifest.tsv").write_text(
             ".snapshots\t0o40750\t0\t0\t0\t0\t-\t-\n.snapshots/1/info.xml\t0o100640\t0\t0\t1\t1\tab\t-\t-\t-\n"

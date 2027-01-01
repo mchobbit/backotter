@@ -88,7 +88,7 @@ FUNCTIONS = ["die", "check_passphrase", "layout_sfdisk", "fstab_module_disk", "d
              "crypttab_line", "fstab_text", "crypttab_text", "vconsole_rewrite", "x11_keyboard_text",
              "default_keyboard_text", "locale_gen_rewrite", "locale_conf_text", "initcpio_hooks", "initcpio_rewrite",
              "grub_cmdline", "grub_default_params", "grub_default_rewrite", "exec_sequence", "entropy_bytes",
-             "shellprocess_expand"]
+             "shellprocess_expand", "stale_entries"]
 
 
 def fstab_py(device, mountpoint, fs, options, check):
@@ -739,6 +739,56 @@ class Scripts(unittest.TestCase):
 def exe(path, text):
     Path(path).write_text(text)
     os.chmod(path, 0o755)
+
+
+class StaleEntries(Base):
+    """An earlier pearOS's firmware entries go before grub-install: GRUB
+    2.16's makes none when one with its loader's path is there (x13,
+    2027-01-01)."""
+
+    OLD = ("Boot000B* pearOS_NiceC0re\tHD(1,GPT,4cfaa895-c734-4bf4-a269-9e1ec67e7fb4,0x1000,0x96000)/"
+           "\\EFI\\pearOS_NiceC0re\\grubx64.efi\n")
+    OTHERS = ("BootCurrent: 0006\nTimeout: 0 seconds\nBootOrder: 0005,000B,0003,0006\n"
+              "Boot0003* Nitrux\tHD(1,GPT,56de3d6d-36b7-4e3c-9110-062650b542af,0x1000,0x32000)/\\EFI\\Nitrux\\grubx64.efi\n"
+              "Boot0005* Kubuntu\tHD(1,GPT,b52df6ef-c371-4be5-9910-f20dd4144c36,0x1000,0x96000)/\\EFI\\ubuntu\\shimx64.efi\n"
+              "Boot0006* BKO rescue\tHD(2,GPT,4ebd2890-9f01-42df-81a4-187e8a8286e6,0x1dabf0,0x2838)/\\EFI\\boot\\bootx64.efi\n"
+              "Boot0010  Setup\tFvFile(721c8b66-426c-4e86-8e99-3457c46ab0b9)\n"
+              "      dp: 04 01 2a 00 / 7f ff 04 00\n")
+
+    def block(self):
+        """The script's own lines, from the boot loader's step to grub-install."""
+        start = TEXT.index('step "the boot loader"')
+        return TEXT[start:TEXT.index("\n", TEXT.index("in_root grub-install", start)) + 1]
+
+    def run_block(self, nvram, fail=""):
+        # A fake in_root: efibootmgr -v prints NVRAM, the rest is logged.
+        log = self.tmpfile("")
+        rc, out, err = self.sh(
+            "step() { :; }\nEFI_ID=" + pinned("EFI_ID") + "\n"
+            'in_root() { if [[ $* == "efibootmgr -v" ]]; then cat "$NV"; else echo "$*" >>"$LOG"; [[ $* != "$FAIL" ]]; fi; }\n'
+            f"NV={self.tmpfile(nvram)} LOG={log} FAIL='{fail}'\n" + self.block())
+        return rc, out, err, Path(log).read_text().splitlines()
+
+    def test_earlier_entries_go_before_grub_install(self):
+        # By the label, and by the path alone in another case.
+        renamed = self.OLD.replace("000B", "00AC", 1).replace("* pearOS_NiceC0re", "* old", 1).replace("grubx64", "GRUBX64")
+        rc, out, err, calls = self.run_block(self.OTHERS + self.OLD + renamed)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calls[:-1], ["efibootmgr -q -b 000B -B", "efibootmgr -q -b 00AC -B"])
+        self.assertTrue(calls[-1].startswith("grub-install "), calls)
+        self.assertIn("NVRAM: deleting Boot000B (pearOS_NiceC0re)\n", out)
+
+    def test_other_systems_entries_stay(self):
+        rc, _, err, calls = self.run_block(self.OTHERS)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(calls), 1, calls)
+        self.assertTrue(calls[0].startswith("grub-install "), calls)
+
+    def test_failed_deletion_stops_the_run(self):
+        rc, _, err, calls = self.run_block(self.OLD, fail="efibootmgr -q -b 000B -B")
+        self.assertEqual(rc, 1)
+        self.assertIn("can't delete Boot000B", err)
+        self.assertEqual(calls, ["efibootmgr -q -b 000B -B"])
 
 
 class Guards(unittest.TestCase):

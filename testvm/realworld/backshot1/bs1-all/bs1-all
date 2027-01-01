@@ -102,7 +102,7 @@ FREE_MIB_MIN = 4096
 REST_MIN_KIB = 200 * 1024 * 1024
 REST_STORE = "/media/DantePool/backotter-backshots"
 REST_PROBE = ["m@chopin.local", "ssh", "-o", "BatchMode=yes", "m@bigfoot.local", "df", "-Pk", REST_STORE]
-WAIT_TYPED = "5400"
+WAIT_TYPED = "2700"
 RESTORE_LIMIT = "90"        # minutes: phase2's, and a cycle's
 KEXEC_CALL = "LINUX_REBOOT_CMD_KEXEC"       # in a script that boots its installer by kexec
 NO_SYSTEM = "{lane} shows no system: boot its stick: F12, on g3 Esc at 'leaving the stick'"

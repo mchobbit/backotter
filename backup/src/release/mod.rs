@@ -26,7 +26,7 @@ use manifest::{Entry, Manifest, Wrong};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek as _};
 use std::path::{Path, PathBuf};
 
 /// Held while the number kept is read, compared and written.  Two at once
@@ -99,6 +99,21 @@ pub struct Checked {
     first: bool,
     /// What it is older than, in words; None: it isn't.
     older: Option<String>,
+}
+
+impl Checked {
+    pub fn version(&self) -> &str {
+        &self.manifest.version
+    }
+
+    pub fn date(&self) -> &str {
+        &self.manifest.date
+    }
+
+    /// What it is older than, in words; None: it isn't.
+    pub fn older(&self) -> Option<&str> {
+        self.older.as_deref()
+    }
 }
 
 fn refused(code: &'static str, text: impl Into<String>) -> Stop {
@@ -249,6 +264,15 @@ fn signed(manifest: &Path, keys: &keys::Keys) -> Result<(Manifest, &'static str)
 ///
 /// It isn't that file, or others could change it: it may not be used.
 pub fn check_file<'a>(release: &'a Checked, path: &Path) -> Result<&'a Entry, Stop> {
+    check_open(release, path).map(|(_, entry)| entry)
+}
+
+/// `check_file`, and the open file that was checked, back at its start.
+///
+/// # Errors
+///
+/// As `check_file`.
+pub fn check_open<'a>(release: &'a Checked, path: &Path) -> Result<(File, &'a Entry), Stop> {
     // autorewritten
     let bad = |text: String| failed("bad_file", text);
     let want = release
@@ -292,7 +316,8 @@ pub fn check_file<'a>(release: &'a Checked, path: &Path) -> Result<&'a Entry, St
             want.sha256
         )));
     }
-    Ok(want)
+    file.rewind().map_err(|e| bad(format!("{name}: {e}")))?;
+    Ok((file, want))
 }
 
 /// `verify-release`: the checks, then the text to print.

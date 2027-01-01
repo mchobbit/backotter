@@ -136,6 +136,7 @@ fn command_of(line: &[u8]) -> Option<&'static str> {
         Command::Install { .. } => Some("install"),
         Command::Stick { .. } => Some("stick"),
         Command::StickRepair { .. } => Some("stick repair"),
+        Command::StickWrite { .. } => Some("stick write"),
         // These take no lock.
         Command::Help
         | Command::Version { .. }
@@ -810,6 +811,7 @@ mod tests {
             ("bko-backup install --switch", Some("install")),
             ("bko-backup stick --stick ab", Some("stick")),
             ("bko-backup stick repair", Some("stick repair")),
+            ("bko-backup stick write a.img", Some("stick write")),
             // These take no lock.
             ("bko-backup status", None),
             ("bko-backup --help", None),

@@ -392,8 +392,9 @@ if ! has_rule K-none; then
     if has_rule K-slackware; then
         for k in /boot/vmlinuz-*; do [ -f "$k" ] && [ ! -L "$k" ] && echo "$k"; done
     fi
-    # PCLinuxOS (pclinuxos.md): each /boot/vmlinuz-K (the link vmlinuz aside) with mkinitrd's
-    # initrd-K.img, a gzip newc cpio whose init nash runs ("no-initrd", "not-nash").
+    # PCLinuxOS (pclinuxos.md): each /boot/vmlinuz-K (the link vmlinuz aside) with its
+    # initrd-K.img ("no-initrd"): mkinitrd's, a gzip newc cpio whose init nash runs, or, since
+    # 2026-12-31, dracut's, which its lsinitrd tells ("unknown-maker": neither).
     if has_rule K-pclos; then
         for k in /boot/vmlinuz-*; do
             [ -f "$k" ] && [ ! -L "$k" ] || continue
@@ -401,7 +402,8 @@ if ! has_rule K-none; then
             if [ ! -s "$i" ]; then echo "$k no-initrd"; continue; fi
             case $(gzip -dc "$i" 2>/dev/null | cpio -i --quiet --to-stdout init 2>/dev/null | head -n 1) in
             '#!/bin/nash'*) echo "$k" ;;
-            *) echo "$k not-nash" ;;
+            *) if lsinitrd "$i" 2>/dev/null </dev/null | grep '^dracut modules:' >/dev/null; then echo "$k"
+                else echo "$k unknown-maker"; fi ;;
             esac
         done
     fi

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# make-test-release.sh [--arm64 HOST] OUT V...: whole releases of BackOtter to test with
+# make-test-release.sh [--arm64 HOST] [--image FILE] OUT V...: whole releases of BackOtter to test with
 # (docs/design/distribution.md, "Built (DI4)"): this checkout's bko-backup
 # with this host's bko-holt and rustic-bko, as the tarball, the .deb and the
 # .rpm, a stand-in for the rescue image, the signed manifest and the script
@@ -23,6 +23,9 @@
 # the end.  Its bko-holt and rustic-bko are read from HOST's
 # backotter-work/backup-bin.  The keys stay here, and all else is made here.
 #
+# --image FILE: a real rescue image, only read: a copy of it is the last V's amd64
+# image, instead of the stand-in's random bytes (testvm/stick-write-check.sh).
+#
 # FOR TESTS ONLY.  The keys are made here, without a password, and their
 # secret halves are deleted at the end: they sign nothing else, and no
 # released BackOtter accepts them.  They and the version go into a copy of
@@ -36,12 +39,16 @@
 # is missing.
 set -euo pipefail
 die() { echo "make-test-release: $*" >&2; exit 2; }
-ARM=
-if [[ ${1:-} == --arm64 ]]; then
-    ARM=${2:-}; [[ $ARM =~ ^[a-z0-9_]+@[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "--arm64 HOST: USER@NAME, not '$ARM'"
+ARM='' IMAGE=''
+while [[ ${1:-} == --* ]]; do
+    case $1 in
+        --arm64) ARM=${2:-}; [[ $ARM =~ ^[a-z0-9_]+@[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "--arm64 HOST: USER@NAME, not '$ARM'" ;;
+        --image) IMAGE=${2:-}; [[ -f $IMAGE ]] || die "--image FILE: a rescue image, not '$IMAGE'"; IMAGE=$(realpath -- "$IMAGE") ;;
+        *) die "unknown: $1" ;;
+    esac
     shift 2
-fi
-[[ $# -ge 2 ]] || die "usage: make-test-release.sh [--arm64 HOST] OUT V..."
+done
+[[ $# -ge 2 ]] || die "usage: make-test-release.sh [--arm64 HOST] [--image FILE] OUT V..."
 OUT=$(realpath -m -- "$1"); shift
 for v; do [[ $v =~ ^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$ ]] || die "V: X.Y.Z, not '$v'"; done
 [[ $(printf '%s\n' "$@" | sort -uV) == "$(printf '%s\n' "$@")" ]] || die "name each V once, the oldest first"
@@ -133,7 +140,7 @@ EOP
         build "$a"
         BKO_WORK=$W BACKUP_BUILD=$T/build "$T/src/stick/img-refresh-backup.sh" "$(cat "$T/src/COMMIT")" "$(platform "$a")"
         BKO_WORK=$W "$T/src/stick/backup-tarball.sh" --kinds tar,deb,rpm --out "$d" "$a"
-        head -c 67108864 /dev/urandom >"$d/$image"
+        if [[ -n $IMAGE && $a == amd64 && $v == "${!#}" ]]; then cp -- "$IMAGE" "$d/$image"; else head -c 67108864 /dev/urandom >"$d/$image"; fi
         (cd "$d" && sha256sum "$image" >>SHA256SUMS)
     done
     if [[ -z $prev ]]; then number=(--first); else number=(--previous "$prev/latest.json"); fi

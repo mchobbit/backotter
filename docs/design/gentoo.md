@@ -700,6 +700,10 @@ the user says so.
   (`HOLD_DAYS`, by `BUILD_TIME` in Portage's copy of the binhost's index).
   A new package, a rebuild, and a version whose builds have had other USE
   flags for 3 days (charset-normalizer 3.5.2) still stop the update by name.
+  When the plan with `--exclude` fails because the binhost's other builds need
+  a newer version than the installed one (2026-12-31: glibc 2.44-r9 not built,
+  2.44-r7 built and needed), only the version not built is masked, for that
+  update, and the plan is made once more.
   Not covered: a package the binhost stops building altogether is held back
   on every update, and only the `held back` line says so.
 - **Stage3 pruning.** A guest whose rebuild inputs were lost can't be

@@ -554,7 +554,8 @@ GuestTest2 gets:
   K-* and S-* rules see: `has_rule S-dnf-pclos && emit
   /etc/repo.d/*.repo` (and apt-rpm's sources, if any) beside the S-dnf
   line, and for K-pclos each `vmlinuz-K`, marked `no-initrd` without its
-  image and `not-nash` when the image's init isn't `#!/bin/nash`;
+  image and `unknown-maker` when neither mkinitrd (the image's init is
+  `#!/bin/nash`) nor dracut made it;
 - `guest/known-lines.json#dnf-pclos` lines from PC3's `--try` logs (the
   section is the guests' `pm`).
 
@@ -1485,6 +1486,29 @@ halves I, R and B, from `os/pclinuxos`, bko-holt 0b642f72, rustic-bko
 - The user: a run on any testbed counts for the gate (2026-12-14).
 - One check not applicable in both: failed units (init).  The restored system
   runs from `/dev/sda3` (kernel 6.18.64-pclos1).
+
+## What the 2026-12-31 update changed: dracut
+
+Found by GuestTest2 t2v-20261231T1624-089d, on both guests and both
+attempts. PCLinuxOS's repository now replaces mkinitrd and nash with
+`dracut-mkinitrd` and `dracut` (113-1pclos2027). The update keeps the old
+image as `/boot/initrd-K.img.mkinitrd` and makes the images again with dracut.
+
+- **Boot:** clean. dracut's initramfs hands its own `/dev/pts`, `/dev/shm`
+  and `/run` on, and the boot scripts mount all three again over them.
+  Harmless; `guest/limits.json` classes the three lines.
+- **GuestTest2's image check** (`K-pclos`) wanted a nash init in each
+  `initrd-K.img`; it takes dracut's too now, as its `lsinitrd` tells them.
+- **What still expects nash images:**
+  - SticTest1's check (`inner.sh`, `judge.py`), which fails without a nash
+    init. Not changed yet.
+  - bko-holt. With no `mkinitrd` package a dump says plain `dracut`, and load
+    runs `dracut --force --kver K` with no image name (`DRACUT_EACH_KERNEL`).
+    GRUB takes `initrd-K.img` before `initramfs-K.img`. **Not known:** which
+    of the two PCLinuxOS's dracut writes when none is named. If it is
+    `initramfs-K.img`, a restored system boots the source's own image, which
+    may lack the new machine's disk driver. HoltTest1 on an updated guest
+    settles it.
 
 ## Risks
 

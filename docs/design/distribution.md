@@ -8,7 +8,9 @@ DI1 is built, and its QEMU proof passed on debian13 and fedora44. DI2 (the
 guests, two of them arm64. DI3 (the manifest, `verify-release` and the keys'
 procedure) is built and tested, but no real key exists yet. DI4 (the script
 backotter-get) is built, and its proof passed on our hosts and in 30 amd64
-guests and two arm64 ones. No package is released or signed. Nothing else is built.
+guests and two arm64 ones. DI5 (`bko-backup stick write`) is built, and its proof
+passed in six amd64 guests, on virtual USB sticks only: no real stick was written
+yet. No package is released or signed. Nothing else is built.
 
 Labels: **[D…]** is a decision for the user, with a recommendation.
 **[A…]** is an assumption that a test must check.
@@ -47,7 +49,9 @@ are still offered for download); the systems `bko-backup setup` refuses in v1
   signed list of files (below, "Built (DI3)"). It has no keys yet.
 - **Upgrade and removal.** Since DI4 the script `backotter-get` does both, for
   the packages and the tarball's copy (below, "Built (DI4)").
-- **Missing.** No download site, and no USB stick writer. `https://kotter.dev/` answered 404 on 2026-12-27.
+- **The stick.** Since DI5 `bko-backup stick write IMAGE` writes a rescue image to a
+  USB stick (below, "Built (DI5)"). It takes signed images only, so it needs the keys too.
+- **Missing.** No download site. `https://kotter.dev/` answered 404 on 2026-12-27.
 - arm64: the scripts can make its bundle, but bko-backup.md (BB13) records none
   assembled or tested yet, and img-publish's set of images has no arm64 one.
   DI2 and DI4 tested arm64 packages, and DI4 the tarball.
@@ -157,7 +161,7 @@ and a third way: download, read, then run.
 ### Menu
 
 1. **Install or upgrade BackOtter.**
-2. **Get the rescue image.** (DI5 adds the offer to write it to a USB stick.)
+2. **Get the rescue image, and write it to a USB stick.** It asks before it writes.
 3. **Try it without installing.**
 4. **Remove BackOtter.**
 
@@ -209,19 +213,32 @@ on a machine with no network.
 ## Writing the USB stick
 
 This erases a disk, so it belongs in bko-backup (Rust, tested), not in the
-script: `bko-backup stick write IMAGE`.
+script: `bko-backup stick write [--manifest FILE] [--device /dev/X] IMAGE`, as root.
 
-- It lists only removable or USB disks, with model, size and serial. It
-  refuses any disk that the running system uses. It asks the user to type the
-  word `ERASE`.
-- **A stick that is already BackOtter's** may hold things a raw write destroys:
-  other machines' settings on the config partition, and whole backups on
-  partition 4 (stick-backup.md). It refuses a stick with a partition 4. It
-  copies the config partition's `backotter/` folder off first and puts it back
-  afterwards, checking it.
-- It reads the stick back and compares it with the image before saying "done".
-- Then, if setup has been done, it runs the existing `bko-backup stick`, so the
-  stick knows this machine.
+- **Which stick.** It looks only at disks on USB. One stick that calls itself removable is
+  taken; with several, or with a USB hard disk or SSD, the user names it with `--device`.
+  It refuses a disk that the running system uses, or that /etc/fstab or /etc/crypttab
+  names. Only a desktop's mount (below /media or /run/media) is closed, after the question.
+- **The question** shows the stick's model, size and serial and what is on it. Only the word
+  `ERASE`, typed at a terminal, starts the write. No option skips it.
+- **The image** must be signed, and released for this kind of computer (Linux, and its architecture).
+- **The backup drive** of this computer is never erased, even when it is a USB stick. While
+  that drive isn't found, a stick with something locked on it (LUKS, LVM, RAID, bcache), or that
+  can't be read, is refused: it may be the drive.
+- **A stick with backups on it** is refused. A BackOtter stick's partition 4 holds whole
+  backups (stick-backup.md), so any partition after the settings partition counts, and so
+  does the label `BKOBACKUP` anywhere. Another computer's backup drive is refused when BackOtter
+  can look into it: a FAT, or one that a desktop mounted. Else the question says that BackOtter
+  can't look into it, and the user must be sure that it is no backup drive.
+- **A BackOtter stick for Linux** keeps its own files. The settings partition's `backotter/`
+  folder is saved on this computer's disk first and put back afterwards, and each file is compared.
+  What else is on that partition is lost, and the question names it. A stick of another platform,
+  or one whose settings can't be read, is refused, with the command that clears it. More than
+  192 MB of own files is refused too.
+- The image is written, its first MiB last, and all of the image is read back from the stick and
+  compared before it says "compared". A stick that was pulled out before that starts nothing, and
+  the same command run again makes it good.
+- Then, if setup has been done, it does what `bko-backup stick` does, so the stick knows this computer.
 
 ## Trust
 
@@ -294,13 +311,13 @@ These need an answer from someone qualified; this spec only names them.
 | DI2 (built) | `.deb` and `.rpm` from the backup-bin set; removal | install, setup, run, upgrade, remove in debian13, ubuntu26, a Fedora guest with SELinux on, and leap16 |
 | DI3 (built) | the manifest, `verify-release`, the keys' procedure | tests with a wrong key, an altered file and an older release |
 | DI4 (built) | the script: install, upgrade, remove, try, cache | `dash`, `bash` and busybox `sh`; every guest family, and a cut-off at each step |
-| DI5 | `bko-backup stick write` | QEMU USB disks: a blank one, one with settings, one with partition 4, the system's own disk |
+| DI5 (built) | `bko-backup stick write` | QEMU USB sticks in six guests: blank, with files, with settings, with backups, in use, pulled out and killed at each step, and the system's own disk |
 | DI6 | release.sh, repositories, staging site | a full release to staging, installed from there |
 | DI7 | the bundle on the Linux image | an image round; install and run from the stick with no network |
 | DI8 | the public site and the first release | the user's go, after the legal checks |
 
-DI1, DI3 and DI5 don't depend on each other. DI2 needs DI1. DI4 needs DI1 to
-DI3. DI7 can come later.
+DI1 and DI3 don't depend on each other. DI2 needs DI1. DI4 needs DI1 to DI3.
+DI5 needs DI3. DI7 can come later.
 
 ## Built (DI1)
 
@@ -475,8 +492,8 @@ and the licence text names "BackOtter" as copyright holder.
 ## Built (DI3)
 
 Code: stick/release_manifest.py writes the manifest, backup/src/release/ checks it
-(DI5 needs only its `Here::this_machine`, `checked` and `check_file`. The last gives the
-file's entry: DI5 must refuse any but kind `image`, platform `linux` and the right `arch`).
+(DI5 uses its `checked` and `check_open`, and refuses any file but one of kind `image`,
+platform `linux` and this computer's `arch`).
 Tests: test_release_manifest.py, the unit tests and backup/tests/release_whole.rs,
 with keys made for tests only. The user's part: docs/release-keys.md.
 
@@ -691,7 +708,7 @@ accepts it, and it started a backup that passed.
 | Q1 | a command that upgrades the tarball's copy without setup's questions | yes, `bko-backup install` |
 | Q2 | changes while a backup, check or setup runs | none, not even by a package |
 | Q3 | a tarball's copy where a package would fit | asks, default no, until DI6 |
-| Q4 | what `--yes` covers | only "Go on?": no setup, no switch, no image |
+| Q4 | what `--yes` covers | only "Go on?": no setup, no switch, no image after an install, and no stick |
 | Q5 | kept images when BackOtter is removed | stay; the script names them |
 | Q6 | the image where BackOtter isn't installed, or for another system | a plain file in the current folder |
 | Q7 | "try it" also offers a shell as root | yes, asked first |
@@ -701,9 +718,9 @@ accepts it, and it started a backup that passed.
 | Q11 | the guests of the proof | the amd64 ones in backotter-get-check.sh; two arm64 ones on Bigfoot, only with the user's word (given for this proof, 2026-12-29) |
 | Q12 | `/usr/local/bin` that other users can write in | the install goes on, without the link `backotter-get` there |
 
-**For DI5, the stick:** an image is kept as `/var/cache/backotter/images/I/`, with its
-`latest.json` and `latest.json.minisig` beside it: check it with these and `--older`. In the
-script, `write_stick` is the place that starts `bko-backup stick write`.
+**The stick (DI5):** an image is kept as `/var/cache/backotter/images/I/`, with its
+`latest.json` and `latest.json.minisig` beside it, by which `bko-backup stick write` checks it.
+In the script, `write_stick` starts that command.
 
 **For DI6, release.sh:**
 - After the signature was checked it runs `stick/release_script.py --manifest latest.json
@@ -722,6 +739,121 @@ Debian 13 and Fedora 44; a download from the real site; a real install on the gu
 refused. run0 and Qubes are in no guest's steps (that guest has no network): only
 test_backotter_get.py covers them, with stand-ins.
 
+## Built (DI5)
+
+Code: backup/src/stick/: image.rs (the command), raw.rs (writes and compares), kept.rs (a
+BackOtter stick's own files), and find.rs, live.rs and cmd.rs, which `bko-backup stick` shares.
+The script's part is `write_stick` in stick/backotter-get.sh. Tests: the unit tests,
+backup/tests/stick_image.rs and run_whole.rs, as root stick_image_root.rs, and
+test_backotter_get.py.
+
+**Until the user makes the release keys,** `stick write` ends with `no_release_keys`
+(exit 3) in every build but the proof's.
+
+**Exit statuses:** with 2, 3 and 4 nothing was erased.
+- 0: written and compared, and all else done. Without setup, or before the first checked backup,
+  this computer's record isn't on the stick yet: it says so.
+- 1: failed or stopped, or the image or its list isn't what was signed. After `ERASE` it says
+  whether the stick was erased.
+- 2: bad words, no terminal, the disk must be named, or damaged settings on this computer.
+- 3: refused. 4: busy, or no stick.
+- 5: the image on the stick is good, but this computer's record or the stick's earlier settings
+  aren't on it, or it isn't seen as a BackOtter stick. It says what to do.
+- 130: Ctrl-C at the question. Nothing was erased.
+
+**When it is cut** (a stick pulled out, Ctrl-C, a power cut):
+
+| Cut while | The stick then |
+|---|---|
+| its own files are saved | is unchanged |
+| the image is written or compared | has empty first 4 KiB, so no computer starts from it |
+| its own files go back | starts a computer, without its earlier settings. Ctrl-C doesn't stop this step |
+
+Once erasing began, its own files are in `/var/lib/backotter/stick-saved`, for root only. The next
+run puts them on the same stick, or on another that has no BackOtter settings of its own. It never
+puts them over another stick's.
+
+**Known limits:**
+- It is no safe wipe. Only the image's bytes and the disk's last MiB are overwritten, so old
+  files after them can still be dug out.
+- Backups that an earlier raw write (`dd`) already hid behind an image aren't looked for. The
+  question warns of them.
+- Another computer's backup drive that isn't mounted, and isn't a FAT, is not refused: an ext4,
+  btrfs or LUKS one, for example. The question only warns that BackOtter can't look into it.
+- A program that has the disk open without claiming it (a virtual machine, `dd`) isn't seen.
+- Another card put in the same reader during the write is noticed at the next step, after at most
+  16 MiB. A kernel before 5.15 has no number for that (`diskseq`): there it isn't noticed, and the
+  other card is written to.
+
+**To test:** testvm/stick-write-check.sh RUN GUEST RELEASES [CASE...] plugs virtual sticks
+into a guest, writes them, and reads them on the host. RELEASES comes from
+`testvm/make-test-release.sh --image FILE OUT V1 V2`, where FILE is an image that
+`make-img.sh --test` made: V2 gets it, and V1 random bytes. On debian13 the stick of case 5 is then
+also started by UEFI and BIOS. The driver lists its cases and guests. It never touches a USB
+device of the host.
+
+**The proof** passed in the night of 2026-12-31, in six amd64 guests under QEMU, with virtual USB
+sticks (`usb-storage`), a real Linux image and throwaway keys. The release was built from main at
+24e8fea18 plus DI5. The faults that a first round found were mended before the second.
+
+| Guest | Why this one | Proved |
+|---|---|---|
+| debian13 | systemd | cases 1 to 21: all below but the automounter |
+| kubuntu2604 | udisks, as on a desktop | 1 to 4, each cut, and an automounter that mounted nothing during a write, also one of over 10 minutes |
+| alpine325 | busybox and mdev, no udev | 1, 2, 4, 9, each cut, 17 |
+| devuan6, slackware15 | no systemd; slackware15 has the oldest kernel, 5.15 | the same |
+| rocky10 | SELinux | 1, 4, 5 |
+
+- **Written:** a blank stick (1), one that a desktop mounted (2), a BackOtter stick, whose files all
+  came back (4), one with this computer's record (5), and a USB disk named with `--device` (21).
+- **Refused, and not a byte changed:** backups on the stick (6), the system's disk and the backup
+  drive (7), a disk in use or unfit (8), two sticks until one is named (9), any answer but `ERASE`
+  (10), a wrong image (11), a run beside a backup or another write (15), and another stick put in at
+  the question (18). The system's own disk was refused, but not compared. A mount that a program
+  uses stays (3).
+- **Each cut** (12, 13): pulled out, Ctrl-C and `kill -9`, at 5%, at 50%, while comparing and while
+  the files go back; Ctrl-C and `kill -9` also while they are saved. Then a power cut at 50% (14).
+  The same command run again made each stick good. (Ctrl-C while the files go back stopped nothing:
+  they were all back.) After a cut, another stick that had files of its own was refused (17).
+- **The rest:** `backotter-get image` answered yes (16), the commands that a refusal says to type
+  (19), and an image that is no BackOtter stick, which ends with 5 (20).
+- **It starts:** the stick of case 5 on debian13 started a virtual computer by UEFI and by BIOS, and
+  bko-holt there accepted it with this computer's record.
+- 11, 20 and, on devuan6 and slackware15, all cuts but two (12-back, 13-int-back) passed in the first
+  round only, so before the last changes to the program.
+- As root in a debian13 guest, stick_image_root.rs passed. The runs are named `di5-r2-*` and
+  `di5-k2-*`, those of the first round `di5-*`. Their logs are in `~/backotter-work/stick-check` on
+  the host of each run.
+
+**Not proved:**
+- A real USB stick or card reader, and a real computer started from the stick.
+- arm64: no guest was run. That an arm64 image is refused on amd64 has only a unit test: the
+  test releases had no such image.
+- Two sticks with the same serial number, or with none: QEMU gives each one its own. Only a unit
+  test has two without one.
+- A kernel without `diskseq` (before 5.15).
+- The driver has no case for a card swapped in a reader during the write. That was tried once, apart
+  from this, in a debian13 guest with a small test program: the other card stayed unchanged.
+- DI4's guest runs weren't repeated with the changed script. Case 16 ran on debian13 only.
+
+**Defaults** (`DECISION(...)` in the code), not asked yet, the most important first:
+
+| Name | Choice | Alternative |
+|---|---|---|
+| `stick-write-no-skip` | only `ERASE` at a terminal starts it; no option | an option for scripts |
+| `stick-write-signed-only` | only a signed, released image; none for one's own | an option, said loudly |
+| `stick-write-usb-only` | only disks on USB, so no built-in card readers | `--allow-fixed-disk`, as `stick` has |
+| `stick-write-hard-disk` | a USB hard disk or SSD must be named with `--device` | offer it like a stick |
+| `stick-write-desktop-mount` | only mounts below /media and /run/media are closed, after `ERASE` | the user unmounts |
+| `stick-write-locked-drive` | a locked or unreadable volume is refused while the backup drive isn't found | show it, and let the user decide |
+| `stick-write-keeps` | from Linux sticks only: all of `backotter/` but `stick.json`, `bin/` and `stick-backup/`; the rest is lost, and named | keep all files; other platforms' too |
+| `stick-write-same-id` | the stick keeps its `stick_id`, or gets one with its files | always a new one |
+| `stick-write-saved` | one saved copy, root's, until it is back; it may go onto another stick | one for each stick |
+| `stick-write-hidden-backups` | backups hidden by an earlier `dd` aren't looked for; the question warns | search the disk, as `bko-stick-backup` does |
+| `stick-write-status-5` | 5 when the image is good but the record or the settings aren't on it | 0 with a warning |
+| `stick-write-fstab` | a stick named in fstab or crypttab is refused | show it in the question |
+| `get-stick-asks` | the script asks, default no; `--yes` only prints the command | `--yes` starts it |
+
 ## For users (for the site, later)
 
 | | Type this |
@@ -729,6 +861,7 @@ test_backotter_get.py covers them, with stand-ins.
 | Install | `curl -fsSL https://kotter.dev/sh \| sh -s -- install` |
 | Upgrade | `backotter-get install` |
 | Get the rescue image | `backotter-get image` |
+| Write the stick | `backotter-get image` |
 | Try it without installing | `curl -fsSL https://kotter.dev/sh \| sh -s -- try` |
 | Back to an older version | `backotter-get install --version V` |
 | Remove | `backotter-get remove` |

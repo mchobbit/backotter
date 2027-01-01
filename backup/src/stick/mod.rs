@@ -22,16 +22,22 @@
 //!   `schema_warnings`: said, and the stick still written.
 //! - cmd.rs: `bko-backup stick`, `stick repair`, and the run's steps 8 (the
 //!   sticks' copies read, before the backup) and 16 (the stick written).
+//! - image.rs: `bko-backup stick write`, which erases a stick and puts the
+//!   rescue image on it; raw.rs, the writing and comparing; kept.rs, a
+//!   `BackOtter` stick's own files, saved before and put back after.
 //! - live.rs: the machine's `Media` (mount, umount, statvfs, fsck.vfat,
-//!   mkfs.vfat, the terminal).  fixture.rs: a test's.
+//!   mkfs.vfat, the terminal, a whole disk taken).  fixture.rs: a test's.
 
 pub mod cmd;
 pub mod find;
 #[doc(hidden)]
 pub mod fixture;
 pub mod good;
+pub mod image;
+pub mod kept;
 #[cfg(target_os = "linux")]
 pub mod live;
+pub mod raw;
 pub mod write;
 
 use crate::exit::{Exit, Stop};
@@ -56,6 +62,9 @@ pub const REPORTS: &str = "backotter/reports";
 /// The biggest `stick.json`, marker or `.sha256` read, in bytes (bko-holt's
 /// `SMALL_MAX`).
 pub const SMALL_MAX: u64 = 64 << 10;
+
+/// What a `Media` says that has no such call.
+const CANT: &str = "this host can't do that";
 
 /// What the stick code asks of the machine: its sysfs, `/dev` and `/proc` as
 /// bko-holt reads them, and the mounts and tools it needs.  Every mount is
@@ -107,9 +116,40 @@ pub trait Media {
     ///
     /// It isn't installed or failed.
     fn mkfs(&mut self, dev: &str, label: &str, serial: &str) -> Result<(), String>;
-    /// Asks PROMPT at the terminal: whether `YES` was typed.  No terminal:
-    /// no.
-    fn confirm(&mut self, prompt: &str) -> bool;
+    /// Asks PROMPT at the terminal: whether WORD was typed after it, exactly.
+    /// No terminal: no.
+    fn confirm(&mut self, prompt: &str, word: &str) -> bool;
+    /// Whether a person sees what is asked, and can answer: standard error and
+    /// standard input are both a terminal.
+    fn at_terminal(&self) -> bool {
+        false
+    }
+    /// Unmounts what is mounted at AT, in the system's namespace and in the
+    /// tool's.  Never by force, never lazily.
+    ///
+    /// # Errors
+    ///
+    /// It is in use, or `umount` failed.
+    fn unmount_for_all(&mut self, _at: &str) -> Result<(), String> {
+        Err(CANT.into())
+    }
+    /// Takes the whole disk D for this program alone, to write it.
+    ///
+    /// # Errors
+    ///
+    /// Why not, in words to go after the disk's ("is in use ...").
+    fn take(&mut self, _d: &find::Disk) -> Result<raw::Taken, String> {
+        Err(CANT.into())
+    }
+    /// Has the kernel read D's partition table again.  PARTS: waits until
+    /// partitions show, too.
+    ///
+    /// # Errors
+    ///
+    /// It couldn't, or none showed.
+    fn reread(&mut self, _d: &find::Disk, _parts: bool) -> Result<(), String> {
+        Err(CANT.into())
+    }
     /// Makes sure that DEV (a partition) is still the block device DEVNO
     /// (`M:N`), and free: opened exclusively (`O_EXCL`) and closed again,
     /// which fails while any mount or holder has it, in any mount namespace.
@@ -647,7 +687,7 @@ mod tests {
         fn mkfs(&mut self, _: &str, _: &str, _: &str) -> Result<(), String> {
             unreachable!("not update's")
         }
-        fn confirm(&mut self, _: &str) -> bool {
+        fn confirm(&mut self, _: &str, _: &str) -> bool {
             unreachable!("not update's")
         }
     }

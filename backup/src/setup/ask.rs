@@ -1001,10 +1001,16 @@ pub fn at_prompt() -> AtPrompt {
     AtPrompt(tty::Prompt::start())
 }
 
+/// Throws away what was typed at the terminal F and not read yet: it answers no
+/// question that wasn't shown.  False: it couldn't.
+pub fn drop_typed(f: &impl std::os::fd::AsRawFd) -> bool {
+    tty::drop_typed(f.as_raw_fd())
+}
+
 /// Whether a prompt waits, and echo off on the terminal while a password is
 /// typed: what the signal handler must know and put back.
 mod tty {
-    pub(super) use echo::Echo;
+    pub(super) use echo::{Echo, drop_typed};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A prompt waits for the person.
@@ -1072,6 +1078,7 @@ mod tty {
         };
         const ECHO: u32 = 0o10;
         const TCSANOW: c_int = 0;
+        const TCIFLUSH: c_int = 0;
 
         // SAFETY: glibc's and musl's prototypes; Termios is laid out as
         // their struct termios (x86_64 and aarch64 alike), with spare
@@ -1079,6 +1086,12 @@ mod tty {
         unsafe extern "C" {
             fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int;
             fn tcsetattr(fd: c_int, when: c_int, t: *const Termios) -> c_int;
+            fn tcflush(fd: c_int, what: c_int) -> c_int;
+        }
+
+        pub(crate) fn drop_typed(fd: c_int) -> bool {
+            // SAFETY: tcflush takes no pointer.
+            unsafe { tcflush(fd, TCIFLUSH) == 0 }
         }
 
         /// The terminal whose echo is off (-1: none), for the signal
@@ -1169,6 +1182,10 @@ mod tty {
         }
 
         pub(super) fn put_back() {}
+
+        pub(crate) fn drop_typed(_fd: i32) -> bool {
+            false
+        }
     }
 }
 
@@ -2182,7 +2199,7 @@ pub(crate) mod tests {
 
     /// The echo of a pseudo-terminal.
     #[cfg(target_os = "linux")]
-    mod echo {
+    pub(crate) mod echo {
         use super::super::{Ask, Stop, Terminal, interrupted_at_prompt, no_answer, tty};
         use super::{TempDir, one_at_a_time};
         use std::fs::File;
@@ -2227,7 +2244,7 @@ pub(crate) mod tests {
         }
 
         /// A new pseudo-terminal, echo on: the person's side, setup's.
-        fn pty() -> (File, File) {
+        pub(crate) fn pty() -> (File, File) {
             // autorewritten
             let person = File::options().read(true).write(true).open("/dev/ptmx");
             let person = person.unwrap();

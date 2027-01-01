@@ -585,7 +585,7 @@ impl Groups<'_> {
             }
         };
         drop(&["storage", "lvm", "volume_groups"], &mut |g| {
-            let out = self.groups.iter().any(|x| *x == g);
+            let out = self.groups.contains(&g);
             let inside = all(g, &["physical_volumes"], Some("device"));
             if inside && !out {
                 with.push(format!("the volume group {}", named(g, "name")));
@@ -1092,7 +1092,7 @@ impl Builder<'_> {
 /// TEXT, fstab's lines or crypttab's (TABLE), with `nofail` in the options of
 /// each that is one of LINES.  Every other line, and the rest of these, stays
 /// byte for byte.  One that has it stays as it is, as after a boot stage that
-/// was stopped.  AS_DUMPED: how the dump has a line's text.
+/// was stopped.  `AS_DUMPED`: how the dump has a line's text.
 pub(crate) fn with_nofail(
     text: &str,
     table: &str,

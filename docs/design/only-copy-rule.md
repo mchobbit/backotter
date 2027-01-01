@@ -35,7 +35,9 @@ partition of a data disk on an ordinary system), not each combination.
 
 A restore onto a disk that holds something **right now** which the dump lists and the
 backup lacks is refused, until `--accept-empty` names it or `--leave-out-disk` leaves
-its disk out. Onto a blank or other disk, a note.
+its disk out. Onto a blank or other disk, a note. A volume group that `--leave-out-vg`
+leaves out is no exception: its disk is wiped, so `--accept-empty` with the device that the
+group is on is asked for too.
 
 | Not refused | How the code knows |
 |---|---|

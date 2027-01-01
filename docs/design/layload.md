@@ -575,7 +575,9 @@ live on.
     refusal is about that.)
   Each refusal says what to do on the source before a new dump: `vgimport`,
   `vgrename`, or `pvresize`.  It names `--leave-out-disk` too where load
-  takes that.  Without the source there is no way on for such a layout.
+  takes that.  If the source is gone, `--leave-out-vg` restores everything
+  but the group; the refusal gives the words to type, or says why the system
+  can't do without the group ("Command line" below).
   The seqno: vgcfgrestore commits the file's seqno + 1, and each of close's
   `lvchange`s (read-only, activation skip) one more (lvm2 2.03.31).  The
   restored root's `/etc/lvm/backup/VG` is the source's, at the source's
@@ -1349,6 +1351,8 @@ wasn't running then, and an LVM PV of no volume group in the dump.  Close's
 row then reads done and says which isn't there and why ("/dev/vdb2 has no
 LUKS container: ..."), and `close` ends 0 and prints the same, also in its
 log.  Anything else that isn't there is a failure, named alone.
+A volume group that `--leave-out-vg` left out is said there too, with its
+volumes, where they were mounted and what the backup has of them.
 Close's other steps ask first too: each md member's `bko-holt
 md-lbs` runs only when `mdadm --examine` finds a superblock on it (a member
 of an array assemble never made has none, and is skipped, said, 0), and an
@@ -1395,7 +1399,7 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
             [--accept-empty VG/LV]... [--accept-luks-defaults DEV]...
             [--no-inactive-bes]
             [--no-nvram] [--removable]
-            [--leave-out-disk SRC]...
+            [--leave-out-disk SRC]... [--leave-out-vg NAME|UUID]...
             [--only-disk DISK]... [--exclude-disk DISK]...
             [--repo REPO [--password-file FILE] [--snapshot ID]
              [--archiver PROGRAM]]
@@ -1485,6 +1489,51 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   a container made so, its passphrase's keyslot is PBKDF2 (GRUB before 2.14
   opens no argon2id one).
   Each stage needs the same.
+- `--leave-out-vg NAME|UUID` (the user, 2027-01-01; load/leftvg.rs): for a
+  volume group that LVM can't make or activate ("assemble" above), when the
+  source is gone and nobody can put the group right there.  The refusal stays
+  the default and names this option.
+  - **What is made:** nothing of the group, nor of what was on its volumes
+    alone (a container, an array, another group).  The partition, array or
+    container that it was on is made and left blank.  Everything else is
+    restored as without the option.
+  - **What is said:** the plan names the group, its volumes and where they
+    were mounted, and says what the backup has of them.  Close says it again.
+    A restore that made the rest ends with exit 0; anything else missing is
+    still a failure.
+  - **Files that the backup has** of a filesystem there go into the filesystem
+    above, as with `--leave-out-disk`.  That one needs the room: load doesn't
+    check it, and the plan says how much they took on the source, if the dump
+    has the figure.  An image of a volume stays in the backup.
+  - **The start of the restored system:** the boot stage adds `nofail` to the
+    group's lines in /etc/fstab (swap too, and bind mounts of something in
+    there) and /etc/crypttab, with `bko-holt rewrite --nofail`.  Without that
+    the system would stop at its first start.  `--leave-out-disk` only tells
+    the user to do it.  No other line changes, and none that has `nofail`,
+    `noauto` or `x-systemd.automount`.  A line with an identifier that the dump
+    has on no device gets it too, if the dump couldn't look into a volume of
+    the group: it may be there.  What something else mounted (a mount unit, a
+    script) stays as it is, and the plan says so.  With `resume=` on the
+    kernel's command line for swap in the group, each start may wait for it
+    for a while; the plan says so.
+  - **Refused, with the reason:** for a group that load can make; where the
+    system's own /, /usr, /boot, /var, /etc or the like is on the group, or may
+    be, or what the initramfs mounts; where the kernel's command line names the
+    group; where something that is restored is partly on it (an array, a btrfs,
+    another group, an XFS's log), or an imported ZFS pool is on it at all; and
+    where the group has such a line but load can't edit the file (NixOS and
+    Guix System make it anew; KDE Linux, SteamOS and the others with a boot
+    stage of their own).
+  - **Two groups of one name:** give the UUID.  Only that one is left out, and
+    the other is made.
+  - **An only copy:** a target that this run wipes may hold the group right
+    now.  If the backup has nothing of one of its volumes, that is refused
+    until `--accept-empty` names the group's device (`only_copy`,
+    only-copy-rule.md).
+  - Each stage needs the same: all of them, and `status`, then work from one
+    layout without the group, so also after a reboot and in a run again after
+    a stop.
+  - bko-rescue and the rescue stick don't offer it: run load by hand.
 - `--leave-out-disk SRC`: a backup that is the system's own tree only:
   SteamOS (steamos.md), and since 2026-12-15 (audit r2bugreport-1, -2;
   load/unbacked.rs) KDE Linux, Tiny Hat, Puppy, EasyOS and Ubuntu Core,

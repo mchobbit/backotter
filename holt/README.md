@@ -1057,6 +1057,18 @@ Where crypttab's key file came before the passphrase in the source's header,
 the new passphrase's keyslot still costs what the passphrase's did there, not
 what the key file's did (docs/design/layload.md, "Keys follow the original system").
 
+LVM refuses to make or activate some volume groups again: an exported one, the
+second of two with the same name, and one with a physical volume bigger than its
+device.  `plan` refuses a layout with such a group and says what to do on the
+source before you dump again.  If the source is gone, `--leave-out-vg NAME` (of
+two with the same name, the UUID; every stage the same) restores everything but
+that group.  What it was on is made and left blank.  The plan, and close at the
+end, say what is missing and what the backup has of it.  The boot stage gives
+the group's lines in /etc/fstab and /etc/crypttab `nofail`, so that the system
+starts without them.  `load` refuses the option for a group that it can make,
+and where the system needs the group, such as for its / or /usr
+(`src/load/leftvg.rs`).
+
 A volume group whose LVM metadata the dump couldn't read on any of its PVs
 (a PV's content has `metadata_error`) isn't in `storage.lvm`: `dump` warns of
 it, and where a filesystem in it was mounted, `plan` refuses the layout and

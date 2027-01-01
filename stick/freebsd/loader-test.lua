@@ -157,6 +157,14 @@ local function run(env, keys, broken)
 			assert(path:find("wall") or path:find("ledge") or path:find("otter%-") or path:find("small%-") or
 			    path:find("night%-%d%.") or (wide == w and high == h), path .. " is scaled")
 			assert(wide * high * 4 <= 34000000, path .. " takes too much memory")
+			-- The wall comes first; what is drawn again later, where the countdown was, must leave the menu alone.
+			if path:find("card") then
+				s.card = { x, y, x2, y2 }
+			elseif path:find("wall") and x == 0 then
+				s.card = nil
+			elseif path:find("wall") and s.card then
+				assert(x >= s.card[3] or x2 <= s.card[1] or y >= s.card[4] or y2 <= s.card[2], path .. " over the menu")
+			end
 			s.pictures = s.pictures + 1
 			seen[path:match("[^/]*$")] = true
 			return true

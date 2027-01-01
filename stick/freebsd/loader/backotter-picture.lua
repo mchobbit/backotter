@@ -185,8 +185,13 @@ end
 function M.count(n)
 	local x, y = W - at.count_width - at.count_height // 2, top + at.count_height // 3
 	if n == nil or n > 99 then
-		local y2 = at.upright and H - H * 6 // 100 - W * 930 // 1280 + 1 or px(places.bands[2]) + 1
-		gfx.fb_putimage(DIR .. "wall-1.png", x, top, W, y2, NOSCROLL)
+		if at.upright then
+			-- The wall's first picture reaches down behind the menu there.  Up here it is still all white.
+			printc(CSI .. "38;5;231m")
+			gfx.fb_drawrect(x, top, W, y + at.count_height, 1)
+		else
+			gfx.fb_putimage(DIR .. "wall-1.png", x, top, W, px(places.bands[2]) + 1, NOSCROLL)
+		end
 		return
 	end
 	put((n > 9 and "count2-" or "count-") .. at.count, x, y)

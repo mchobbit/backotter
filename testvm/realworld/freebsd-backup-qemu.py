@@ -169,7 +169,8 @@ class Talk:
     def __init__(self, v: Vm, args: str = "", first: str = "") -> None:
         self.v = v
         v.con.buf = b""
-        v.con.send(f"{first} sh -c 'echo $$ >/tmp/pid; exec bko-stick-backup {args}'; echo DO'NE':$?\n")
+        # (As the console does first: bko-rescue on the PC's own screen has looked at the stick's backups, mounted.)
+        v.con.send(f"bko-holt store release --all >/dev/null 2>&1; {first} sh -c 'echo $$ >/tmp/pid; exec bko-stick-backup {args}'; echo DO'NE':$?\n")
 
     def wait(self, pat: str, timeout: float = 300) -> str:
         """What came up to PAT, or the end of the run."""

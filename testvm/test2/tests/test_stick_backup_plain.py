@@ -340,6 +340,30 @@ class MissingDevice(Fakes):
         self.assertIn("REASON=fstab: /data's device LABEL=data isn't here", out)
         self.assertNotIn("WENT ON", out)
 
+    def noted(self, *fstab):
+        self.put("fstype", "/dev/vda2 ext4")
+        (self.t / "src" / "etc").mkdir(exist_ok=True)
+        (self.t / "src" / "etc" / "fstab").write_text("# the fake findmnt reads T/fstab\n")
+        self.put("mounts")
+        self.put("fstab", *fstab)
+        r = self.run_bash('INTERNAL=(vda)\nmount_installed /dev/vda2 >/dev/null\necho WENT ON\naway_words; fstab_network $SRC/etc/fstab; printf "NEVER %s\\n" "${NEVER[@]}"')
+        return r.stdout.split("WENT ON\n")[1].split("REASON=")[0].splitlines() if "WENT ON" in r.stdout else r.stdout
+
+    def test_what_isnt_here_is_noted_for_the_confirm_screen(self):
+        self.assertEqual(self.noted("- /mnt/My\\040disk ext4 defaults,nofail UUID=0a", "- /data auto nosuid,nodev,nofail LABEL=data",
+                                    "nas:/srv /net nfs4 defaults", "//nas/x /smb cifs defaults", "me@nas:/y /ssh fuse.sshfs noauto",
+                                    "/dev/sr0x /media/cdrom0 udf,iso9660 user,noauto"), [
+            "this PC's fstab mounts LABEL=data at /data when it is there, and it isn't",
+            "this PC's fstab mounts UUID=0a at /mnt/My disk when it is there, and it isn't",
+            "on another computer (mounted at /net) (nas:/srv)", "on another computer (mounted at /smb) (//nas/x)",
+            "on another computer (mounted at /ssh) (me@nas:/y)", "NEVER "])
+        # An auto line that the system needs stops it, as any other.
+        self.assertIn("REASON=fstab: /data's device LABEL=data isn't here", self.mount("- /data auto defaults LABEL=data"))
+        tab = "ctmp PARTUUID=0a1b2c3d-03 /dev/urandom tmp\n"
+        stacks_put(self.t / "src", {"etc/crypttab": tab})
+        self.assertEqual(self.noted("/dev/mapper/ctmp /tmp ext4 defaults"),
+                         ["NEVER what is in /tmp: this PC makes it anew, and empty, each time it starts"])
+
     def test_a_stale_swap_tag_goes_on(self):
         out = self.mount("- none swap sw UUID=0000-gone", "- none swap sw PARTLABEL=swap2")
         self.assertIn("WENT ON", out)

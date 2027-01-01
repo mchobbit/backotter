@@ -622,7 +622,7 @@ ro_release() {
             continue
         fi
         say "\$ blockdev --setrw $p"
-        blockdev --setrw "$p" 2>>"$LOG" || { say "  $p stays read-only: blockdev --setrw failed"; keep+="$p"$'\n'; }
+        blockdev --setrw "$p" 2>>"$LOG" || { warn "$p stays read-only until this PC is started again: blockdev --setrw failed"; keep+="$p"$'\n'; }
     done < <(sort -u "$f")
     printf '%s' "$keep" >"$f"
 }
@@ -775,7 +775,10 @@ fstab_lines() {
 # a file or folder of the installed system (loop, bind), backed up as one,
 # or a mapping the installed system keys afresh from a random key at each
 # boot (random_key_map: a /tmp made anew; refuse_unmounted looks at its
-# partition).
+# partition).  A noauto or nofail line whose device isn't here goes into AWAY
+# ("MOUNT POINT<tab>DEVICE"), and what is never saved into NEVER, in words: a
+# confirm screen has them.
+AWAY=() NEVER=()
 mount_installed() {
     local root=$1 fs source target spec type opts real what lines
     fs=$(lsblk -no FSTYPE "$root")
@@ -790,8 +793,14 @@ mount_installed() {
         printf -v spec '%b' "$spec"
         printf -v type '%b' "$type"
         printf -v opts '%b' "$opts"
-        case $type in
-            swap | tmpfs | proc | sysfs | devpts | none | auto | squashfs | nfs* | cifs | efivarfs | debugfs) say "fstab: not mounting $target ($type)"; continue ;;
+        if network_fs "$type"; then     # (fstab_network names it)
+            say "fstab: not mounting $target ($type)"
+            continue
+        fi
+        # (An auto line, as GNOME's Disks writes: its disk is left to
+        # refuse_unmounted when it is here.)
+        case $([[ $type != auto || -b $source ]] && echo "$type") in
+            swap | tmpfs | proc | sysfs | devpts | none | auto | squashfs | efivarfs | debugfs) say "fstab: not mounting $target ($type)"; continue ;;
         esac
         [[ $target != / && $target != none ]] || continue
         what=${source:-$spec}
@@ -811,11 +820,13 @@ mount_installed() {
             esac
             if [[ -n $source ]] && random_key_map "$source"; then
                 say "fstab: not mounting $target ($source: a mapping made anew from a random key at each boot ($RANDOM_KEY_WHY): nothing to back up)"
+                NEVER+=("what is in $target: this PC makes it anew, and empty, each time it starts")
                 continue
             fi
             case ",$opts," in
                 *,noauto,* | *,nofail,*)
                     say "fstab: not mounting $target ($what isn't here; the installed system doesn't need it to boot: $opts)"
+                    AWAY+=("$target"$'\t'"$spec")
                     continue ;;
             esac
             die "fstab: $target's device $what isn't here (a volume not opened, as plain dm-crypt or VeraCrypt, or a disk not plugged in), so $target wouldn't be backed up"
@@ -827,6 +838,35 @@ mount_installed() {
         ro_guard "$real"
         run mount -t "$fs" -o "$(ro_opts "$fs")" "$real" "$SRC$target" || die "can't mount $real at $target"
     done <<<"$lines"
+}
+
+# network_fs TYPE: whether fstab's TYPE is a file system of another computer.
+network_fs() {
+    case $1 in
+        nfs | nfs4 | cifs | smb3 | smbfs | sshfs | fuse.sshfs | davfs | fuse.davfs | davfs2 | 9p | virtiofs | ceph | fuse.ceph | glusterfs | fuse.glusterfs | afs | ncpfs) ;;
+        *) return 1 ;;
+    esac
+}
+
+# fstab_network FSTAB: what FSTAB mounts from another computer, in the words
+# that NEVER takes, a line each (the FreeBSD stick's words).
+fstab_network() {
+    local target source spec type
+    while IFS=$'\x1f' read -r target source spec type _; do
+        printf -v type '%b' "$type"
+        network_fs "$type" || continue
+        printf 'on another computer (mounted at %b) (%b)\n' "$target" "${source:-$spec}"
+    done < <(fstab_lines "$1")
+}
+
+# away_words: AWAY's lines for the confirm screen (the FreeBSD stick's words).
+# A drive whose disc is out is no news.
+away_words() {
+    local e
+    for e in ${AWAY[@]+"${AWAY[@]}"}; do
+        case ${e#*$'\t'} in /dev/sr[0-9]* | /dev/scd[0-9]* | /dev/cdrom* | /dev/dvd* | /dev/fd[0-9]*) continue ;; esac
+        echo "this PC's fstab mounts ${e#*$'\t'} at ${e%%$'\t'*} when it is there, and it isn't"
+    done
 }
 
 # dev_path DEV: DEV's real path (readlink -f), else DEV as it is.
@@ -1274,6 +1314,11 @@ stacked_disks() {
 #                                         datasets (F6): backed up from AT on
 #                                         the stick as TARGET (/run/bko-be/...)
 #   unmounted  TEXT                       not backed up, and why
+#   never      TEXT                       unmounted, but for away's and lost's
+#   away       TARGET SPEC                fstab mounts it when it is there, and
+#                                         it isn't (nofail, noauto)
+#   lost       TARGET SPEC                fstab needs it, and it is on a disk
+#                                         that a degraded machine has lost
 #   notes      TEXT
 #   opened     TEXT                       one line: what was opened
 #   luks       N                          LUKS volumes and keystores opened
@@ -1323,6 +1368,15 @@ elif part == "be_copies":
 elif part == "unmounted":
     for u in d.get("unmounted") or []:
         print(one("%s (%s): %s" % (u.get("name"), u.get("kind"), u.get("why"))))
+elif part in ("never", "away", "lost"):
+    # (By the words of bko-holt source open: it has no field for it.)
+    for u in d.get("unmounted") or []:
+        why, kind = one(u.get("why")), "never"
+        m = re.fullmatch(r"(.*) isn.t here(?:; (?:nofail|noauto), so not mounted|( \(a degraded machine.s missing disk\?\)))", why)
+        if u.get("kind") == "missing" and m:
+            kind = "lost" if m.group(2) else "away"
+        if kind == part:
+            print(one("%s (%s): %s" % (u.get("name"), u.get("kind"), why)) if kind == "never" else "%s\t%s" % (one(u.get("name")), m.group(1)))
 elif part == "notes":
     for n in d.get("notes") or []:
         print(one(n))

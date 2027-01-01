@@ -6,6 +6,7 @@ import io
 import importlib.machinery
 import importlib.util
 import json
+import re
 import shlex
 import unittest
 
@@ -66,10 +67,23 @@ class Split(stacks.LibBase):
         self.assertIn("That passphrase doesn't open /dev/vda3", r.stdout)
 
     def test_every_warning_in_the_script_is_told(self):
-        for i, line in enumerate(TEXT.splitlines(), 1):
-            if 'say "WARNING: $why.  It is backed up as it is' in line:
-                continue        # a degraded array's: on the confirm screen and the last one
-            self.assertNotRegex(line, r'\bsay "(WARNING|SECTOR|THE INTERNAL)', f"line {i} is in the log alone")
+        # Those of the log alone, and where the screen has the same.
+        elsewhere = {'say "WARNING: $why.  It is backed up as it is': "the confirm screen's WARNING, and the last one",
+                     'say "not backed up: $line"': "NEVER, AWAY and GAPS: the confirm screen",
+                     'say "LEAVING OUT': "the confirm screen: LEFT, EXCL",
+                     'say "NOT BACKED UP: the contents of $p': "the confirm screen: EXCL",
+                     'say "$p: NOT BACKED UP, as asked': "the confirm screen: LEFT_EMPTY",
+                     'say "WARNING: the system is restored': "a restore's: its screen has what say says",
+                     'say "the last backup left out: ${PREV[*]}"': "ask_prev",
+                     "say \"/.bko-holt is the installed system's own (one an older backup left?)": "the confirm screen: holt_kept"}
+        found = set()
+        for name, text in (("bko-stick-backup", TEXT), ("bko-stick-lib", stacks.LIB.read_text())):
+            for i, line in enumerate(text.splitlines(), 1):
+                if re.search(r'\bsay "([^"]*(WARNING|NOT |LEAVING|not backed|left out|stays read-only)|SECTOR|THE INTERNAL)', line):
+                    known = [k for k in elsewhere if k in line]
+                    self.assertTrue(known, f"{name} line {i} is in the log alone: {line.strip()}")
+                    found.update(known)
+        self.assertEqual(found, set(elsewhere))
         self.assertNotRegex(TEXT[TEXT.index("PLAIN=yes"):].replace('confirm_screen | tee -a "$LOG"', ""), r'tee -a "\$LOG"')
 
 
@@ -83,7 +97,7 @@ class Base(stacks.LibBase):
 SNAP_ID= SNAP_CHECKED=no PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=BKOBACKUP
 STAMP=s MDIR= WROTE=no STORING=no RESULT=FAIL NEW_PART=no NEW_REPO=no HALF= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= OLD_AT= OLD_WHAT=
 OLD_BKO=no PARTNO=4 P4=/dev/sdb4 STICK_ID=x mid=m TAGQ=() INTERNAL=(vda nvme0n1) EXTERNALS=() RAWS=() RAW_ALL=0 HDR_FILES=() SRC_DOC=doc
-SYSFS=/sys LOG_REST= BK=/b STICK_SEQ=
+SYSFS=/sys LOG_REST= BK=/b STICK_SEQ= AWAY=() NEVER=()
 host=love os="Ubuntu 26.04" used={10 * GIB} room={50 * GIB} GIB={GIB} STOREPY={stacks.BIN}/bko-store
 declare -A CAND=([/home]={2 * GIB})
 sync() {{ :; }}
@@ -171,15 +185,45 @@ Never saved""", out)
 
     def test_an_opened_source(self):
         (self.t / "doc").write_text("")
-        out = self.screen("""STACKED=yes HDR_FILES=(a b) RAWS=($'volume\\tv/x\\t/i\\t/dev/v/x\\t1073741824\\t1\\t-\\tno\\tno file system')
+        out = self.screen("""STACKED=yes NEVER=('/dev/vda9 (ext4): a snapshot') HDR_FILES=(a b) RAWS=($'volume\\tv/x\\t/i\\t/dev/v/x\\t1073741824\\t1\\t-\\tno\\tno file system')
 source_doc() { case $2 in degraded) printf 'degraded:0\\tthe array is degraded\\n' ;; extra) printf '/run/e\\t/dev/vdb1\\tesp\\n' ;;
-    unmounted) echo '/dev/vda9 (ext4): a snapshot' ;; opened) echo 'LUKS x' ;; notes) echo 'a note' ;; esac; }""")
+    opened) echo 'LUKS x' ;; notes) echo 'a note' ;; esac; }""")
         for want in ("WARNING: the array is degraded.  It is saved as it is.  Nothing of it is repaired.",
                      "though its system doesn't mount it:\n  /dev/vdb1 at /run/e\n",
                      "(a restore needs them):\n  v/x, 1.0 GiB: no file system\n  1 in all: 1.0 GiB to read",
                      "that is no fault:\n  /dev/vda9 (ext4): a snapshot\n  what is in swap\n",
                      "Notes:\n  Opened, for reading only: LUKS x.\n  The encrypted volumes' LUKS2 headers are saved too (2)", "  a note\n"):
             self.assertIn(want, out)
+
+
+    def test_what_fstab_mounts_and_isnt_here(self):
+        # As the FreeBSD stick: a disk that may be absent is noted, another computer's share is no fault.
+        # What a degraded machine has lost is missing: the backup is PARTIAL.
+        (self.t / "doc").write_text(json.dumps(stacks.doc(unmounted=[
+            {"kind": "missing", "name": "/data", "why": "UUID=D1 isn't here; nofail, so not mounted"},
+            {"kind": "missing", "name": "/boot/efi", "why": "UUID=E1 isn't here (a degraded machine's missing disk?)"},
+            {"kind": "swap", "name": "/dev/vda3", "why": "swap: nothing to back up"}])))
+        (self.t / "src" / "etc").mkdir()
+        (self.t / "src" / "etc" / "fstab").write_text("x")
+        sp = "\x1f"
+        fstab = f"printf '%s\\n' '/net{sp}{sp}nas:/x{sp}nfs4{sp}' '/home{sp}/dev/vda4{sp}UUID=H{sp}ext4{sp}'"
+        block = between("    # (Of this open alone", '    while IFS= read -r line; do say "note') + between(
+            'while IFS= read -r line; do\n    say "not backed up', "# What names the system")
+        out = self.go(f"""STICK=sdb STACKED=yes SRC_DOC=$WORK/../doc SRC_VIEW=; fstab_lines() {{ {fstab}; }}
+wire() {{ local tgt dev; {block}
+}}; wire; confirm_screen; printf 'TAG %s\\n' "${{GAPS[@]}}" """).stdout
+        self.assertIn("NOT saved, so this backup will be PARTIAL:\n  what is in /boot/efi (UUID=E1, on a disk that this PC has lost): it isn't open here, "
+                      "and a restore gives it back EMPTY\n\nNever saved, and that is no fault:\n  /dev/vda3 (swap): swap: nothing to back up\n"
+                      "  on another computer (mounted at /net) (nas:/x)\n  what is in swap\n", out)
+        self.assertIn("  this PC's fstab mounts UUID=D1 at /data when it is there, and it isn't\n====", out)
+        # A drive without a disc is no news.
+        self.assertNotIn("sr0", self.screen("AWAY=($'/media/cdrom0\\t/dev/sr0')"))
+
+    def test_what_the_systems_own_bko_holt_loses(self):
+        (self.t / "src" / ".bko-holt").mkdir()
+        raw = "STOREPY=raw_of; raw_of() { echo raw_volumes=yes; }"
+        self.assertIn("  what an older backup or restore left in the folder /.bko-holt: system.json", self.screen(raw))
+        self.assertIn("  the folder /.bko-holt, which an older backup or restore left", self.screen("STOREPY=raw_of; raw_of() { echo no; }"))
 
 
 class Ends(Base):
@@ -230,6 +274,13 @@ unbind() { :; }; release_src() { :; }; release_mnt() { :; }; findmnt() { [[ $* =
         self.assertNotIn("RESULT: PASS", out)
         self.assertIn("RESULT: FAIL, but the backup itself is good", out)
         self.assertIn("the stick's partition 4 can't be unmounted", out)
+
+    def test_a_disk_that_stays_mounted_is_said(self):
+        out = self.end("""WROTE=no OWN_MNT=yes CFG=/c REASON=x
+unbind() { :; }; release_src() { :; }; release_mnt() { :; }; findmnt() { [[ $* == *"$SRC"* ]]; }; umount() { echo busy; return 32; }""")[1]
+        self.assertIn("THE INTERNAL DISKS AREN'T ALL CLOSED (they can't be unmounted, see the log): reboot the stick before using them\n", out)
+        r = self.go("echo /dev/vda2 >$RUN/ro-parts; findmnt() { return 1; }; blockdev() { return 1; }; ro_release")
+        self.assertIn("/dev/vda2 stays read-only until this PC is started again", r.stdout)
 
     def test_no_pass_for_a_stick_that_isnt_there_at_the_end(self):
         # Pulled out once the result is known: words, exit status and no power off agree.

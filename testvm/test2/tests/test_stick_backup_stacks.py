@@ -121,6 +121,18 @@ class Doc(LibBase):
         self.assertEqual(self.part(OPENED, "extra"), ["/run/bko-esp/0b0b\t/dev/vdb1\tesp_copy"])
         self.assertEqual(self.part(OPENED, "unmounted"), ["/dev/mapper/vg0-swap (swap): swap: nothing to back up"])
 
+    def test_unmounted_by_what_it_means(self):
+        d = doc(unmounted=[
+            {"kind": "missing", "name": "/mnt/usb", "why": "UUID=U1 isn't here; noauto, so not mounted"},
+            {"kind": "missing", "name": "/boot/efi", "why": "UUID=E1 isn't here (a degraded machine's missing disk?)"},
+            {"kind": "missing", "name": "/all", "why": "fstab mounts it from /a, which isn't in the tree: not backed up"},
+            {"kind": "swap", "name": "/dev/vda3", "why": "swap: nothing to back up"}])
+        self.assertEqual(self.part(d, "away"), ["/mnt/usb\tUUID=U1"])
+        self.assertEqual(self.part(d, "lost"), ["/boot/efi\tUUID=E1"])
+        self.assertEqual(self.part(d, "never"), ["/all (missing): fstab mounts it from /a, which isn't in the tree: not backed up",
+                                                 "/dev/vda3 (swap): swap: nothing to back up"])
+        self.assertEqual(len(self.part(d, "unmounted")), 4)
+
     def test_refused_and_problems(self):
         d = doc(ok=False, refused=[{"code": "log_replay", "dev": "/dev/vda2", "text": "dirty\nlog"}],
                 close_problems=[{"step": "md /dev/md/0", "why": "busy"}])

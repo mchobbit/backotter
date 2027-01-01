@@ -149,7 +149,8 @@ machine leaves the stick and the disks byte-for-byte as they were.
    (since step 2), the dump from step 4 is copied across, then
    `rustic-bko backup --set-atime yes` with `RUSTIC_STRICT_EXIT=true`,
    then partition 4 is unmounted and mounted again (so that the stick is
-   read, not this PC's memory; the log is in RAM meanwhile), then
+   read, not this PC's memory; the log is in RAM meanwhile; a program that
+   still holds it stops the run), then
    `rustic-bko check --read-data`.
 8. **Finish**: unmount everything, `btrfs filesystem sync`, `sync`,
    `blockdev --flushbufs` on the stick, and only then print the result and the
@@ -176,6 +177,13 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
   NOT saved, which makes the backup PARTIAL; what is never saved (swap, and
   what `source open` lists as unmounted); what a restore will refuse or ask;
   the dump's other warnings, at most eight (the log has all).
+- **What fstab mounts and isn't here**, as the FreeBSD stick has it: a disk
+  that may be absent (`nofail` or `noauto`; a CD or floppy drive not counted)
+  is under "Notes", and a share of another computer (NFS, SMB, sshfs...) under
+  "Never saved, and that is no fault".  Neither makes the backup PARTIAL.  A
+  file system that the PC needs and a degraded array or pool has lost does: it
+  is in the PARTIAL list and the snapshot's tags.  Any other disk that isn't
+  here stops the run, an `auto` line's too.
   Only Linux has the lines about LUKS2 headers, raw volumes, ESPs that the
   system doesn't mount, and a folder in the old layout.
   Swap is named whether or not the PC has any.
@@ -203,9 +211,13 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
   closes the disks and ends like any other stop, with the reason "stopped by
   you (Ctrl-C)".  A second Ctrl-C meanwhile does nothing.
 - **A full stick, a stick that is pulled out** are said as that, with what to
-  do; what the command said is in the log.  What the log on the stick can't
-  take any more goes to the one in RAM.  A stick that is pulled out after the
-  result but before the last line gets a WARNING to put it back and run again.
+  do; what the command said is in the log.  A stick is full too when btrfs has
+  no room left for its own records, whatever `df` shows.  What the log on the
+  stick can't take any more goes to the one in RAM, from the first line on that
+  it didn't take.
+- **The stick has to be there to the end.** If it was pulled out, put back or
+  not, before it said that it has everything, or if btrfs or the stick reports
+  an error then, the run is a FAIL and exits 1, whatever the check had found.
 - After a run the whole log is also in RAM, in
   `/run/backotter/stick-backup/<stamp>/run.log`.
 

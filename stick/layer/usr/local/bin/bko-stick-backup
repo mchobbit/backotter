@@ -937,9 +937,12 @@ confirm_screen() {
 
     mapfile -t l < <(RESTORE=; lacks)
     listed "NOT saved, so this backup will be PARTIAL:" "${l[@]}"
-    l=()
-    [[ $STACKED == no ]] || mapfile -t l < <(source_doc "$SRC_DOC" unmounted)
-    holt_kept || l+=("the folder /.bko-holt, which an older backup or restore left on this PC (a restore makes its own)")
+    l=(${NEVER[@]+"${NEVER[@]}"})
+    if ! holt_kept; then
+        l+=("the folder /.bko-holt, which an older backup or restore left on this PC (a restore makes its own)")
+    elif [[ -e $SRC/.bko-holt ]]; then
+        l+=("what an older backup or restore left in the folder /.bko-holt: system.json, luks-headers, and the images in raw (a restore makes its own)")
+    fi
     l+=("what is in swap")
     listed "Never saved, and that is no fault:" "${l[@]}"
 
@@ -962,6 +965,7 @@ confirm_screen() {
         [[ ${#HDR_FILES[@]} -eq 0 ]] || l+=("The encrypted volumes' LUKS2 headers are saved too (${#HDR_FILES[@]}), so a restore gives the volumes back with the same passphrases.")
         while IFS= read -r w; do l+=("$w"); done < <(source_doc "$SRC_DOC" notes)
     fi
+    while IFS= read -r w; do l+=("$w"); done < <(away_words)
     listed "Notes:" "${l[@]}"
     echo "======================================================================"
 }
@@ -1476,6 +1480,8 @@ finish() {
             unbind
             findmnt -rn "$SRC" >/dev/null && umount --recursive "$SRC" 2>&1 | to_log
             release_src
+            ! findmnt -rn "$SRC" >/dev/null ||
+                tell "THE INTERNAL DISKS AREN'T ALL CLOSED (they can't be unmounted, see the log): reboot the stick before using them"
         fi
     fi
     # The typed passphrases and the LUKS2 headers' copies: gone from RAM.
@@ -1762,6 +1768,12 @@ open_stacked() {
     done < <(source_doc "$SRC_DOC" extra)
     esp_copies_dir
     be_copies_dir
+    # (Of this open alone: mount_installed may have gone before it.)
+    mapfile -t AWAY < <(source_doc "$SRC_DOC" away)
+    mapfile -t NEVER < <(source_doc "$SRC_DOC" never)
+    while IFS=$'\t' read -r tgt dev; do
+        GAPS+=("$tgt"$'\t'"$dev, on a disk that this PC has lost")
+    done < <(source_doc "$SRC_DOC" lost)
     while IFS= read -r line; do say "not backed up: $line"; done < <(source_doc "$SRC_DOC" unmounted)
     while IFS= read -r line; do say "note: $line"; done < <(source_doc "$SRC_DOC" notes)
 }
@@ -1823,6 +1835,11 @@ for e in ${LEAVE_EMPTY[@]+"${LEAVE_EMPTY[@]}"}; do
     done
     die "--leave-empty $e: not a partition without a filesystem on the internal disks' plain partitions (${LEFT_EMPTY[*]:-none was left empty})"
 done
+
+while IFS= read -r line; do
+    say "not backed up: $line"
+    NEVER+=("$line")
+done < <(f=$(in_src /etc/fstab) && [[ -n $f ]] && fstab_network "$f")
 
 # What names the system, where the running system would read it: deepin's are
 # in its layers and in /persistent/var, and its root's own /etc and /var

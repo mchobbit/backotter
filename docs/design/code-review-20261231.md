@@ -21,7 +21,7 @@ The user's order (2026-12-31): 11 issues at a time, the most serious first, on t
 | 1 | 1-11 | high | done 2026-12-31 |
 | 2 | 12-22 | medium | done 2027-01-01 |
 | 3 | 23-33 | medium | done 2027-01-01 |
-| 4 | 34-44 | medium | waiting |
+| 4 | 34-44 | medium | done 2027-01-01 |
 | 5 | 45-55 | medium and low | waiting |
 | 6 | 56-66 | low | waiting |
 | 7 | 67-77 | low | waiting |
@@ -808,6 +808,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/other/load.rs:162` · edge-case · older than the rewrite · review id 23-1
 
+**State:** fixed in batch 4, commit 4f4eb7bf3.
+
 **Problem:** wedge_clashes is the only guard against a non-target disk that already has a wedge with the name a target partition is to get. It reads hw.disknames and each disk's `dkctl DISK listwedges` with sys.run(..).unwrap_or_default(). A command that fails or runs out of time gives an empty list, and that counts as "no clash". It isn't asked again, and no problem or note says the check wasn't made. scan(), in the same file, uses sys.ask and use_unknown for its listings, because no answer isn't "none".
 
 **Why it matters:** State: NetBSD rescue system, GPT layout, the source disk still attached but not a target (the case the function's doc comment names), with a wedge called "root". `dkctl wd0 listwedges` fails or times out once, for example on a slow or failing old disk. The plan then has no WedgeClash problem. The kernel gives the name "root" to the old disk's wedge and names the target's new wedge by its GUID. `newfs NAME=root` and the mount then write to the source's disk. scan's own no-answer check doesn't cover this: it only acts when something in use is found on no disk, and the old disk isn't mounted.
@@ -822,6 +824,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 35. A mount password with a space in a quoted -o argument is only half hidden, so its rest gets into bug reports and logs
 
 `holt/src/redact/scrub.rs:932` · security · older than the rewrite · review id 25-1
+
+**State:** fixed in batch 4, commit ac780126d.
 
 **Problem:** `Word::all` splits a line at white space without looking at shell or JSON quotes, and `take_arguments` takes only the next such word as the options field of `-o`. When the quoted argument has a space in it, only the part before the space becomes `<mount-options>` (or `<password>`). The rest of the password stays. The key that said it was a password is gone by then, so `scrub_keys`, which runs after, can't hide the rest. The guard in `MountCommand::options` leaves a field with a `"` in it to the key rules, but `argument()` has already trimmed the outer quotes, and a `'` isn't guarded at all. A comma-joined list inside a JSON string has the same fault: `assigned_value` ends the value at white space, because a `,` and not a `"` is before the key.
 
@@ -838,6 +842,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/source/close.rs:55` · edge-case · older than the rewrite · review id 27-2
 
+**State:** fixed in batch 4, commit b167c100f. A failed disk whose node stays must still be unplugged before the close can end.
+
 **Problem:** undo() for Step::SetRo runs `blockdev --setrw DEV` without checking that DEV is still there. The module comment (lines 5-7) says each step checks first whether its thing is still there. Every other step that needs such a check has one.
 
 **Why it matters:** State: `source open` set /dev/sdb read-only, then the disk dropped off the bus or its USB cable was pulled. This is plausible, as people open failing disks on a rescue stick. On close, `blockdev --setrw /dev/sdb` fails with no such file. The step stays in /run/bko-holt/source.json, and close exits 1 on every later try, even when all else was undone. The next `source open` is refused with already_open (`a source is open already (bko-holt source close)`), so the advice loops. Only a restart or deleting the state file by hand helps.
@@ -853,6 +859,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/source/parse.rs:686` · edge-case · older than the rewrite · review id 28-1
 
+**State:** fixed in batch 4, commit b167c100f.
+
 **Problem:** btrfs_options drops the fstab options that write, repair or matter only read-write, but not `device=PATH`. That option names the members of a multi-device btrfs by the installed system's kernel names. The kernel scans each named device while it reads the options, and fails the mount when the path is missing or holds no btrfs.
 
 **Why it matters:** Input: an installed system with `UUID=... / btrfs subvol=@,device=/dev/sda2,device=/dev/sdb2 0 0`, started from a USB stick that takes the name sda. `mount -t btrfs -o subvol=@,device=/dev/sda2,...` then scans the stick's partition, or a path that isn't there, and fails. mount_with_fstab has no fallback for btrfs (`fstype != "btrfs"`), and the root mount has none either. So `source open` refuses the machine with mount_failed, and it can't be backed up from the stick. The option isn't needed: the opener has already scanned the internal members (Step::BtrfsScan).
@@ -867,6 +875,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 38. On Linux a BE that is mounted by hand gets no backup source of its own, and the dump says nothing
 
 `holt/src/zfs_be.rs:707` · edge-case · older than the rewrite · review id 30-2
+
+**State:** fixed in batch 4, commit be809bdaa.
 
 **Problem:** backup_sources walks only the BEs for which inactive() is true, and on Linux inactive() is false for any BE that is mounted anywhere. A BE that isn't booted but is mounted at /mnt therefore gets no source under /run/bko-be. It gets no warning either: the `busy` warning at line 715 is only ever set for illumos (list_beadm).
 
@@ -885,6 +895,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `backup/src/hook/exec.rs:914` · security · older than the rewrite · review id 01-1
 
+**State:** fixed in batch 4, commit e8ca83a37.
+
 **Problem:** `run` logs `$ ARGV` for every hook call, filtered only by the run's Redactor. That filter knows the repository password, URL logins and words such as `--password=`. It does not know the usual database forms: `mysqldump -pSECRET`, `PGPASSWORD=SECRET pg_dump ...` and `MYSQL_PWD=SECRET` (scrub.rs `KEYS` and `key_may_start` need the key to be a word of its own). At the end of the run, `store_logs.copy_run` copies run.log to the drive's `machines/ID/logs/`, outside the encrypted repository.
 
 **Why it matters:** Take config.json (0600) with a hook `["sh","-c","PGPASSWORD=s3cret pg_dump ... > /var/backups/x"]` or `["mysqldump","-ps3cret",...]`. After each run the database password is in clear text in `/var/log/backotter/STAMP/run.log`, and in `logs/STAMP/run.log` on the external drive. Anyone who holds the drive can read it, although the store's README.txt says that without the repository password nobody can read the backups. The log folder keeps 30 runs. The file mode 0600 does not protect a drive that is plugged into another machine.
@@ -899,6 +911,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 40. Two database servers without a service unit share one name, so one hook silently counts for both
 
 `backup/src/hook/mod.rs:870` · edge-case · older than the rewrite · review id 01-2
+
+**State:** fixed in batch 4, commit e8ca83a37. Two containers without a unit whose data folder has the same path inside are still one entry.
 
 **Problem:** A server with no unit is named by its program (`postgres`, `mysqld`, `mariadbd`), so two such servers have the same `unit`. `offers` skips the second one without a word (`out.iter().any(|o| o.db.unit == d.unit)`). It also calls each of them `alone`, because it only counts servers with a different unit (line 875). The example hook gets `covers: ["postgres"]`, which then covers both servers in `warnings`.
 
@@ -915,6 +929,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `backup/src/run/live.rs:278` · edge-case · older than the rewrite · review id flow-backup-2
 
+**State:** fixed in batch 4, commit 4a1c8827b.
+
 **Problem:** When the drive isn't mounted in the caller's own mount table, mount_at_target_dir mounts it with `ro` for status, stick and dry runs, and read-write for a run. Each command has a private mount namespace, so neither sees the other's mount, but both use the same superblock. Linux refuses a second mount of a block device whose read-only state would differ (EBUSY, 'would change RO state') for ext4, XFS, FAT and exFAT. There is no fallback, so the command ends with target_mount_failed.
 
 **Why it matters:** Usual setup: a USB drive that the system doesn't mount. While `bko-backup run` works, `bko-backup status` always says 'the repository can't be read now (target_mount_failed)'. It then shows no newest backup and doesn't say whether a stick is behind, though status.rs promises that 'a run going on is no reason not to tell'. The other way round is worse: when the timer's run starts while a `status` still holds the read-only mount, the run's read-write mount gets EBUSY. That run fails with exit 1 (not 4), so there is no backup that day.
@@ -929,6 +945,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 42. A snapshot list that fails right after the save skips step 10's checks and can report "nothing saved"
 
 `backup/src/run/mod.rs:2260` · edge-case · older than the rewrite · review id 02-1, flow-backup-3
+
+**State:** fixed in batch 4, commit 4a1c8827b.
 
 **Problem:** `backup_step` lists the snapshots again as its last act, after `rep.first_id` and `rep.id` are set and the snapshot is in the repository. If that `snapshots` call fails or a signal stops it, `backup_step` returns Err("snapshots"), though the backup was saved. `steps` then returns at `saved?` (line 1260), before `after_step` runs. `lvm_faults` gets the same Err and treats it as a backup that failed.
 
@@ -945,6 +963,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `backup/src/setup/mod.rs:969` · security · older than the rewrite · review id 03-3
 
+**State:** fixed in batch 4, commit 37e1d88bf.
+
 **Problem:** is_on_target compares st_dev of the words file's folder with st_dev of the target's mount point. On btrfs every subvolume has an anonymous device number of its own, so two folders on the same drive can have different numbers. run/live.rs on_drive documents exactly this ("A btrfs's folders have anonymous numbers of their own").
 
 **Why it matters:** The answers file names a btrfs target, and the drive is also mounted at /mnt/backup with subvol=@data, or /mnt/backup/private is a subvolume. With recovery_words_file /mnt/backup/private/words the numbers differ and the check passes. The 12 words are then written in the clear on the drive that holds the repository they open, which this check exists to refuse (exit 2).
@@ -959,6 +979,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 44. Reading a stick's image marker follows links and opens FIFOs and devices, so a hostile stick can hang every backup
 
 `backup/src/stick/live.rs:114` · security · older than the rewrite · review id 04-1
+
+**State:** fixed in batch 4, commit 37e1d88bf.
 
 **Problem:** read_marker looks at /run/bko-backup/stick-iso/.disk/backotter.json with std::fs::metadata, which follows links, checks only that the length is at most 64 KiB, then calls std::fs::read_to_string. It never checks that the file is a plain file, and the read has no limit. A FIFO and a character device both have length 0, so they pass the size check. The mount options nodev and nosuid don't help: a FIFO isn't a device, and an absolute symbolic link on the ISO leads to the machine's own /dev.
 
@@ -2596,6 +2618,7 @@ These fixes change what a restore writes, in the set-ups named.
 - 21: an XFS of one whole group and a last one under 16 MiB, with a small external log, comes back as one group, with a note; or it is refused before the wipe.
 - 24: on GNOME OS --removable still makes the UEFI entries, and a note says so; or it leaves them out, as on ZimaOS and Puppy.
 - 30: off Linux, an old data disk that now stands where the pool's log was isn't asked about, if it has no serial number and its partition has the log's start and size; or load compares the device's own GUID, and then asks about a log from an earlier restore too.
+- 41: a backup drive that stays in use for 30 s puts the run off (exit 4, `target_busy`), which systemd doesn't count as a failure; or the run fails (exit 1).
 
 ### Faults seen beside the issues, not fixed
 
@@ -2621,3 +2644,23 @@ Found by reading, not proved, unless it says otherwise.
 - --reformat: where EFI/Linux has only another system's .efi file and the restored system has no image of its own, the check passes, with a log line.
 - FreeBSD's `geli_groups`: a key file named only there is missed, and the dump doesn't warn.
 - A GELI key file `-` (standard input) counts as a file, and a single-quoted rc.conf value is cut at a # inside it.
+- NetBSD, other/load.rs `stale_wedges`: when dkctl doesn't answer for a target whose table stays, its old wedges count as right, so an old one could be formatted or mounted. A test holds this on purpose.
+- NetBSD, other/mod.rs `node_path`: after a failed sysctl or dkctl, status and the read-back don't find the device of a NAME= line; cgd, ccd, raid and vnd units are never looked at.
+- NetBSD, stick.rs, two places: a failed `dkctl listwedges` counts as "no wedge here".
+- NetBSD: a ZFS volume with a space in its name, or a device-mapper volume made by hand with a name like `data1`, is taken for a disk that can't be listed, and refused (issue 34).
+- redact/scrub.rs: the rest of a mount password with a space still shows where `mount` is joined to the text before it (`CMD="mount ...`, `"cmd":"mount ...`) and no `-t cifs` comes before -o (shown).
+- redact/scrub.rs: the same in some rarer forms, all as before: a password with a space and a quote inside `sh -c`; a `"` inside the options of a mount that isn't a network one; an argument list with one string a line; each string of a parsed JSON document (shown in part).
+- `source open`: an XFS line's logdev= and rtdev= keep the installed system's names, so the open is refused where the stick gives the disks other names.
+- bko-stick-lib, `ro_release`: a partition that has gone stays on the list, and each later run says that it stays read-only.
+- load, where the source's / isn't ZFS: a dataset with mountpoint=/ that was mounted by hand is mounted on the target's / (the plan was looked at, no restore). Its fix changes restore output.
+- zfs_be.rs: with an overlay at /, or no / in the mount table, a boot environment mounted by hand still gets no warning.
+- bko-backup: two containers without a unit, with the same data folder path inside, are one entry, so a hook for one counts for both, and only the design document says so (shown).
+- bko-backup: a hook for a unit that runs several databases counts for all of them; setup says so, a run doesn't.
+- bko-backup: a snapshot list stopped by a signal has the code `snapshots`, not `interrupted`, in check.rs, prune.rs, setup/mod.rs and run/mod.rs `open_repository` (beside issue 101).
+- bko-backup, `Rustic::tag`: if its own list of the snapshots fails once, step 10's `inconsistent:*` tags aren't written; the run says so.
+- bko-backup: where the system has the drive mounted read-only at a place that the run can't use, the run fails with a store error, not `target_read_only`.
+- stick/write.rs reads system.json and .sha256 on a stick's config partition with no size limit.
+- setup's check of the words file doesn't see an overlay whose upper layer is on the backup drive.
+- Issue 115 asks for "no marker" where .disk is a plain file; since issue 44 that is refused (`unreadable`) on purpose.
+- The checks of issues 41 and 43 against a real kernel run only as root (tests/target_root.rs; the unit tests `words_files`).
+- test2's test_holt.py: five tests fail in one process after test_gate_holt_pins.py, which leaves another host table behind; alone they pass (shown; the base has it too).

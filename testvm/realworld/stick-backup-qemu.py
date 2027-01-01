@@ -1935,6 +1935,12 @@ def serial_vm(a: argparse.Namespace, case: str, name: str, base: str, stick_base
     return VM(a, name, [usb("stick", stick), nvme(internal)], serial=True), stick
 
 
+def to_yes(vm: VM, timeout: float) -> None:
+    """On the serial console: to the confirm screen's question, with Enter at each page before it."""
+    while vm.expect(r"Type YES to start: ", r"-- Enter: go on --", timeout=timeout)[0] == 1:
+        vm.type("\n")
+
+
 def type_password(vm: VM, twice: bool) -> None:
     """The password at bko-stick-backup's prompts, over the serial console."""
     vm.expect(r"New password: " if twice else OLD_PW, timeout=600)
@@ -1962,7 +1968,7 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
             return
         vm.seen = 0     # type_password waits for that prompt itself
         type_password(vm, twice=True)
-        vm.expect(r"Type YES to start: ", timeout=600)
+        to_yes(vm, timeout=600)
         vm.type("YES\n")
         i, _ = vm.expect(PASS_SCREEN, FAIL_SCREEN, MENU, timeout=3600)
         out = vm.since(0)
@@ -2033,7 +2039,7 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
         mark = vm.seen
         vm.type("5\n")
         type_password(vm, twice=False)
-        vm.expect(r"Type YES to start: ", timeout=600)
+        to_yes(vm, timeout=600)
         vm.type("YES\n")
         i, _ = vm.expect(PASS_SCREEN, FAIL_SCREEN, MENU, timeout=3600)
         out = vm.since(mark)
@@ -2097,7 +2103,7 @@ def q24(a: argparse.Namespace, res: Results, guest: str) -> None:
     vm, stick = serial_vm(a, "Q24", "Q24", f"{w}/q24-base.qcow2", f"{w}/stick-base.qcow2", ENTRY_BACKUP_SERIAL, internal)
     try:
         type_password(vm, twice=True)
-        vm.expect(r"Type YES to start: ", timeout=600)
+        to_yes(vm, timeout=600)
         vm.type("no\n")
         i, _ = vm.expect(FAIL_SCREEN, PASS_SCREEN, MENU, timeout=600)
         out = vm.since(0)
@@ -3427,17 +3433,18 @@ def q35(a: argparse.Namespace, res: Results) -> None:
 
 def q36(a: argparse.Namespace, res: Results) -> None:
     """Q36: D2, degraded: ubuntu26-raid and ubuntu26-zfsmirror with their second disk left
-    out: PASS; then with their first, the one fstab's /boot/efi is on: PARTIAL, naming it.  The
-    warning, the degraded:NAME tag, the disks unchanged."""
+    out: PASS; then with their first, the one the UEFI guest's (raid) fstab mounts /boot/efi
+    from: PARTIAL, naming it.  The warning, the degraded:NAME tag, the disks unchanged."""
     for g, words, drop in (
             ("ubuntu26-raid", r"WARNING: the RAID array \S+ \(\S+\) is degraded", (1,)),
             ("ubuntu26-zfsmirror", r"WARNING: the ZFS pool \S+ is (DEGRADED|degraded)", (1,)),
             ("ubuntu26-raid", r"WARNING: the RAID array \S+ \(\S+\) is degraded", (0,)),
             ("ubuntu26-zfsmirror", r"WARNING: the ZFS pool \S+ is (DEGRADED|degraded)", (0,))):
         m = JANITOR.mark("Q36")
-        facts, out = stack_run(a, res, "Q36", g, drop=drop, expect="PARTIAL" if drop == (0,) else "PASS")
+        lost = drop == (0,) and guest_uefi(os.path.join(a.vms, g))
+        facts, out = stack_run(a, res, "Q36", g, drop=drop, expect="PARTIAL" if lost else "PASS")
         who = f"{g}-drop{drop[0]}"
-        res.check("Q36", ("  what is in /boot/efi (" in out) == (drop == (0,)), f"{who}: /boot/efi is named only when its disk is the lost one")
+        res.check("Q36", ("  what is in /boot/efi (" in out) == lost, f"{who}: /boot/efi is named only when its disk is the lost one")
         res.check("Q36", re.search(words, out) is not None, f"{who}: the warning before the backup ({words!r})")
         res.check("Q36", "backed up from a DEGRADED array or pool" in out, f"{who}: the warning again after the result")
         res.check("Q36", any(t.startswith("degraded:") for t in facts.get("tags") or []), f"{who}: tagged degraded:NAME")
@@ -3696,7 +3703,7 @@ def q39(a: argparse.Namespace, res: Results) -> None:
         res.check(case, KEYBOARD not in vm.since(mark), "no keyboard note on ttyS0")
         vm.type(t[1] + "\n")
         type_password(vm, twice=True)
-        vm.expect(r"Type YES to start: ", timeout=1800)
+        to_yes(vm, timeout=1800)
         vm.type("YES\n")
         i, _ = vm.expect(PASS_SCREEN, FAIL_SCREEN, MENU, timeout=7200)
         out = vm.since(mark)
@@ -4328,7 +4335,7 @@ def rt_backup(a: argparse.Namespace, res: Results, case: str, g: str, drop: tupl
     return stack_run(a, res, case, g, drop=drop, during=during, stick_base=f"{w}/rt-stick0.qcow2",
                      want_extra=dict(STACKS).get(g, ()),
                      # (fstab's /boot/efi is on the first disk.)
-                     expect="PARTIAL" if 0 in drop else "PASS")
+                     expect="PARTIAL" if 0 in drop and guest_uefi(os.path.join(a.vms, g)) else "PASS")
 
 
 def q40(a: argparse.Namespace, res: Results) -> None:

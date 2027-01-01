@@ -95,7 +95,7 @@ to_screen() {
     fi
 }
 # term_size: the terminal's "ROWS COLUMNS": 0 rows and 80 columns where it
-# doesn't say (a serial line), or file descriptor 3 is none.
+# doesn't say, or file descriptor 3 is none.
 term_size() {
     local rows=0 cols=0
     [[ ! -t 3 ]] || read -r rows cols < <(stty size 2>/dev/null <&3)

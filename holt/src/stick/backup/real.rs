@@ -1,6 +1,6 @@
 //! `Pc` on `FreeBSD`'s rescue stick.
 
-use super::{End, LOG, Opts, Pc, R, Ran, Show, Stick, archive, room, run};
+use super::{End, LOG, Opts, Pc, R, Ran, Show, Stick, archive, room, run, screen};
 use crate::json::Value;
 use crate::other::Family;
 use crate::source::host::{Host, RealHost};
@@ -40,6 +40,8 @@ struct Real {
     source: bool,
     /// When `progress` last said something.
     told: Option<Instant>,
+    /// Names with a blank in them.
+    whole: Vec<String>,
 }
 
 pub(super) fn main(o: &Opts) -> u8 {
@@ -96,6 +98,46 @@ fn private(p: &Path) -> std::io::Result<std::fs::File> {
         .create_new(true)
         .mode(0o600)
         .open(p)
+}
+
+/// The rows and columns of the terminal at standard output, as it says them.
+fn window() -> Option<(usize, usize)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinSize {
+        row: u16,
+        col: u16,
+        x: u16,
+        y: u16,
+    }
+    #[cfg(target_os = "linux")]
+    const TIOCGWINSZ: std::ffi::c_ulong = 0x5413;
+    /// sys/ttycom.h: `_IOR('t', 104, struct winsize)`.
+    #[cfg(not(target_os = "linux"))]
+    const TIOCGWINSZ: std::ffi::c_ulong = 0x4008_7468;
+    unsafe extern "C" {
+        fn ioctl(fd: i32, what: std::ffi::c_ulong, ...) -> i32;
+    }
+    let mut w = WinSize::default();
+    // SAFETY: W is a winsize, and lives through the call.
+    let r = unsafe { ioctl(1, TIOCGWINSZ, &raw mut w) };
+    (r == 0).then(|| (w.row.into(), w.col.into()))
+}
+
+/// What the terminal at standard input has for us, whole lines and half ones,
+/// gone.
+fn drop_typed() {
+    #[cfg(target_os = "linux")]
+    const TCIFLUSH: i32 = 0;
+    #[cfg(not(target_os = "linux"))]
+    const TCIFLUSH: i32 = 1;
+    unsafe extern "C" {
+        fn tcflush(fd: i32, queue: i32) -> i32;
+    }
+    // SAFETY: it only takes two numbers.
+    unsafe {
+        tcflush(0, TCIFLUSH);
+    }
 }
 
 /// Whether standard input has something to read, or its end, within WAIT.
@@ -295,6 +337,7 @@ impl Real {
             disk: None,
             source: false,
             told: None,
+            whole: Vec::new(),
         }
     }
 
@@ -341,18 +384,55 @@ impl Real {
 
 impl Pc for Real {
     fn say(&mut self, l: &str) {
-        println!("{l}");
+        if std::io::stdout().is_terminal() {
+            self.folded(l).iter().for_each(|l| println!("{l}"));
+        } else {
+            println!("{l}");
+        }
         self.log(l);
     }
 
-    fn progress(&mut self, far: Option<archive::Far>) {
-        let tty = std::io::stdout().is_terminal();
-        let Some(f) = far else {
-            if self.told.take().is_some() && tty {
-                println!();
-            }
+    fn show(&mut self, l: &str) {
+        println!("{l}");
+    }
+
+    fn folded(&self, l: &str) -> Vec<String> {
+        let cols = window().map_or(0, |(_, cols)| cols);
+        let cols = if cols < 20 { screen::COLS } else { cols };
+        screen::fold(l, cols, &self.whole)
+    }
+
+    fn whole(&mut self, names: Vec<String>) {
+        self.whole
+            .extend(names.into_iter().filter(|n| n.contains(' ')));
+    }
+
+    fn rows(&self) -> Option<usize> {
+        let both = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        window().filter(|_| both).map(|(rows, _)| rows)
+    }
+
+    fn drop_typed(&mut self) {
+        if std::io::stdin().is_terminal() {
+            drop_typed();
+        }
+    }
+
+    fn progress_ends(&mut self, far: Option<archive::Far>) {
+        if self.told.take().is_none() {
             return;
-        };
+        }
+        let tty = std::io::stdout().is_terminal();
+        match far.map(|f| f.says()) {
+            Some(l) if tty => println!("\r{l:<74}"),
+            Some(l) => println!("{l}"),
+            None if tty => println!(),
+            None => {}
+        }
+    }
+
+    fn progress(&mut self, f: archive::Far) {
+        let tty = std::io::stdout().is_terminal();
         let every = Duration::from_secs(if tty { 4 } else { 60 });
         if self.told.is_some_and(|t| t.elapsed() < every) {
             return;
@@ -758,6 +838,8 @@ impl Real {
         });
         let err = std::thread::spawn(move || lines(e, MOST, |_| true));
         let mut told = false;
+        let shows = matches!(show, Show::Yes | Show::Tree(_));
+        let mut last = None;
         let code = loop {
             match child.try_wait() {
                 Ok(Some(s)) => break s.code(),
@@ -769,25 +851,25 @@ impl Real {
                 self.say("Stopping...");
                 sys::send_signal(i32::try_from(child.id()).unwrap_or(0), 2);
             }
-            if let Some(f) = rx
-                .try_iter()
-                .last()
-                .filter(|_| matches!(show, Show::Yes | Show::Tree(_)) && !told)
-            {
-                self.progress(Some(f));
+            if let Some(f) = rx.try_iter().last().filter(|_| shows && !told) {
+                self.progress(f);
+                last = Some(f);
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        self.progress(None);
         stop.store(true, Ordering::Relaxed);
         if let Some(c) = count {
             let _ = c.join();
         }
+        let out = out.join().unwrap_or_default().0;
+        // (Its last words came when it was already gone.)
+        let last = rx.try_iter().last().or(last);
+        self.progress_ends(last.filter(|_| !told).and_then(|f| f.ended(code, show)));
         // (A reader that failed kept nothing: as much as cut.)
         let (err, cut) = err.join().unwrap_or((String::new(), true));
         Ran {
             code,
-            out: out.join().unwrap_or_default().0,
+            out,
             err,
             cut,
         }

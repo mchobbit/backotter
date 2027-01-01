@@ -44,6 +44,12 @@ struct Lab {
     answers: VecDeque<Option<String>>,
     secrets: VecDeque<Option<String>>,
     terminal: bool,
+    /// The terminal's height, if it says it, and its width.
+    rows: Option<usize>,
+    cols: usize,
+    whole: Vec<String>,
+    /// Typed before it was asked for.
+    ahead: VecDeque<String>,
     /// What may be refused or fail, by the call's name.
     fails: Vec<(&'static str, String)>,
     /// The stop signal comes in this call.
@@ -121,6 +127,10 @@ impl Lab {
             answers: [s("YES")].into(),
             secrets: [s(PW), s(PW)].into(),
             terminal: true,
+            rows: None,
+            cols: 80,
+            whole: Vec::new(),
+            ahead: VecDeque::new(),
             fails: Vec::new(),
             stop_in: None,
             late: false,
@@ -283,9 +293,30 @@ impl Pc for Lab {
         self.did.push(format!("say {l}"));
         self.log(l);
     }
-    fn progress(&mut self, far: Option<archive::Far>) {
-        let l = far.map_or("the end".into(), |f| f.says());
-        self.did.push(format!("progress {l}"));
+    fn show(&mut self, l: &str) {
+        assert!(l.chars().count() <= self.cols, "{l}");
+        self.did.push(format!("show {l}"));
+    }
+    fn folded(&self, l: &str) -> Vec<String> {
+        screen::fold(l, self.cols, &self.whole)
+    }
+    fn whole(&mut self, names: Vec<String>) {
+        self.whole.extend(names);
+    }
+    fn rows(&self) -> Option<usize> {
+        self.rows.filter(|_| self.terminal)
+    }
+    fn drop_typed(&mut self) {
+        if self.terminal {
+            self.ahead.clear();
+        }
+    }
+    fn progress(&mut self, far: archive::Far) {
+        self.did.push(format!("progress {}", far.says()));
+    }
+    fn progress_ends(&mut self, far: Option<archive::Far>) {
+        let l = far.map_or("nothing".into(), |f| f.says());
+        self.did.push(format!("progress ends: {l}"));
     }
     fn log(&mut self, l: &str) {
         self.log.push_str(l);
@@ -302,6 +333,9 @@ impl Pc for Lab {
         let _ = self.call("answering");
         if self.stopped {
             return None;
+        }
+        if let Some(a) = self.ahead.pop_front() {
+            return Some(a);
         }
         self.answers.pop_front().flatten()
     }
@@ -1434,7 +1468,8 @@ fn w13_w6_a_run_that_was_cut_off_goes_on_where_it_was() {
     // Looking through them takes time: it is counted, and shows.
     assert!(l.said("looking through the 488 KiB that an earlier run stored, and saving up to"));
     let i = l.at("progress   0% (0 B of 488 KiB)").unwrap();
-    assert!(l.did[i + 1].contains("0% (") && l.did[i + 2] == "progress the end");
+    assert!(l.did[i + 1].contains("0% ("));
+    assert_eq!(l.did[i + 2], "progress ends:   100% (488 KiB of 488 KiB)");
     // PARTIAL was read back just the same.
     let (name, _, _) = pack(1000, 9);
     let left = format!("/backotter/machines/{ID}/cut-off/{name}");
@@ -2177,4 +2212,162 @@ fn w22_how_much_there_is_to_read() {
     assert_eq!(room::reads(t.root(), &skip, &go), Some(8));
     let stop = std::sync::atomic::AtomicBool::new(true);
     assert_eq!(room::reads(t.root(), &[], &stop), None);
+}
+
+#[test]
+fn w3_a_step_that_ended_well_says_all_of_it() {
+    use archive::Far;
+    let f = Far {
+        done: 990,
+        of: Some(1000),
+        left: Some(50),
+    };
+    let says = |f: Far, code, show| f.ended(code, show).map(|f| f.says());
+    let all = |s: &str| Some(s.to_string());
+    // What the backup reads is our own count of the tree.
+    for code in [0, 3] {
+        assert_eq!(
+            says(f, Some(code), Show::Tree(&[])),
+            all("  100% (990 B of 990 B)")
+        );
+    }
+    // The check's is rustic-bko's: one that read less never says 100%.
+    let whole = Far { done: 1000, ..f };
+    assert_eq!(
+        says(whole, Some(0), Show::Yes),
+        all("  100% (1000 B of 1000 B)")
+    );
+    assert_eq!(says(f, Some(0), Show::Yes), all("  99% (990 B of 1000 B)"));
+    for (code, show) in [
+        (Some(1), Show::Yes),
+        (Some(3), Show::Yes),
+        (Some(1), Show::Tree(&[])),
+        (None, Show::Tree(&[])),
+    ] {
+        assert_eq!(says(whole, code, show), None);
+    }
+    let f = Far { of: None, ..f };
+    assert_eq!(
+        says(f, Some(0), Show::Tree(&[])),
+        all("  990 B read so far")
+    );
+}
+
+/// On a terminal of 20 rows.
+#[test]
+fn w1_a_long_confirm_screen_has_what_matters_above_the_question() {
+    let low = |tag: &str| {
+        let mut l = Lab::new(tag);
+        l.rows = Some(20);
+        l.stick.says = vec![
+            "The stick: /dev/da0 (SanDisk Ultra, 57.3 GiB, serial 4C53).".into(),
+            "Partition 4 will be added to the stick for the backups (55.3 GiB).  Partitions 1 to 3 stay as they are.".into(),
+        ];
+        l
+    };
+    let mut l = low("w1-pages");
+    // (Enter at each of its two pages.)
+    let enter = || Some(String::new());
+    l.answers = [enter(), enter(), Some("YES".into())].into();
+    assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
+    let yes = l.at("ask Type YES").unwrap();
+    let is_enter = |d: &String| d == "ask -- Enter: go on --";
+    let enter = l.did.iter().rposition(is_enter).unwrap();
+    let last = &l.did[enter + 1..yes];
+    assert!(last.len() < 20 && last[1..].iter().all(|d| d.starts_with("show ")));
+    for w in [
+        "Once more, before you type YES",
+        "/dev/ada0 (ST500, ",
+        "serial S1)",
+        "The stick: /dev/da0 (SanDisk Ultra, 57.3 GiB, serial 4C53)",
+        "Partition 4 will be added",
+        "Backup Plus",
+    ] {
+        assert!(last.iter().any(|d| d.contains(w)), "{w}: {last:#?}");
+    }
+    // The log has each line once, and whole.
+    assert_eq!(
+        l.log.matches("Partitions 1 to 3 stay as they are.").count(),
+        1
+    );
+    assert!(l.log.contains("(55.3 GiB).  Partitions 1 to 3 stay"));
+    // No page is higher than the screen.
+    let shown = |d: &[String]| d.iter().filter(|d| d.starts_with("show ")).count();
+    let pages: Vec<usize> = l.did.split(is_enter).map(shown).collect();
+    assert_eq!(pages.len(), 3);
+    assert!(pages.iter().all(|n| *n < 20), "{pages:?}");
+
+    // With more disks than it has room for, those are named alone.
+    let mut l = low("w1-disks");
+    for i in 1..9 {
+        l.source = with(
+            l.source,
+            "disks",
+            &format!(
+                r#"{{"name": "ada{i}", "dev": "/dev/ada{i}", "model": "ST500", "serial": "S{i}", "size_bytes": 500000000000}}"#
+            ),
+        );
+    }
+    l.answers = (0..9).map(|_| Some(String::new())).collect();
+    l.go(&[]);
+    let yes = l.at("ask Type YES").unwrap();
+    let from = l.at("show ============ Once more").unwrap();
+    assert!(yes - from < 20);
+    assert!(
+        l.did[from..yes]
+            .iter()
+            .any(|d| d.contains("/dev/ada0, /dev/ada1, "))
+    );
+
+    // A dry run asks for no YES, so nothing comes twice.
+    let mut l = low("w1-dry");
+    l.answers = [Some(String::new())].into();
+    assert_eq!(l.go(&["--dry-run"]), End::Dry);
+    assert_eq!(l.answers.len(), 0);
+    assert!(l.at("show ============ Once more").is_none());
+    // Nor does a terminal that is high enough, or says nothing, stop.
+    for rows in [None, Some(0), Some(60)] {
+        let mut l = low("w1-high");
+        l.rows = rows;
+        assert_eq!(l.go(&[]), End::Pass);
+        assert!(l.at("ask -- Enter").is_none() && l.at("show").is_none());
+    }
+    // What lacks is said again, and Ctrl-C at a page stops the run.
+    let mut l = low("w1-partial");
+    l.answers = (0..3).map(|_| Some(String::new())).collect();
+    l.go(&["--exclude", "/data"]);
+    let from = l.at("show ============ Once more").unwrap();
+    assert!(
+        l.did[from..]
+            .iter()
+            .any(|d| d.contains("This backup will be PARTIAL."))
+    );
+    let mut l = low("w1-stop");
+    l.stop_in = Some("answering");
+    l.refused(&[], "stopped by you (Ctrl-C)");
+    assert!(l.at("ask Type YES").is_none());
+}
+
+#[test]
+fn w1_what_was_typed_ahead_answers_no_question() {
+    let mut l = Lab::new("w1-ahead");
+    l.ahead = ["YES".to_string()].into();
+    l.answers = [Some("no".into())].into();
+    l.refused(&[], "YES wasn't typed");
+    // Nor a numbered one.
+    let mut l = Lab::new("w1-ahead-n");
+    l.ahead = ["1".to_string()].into();
+    l.free.bytes = 10 * GIB;
+    l.stick.new_free = Some(Free {
+        bytes: 8 * GIB,
+        inodes: 100_000,
+    });
+    l.answers = [Some("99".into())].into();
+    l.refused(&[], "no number of the list was typed");
+    // A pipe isn't a terminal: its answers are all there from the start.
+    let mut l = Lab::new("w1-pipe");
+    l.terminal = false;
+    l.ahead = ["YES".to_string()].into();
+    l.answers.clear();
+    assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
 }

@@ -12,6 +12,7 @@
 mod archive;
 mod real;
 mod room;
+mod screen;
 #[cfg(test)]
 mod tests;
 
@@ -206,8 +207,22 @@ trait Pc {
     // The person.
     /// L on the screen and in the log.
     fn say(&mut self, l: &str);
-    /// How far a long step is, now and then on the screen; None: it is done.
-    fn progress(&mut self, far: Option<archive::Far>);
+    /// L on the screen only, as it is.
+    fn show(&mut self, l: &str);
+    /// How high the terminal is; None where the person isn't at one, or it
+    /// doesn't say (a serial line).
+    fn rows(&self) -> Option<usize>;
+    /// L in lines for the screen, as `say` folds it on a terminal.
+    fn folded(&self, l: &str) -> Vec<String>;
+    /// Names that may have a blank in them, within which no line ends.
+    fn whole(&mut self, names: Vec<String>);
+    /// What was typed up to now answers no question.  Only on a terminal:
+    /// answers may come through a pipe.
+    fn drop_typed(&mut self);
+    /// How far a long step is, now and then on the screen.
+    fn progress(&mut self, far: archive::Far);
+    /// The step is over: how far it came in the end, if it ended well.
+    fn progress_ends(&mut self, far: Option<archive::Far>);
     /// L in the log only.
     fn log(&mut self, l: &str);
     fn log_text(&self) -> String;
@@ -537,10 +552,11 @@ impl Run<'_> {
             self.new_password()?;
             self.go_on()?;
         }
-        self.confirm();
+        self.confirm()?;
         if self.o.dry {
             return Ok(false);
         }
+        self.pc.drop_typed();
         if self.pc.ask("Type YES to start: ").as_deref() != Some("YES") {
             self.go_on()?;
             return Err("YES wasn't typed".into());
@@ -589,6 +605,8 @@ impl Run<'_> {
                 f.gaps.push(g);
             }
         }
+        let names = f.gaps.iter().map(|g| &g.name).chain(&f.mounts);
+        self.pc.whole(names.cloned().collect());
         for p in d.arr_at(&["degraded"]) {
             let name = p.get_str("name").unwrap_or("?");
             let bad: Vec<String> = p.arr_at(&["vdevs"]).iter().map(vdev_words).collect();
@@ -835,7 +853,9 @@ impl Run<'_> {
             folders
                 .get_or_insert_with(|| {
                     s.pc.say("Measuring the folders");
-                    room::folders(&tree, &s.f.mounts)
+                    let all = room::folders(&tree, &s.f.mounts);
+                    s.pc.whole(all.iter().map(|f| f.path.clone()).collect());
+                    all
                 })
                 .clone()
         };
@@ -964,6 +984,7 @@ impl Run<'_> {
         for (i, t) in items.iter().enumerate() {
             self.pc.say(&format!("  {}. {t}", i + 1));
         }
+        self.pc.drop_typed();
         let a = self.pc.ask("Type a number: ").unwrap_or_default();
         self.go_on()?;
         a.trim()
@@ -974,32 +995,88 @@ impl Run<'_> {
             .ok_or("no number of the list was typed".into())
     }
 
-    /// The confirm screen (W1, W2, W4, W5, W12 to W14, W16, W17, N3).
-    fn confirm(&mut self) {
-        let old_restore = self.pc.tree().exists("/.bko-holt");
-        let f = &self.f;
-        let mut t: Vec<String> = vec![
-            String::new(),
-            "==================== Back up this PC to the stick ====================".into(),
-            format!(
-                "This PC: {}, {}",
-                f.host.as_deref().unwrap_or("no hostname"),
-                f.os
-            ),
-        ];
-        // (A blank line before each part.)
-        let mut list = |head: &str, l: Vec<String>| {
-            if !l.is_empty() {
-                t.push(String::new());
-                t.extend((!head.is_empty()).then(|| head.to_string()));
-                t.extend(l.into_iter().map(|l| format!("  {l}")));
-            }
+    /// The confirm screen (W1, W2, W4, W5, W12 to W14, W16, W17, N3).  Where it
+    /// is higher than the terminal it stops at each page, and the disks and the
+    /// stick come once more at the end: what the YES is about stands above it.
+    fn confirm(&mut self) -> R<()> {
+        let (t, more) = self.confirm_text();
+        let rows = self.pc.rows().filter(|n| *n >= 10);
+        let lines = |s: &Self, t: &[String]| -> Vec<String> {
+            t.iter().flat_map(|l| s.pc.folded(l)).collect()
         };
-        list(
+        let long = rows
+            .map(|rows| (rows, lines(self, &t)))
+            .filter(|(rows, l)| l.len() >= *rows);
+        if let Some((rows, all)) = long {
+            t.iter().for_each(|l| self.pc.log(l));
+            let pages = screen::pages(&all, rows);
+            for (i, page) in pages.iter().enumerate() {
+                page.iter().for_each(|l| self.pc.show(l));
+                if self.o.dry && i + 1 == pages.len() {
+                    break;
+                }
+                self.pc.drop_typed();
+                self.pc.ask("-- Enter: go on --");
+                self.go_on()?;
+            }
+            if !self.o.dry {
+                let mut again = lines(self, &self.once_more(false));
+                if again.len() >= rows {
+                    again = lines(self, &self.once_more(true));
+                }
+                again.iter().for_each(|l| self.pc.show(l));
+            }
+        } else {
+            t.iter().for_each(|l| self.pc.say(l));
+        }
+        for w in more {
+            self.pc.log(&format!("dump: {w}"));
+        }
+        Ok(())
+    }
+
+    /// A long confirm screen's last page.  SHORT: the disks by name alone.
+    fn once_more(&self, short: bool) -> Vec<String> {
+        let f = &self.f;
+        let mut t = vec![
+            String::new(),
+            "============ Once more, before you type YES: what this does ============".into(),
+        ];
+        t.extend(self.confirm_main(short));
+        if f.gaps.iter().any(|g| g.partial) || !f.exclude.is_empty() {
+            t.push(String::new());
+            t.push("This backup will be PARTIAL.  What is NOT saved is named above.".into());
+        }
+        if !f.refused.is_empty() {
+            t.push(
+                "WARNING: a restore will REFUSE this backup as it is.  Why is said above.".into(),
+            );
+        }
+        t.push("======================================================================".into());
+        t
+    }
+
+    /// This PC, what is read and what is written.
+    fn confirm_main(&self, short: bool) -> Vec<String> {
+        let f = &self.f;
+        let mut t = vec![format!(
+            "This PC: {}, {}",
+            f.host.as_deref().unwrap_or("no hostname"),
+            f.os
+        )];
+        let disks = if short {
+            let d = self.f.source.arr_at(&["disks"]).iter();
+            vec![d.map(disk_name).collect::<Vec<_>>().join(", ")]
+        } else {
+            f.disks.clone()
+        };
+        part(
+            &mut t,
             "Its disks, which are only read, never written:",
-            f.disks.clone(),
+            disks,
         );
-        list(
+        part(
+            &mut t,
             "Left alone (not this PC's own disks, so not saved):",
             f.source
                 .arr_at(&["left_out"])
@@ -1007,7 +1084,20 @@ impl Run<'_> {
                 .map(|d| format!("{}: {}", disk_words(d), d.get_str("why").unwrap_or("")))
                 .collect(),
         );
-        list("", f.stick.says.clone());
+        part(&mut t, "", f.stick.says.clone());
+        t
+    }
+
+    /// The confirm screen's lines, and the dump's warnings for the log.
+    fn confirm_text(&self) -> (Vec<String>, Vec<String>) {
+        let old_restore = self.pc.tree().exists("/.bko-holt");
+        let f = &self.f;
+        let mut t: Vec<String> = vec![
+            String::new(),
+            "==================== Back up this PC to the stick ====================".into(),
+        ];
+        t.extend(self.confirm_main(false));
+        let mut list = |head: &str, l: Vec<String>| part(&mut t, head, l);
         let kind = if f.again {
             "This PC has backups on the stick.  This one is added to them."
         } else {
@@ -1094,12 +1184,7 @@ impl Run<'_> {
         list("Noted about the disks:", few);
         list("Notes:", strings(&f.source, "notes"));
         t.push("======================================================================".into());
-        for l in &t {
-            self.pc.say(l);
-        }
-        for w in more {
-            self.pc.log(&format!("dump: {w}"));
-        }
+        (t, more)
     }
 
     // ---- after the YES ---------------------------------------------------------
@@ -1215,14 +1300,12 @@ impl Run<'_> {
         let mut done = 0;
         for (p, n) in &left {
             if let Err(e) = self.go_on() {
-                self.pc.progress(None);
+                self.pc.progress_ends(None);
                 return Err(e);
             }
-            self.pc.progress(Some(archive::Far::at(
-                done,
-                Some(all),
-                start.elapsed().as_secs(),
-            )));
+            let secs = start.elapsed().as_secs();
+            self.pc
+                .progress(archive::Far::at(done, Some(all), secs));
             done += n;
             if room::whole(p) {
                 continue;
@@ -1237,10 +1320,14 @@ impl Run<'_> {
                 Ok(()) => self
                     .pc
                     .log(&format!("{what}: moved to {}", aside.display())),
-                Err(e) => return Err(format!("{what}, and can't be moved away: {e}")),
+                Err(e) => {
+                    self.pc.progress_ends(None);
+                    return Err(format!("{what}, and can't be moved away: {e}"));
+                }
             }
         }
-        self.pc.progress(None);
+        self.pc
+            .progress_ends(Some(archive::Far::at(all, Some(all), 0)));
         // (It only adds them to the list.  Should it fail, they are stored
         // again, as without it.)
         self.pc.rustic(repo, &words("repair index"), Show::No);
@@ -1860,6 +1947,15 @@ fn words(s: &str) -> Vec<String> {
 fn strings(v: &Value, k: &str) -> Vec<String> {
     let l = v.arr_at(&[k]).iter();
     l.filter_map(|s| s.as_str().map(str::to_string)).collect()
+}
+
+/// A part of the confirm screen in T, after a blank line: HEAD, and its lines L.
+fn part(t: &mut Vec<String>, head: &str, l: Vec<String>) {
+    if !l.is_empty() {
+        t.push(String::new());
+        t.extend((!head.is_empty()).then(|| head.to_string()));
+        t.extend(l.into_iter().map(|l| format!("  {l}")));
+    }
 }
 
 fn disk_name(d: &Value) -> &str {

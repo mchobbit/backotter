@@ -242,6 +242,24 @@ impl Far {
         Self { done, of, left }
     }
 
+    /// How far a step came that ended with CODE; None if it didn't end well.
+    pub(super) fn ended(self, code: Option<i32>, show: super::Show<'_>) -> Option<Self> {
+        // (3: a backup that lacks files.)
+        let tree = matches!(show, super::Show::Tree(_));
+        (code == Some(0) || tree && code == Some(3)).then_some(Self {
+            // How much the PC's tree has is our own count, and files change.
+            // A check has rustic-bko's: short of it, it isn't made to look
+            // whole.
+            of: if tree {
+                self.of.map(|_| self.done)
+            } else {
+                self.of
+            },
+            left: None,
+            ..self
+        })
+    }
+
     /// For the screen.
     pub(super) fn says(&self) -> String {
         let done = super::size(self.done);

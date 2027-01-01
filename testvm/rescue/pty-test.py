@@ -345,6 +345,31 @@ def test_resize_and_small():
     code, _ = t.wait()
     check(code == 0 and t.attrs() == t.before, "quit from the too-small screen")
     t.close()
+    # The gauge's steps fall due while they can't be drawn.
+    def percent(out):
+        """The highest the gauge shows in `out` (canvas row 10, column 58)."""
+        drawn = re.findall(rb"\x1b\[10;58H(?:\x1b\[[0-9;]*m)* *(\d+)", out)
+        return max(map(int, drawn), default=-1)
+    t = Pty(["--spike"])
+    t.read(0.6)
+    t.send(b"3")
+    for rows, cols in ((20, 60), (24, 80), (20, 60)):
+        mark = len(t.out)
+        fcntl.ioctl(t.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        if rows == 24:
+            # The redraw shows the old percentage first, then a later one.
+            old, end = percent(t.out[:mark]), time.time() + 5
+            while percent(t.out[mark:]) <= old and time.time() < end:
+                t.read(0.05)
+            new = percent(t.out[mark:])
+            check(0 <= old < new, "the gauge goes on once the terminal is big again (%d %%, then %d %%)" % (old, new))
+        else:
+            wait_for(t, b"this terminal is 60x20", since=mark)
+            t.read(1.2)
+    t.send(b"q")
+    code, _ = t.wait()
+    check(code == 0 and t.attrs() == t.before, "quit from the gauge while too small (%d)" % code)
+    t.close()
 
 
 def test_no_tty():

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -158,6 +159,19 @@ class HoltRefCli(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(m.cmd_run(["illumos"]), 2)
         self.assertIn("omnios58: not in classes.json holt.sources", err.getvalue())
+
+    def test_steps_0_to_2_out_of_time_are_no_pass(self):
+        m = self.ref_module()
+
+        def ssh(host, cmd, timeout=None):
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        m.ssh = ssh
+        ref = m.Ref("t", ["freebsd"], {"freebsd": ["freebsd14"]}, "1s")
+        hook, threading.excepthook = threading.excepthook, lambda a: None   # (the thread's traceback)
+        self.addCleanup(setattr, threading, "excepthook", hook)
+        res = ref.step_e2("c" * 64, {"freebsd": {"rc": 0, "host": "chopin", "info": {"src": "/x/holt"}}})
+        self.assertFalse(res["freebsd"][0])
+        self.assertIn("gave no verdict in 8 hours", res["freebsd"][1])
 
     def test_due_reads_the_records(self):
         d = holtbuild.load(keys.TreeSource(WT))

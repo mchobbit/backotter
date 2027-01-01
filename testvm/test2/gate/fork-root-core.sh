@@ -58,7 +58,7 @@
 # Exit: 0 when it ran to its end (the logs say how the tests went), 2 when
 # it refused (no tree, no Rust, no sudo -n, no list).
 #
-#   BKO_AUDIT_RUST  the Rust toolchain (as audit-host.sh; default 1.94.1)
+#   BKO_AUDIT_RUST  the Rust toolchain (as audit-host.sh; default 1.95.0)
 
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -94,7 +94,7 @@ pool=bkofr$$
 zpool list "$pool" >/dev/null 2>&1 && die "a pool $pool is there already"
 
 # The toolchain and the environment of audit-host.sh's rust_env.
-want=${BKO_AUDIT_RUST:-1.94.1}
+want=${BKO_AUDIT_RUST:-1.95.0}
 unset RUSTUP_TOOLCHAIN RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER RUST_BACKTRACE RUST_LIB_BACKTRACE
 if rustup toolchain list 2>/dev/null | grep -q "^$want-"; then export RUSTUP_TOOLCHAIN=$want
 elif ! rustc -V 2>/dev/null | grep -q "^rustc $want "; then die "needs Rust $want"; fi

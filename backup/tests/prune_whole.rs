@@ -9,6 +9,7 @@
 #![allow(
     clippy::too_many_lines,
     clippy::many_single_char_names,
+    clippy::struct_excessive_bools,
     reason = "one command after another, as a person gives them; short-lived values"
 )]
 
@@ -99,6 +100,33 @@ struct Test {
     mounted: bool,
     /// At each sync of the drive: its snapshots, its packs.
     synced: RefCell<Vec<(usize, usize)>>,
+    /// The bundle's programs replaced once the command has checked them (at
+    /// `mount_target`, which is right after).
+    replace: bool,
+    /// Who is at work on the system.
+    busy: Vec<String>,
+    /// The upgrade ends while the run asks who is at work.
+    mend: bool,
+}
+
+/// Both programs of the bundle replaced, its sums not yet: by a rename, as
+/// dpkg, rpm and setup do it (the earlier files are gone), with ones that
+/// only fail.
+fn half_upgraded(bundle: &Path) {
+    for n in [run::bundle::RUSTIC, run::bundle::HOLT] {
+        std::fs::copy(bundle.join(n), bundle.join(format!("{n}.was"))).unwrap();
+        let new = bundle.join(format!("{n}.new"));
+        write(&new, b"#!/bin/sh\necho the new one ran >&2\nexit 99\n");
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&new, bundle.join(n)).unwrap();
+    }
+}
+
+/// The bundle whole again.
+fn mended(bundle: &Path) {
+    for n in [run::bundle::RUSTIC, run::bundle::HOLT] {
+        std::fs::rename(bundle.join(format!("{n}.was")), bundle.join(n)).unwrap();
+    }
 }
 
 impl Host for Test {
@@ -129,6 +157,9 @@ impl Host for Test {
     ) -> Result<Option<PathBuf>, Stop> {
         assert_eq!(uuid, UUID);
         self.mounted = true;
+        if std::mem::take(&mut self.replace) {
+            half_upgraded(&self.paths.bundle);
+        }
         Ok(Some(self.drive.clone()))
     }
 
@@ -137,7 +168,10 @@ impl Host for Test {
     }
 
     fn busy(&mut self) -> Vec<String> {
-        Vec::new()
+        if std::mem::take(&mut self.mend) {
+            mended(&self.paths.bundle);
+        }
+        self.busy.clone()
     }
 
     fn hold_awake(&mut self, _say: &mut dyn FnMut(&str)) {}
@@ -270,6 +304,9 @@ fn machine(tp: &Path, drive: &Path) -> Option<Test> {
         locked: false,
         mounted: false,
         synced: RefCell::default(),
+        replace: false,
+        busy: Vec::new(),
+        mend: false,
     };
     private_dir(&t.paths.work);
     rustic(&t).init().unwrap();
@@ -763,6 +800,54 @@ fn holds_off_as_a_run_does() {
     assert_eq!(d.expect_err("the exclude taken").code, "bad_state");
     let said = prunes(&mut t);
     assert_eq!(snapshots(&t).len(), 1, "{said}");
+}
+
+/// A bundle replaced in the middle of a command: it goes on with the
+/// programs it checked.  Replaced in part when a command starts, it is
+/// refused; a run is put off when that is an upgrade at work.
+#[test]
+fn a_replaced_bundle_mixes_nothing() {
+    let tmp = TempDir::new("bkob-replaced");
+    let tp = tmp.path();
+    let Some(mut t) = machine(tp, &tp.join("drive")) else {
+        return;
+    };
+    let bundle = t.paths.bundle.clone();
+    // (`mended` fails unless it was replaced.)
+    t.replace = true;
+    let log = passes(&mut t);
+    assert!(log.contains("read back"), "{log}");
+
+    // The next command finds it half replaced.
+    let (d, _) = run(&mut t);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Failed, "bundle"), "{e:?}");
+    assert!(e.text.contains("isn't the one installed"), "{e:?}");
+    assert!(holds_off(&mut t, Exit::Failed).contains("isn't the one installed"));
+    let e = run::check::check(&mut t, false, false, &mut Report::default()).unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Failed, "bundle"), "{e:?}");
+    // By an upgrade still at work: put off.
+    t.busy = vec!["apt-get holds /var/lib/dpkg/lock-frontend".into()];
+    let (d, _) = run(&mut t);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Deferred, "busy"), "{e:?}");
+    assert!(e.text.contains("apt-get holds") && e.text.contains("isn't the one installed"));
+    // By one that has just ended: checked again.
+    t.busy.clear();
+    t.mend = true;
+    passes(&mut t);
+
+    first_run(&mut t);
+    own(&t, 5, 30_000);
+    own(&t, 4, 30_000);
+    configure(&t, KEEP_1);
+    t.replace = true;
+    prunes(&mut t);
+    mended(&bundle);
+    assert_eq!(snapshots(&t).len(), 1);
+    t.replace = true;
+    run::check::check(&mut t, true, false, &mut Report::default()).unwrap();
+    mended(&bundle);
 }
 
 /// A read owed comes first: what a prune deletes may be the only good copy

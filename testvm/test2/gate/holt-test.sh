@@ -9,7 +9,7 @@
 #   holt-test.sh --check [--holt DIR]
 #
 #   --out DIR   the layer's results, on this host (HOST_ROOT/runs/RUN/gate/holt):
-#               steps.tsv, info.txt, msrv.log, cargo-test.log, golden.log,
+#               steps.tsv, info.txt, msrv.log, haiku.log, cargo-test.log, golden.log,
 #               plans/ (diff.json and the differing GUEST.plan files),
 #               redact-corpus.log, redact-raw.tsv; private/ (0700) keeps
 #               what must stay here (redact_dumps' messages on the raw dumps)
@@ -27,23 +27,46 @@
 #               uncommitted edits, and the file is a commit's); WHY goes into
 #               info.txt
 #   --check     resolve and check the toolchains as a run would (the refusals
-#               below), print them and each step's command, run nothing
+#               below), print them, the build's settings and each step's command,
+#               run nothing
 #
 # Toolchains: every cargo step runs on one pinned rustup toolchain, the same
 # on every host whatever its rustup default (cargo +TOOLCHAIN, with
 # RUSTUP_AUTO_INSTALL=0):
-#   HOLT_RUST_TOOLCHAIN  the steps' toolchain (default 1.94.1, the same literal
+#   HOLT_RUST_TOOLCHAIN  the steps' toolchain (default 1.95.0, the same literal
 #                        as testvm/holt-warm's and testvm/holttest1d/build-holt.sh's
 #                        HOLT_RUST_TOOLCHAIN default: change them together)
-#   HOLT_MSRV_TOOLCHAIN  the msrv step's toolchain (default 1.85.1); its rustc's
+#   HOLT_MSRV_TOOLCHAIN  the msrv step's toolchain (default 1.95.0); its rustc's
 #                        major.minor must be holt/Cargo.toml's rust-version
 #                        (and holt/clippy.toml's msrv): a bump of one without
 #                        the other refuses
+#   HOLT_HAIKU_TOOLCHAIN the haiku step's toolchain (default 1.94.1, the newest
+#                        Rust that HaikuPorts has).  Remove the step, here and in
+#                        rescue-test.sh, with build-holt.sh's no_floor
+#   The first two are 1.95.0 now, so the msrv step proves nothing more than cargo-test
+#   does.  It counts again once HOLT_RUST_TOOLCHAIN moves on alone.  A new
+#   floor moves together: rust-version (holt, rescue, backup, mondo,
+#   testvm/og2/targets), clippy's msrv (their clippy.toml files and
+#   testvm/audit/rust/holt-lints.txt), HOLT_MSRV_TOOLCHAIN (here and in
+#   rescue-test.sh) and FLOOR (testvm/audit/rust-lint-host.sh, audit-hosts.py).
+#
+# The build: the dev profile, at opt-level 1 and with line tables as its only debug
+# information (CARGO_PROFILE_DEV_*, exported here for every cargo step: they share
+# one target directory).  Nearly all of the layer's time was unoptimised test code
+# running: 3,594 s on Cinqcent in the night to 2026-12-28, 1,185 s of it one test of
+# tests/odd_numbers.rs.  Optimised, the layer took 809 s on a busy Czerny that day
+# (the build 202 s, the library's tests 463 s, odd_numbers 93 s), and 843 s
+# on Cage, against 1,711 s there an hour before.  Debug assertions and overflow checks
+# stay on, as odd_numbers needs (it looks for the panic of a sum that wrapped): the
+# dev profile has them at any opt-level.
 #
 # Steps, each with its exit and seconds in steps.tsv (STEP RC SECS NOTE):
 #   msrv           cargo +MSRV check --locked --offline --lib --bins: the library
 #                  and binaries (not the tests) still build on holt's declared
-#                  rust-version (Debian trixie's rustc 1.85, distro builds)
+#                  rust-version
+#   haiku          the same with cargo +HAIKU check --ignore-rust-version: they
+#                  still build with Haiku's own Rust, which is older
+#                  (code for Haiku alone isn't compiled here)
 #   cargo-test     BKO_HOLT_NEED_SPEC=1 cargo test --locked --offline
 #                  --no-fail-fast -- --skip golden_  (every target, also after
 #                  one that failed; the golden plans' tests are the next
@@ -63,7 +86,7 @@
 # the reason as its NOTE.  audit-ledger.md: docs/'s, whose open findings the
 # judge knows the pinned bugs by.  info.txt: the copy's COMMIT, toolchain, rustc and
 # cargo (the steps' toolchain), msrv_toolchain, msrv_rustc, msrv_cargo,
-# rust_version, no_spec (--no-spec's WHY), step.NAME (the toolchain each step
+# rust_version, haiku_rustc, no_spec (--no-spec's WHY), step.NAME (the toolchain each step
 # ran on, with its rustc), the RAM directory's peak (ram_peak_kib, sampled every
 # 0.2 s).
 #
@@ -98,8 +121,9 @@ holt=$(cd "$holt" && pwd)
 [[ -z $raw || ! -d $raw ]] || raw=$(cd "$raw" && pwd)
 
 # The toolchains: rustup's, pinned, never the host's default nor another cargo.
-tc=${HOLT_RUST_TOOLCHAIN:-1.94.1}
-msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.85.1}
+tc=${HOLT_RUST_TOOLCHAIN:-1.95.0}
+msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.95.0}
+haiku_tc=${HOLT_HAIKU_TOOLCHAIN:-1.94.1}
 cargo=${CARGO:-$HOME/.cargo/bin/cargo}
 [[ -x $cargo ]] || cargo=$(command -v cargo) || die "no cargo (~/.cargo/bin/cargo, CARGO)"
 rustup=$(dirname "$cargo")/rustup rustc=$(dirname "$cargo")/rustc
@@ -111,8 +135,8 @@ rustup=$(dirname "$cargo")/rustup rustc=$(dirname "$cargo")/rustc
 unset RUSTUP_TOOLCHAIN RUSTC RUSTDOC RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER \
     CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTDOC
 export RUSTUP_AUTO_INSTALL=0
-for t in "$tc" "$msrv_tc"; do
-    [[ $t =~ ^[A-Za-z0-9._-]+$ ]] || die "bad toolchain name $t (HOLT_RUST_TOOLCHAIN, HOLT_MSRV_TOOLCHAIN)"
+for t in "$tc" "$msrv_tc" "$haiku_tc"; do
+    [[ $t =~ ^[A-Za-z0-9._-]+$ ]] || die "bad toolchain name $t (HOLT_RUST_TOOLCHAIN, HOLT_MSRV_TOOLCHAIN, HOLT_HAIKU_TOOLCHAIN)"
 done
 tc_rustc=$("$rustc" "+$tc" -V 2>/dev/null) && tc_cargo=$("$cargo" "+$tc" -V 2>/dev/null) &&
     [[ $tc_rustc == "rustc "* && $tc_cargo == "cargo "* ]] ||
@@ -120,6 +144,9 @@ tc_rustc=$("$rustc" "+$tc" -V 2>/dev/null) && tc_cargo=$("$cargo" "+$tc" -V 2>/d
 msrv_rustc=$("$rustc" "+$msrv_tc" -V 2>/dev/null) && msrv_cargo=$("$cargo" "+$msrv_tc" -V 2>/dev/null) &&
     [[ $msrv_rustc == "rustc "* && $msrv_cargo == "cargo "* ]] ||
     die "no Rust $msrv_tc (HOLT_MSRV_TOOLCHAIN) through rustup's $cargo: rustup toolchain install $msrv_tc --profile minimal"
+haiku_rustc=$("$rustc" "+$haiku_tc" -V 2>/dev/null) && haiku_cargo=$("$cargo" "+$haiku_tc" -V 2>/dev/null) &&
+    [[ $haiku_rustc == "rustc "* && $haiku_cargo == "cargo "* ]] ||
+    die "no Rust $haiku_tc (HOLT_HAIKU_TOOLCHAIN) through rustup's $cargo: rustup toolchain install $haiku_tc --profile minimal"
 # holt's promise ([package] rust-version) and the toolchain that checks it agree to the minor.
 rv=$(awk '/^[ \t]*\[/ { p = ($0 ~ /^[ \t]*\[package\][ \t]*$/) }
           p && /^[ \t]*rust-version[ \t]*=/ { s = $0; sub(/^[^=]*=[ \t]*"/, "", s); sub(/".*/, "", s); print s; exit }' "$holt/Cargo.toml")
@@ -130,15 +157,19 @@ msrv_mm=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}
 [[ $msrv_mm == "$rv_mm" ]] ||
     die "the MSRV toolchain $msrv_tc is Rust $msrv_mm, holt/Cargo.toml's rust-version is $rv: move HOLT_MSRV_TOOLCHAIN's default here (and holt/clippy.toml's msrv) with the rust-version"
 
+export CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_PROFILE_DEV_DEBUG=line-tables-only     # (the header says why)
 C=("$cargo" "+$tc" test --locked --offline)
 left_out=(--skip golden_)     # of cargo-test
 [[ -z $no_spec ]] || left_out+=(--skip the_spec_lists_every_code)
 M=("$cargo" "+$msrv_tc" check --locked --offline --lib --bins)
+H=("$cargo" "+$haiku_tc" check --ignore-rust-version --locked --offline --lib --bins)
 if [[ -n $check ]]; then
     printf '%s\n' "holt=$holt" "toolchain=$tc" "rustc=$tc_rustc" "cargo=$tc_cargo" \
         "msrv_toolchain=$msrv_tc" "msrv_rustc=$msrv_rustc" "msrv_cargo=$msrv_cargo" "rust_version=$rv" \
+        "CARGO_PROFILE_DEV_OPT_LEVEL=$CARGO_PROFILE_DEV_OPT_LEVEL" "CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG" \
         "msrv: ${M[*]}" "cargo-test: ${C[*]} --no-fail-fast -- ${left_out[*]}" \
         "pinned: ${C[*]} --no-fail-fast -- --ignored --exact NAME..." \
+        "haiku: ${H[*]}" \
         "golden-plans: ${C[*]} --test golden_plans -- --nocapture" \
         "redact-raw: ${C[*]} --test redact_dumps -- --nocapture" \
         "redact-corpus: ${C[*]} --test redact_dumps -- --nocapture"
@@ -156,6 +187,61 @@ chmod 700 "$out/private"
 rm -f "$out/steps.tsv" "$out/info.txt" "$out/audit-ledger.md"
 cp "$holt/../docs/audit-ledger.md" "$out/" 2>/dev/null     # (none: the judge says so)
 mkdir -p "$ram/target" "$ram/tmp" "$ram/plans" || die "can't make $ram"
+# What a RAM directory holds, in KiB, as du -sk counts it: allocated blocks, which is
+# what tmpfs spends (sparse images count only their data), each inode once.  Not du:
+# it reads the directories, a read sets a directory's atime on a relatime mount, and
+# a test that had just set one then found "now" in it.  O_NOATIME leaves it as it is.
+# TOP alone: print it.  TOP PEAK: put the highest so far into PEAK, every 0.2 s, for
+# as long as this script lives.  What goes away or can't be opened isn't counted.
+walk='
+import os, sys, time
+FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NOATIME", 0)   # (macOS has none: the unit tests)
+
+def kib(top):
+    blocks, seen, todo = os.lstat(top).st_blocks, set(), [top]
+    while todo:
+        path = todo.pop()
+        try:
+            fd = os.open(path, FLAGS)
+        except OSError:
+            continue
+        try:
+            with os.scandir(fd) as entries:
+                for e in entries:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        todo.append(path + "/" + e.name)
+                    elif st.st_nlink > 1:
+                        if st.st_ino in seen:
+                            continue
+                        seen.add(st.st_ino)
+                    blocks += st.st_blocks
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return blocks // 2
+
+if len(sys.argv) == 2:
+    print(kib(sys.argv[1]))
+    sys.exit()
+top, out = sys.argv[1:]
+peak, parent = 0, os.getppid()
+while os.getppid() == parent:
+    k = kib(top)
+    if k > peak:
+        try:
+            with open(out + ".new", "w") as f:
+                print(k, file=f)
+            os.replace(out + ".new", out)
+            peak = k
+        except OSError:
+            pass
+    time.sleep(0.2)
+'
 sampler=""
 cleanup() {
     trap '' INT TERM HUP     # the stop's second signal must not cut this short
@@ -163,7 +249,7 @@ cleanup() {
     [[ -z $sampler ]] || kill "$sampler" 2>/dev/null
     wait 2>/dev/null
     # One sample more at the end: a run shorter than the interval has had only its first.
-    k=$(du -sk "$ram" 2>/dev/null | cut -f1) p=$(cat "$ram/.peak" 2>/dev/null)
+    k=$(python3 -ISc "$walk" "$ram" 2>/dev/null) p=$(cat "$ram/.peak" 2>/dev/null)
     [[ ${k:-0} -gt ${p:-0} ]] && p=$k
     echo "ram_peak_kib=${p:-0}" >>"$out/info.txt"
     rm -rf "$ram"
@@ -172,13 +258,7 @@ trap cleanup EXIT
 trap 'trap "" INT TERM HUP; exit 130' INT TERM HUP
 # The RAM directory's peak, every 0.2 s: the tests' temporary trees come and
 # go within seconds, and a 10 s sampler read 3.3 and 8.7 GiB of a 19 GiB peak.
-# du -sk counts allocated blocks, which is what tmpfs spends (sparse images
-# count only their data).
-( peak=0; while :; do
-      k=$(du -sk "$ram" 2>/dev/null | cut -f1)
-      [[ ${k:-0} -gt $peak ]] && { peak=$k; echo "$peak" >"$ram/.peak.new" && mv -f "$ram/.peak.new" "$ram/.peak"; }
-      sleep 0.2
-  done ) &
+python3 -ISc "$walk" "$ram" "$ram/.peak" 2>/dev/null &
 sampler=$!
 
 export CARGO_TARGET_DIR=$ram/target TMPDIR=$ram/tmp CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0
@@ -195,6 +275,7 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER BKO_HOLT_DUMPS BKO_HOLT_DU
     echo "msrv_rustc=$msrv_rustc"
     echo "msrv_cargo=$msrv_cargo"
     echo "rust_version=$rv"
+    echo "haiku_rustc=$haiku_rustc"
     [[ -z $no_spec ]] || echo "no_spec=$no_spec"
     echo "host=$(hostname -s)"
     echo "ram=$ram"
@@ -206,6 +287,8 @@ step() {
     local name=$1 lf=$2 t=$3 t0 rc; shift 3
     if [[ $t == "$msrv_tc" ]]; then
         echo "step.$name=$t: $msrv_rustc; $msrv_cargo" >>"$out/info.txt"
+    elif [[ $t == "$haiku_tc" ]]; then
+        echo "step.$name=$t: $haiku_rustc; $haiku_cargo" >>"$out/info.txt"
     else
         echo "step.$name=$t: $tc_rustc; $tc_cargo" >>"$out/info.txt"
     fi
@@ -224,6 +307,7 @@ skip() {  # NAME WHY
 has_dumps() { [[ -d $1 ]] && [[ -n $(find "$1" -name src.json -print -quit 2>/dev/null) ]]; }
 
 step msrv "$out/msrv.log" "$msrv_tc" "${M[@]}"
+step haiku "$out/haiku.log" "$haiku_tc" "${H[@]}"
 step cargo-test "$out/cargo-test.log" "$tc" env BKO_HOLT_NEED_SPEC=1 "${C[@]}" --no-fail-fast -- "${left_out[@]}"
 pins=()
 while IFS= read -r t; do pins+=("$t"); done < <(

@@ -14,10 +14,10 @@
 # dragonfly (dragonfly6).  haiku stays a VM build (D9): refused, exit 2.
 #
 # Rust, never the guest's packaged Rust nor the host's default (D10): for the
-# tier-2 three, rustup's pinned HOLT_RUST_TOOLCHAIN (default 1.94.1, the Linux
+# tier-2 three, rustup's pinned HOLT_RUST_TOOLCHAIN (default 1.95.0, the Linux
 # bko-holt's), whose std for the target is rustup's, added to that toolchain
 # when missing; for openbsd and dragonfly (tier 3: rustup has no std for
-# them), HOLT_RUST_TIER3 (default the same 1.94.1), its rust-src added when
+# them), HOLT_RUST_TIER3 (default the same 1.95.0), its rust-src added when
 # missing, and std built from that source with the program
 # (-Zbuild-std=std,panic_unwind; std's own crates, which rust-src's Cargo.lock
 # pins, from cargo's cache or crates.io, so no --offline there).  On a stable
@@ -25,7 +25,8 @@
 # stick/dragonfly/build-rustic.sh builds DragonFly's rustic-bko with
 # (nightly-2026-10-31): its std's OpenBSD current_exe panics (it unwraps
 # argv_size.div_exact(8) of a KERN_PROC_ARGV whose size counts the strings
-# too), which E2's step 2 found and 1.94.1's std doesn't do.  OpenBSD's
+# too), which E2's step 2 found and the std of 1.94.1 and 1.95.0 doesn't
+# do (1.99.1's and 1.100.1's does: read a newer HOLT_RUST_TIER3's first).  OpenBSD's
 # VM build has IBT landing pads (endbr64, and lld's GNU property note, which
 # it writes only when every object carries one), so OpenBSD's code, std's
 # included, is built with -Zcf-protection=branch (§8.2 step 0, D11).  OpenBSD's
@@ -66,7 +67,7 @@
 # any path (the same device and inode, as build-holt.sh checks): exit 2.
 # Default CACHE/out/cross/PLATFORM.  HOLT_LOGS (default
 # CACHE/logs/PLATFORM): build.log, the sysroot guest's logs.  HOLT_INFO=FILE
-# gets build-holt.sh's JSON (platform, sha256, rustc, host, time, src, out)
+# gets build-holt.sh's JSON (platform, sha256, rustc with UNROLL_FIX, host, time, src, out)
 # and kind "cross", build (the build kind), toolchain, tier, target, sysroot,
 # sysroot_guest, sysroot_image, clang and lld (their --version lines: the
 # linker is not in the kind).  HOLT_SRC: the holt tree (default
@@ -92,6 +93,10 @@ WORK=${BKO_WORK:-/home/m/backotter-work}
 HERE=$(dirname "$(realpath "$0")")
 CACHE=${HOLT_CROSS_CACHE:-$WORK/holt-cross}
 die() { echo "holt-cross: $*" >&2; exit "${2:-1}"; }
+# Rust issue 164297: Rust before 1.100.0 can silently make wrong code.  This flag stops it.
+# Every build of ours gets it, whatever its Rust; when it may go: docs/rust-fault-164297.md.
+UNROLL_FIX='-C llvm-args=-unroll-runtime=false'
+unset CARGO_ENCODED_RUSTFLAGS   # (cargo would take it instead of RUSTFLAGS)
 
 plat_vars() {  # PLATFORM: TARGET CTARGET VM TIER TC, or exit 2
     TIER=2
@@ -104,7 +109,7 @@ plat_vars() {  # PLATFORM: TARGET CTARGET VM TIER TC, or exit 2
         haiku) die "haiku stays a VM build (docs/design/img-speed.md D9)" 2 ;;
         *) die "PLATFORM: freebsd, netbsd, illumos, openbsd or dragonfly" 2 ;;
     esac
-    if [[ $TIER == 3 ]]; then TC=${HOLT_RUST_TIER3:-1.94.1}; else TC=${HOLT_RUST_TOOLCHAIN:-1.94.1}; fi
+    if [[ $TIER == 3 ]]; then TC=${HOLT_RUST_TIER3:-1.95.0}; else TC=${HOLT_RUST_TOOLCHAIN:-1.95.0}; fi
 }
 
 # --- Where a build may land (§8.2a) ----------------------------------------------------
@@ -199,7 +204,7 @@ if [[ $mode != kind ]] && ! have_std; then
     fi
     exec {rlk}>&-
 fi
-rustc_version=$("$rustup" run "$TC" rustc --version)
+rustc_version=$("$rustup" run "$TC" rustc --version)" $UNROLL_FIX"
 
 # --- The sysroot ---------------------------------------------------------------------------
 sysroot=$CACHE/sysroot/$VM
@@ -461,7 +466,7 @@ if [[ $mode == tests ]]; then
     rm -rf "$TMPDIR/e2"; mkdir -p "$tree" "$TMPDIR/e2/docs/design"
     tar -C "$SRC" --exclude=./target -cf - . | tar -C "$tree" -xf -   # (the tests read README.md too)
     [[ ! -f $SRC/../docs/design/holt-json.md ]] || cp "$SRC/../docs/design/holt-json.md" "$TMPDIR/e2/docs/design/"
-    if ! (cd "$tree" && RUSTFLAGS="${flags[*]}" CARGO_TARGET_DIR=$TMPDIR/e2-target "$cargo" test --no-run $offline --locked \
+    if ! (cd "$tree" && RUSTFLAGS="${flags[*]} $UNROLL_FIX" CARGO_TARGET_DIR=$TMPDIR/e2-target "$cargo" test --no-run $offline --locked \
             "${zstd[@]}" --target "$TARGET" --message-format=json-render-diagnostics) >"$LOGS/tests.json" 2>"$LOGS/tests.log"; then
         grep -E "^(error|warning)" -A 6 "$LOGS/tests.log" | head -80 >&2
         exit 1
@@ -482,7 +487,7 @@ tree=$TMPDIR/holt-src
 rm -rf "$tree"; mkdir -p "$tree"
 tar -C "$SRC" -cf - Cargo.toml Cargo.lock LICENSE src tests | tar -C "$tree" -xf -
 echo "$rustc_version, $clang_version, $KIND"
-if ! (cd "$tree" && RUSTFLAGS="--remap-path-prefix=$tree=/holt${flags[*]:+ ${flags[*]}}" CARGO_TARGET_DIR=$TMPDIR/holt-target \
+if ! (cd "$tree" && RUSTFLAGS="--remap-path-prefix=$tree=/holt${flags[*]:+ ${flags[*]}} $UNROLL_FIX" CARGO_TARGET_DIR=$TMPDIR/holt-target \
         nice "$cargo" build --release $offline --locked "${zstd[@]}" --bin bko-holt --target "$TARGET") >"$LOGS/build.log" 2>&1; then
     grep -E "^(error|warning)" -A 6 "$LOGS/build.log" | head -80 >&2
     exit 1

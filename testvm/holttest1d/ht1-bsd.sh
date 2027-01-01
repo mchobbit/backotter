@@ -157,6 +157,15 @@ case ${HT_NO_T2_ROW:-} in
     *) echo "HT_NO_T2_ROW: 1 or unset, not $HT_NO_T2_ROW" >&2; exit 2 ;;
 esac
 # t2-only-end
+# t2-only: bsd-hook
+# HT_BSD_HOOK=FILE (testvm/freebsd-covered-mount/hook.sh), with HT_NO_T2_ROW=1: bash of a test's
+# own, read below, once every function is there and before the first phase, so that it can wrap
+# them.  A plain run only, by hand.
+if [[ -n ${HT_BSD_HOOK:-} ]]; then
+    [[ $HT_BSD_HOOK == /* && -f $HT_BSD_HOOK && -r $HT_BSD_HOOK ]] || { echo "HT_BSD_HOOK: the full path of a file, not $HT_BSD_HOOK" >&2; exit 2; }
+    [[ ${HT_NO_T2_ROW:-} == 1 && -z ${HT_VARIANT:-} ]] || { echo "HT_BSD_HOOK goes with HT_NO_T2_ROW=1 and no HT_VARIANT" >&2; exit 2; }
+fi
+# t2-only-end
 # t2-only: key-file-from
 [[ -z ${HT_KEY_FILE_FROM:-} ]] || { echo "HT_KEY_FILE_FROM: ht1.sh's alone (a Linux source's LUKS key files)" >&2; exit 2; }
 # t2-only-end
@@ -292,6 +301,13 @@ i=0; c=0; n=$(S); while [ $c -lt 2 ] && [ $i -lt 24 ]; do i=$((i + 1)); c=$((c +
         EXTRA_BOOT_RE='\./system/var/log(/bko-holt(/.*)?)?$' ;;
     *) echo "ht1-bsd: no rescuer for $G yet" >&2; exit 2 ;;
 esac
+# t2-only: haiku-sshd
+# The guest's sshd is started twice at boot (haiku/install.sh): by net_server,
+# "/boot/system/bin/sshd -D", and, where that isn't up yet when it looks, by
+# the UserBootscript, "/bin/sshd", which then has the port.  Either is the
+# listener: named as net_server's.
+[[ $PLAT != haiku ]] || BOOTSTATE=${BOOTSTATE/'*\$//; '/'*\$//; s/^\/bin\/sshd\$/\/boot\/system\/bin\/sshd -D/; '}
+# t2-only-end
 GUSER=${GUSER:-root}
 # Where the rescuer keeps the repository and the tools: root's home.
 RH=/root; [[ $PLAT == haiku ]] && RH=/boot/home
@@ -3246,6 +3262,13 @@ else ht_manifest "$rimg" "${be_sh[@]}"; fi
 done >>"$R/logs/manifest.txt"
 # (phases.tsv's rows before this run's phases: a rerun of some phases in R has the others'.)
 rows0=0; [[ -z $RESCUE ]] || rows0=$(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .)
+# t2-only-end
+# t2-only: bsd-hook
+if [[ -n ${HT_BSD_HOOK:-} ]]; then
+    say "note: set for a test: HT_BSD_HOOK=$HT_BSD_HOOK"
+    # shellcheck source=../freebsd-covered-mount/hook.sh
+    . "$HT_BSD_HOOK" || { harness "HT_BSD_HOOK: $HT_BSD_HOOK failed"; PHASES=(); }
+fi
 # t2-only-end
 # t2-only: bs2
 [[ -z $BS2_RUN ]] || bs2_wrap

@@ -145,7 +145,7 @@ fn plan(t: &Tree, extra: &[&str]) -> (Value, Vec<String>, Vec<String>, String, S
 /// keyslot (and drops the temporary one), then remakes the image with
 /// ugrd in the chroot (`UGRD_ONE_IMAGE`: --no-rotate, --kver, no option
 /// over the restored config.toml), before GRUB and grub-mkconfig; no
-/// dracut; a note says it is untested on a booted restore.
+/// dracut; a note says where that was tried.
 #[test]
 fn gentoo_ugrd_luks_btrfs() {
     use crate::load::ugrd::UGRD_ONE_IMAGE;
@@ -182,7 +182,7 @@ fn gentoo_ugrd_luks_btrfs() {
     assert!(key < ugrd && ugrd < install && install < cfg, "{bt}");
     assert!(!bt.contains("dracut") && !bt.contains("--no-hostonly") && !bt.contains("--no-validate"), "{bt}");
     assert_eq!(bt.matches("ugrd --no-rotate").count(), 1, "{bt}");
-    assert!(notes.iter().any(|n| n.contains("untested on a booted restore")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("tried on the gentoo-ugrd guest")), "{notes:?}");
 }
 
 /// What the ugrd arm refuses: ugrd not installed, a key file the dump

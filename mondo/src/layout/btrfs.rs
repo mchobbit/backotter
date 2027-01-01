@@ -1118,9 +1118,11 @@ pub(super) fn is_below(at: &str, dir: &str) -> bool {
     dir == "/" || at == dir || (at.starts_with(dir) && at[dir.len()..].starts_with('/'))
 }
 
-/// Whether the subvolume PATH is OUTER, or somewhere in it.
+/// Whether the subvolume PATH is OUTER, or somewhere in it: `under` in
+/// holt/src/load/unlisted.rs.  The top level is empty, so `/`, which only a layout that
+/// somebody edited can have, holds nothing.
 pub(super) fn is_in(path: &str, outer: &str) -> bool {
-    outer.is_empty() || is_below(path, outer)
+    outer.is_empty() || (outer != "/" && is_below(path, outer))
 }
 
 /// The places where the subvolume PATH shows through one of MOUNTS that has it inside, and

@@ -121,6 +121,14 @@ pub trait Runner {
         self.run(prog, args)
     }
 
+    /// `run_code`, for no longer than LIMIT, with the standard error between the two: for
+    /// a tool whose status is the same for each failure.  A runner that doesn't keep
+    /// standard error says there was none.
+    fn run_code_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<(String, String, i32)> {
+        let _ = limit;
+        self.run_code(prog, args).map(|(out, code)| (out, String::new(), code))
+    }
+
     /// Whether PROG is installed where `run` looks for it: `run` says None
     /// both for a tool that isn't there and for one that ran and failed,
     /// and a caller whose answer differs (no zpool on a system with ZFS
@@ -155,8 +163,10 @@ pub trait Runner {
     }
 }
 
-/// The wait before `Sys::ask` asks a tool again.
-const ASK_AGAIN: Duration = if cfg!(test) {
+/// The wait before `Sys::ask` asks a tool again.  Short in every debug build
+/// too: holt/tests uses this library built without `cfg(test)`, and off Linux
+/// asks there again and again.  A release build, so what we ship, waits the second.
+const ASK_AGAIN: Duration = if cfg!(any(test, debug_assertions)) {
     Duration::from_millis(1)
 } else {
     Duration::from_secs(1)
@@ -310,6 +320,18 @@ impl Runner for RealRunner {
         Self { timeout: limit }.run(prog, args)
     }
 
+    fn run_code_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<(String, String, i32)> {
+        if prog.contains('/') {
+            return None;
+        }
+        let exe = SYSTEM_PATH
+            .split(':')
+            .map(|d| Path::new(d).join(prog))
+            .find(|p| p.is_file())?;
+        let (out, err, st) = Self { timeout: limit }.exec_streams(&exe, args, &[], true)?;
+        st.code().map(|c| (out, err, c))
+    }
+
     fn installed(&self, prog: &str) -> bool {
         !prog.contains('/')
             && SYSTEM_PATH
@@ -394,7 +416,7 @@ impl RealRunner {
         let mut child = Command::new(exe)
             .args(args)
             .env("PATH", SYSTEM_PATH)
-            .env("LC_ALL", "C")
+            .env("LC_ALL", locale_for(exe, cfg!(target_os = "freebsd")))
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -845,6 +867,11 @@ impl Runner for FakeRunner {
         }
     }
 
+    fn run_code_within(&self, prog: &str, args: &[&str], _: Duration) -> Option<(String, String, i32)> {
+        let err = self.errs.get(&fake_key(prog, args)).cloned().unwrap_or_default();
+        self.run_code(prog, args).map(|(out, code)| (out, err, code))
+    }
+
     fn run_both(&self, prog: &str, args: &[&str]) -> Option<(String, String)> {
         let err = self.errs.get(&fake_key(prog, args)).cloned();
         self.run(prog, args).map(|o| (o, err.unwrap_or_default()))
@@ -852,6 +879,19 @@ impl Runner for FakeRunner {
 
     fn installed(&self, prog: &str) -> bool {
         !self.missing.iter().any(|m| m == prog)
+    }
+
+    /// The backup is there and holds the system (load/inbackup.rs), unless
+    /// an answer or an exit status is given for the question.
+    fn ask_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<String, String> {
+        let said = self.run_archiver(path, args, env, false);
+        let ls = args.contains(&"ls") && !self.exits.contains_key(&fake_key(path, args));
+        said.or_else(|e| if ls { Ok(args[args.len() - 1].into()) } else { Err(e) })
     }
 
     /// Only for a command `exits` names.
@@ -914,7 +954,8 @@ pub struct TreeBe {
 }
 
 /// An ESP of the opened source that the installed system never mounts:
-/// its kernel name (vdb1), its path in the backup (/run/bko-esp/PARTUUID),
+/// its kernel name (vdb1), its path in the backup (/run/bko-esp/PARTUUID, or
+/// another name where two have one PARTUUID: source/extra.rs, `esp_key`),
 /// the options the opener mounted it with, and where it is mounted on the
 /// stick, outside the tree (`at`; the backup puts it at its path, E2).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1699,6 +1740,14 @@ impl Sys {
         self.runner.run_code(prog, args)
     }
 
+    /// `run_code`, for no longer than LIMIT nor than any other command, and whether no
+    /// answer means that the tool failed (`Runner::no_answer_fails`).
+    pub fn run_code_within(&self, prog: &str, args: &[&str], limit: Duration) -> Result<(String, String, i32), bool> {
+        let limit = limit.min(self.runner.time_limit());
+        let said = self.runner.run_code_within(prog, args, limit);
+        said.ok_or_else(|| self.runner.no_answer_fails(prog, args))
+    }
+
     /// Runs a system tool that answers on standard error; see
     /// `Runner::run_both`.
     pub fn run_both(&self, prog: &str, args: &[&str]) -> Option<(String, String)> {
@@ -2046,6 +2095,16 @@ impl Sys {
         };
         parse_df_pk(&out)
     }
+}
+
+/// The locale the program EXE runs in: C, for words and numbers as this
+/// program reads them.  On `FreeBSD` (and `MidnightBSD`), `mount` and `df` are
+/// written with libxo, which takes names for UTF-8 and turns them into the
+/// locale's characters: in C, the mount point /srv/donn\u{e9}es came out with
+/// one byte that is no UTF-8, or none.  C.UTF-8 has C's words.
+fn locale_for(exe: &Path, freebsd: bool) -> &'static str {
+    let libxo = exe.file_name().is_some_and(|n| n == "mount" || n == "df");
+    if freebsd && libxo { "C.UTF-8" } else { "C" }
 }
 
 /// `O_NOFOLLOW | O_NONBLOCK`, from each platform's fcntl.h (holt has no
@@ -4130,6 +4189,14 @@ mod tests {
             assert!(tz.abs() <= 15 * 60, "{tz}");
             assert_eq!(Sys::host().sys_tz_minuteswest(), Some(tz));
         }
+    }
+
+    #[test]
+    fn mount_and_df_keep_accents_on_freebsd() {
+        assert_eq!(locale_for(Path::new("/sbin/mount"), true), "C.UTF-8");
+        assert_eq!(locale_for(Path::new("df"), true), "C.UTF-8");
+        assert_eq!(locale_for(Path::new("/sbin/zfs"), true), "C");
+        assert_eq!(locale_for(Path::new("/usr/bin/mount"), false), "C");
     }
 
     #[test]

@@ -65,44 +65,10 @@ fn first(l: &Lost) -> &str {
 /// one yes is for all of it.  Its `why` and `way` are the first's whose files
 /// no backup has, or not all of them.
 fn question(dev: &str, said: &str, seed: &str, all: &[Sprout]) -> Problem {
+    // autorewritten
     let text = match all {
-        [x] => {
-            let (id, on, numbers) = (&x.id, &x.on, &x.numbers);
-            let is = format!(
-                "btrfs {id} ({on}) is built on the seed device {said} (btrfs {seed}), which a restore doesn't make again"
-            );
-            match &x.lost {
-                None => format!(
-                    "{is}: all its files would go to {on} alone ({numbers}), {dev} would come back EMPTY, without its label, and what was changed or deleted since {dev} became a seed is on {dev} alone, which a restore onto the source's own disk erases; on the source, take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so"
-                ),
-                Some(l) => format!(
-                    "{is}; {}: {dev} would come back EMPTY, without its label, and a restore onto the source's own disk erases what is on it; on the source, {} and take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so",
-                    l.why,
-                    first(l)
-                ),
-            }
-        }
-        _ => {
-            let names: Vec<String> = all
-                .iter()
-                .map(|x| format!("btrfs {} ({})", x.id, x.on))
-                .collect();
-            let each: Vec<String> = all
-                .iter()
-                .map(|x| match &x.lost {
-                    None => format!(
-                        "{}: all its files would go to {} alone ({})",
-                        x.id, x.on, x.numbers
-                    ),
-                    Some(l) => format!("{}: {} (on the source, {})", x.id, l.why, first(l)),
-                })
-                .collect();
-            format!(
-                "{} are built on the seed device {said} (btrfs {seed}), which a restore doesn't make again; {}; {dev} would come back EMPTY, without its label, and a restore onto the source's own disk erases what is on it, also what was changed or deleted since it became a seed; on the source, take the seed out (btrfs device remove, on each mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so",
-                names.join(" and "),
-                each.join("; ")
-            )
-        }
+        [x] => about_one(dev, said, seed, x),
+        _ => about_several(dev, said, seed, all),
     };
     let ids: Vec<&str> = all.iter().map(|x| x.id.as_str()).collect();
     let p = Problem::new(ProblemCode::OnlyCopy, text)
@@ -115,30 +81,96 @@ fn question(dev: &str, said: &str, seed: &str, all: &[Sprout]) -> Problem {
     }
 }
 
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+/// The question's text where X alone is built on the seed device.
+fn about_one(dev: &str, said: &str, seed: &str, x: &Sprout) -> String {
+    // autorewritten
+    let (id, on, numbers) = (&x.id, &x.on, &x.numbers);
+    let is = format!(
+        "btrfs {id} ({on}) is built on the seed device {said} (btrfs {seed}), \
+         which a restore doesn't make again"
+    );
+    match &x.lost {
+        None => format!(
+            "{is}: all its files would go to {on} alone ({numbers}), \
+             {dev} would come back EMPTY, without its label, \
+             and what was changed or deleted since {dev} became a seed is on {dev} alone, \
+             which a restore onto the source's own disk erases; \
+             on the source, take the seed out (btrfs device remove, on the mounted btrfs), \
+             then dump and back up again, or give --accept-empty {dev} to restore it so"
+        ),
+        Some(l) => format!(
+            "{is}; {why}: {dev} would come back EMPTY, without its label, \
+             and a restore onto the source's own disk erases what is on it; \
+             on the source, {first} \
+             and take the seed out (btrfs device remove, on the mounted btrfs), \
+             then dump and back up again, or give --accept-empty {dev} to restore it so",
+            why = l.why,
+            first = first(l)
+        ),
+    }
 }
 
-fn strs(v: &Value, at: &[&str]) -> Vec<String> {
-    v.arr_at(at)
+/// The question's text where ALL are built on the seed device.
+fn about_several(dev: &str, said: &str, seed: &str, all: &[Sprout]) -> String {
+    // autorewritten
+    let names: Vec<String> = all
         .iter()
-        .filter_map(|x| x.as_str().map(str::to_string))
-        .collect()
+        .map(|x| format!("btrfs {} ({})", x.id, x.on))
+        .collect();
+    let each: Vec<String> = all
+        .iter()
+        .map(|x| match &x.lost {
+            None => format!(
+                "{}: all its files would go to {} alone ({})",
+                x.id, x.on, x.numbers
+            ),
+            Some(l) => format!("{}: {} (on the source, {})", x.id, l.why, first(l)),
+        })
+        .collect();
+    format!(
+        "{names} are built on the seed device {said} (btrfs {seed}), \
+         which a restore doesn't make again; {each}; \
+         {dev} would come back EMPTY, without its label, \
+         and a restore onto the source's own disk erases what is on it, \
+         also what was changed or deleted since it became a seed; \
+         on the source, take the seed out (btrfs device remove, on each mounted btrfs), \
+         then dump and back up again, or give --accept-empty {dev} to restore it so",
+        names = names.join(" and "),
+        each = each.join("; ")
+    )
 }
 
+/// The text that V has under KEY.
+fn s(v: &Value, key: &str) -> Option<String> {
+    v.get_str(key).map(str::to_string)
+}
+
+/// The texts in the list that V has at PATH.
+fn strs(v: &Value, path: &[&str]) -> Vec<String> {
+    let texts = v.arr_at(path).iter().filter_map(Value::as_str);
+    texts.map(str::to_string).collect()
+}
+
+/// V's `uuid` in lower case, "" where it has none.
 fn uuid(v: &Value) -> String {
-    s(v, "uuid").unwrap_or_default().to_ascii_lowercase()
+    v.get_str("uuid").unwrap_or_default().to_ascii_lowercase()
 }
 
 /// The device of the btrfs that the source had at FILE: None where it had
 /// none there, or something else over it.
-fn mounted_at(v: &Value, file: &str) -> Option<String> {
-    let at = file.trim_end_matches('/');
-    v.arr_at(&["storage", "mounts"])
+fn mounted_at<'a>(v: &'a Value, file: &str) -> Option<&'a str> {
+    // autorewritten
+    let bare = |path: &'a str| path.trim_end_matches('/');
+    let file = file.trim_end_matches('/');
+    // (The last one mounted there is the one that was seen.)
+    let on_top = v
+        .arr_at(&["storage", "mounts"])
         .iter()
-        .rfind(|m| s(m, "target").is_some_and(|t| t.trim_end_matches('/') == at))
-        .filter(|m| s(m, "fstype").as_deref() == Some("btrfs"))
-        .and_then(|m| s(m, "device"))
+        .rfind(|m| m.get_str("target").map(bare) == Some(file))?;
+    if on_top.get_str("fstype") != Some("btrfs") {
+        return None;
+    }
+    on_top.get_str("device")
 }
 
 /// An fstab line of a btrfs by a name (LABEL=) that several have resolves to
@@ -148,35 +180,35 @@ fn mounted_at(v: &Value, file: &str) -> Option<String> {
 /// resolves to a raw volume (a snapshot's or a clone's) or to a thin pool's
 /// own device: load refuses such a dump (commands.rs, `mount`).
 pub(super) fn mounted_lines(v: &mut Value) {
+    // autorewritten
     let raw = raw_device_names(v);
-    let copy = |d: &str| {
-        raw.iter().any(|r| r == d)
+    let refused = |dev: &str| {
+        raw.iter().any(|r| r == dev)
             || v.arr_at(&["storage", "dm_devices"])
                 .iter()
-                .any(|x| x.get_str("name") == Some(d) && super::layout::thin_pool_own(v, x))
+                .any(|d| d.get_str("name") == Some(dev) && super::layout::thin_pool_own(v, d))
     };
-    let at: Vec<Option<String>> = v
-        .arr_at(&["storage", "fstab"])
-        .iter()
-        .map(|e| {
-            mounted_at(v, &s(e, "file")?).filter(|_| !e.get_str("resolves_to").is_some_and(copy))
-        })
-        .collect();
-    let Some(Value::Arr(a)) = v.at_mut(&["storage", "fstab"]) else {
+    // The device that a line is to resolve to, where that is another one.
+    let better = |line: &Value| {
+        let mounted = mounted_at(v, line.get_str("file")?)?;
+        let taken = line.get_str("resolves_to");
+        let same_name = line.arr_at(&["ambiguous", "devices"]);
+        let wrong = taken != Some(mounted)
+            && same_name.iter().any(|d| d.as_str() == Some(mounted))
+            && !taken.is_some_and(refused);
+        wrong.then(|| mounted.to_string())
+    };
+    let fstab = v.arr_at(&["storage", "fstab"]);
+    let picked: Vec<Option<String>> = fstab.iter().map(better).collect();
+
+    let Some(Value::Arr(fstab)) = v.at_mut(&["storage", "fstab"]) else {
         return;
     };
-    for (e, on) in a.iter_mut().zip(at) {
-        let same = e
-            .get("ambiguous")
-            .map(|x| strs(x, &["devices"]))
-            .unwrap_or_default();
-        let Some(d) = on.filter(|d| same.contains(d) && s(e, "resolves_to").as_ref() != Some(d))
-        else {
-            continue;
-        };
-        e.put("resolves_to", d.as_str());
-        if let Some(x) = e.get_mut("ambiguous") {
-            x.put("picked_by", "mounted");
+    for (line, dev) in fstab.iter_mut().zip(picked) {
+        let Some(dev) = dev else { continue };
+        line.put("resolves_to", dev);
+        if let Some(ambiguous) = line.get_mut("ambiguous") {
+            ambiguous.put("picked_by", "mounted");
         }
     }
 }
@@ -186,7 +218,7 @@ pub(super) fn mounted_lines(v: &mut Value) {
 fn seeds(fs: &Value) -> Vec<(String, String)> {
     fs.arr_at(&["seeds"])
         .iter()
-        .filter_map(|x| Some((uuid(x), s(x, "device")?)))
+        .filter_map(|seed| Some((uuid(seed), s(seed, "device")?)))
         .collect()
 }
 
@@ -194,17 +226,21 @@ fn seeds(fs: &Value) -> Vec<(String, String)> {
 /// raw volume, whose bytes come back from its image.
 fn emptied(v: &Value) -> Vec<String> {
     let raw = raw_device_names(v);
-    let all = v.arr_at(&["storage", "btrfs"]).iter().flat_map(seeds);
-    all.map(|x| x.1).filter(|d| !raw.contains(d)).collect()
+    v.arr_at(&["storage", "btrfs"])
+        .iter()
+        .flat_map(seeds)
+        .map(|(_, dev)| dev)
+        .filter(|dev| !raw.contains(dev))
+        .collect()
 }
 
 /// Those without the label that what is built on them has too.
 pub(super) fn without_label(v: &mut Value) {
-    let devs = emptied(v);
+    let emptied = emptied(v);
     for_each_device_mut(v, |d| {
-        if s(d, "name").is_some_and(|n| devs.contains(&n)) {
-            if let Some(c) = d.get_mut("content") {
-                c.put("label", Value::Null);
+        if s(d, "name").is_some_and(|name| emptied.contains(&name)) {
+            if let Some(content) = d.get_mut("content") {
+                content.put("label", Value::Null);
             }
         }
     });
@@ -215,36 +251,46 @@ pub(super) fn is_seed(v: &Value, dev: &str) -> bool {
     emptied(v).iter().any(|d| d == dev)
 }
 
+/// Whether TEXT has NAME somewhere without an ASCII letter, a digit, `-` or
+/// `_` right after it: /dev/vdc isn't in /dev/vdc1.  (Another character ends
+/// the name, so /dev/mapper/vg-a counts as in /dev/mapper/vg-a.old.)
+fn has_name(text: &str, name: &str) -> bool {
+    let goes_on = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let mut after = text.split(name).skip(1);
+    after.any(|rest| !rest.starts_with(goes_on))
+}
+
 /// What of the source needs the btrfs SEED on the seed device DEV with its
 /// files on it, so that it can't come back empty.
 fn needed(v: &Value, seed: &str, dev: &str) -> Option<String> {
-    let mut all = v.arr_at(&["storage", "btrfs"]).iter();
-    if all.any(|f| uuid(f) == seed && f.get("mounted").and_then(Value::as_bool) == Some(true)) {
+    // autorewritten
+    let mut btrfs = v.arr_at(&["storage", "btrfs"]).iter();
+    if btrfs.any(|fs| uuid(fs) == seed && fs.get_bool("mounted") == Some(true)) {
         return Some("the source had it mounted by itself".into());
     }
-    let d = find_device(v, dev);
-    let dm = d.and_then(|d| s(d.get("dm")?, "dm_name"));
+
     let mut names = vec![seed.to_string(), format!("/dev/{dev}")];
-    names.extend(dm.map(|m| format!("/dev/mapper/{m}")));
-    names.extend(d.and_then(|d| s(d, "uuid"))); // (a partition's)
-    let named = |x: &Value| {
+    if let Some(d) = find_device(v, dev) {
+        let dm_name = d.str_at(&["dm", "dm_name"]);
+        names.extend(dm_name.map(|name| format!("/dev/mapper/{name}")));
+        names.extend(s(d, "uuid")); // (a partition's)
+    }
+    for name in &mut names {
+        name.make_ascii_lowercase();
+    }
+    let names_it = |x: &Value| {
         let text = x.compact().to_ascii_lowercase();
-        names.iter().any(|n| {
-            // (Not /dev/vdc in /dev/vdc1.)
-            let more = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-            text.split(&n.to_ascii_lowercase())
-                .skip(1)
-                .any(|then| !then.starts_with(more))
-        })
+        names.iter().any(|name| has_name(&text, name))
     };
-    let mut lines = v.arr_at(&["storage", "fstab"]).iter();
-    lines
-        .find(|e| s(e, "resolves_to").as_deref() == Some(dev) || named(e))
-        .map(|e| {
-            let at = s(e, "file").unwrap_or_default();
-            format!("fstab's line for {at} names it")
-        })
-        .or_else(|| named(v.get("boot")?).then(|| "the boot configuration names it".into()))
+
+    let mut fstab = v.arr_at(&["storage", "fstab"]).iter();
+    if let Some(line) =
+        fstab.find(|line| line.get_str("resolves_to") == Some(dev) || names_it(line))
+    {
+        let file = line.get_str("file").unwrap_or_default();
+        return Some(format!("fstab's line for {file} names it"));
+    }
+    names_it(v.get("boot")?).then(|| "the boot configuration names it".into())
 }
 
 /// The fewest devices mkfs.btrfs makes PROFILE on (7.3; raid0 on one since
@@ -268,35 +314,173 @@ fn had(fs: &Value, c: &Value) -> Option<u64> {
 /// here: a profile that takes more of them becomes dup for metadata and
 /// single for data.  With what was changed so, as the end of a line.
 pub(super) fn lowered(mut fs: Value, c: &Value) -> (Value, String) {
-    let (n, mut said) = (fs.arr_at(&["devices"]).len(), String::new());
+    // autorewritten
     if had(&fs, c).is_none() {
-        return (fs, said);
+        return (fs, String::new());
     }
+    let here = fs.arr_at(&["devices"]).len();
+    let mut changed = Vec::new();
     for (kind, alone) in [("data", "single"), ("metadata", "dup")] {
-        let was = strs(&fs, &["allocation_profiles", kind]);
-        let Some(first) = was.first() else { continue };
-        let can = was.iter().find(|p| fewest(p) <= n);
+        // (A btrfs can have several, after a conversion that didn't end.)
+        let profiles = strs(&fs, &["allocation_profiles", kind]);
+        let Some(first) = profiles.first() else {
+            continue;
+        };
+        let can = profiles.iter().find(|p| fewest(p) <= here);
         // DECISION(btrfs-with-missing-device): a btrfs that lacked a device is made on those it
         // has, with a profile they allow and a warning. Alternative: refuse, or keep the profile on
         // more disks. Default, not asked.
         if can.is_none() {
             let takes = fewest(first);
-            said.extend([format!(
+            changed.push(format!(
                 "; its {kind} was {first}, which takes {takes} devices, and is made {alone}"
-            )]);
+            ));
         }
-        let p = can.map_or(alone, String::as_str).to_string();
+        let made = can.map_or(alone, String::as_str);
         if let Some(all) = fs.get_mut("allocation_profiles") {
-            all.put(kind, vec![p]);
+            all.put(kind, vec![made]);
         }
     }
-    (fs, said)
+    (fs, changed.concat())
+}
+
+/// A btrfs that is built on a seed device or has fewer devices here than it
+/// had, as the plan's texts say it.
+struct Fewer {
+    id: String,
+    /// Its own devices.
+    on: String,
+    /// What its files take, and the room they get.
+    numbers: String,
+    /// The same, and the profiles that are made others (`lowered`).
+    made: String,
+    /// Why no backup has its files, where it is built on a seed device.
+    lost: Option<Lost>,
+}
+
+impl Fewer {
+    /// It had HAD devices, HERE of them are in the dump, and no seed device.
+    fn lacks_devices(&self, had: u64, here: usize) -> Note {
+        let (id, on, made) = (&self.id, &self.on, &self.made);
+        format!(
+            "btrfs {id}: WARNING: it had {had} devices, and the dump has {here} of them ({on}): \
+             the rest was missing, or is a seed device, \
+             which an older bko-holt's dump doesn't say; \
+             it's made on what is here alone: {made}"
+        )
+        .into()
+    }
+
+    /// Its seed device (SAID in full) is a raw volume.
+    fn seed_from_image(&self, said: &str) -> Note {
+        // autorewritten
+        let (id, on, made) = (&self.id, &self.on, &self.made);
+        let files = match &self.lost {
+            None => ", with all the files".to_string(),
+            Some(l) => format!("; its files: {}", l.why),
+        };
+        format!(
+            "btrfs {id}: WARNING: it was built on the seed device {said}, \
+             which comes back as it was, from its image; \
+             this one is made on {on} alone{files}: {made}"
+        )
+        .into()
+    }
+
+    /// The btrfs SEED on its seed device (SAID in full) can't come back
+    /// empty: WHY.
+    fn seed_needed(&self, said: &str, seed: &str, why: &str) -> Problem {
+        // autorewritten
+        let (id, on) = (&self.id, &self.on);
+        let files = match &self.lost {
+            None => {
+                "without the source, the files are in the backup, to be restored by hand".into()
+            }
+            Some(l) => format!("its files: {}", l.why),
+        };
+        let text = format!(
+            "btrfs {id} ({on}) is built on the seed device {said} (btrfs {seed}), \
+             which a restore doesn't make again, and which can't come back empty: {why}; \
+             on the source, change that \
+             and take the seed out (btrfs device remove, on the mounted btrfs), \
+             then dump and back up again; {files}"
+        );
+        Problem::new(ProblemCode::Unsupported, text).with("what", WHAT)
+    }
+
+    /// Its seed device DEV (SAID in full) comes back empty, and that is no
+    /// question: there was a yes, or this run makes no filesystem.
+    fn seed_emptied(&self, dev: &str, said: &str) -> Note {
+        // autorewritten
+        let (id, on, made) = (&self.id, &self.on, &self.made);
+        let files = match &self.lost {
+            None => format!("all the files go to {on} alone"),
+            Some(l) => format!("this one is made on {on} alone; its files: {}", l.why),
+        };
+        let text = format!(
+            "btrfs {id}: WARNING: it was built on the seed device {said}, \
+             which comes back EMPTY, without its label; {files}: {made}"
+        );
+        not_restored(dev, text)
+    }
+
+    /// One of its devices has only SIZE bytes here.
+    fn too_small(&self, size: u64) -> Problem {
+        // autorewritten
+        let (id, on) = (&self.id, &self.on);
+        let text = format!(
+            "btrfs {id} ({on}): it's made on fewer devices than it had, \
+             and mkfs.btrfs takes none of {}, under {}: \
+             restore onto a bigger one (--fit), \
+             or take the device out on the source and back up again",
+            human(size),
+            human(LEAST)
+        );
+        Problem::new(ProblemCode::Unsupported, text).with("what", "btrfs_device_too_small")
+    }
+
+    fn sprout(&self) -> Sprout {
+        Sprout {
+            id: self.id.clone(),
+            on: self.on.clone(),
+            numbers: self.numbers.clone(),
+            lost: self.lost.clone(),
+        }
+    }
+}
+
+/// The note TEXT on what of DEV, a seed device, isn't as it was.
+fn not_restored(dev: &str, text: String) -> Note {
+    Note::new(NoteCode::NotRestored, text)
+        .with("device", dev)
+        .with("what", WHAT)
+}
+
+/// The note on the btrfs ID, a seed device itself, on the devices ON, of which
+/// DEV is the first.
+fn no_seed_again(dev: &str, id: &str, on: &str) -> Note {
+    let text = format!(
+        "btrfs {id} ({on}) was a seed device, which Linux mounts read-only: \
+         it's made as an ordinary btrfs, which it mounts writable unless fstab says ro \
+         (btrfstune -S 1, with it unmounted, makes it a seed again)"
+    );
+    not_restored(dev, text)
+}
+
+/// A seed device to ask about.
+struct Asked {
+    dev: String,
+    /// The btrfs it is of.
+    seed: String,
+    /// What is built on it.
+    sprouts: Vec<Sprout>,
 }
 
 impl Builder<'_> {
     /// What no backup has of the btrfs on DEVS, which is built on the seed
     /// devices UNDER.  None: a backup has its files.
     fn sprout_lost(&self, devs: &[String], under: &[(String, String)]) -> Option<Lost> {
+        // autorewritten
         let v = &self.layout.v;
         if let Some(x) = devs.iter().find_map(|d| self.hidden_on(d)) {
             return Some(Lost {
@@ -305,6 +489,7 @@ impl Builder<'_> {
                 why: x.why,
             });
         }
+        // (A dump without it, an older one, doesn't say what the backup reads.)
         v.at(&["storage", "backup_sources"])?;
         let read = source_devices(self.layout);
         // (An older kernel names the mount by the seed.)
@@ -312,15 +497,13 @@ impl Builder<'_> {
         if all.any(|d| read.contains(d)) || self.read_as_cover(devs) {
             return None;
         }
-        let (lack, is) = covered::tree_of(v).map_or_else(
-            || ("left_out", "it isn't among what the backup reads".into()),
-            |(os, tree)| {
-                (
-                    "own_tree",
-                    format!("the backup of {os} is its own tree, {tree}"),
-                )
-            },
-        );
+        let (lack, is) = match covered::tree_of(v) {
+            Some((os, tree)) => (
+                "own_tree",
+                format!("the backup of {os} is its own tree, {tree}"),
+            ),
+            None => ("left_out", "it isn't among what the backup reads".into()),
+        };
         Some(Lost {
             lack,
             way: None,
@@ -328,112 +511,104 @@ impl Builder<'_> {
         })
     }
 
-    /// The plan's problem or note for each btrfs built on a seed device, and
-    /// for each with fewer devices here than it had.
-    pub(crate) fn btrfs_seeds(&mut self) {
-        let v = &self.layout.v;
-        // (A run of later stages makes none, and erases no seed.)
-        let makes = self.opts.stages().iter().any(|x| {
+    /// Whether this run plans, or runs one of the stages from partition to
+    /// format.  One of later stages alone (or of status or open) makes no
+    /// filesystem, and erases no seed.
+    fn makes_btrfs(&self) -> bool {
+        self.opts.stages().iter().any(|x| {
             matches!(
                 x,
                 Stage::Plan | Stage::Partition | Stage::Assemble | Stage::Format
             )
-        });
+        })
+    }
+
+    /// The plan's problem or note for each btrfs built on a seed device, and
+    /// for each with fewer devices here than it had.
+    pub(crate) fn btrfs_seeds(&mut self) {
+        // autorewritten
+        let v = &self.layout.v;
+        let makes = self.makes_btrfs();
         let raw = raw_device_names(v);
+        let said = |dev: &str| find_device(v, dev).map_or_else(|| dev.to_string(), named);
+        let mut asked: Vec<Asked> = Vec::new();
         let (mut problems, mut notes) = (Vec::new(), Vec::new());
-        // The seed devices to ask about, each with what is built on it.
-        let mut asked: Vec<(String, String, Vec<Sprout>)> = Vec::new();
         for fs in v.arr_at(&["storage", "btrfs"]) {
             let devs = strs(fs, &["devices"]);
             // (Load makes none that is on raw volumes alone.)
-            let first = devs.first().filter(|_| !btrfs_all_raw(fs, &raw));
-            let Some(c) = first.and_then(|d| self.layout.content(d)) else {
+            if btrfs_all_raw(fs, &raw) {
+                continue;
+            }
+            let Some(first) = devs.first() else { continue };
+            let Some(c) = self.layout.content(first) else {
                 continue;
             };
-            let said = |d: &str| find_device(v, d).map_or_else(|| d.to_string(), named);
+            let id = uuid(fs);
             let on = devs.iter().map(|d| said(d)).collect::<Vec<_>>().join(", ");
-            let (id, under) = (uuid(fs), seeds(fs));
-            let not_restored = |dev: &str, text: String| {
-                Note::new(NoteCode::NotRestored, text)
-                    .with("device", dev)
-                    .with("what", WHAT)
-            };
-            if c.get("seeding").and_then(Value::as_bool) == Some(true) && !is_seed(v, &devs[0]) {
-                notes.push(not_restored(&devs[0], format!("btrfs {id} ({on}) was a seed device, which Linux mounts read-only: it's made as an ordinary btrfs, which it mounts writable unless fstab says ro (btrfstune -S 1, with it unmounted, makes it a seed again)")));
+            if c.get_bool("seeding") == Some(true) && !is_seed(v, first) {
+                notes.push(no_seed_again(first, &id, &on));
             }
-            let n = had(fs, c);
-            if n.is_none() && under.is_empty() {
+
+            let (had, under) = (had(fs, c), seeds(fs));
+            if had.is_none() && under.is_empty() {
                 continue;
             }
             let sizes: Vec<u64> = devs.iter().filter_map(|d| self.bytes_here(d, 0)).collect();
+            let used = c.get_u64_lenient("bytes_used");
             let numbers = format!(
                 "the source's files take {} (copies not counted), and it has {}",
-                c.get_u64_lenient("bytes_used")
-                    .map_or("an unknown amount".into(), human),
+                used.map_or("an unknown amount".into(), human),
                 human(sizes.iter().sum())
             );
             let (_, profiles) = lowered(fs.clone(), c);
-            if let Some(n) = n.filter(|_| under.is_empty()) {
-                notes.push(format!("btrfs {id}: WARNING: it had {n} devices, and the dump has {} of them ({on}): the rest was missing, or is a seed device, which an older bko-holt's dump doesn't say; it's made on what is here alone: {numbers}{profiles}", devs.len()).into());
+            let fewer = Fewer {
+                id,
+                on,
+                made: format!("{numbers}{profiles}"),
+                numbers,
+                lost: if under.is_empty() {
+                    None
+                } else {
+                    self.sprout_lost(&devs, &under)
+                },
+            };
+            if let Some(had) = had.filter(|_| under.is_empty()) {
+                notes.push(fewer.lacks_devices(had, devs.len()));
             }
-            let lost = self
-                .sprout_lost(&devs, &under)
-                .filter(|_| !under.is_empty());
-            for (seed, dev) in &under {
-                let is = format!(
-                    "btrfs {id} ({on}) is built on the seed device {} (btrfs {seed}), which a restore doesn't make again",
-                    said(dev)
-                );
-                if raw.contains(dev) {
-                    let with = lost
-                        .as_ref()
-                        .map_or(", with all the files".to_string(), |l| {
-                            format!("; its files: {}", l.why)
-                        });
-                    notes.push(format!("btrfs {id}: WARNING: it was built on the seed device {}, which comes back as it was, from its image; this one is made on {on} alone{with}: {numbers}{profiles}", said(dev)).into());
-                } else if let Some(why) = needed(v, seed, dev) {
-                    let files = lost.as_ref().map_or(
-                        "without the source, the files are in the backup, to be restored by hand"
-                            .to_string(),
-                        |l| format!("its files: {}", l.why),
-                    );
-                    problems.push(Problem::new(ProblemCode::Unsupported, format!("{is}, and which can't come back empty: {why}; on the source, change that and take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again; {files}")).with("what", WHAT));
-                } else if makes
-                    && !names_of(self.layout, dev)
-                        .iter()
-                        .any(|n| self.opts.accept_empty.contains(n))
-                {
+            for (seed, dev) in under {
+                let accepted = |n: &String| self.opts.accept_empty.contains(n);
+                if raw.contains(&dev) {
+                    notes.push(fewer.seed_from_image(&said(&dev)));
+                } else if let Some(why) = needed(v, &seed, &dev) {
+                    problems.push(fewer.seed_needed(&said(&dev), &seed, &why));
+                } else if !makes || names_of(self.layout, &dev).iter().any(accepted) {
+                    notes.push(fewer.seed_emptied(&dev, &said(&dev)));
+                } else {
                     // DECISION(btrfs-on-seed-device): a btrfs built on a seed device is refused
                     // until --accept-empty; then all files go to the added device, and the seed
                     // comes back empty. Alternative: build both again. User, 2026-12-24.
-                    let x = Sprout {
-                        id: id.clone(),
-                        on: on.clone(),
-                        numbers: numbers.clone(),
-                        lost: lost.clone(),
-                    };
-                    match asked.iter_mut().find(|a| a.0 == *dev) {
-                        Some(a) => a.2.push(x),
-                        None => asked.push((dev.clone(), seed.clone(), vec![x])),
+                    let sprout = fewer.sprout();
+                    match asked.iter_mut().find(|a| a.dev == dev) {
+                        Some(a) => a.sprouts.push(sprout),
+                        None => asked.push(Asked {
+                            dev,
+                            seed,
+                            sprouts: vec![sprout],
+                        }),
                     }
-                } else {
-                    let files = lost.as_ref().map_or_else(
-                        || format!("all the files go to {on} alone"),
-                        |l| format!("this one is made on {on} alone; its files: {}", l.why),
-                    );
-                    notes.push(not_restored(dev, format!("btrfs {id}: WARNING: it was built on the seed device {}, which comes back EMPTY, without its label; {files}: {numbers}{profiles}", said(dev))));
                 }
             }
             let mixed = strs(c, &["features"]).iter().any(|f| f == "mixed_groups");
             if let Some(small) = sizes.iter().find(|b| makes && !mixed && **b < LEAST) {
-                problems.push(Problem::new(ProblemCode::Unsupported, format!("btrfs {id} ({on}): it's made on fewer devices than it had, and mkfs.btrfs takes none of {}, under {}: restore onto a bigger one (--fit), or take the device out on the source and back up again", human(*small), human(LEAST))).with("what", "btrfs_device_too_small"));
+                problems.push(fewer.too_small(*small));
             }
         }
-        let ask = asked.iter().map(|(dev, seed, all)| {
-            let said = find_device(v, dev).map_or_else(|| dev.clone(), named);
-            question(dev, &said, seed, all)
-        });
-        let problems: Vec<Problem> = ask.chain(problems).collect();
+
+        // The questions before all other problems.
+        let questions = asked
+            .iter()
+            .map(|a| question(&a.dev, &said(&a.dev), &a.seed, &a.sprouts));
+        let problems: Vec<Problem> = questions.chain(problems).collect();
         for p in problems {
             self.coded(p);
         }

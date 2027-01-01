@@ -3869,6 +3869,7 @@ BOOT_TYPES = (b"boot_t", b"system_map_t")   # the policy's for /boot
 ACL_DEFAULT, ACL_GROUP = "system.posix_acl_default", 0x08
 XFS_ACL = "trusted.SGI_ACL_FILE"        # XFS's own form of an ACL_ACCESS, listed beside it
 CRTIME = "user.crtime_usec"             # journald's: when it made a journal
+ETAG = "user.gnome-software::etag"      # GNOME Software's: the web server's mark of a file it fetched
 GREETER_UIDS = range(60578, 60706)      # systemd's, for dynamic greeter users (UIDS-GIDS)
 NOBODY = "65534"
 
@@ -3934,6 +3935,14 @@ META_EXPECTED = [
     # default one, r-x within the mask r--; systemd-tmpfiles writes its groups
     # as r-- (21 journals).
     (r"var/log/journal/[0-9a-f]{32}/(?:system|user-[0-9]+)\.journal", "journald made its journal anew", journal_anew),
+    # The same journald in a user's podman container that the login starts
+    # (Vanilla OS's VSO: vanilla-3.0-20261117-132713, x13, 2026-12-31).
+    (r"home/[^/]+/\.local/share/containers/storage/overlay/[0-9a-f]{64}/diff[0-9]*/var/log/journal/[0-9a-f]{32}/(?:system|user-[0-9]+)\.journal",
+     "journald in a user's container made its journal anew", journal_anew),
+    # GNOME Software fetches an app's icon again, over the old one, when the
+    # server has another (the same run).
+    (r"home/[^/]+/\.cache/gnome-software/icons/[^/]+", "GNOME Software fetched its icons again",
+     lambda a, b, moved: written_again(a, b) and set(moved) == {ETAG} and None not in moved[ETAG]),
     # setup_seat_persist_dirs (gdm-launch-environment.c), at each start of a
     # greeter: config and state with all in them; what the greeter wrote
     # since the last one has gdm's group (six runs: only the group moved).
@@ -4571,13 +4580,16 @@ def strict(old_path, new_path, layout, without, listing):
     # What the kernel writes in place, giving it no new time: a swap file in
     # use, and a UFS's soft-updates journal (FREEBSD_EXPECTED).
     silent = {p for x in storage.get("swaps") or [] if x.get("type") == "file" and (p := (x.get("file") or "").strip("/")) in old}
-    silent |= {p for p in old if bsd and os.path.basename(p) == ".sujournal"}
+    # The journal is newfs's own besides, not the backup's, which load leaves
+    # out (holt's journal_paths): its time and size are the new file system's.
+    journals = {p for p in old if bsd and os.path.basename(p) == ".sujournal"}
+    silent |= journals
     left = {w: 0 for w, _ in without}
 
     def differs(p, a, b, skip=()):
         """strict_moved() of P's rows A and B, but for what P's place takes."""
         # A FAT keeps no time for its root.
-        skip = (*skip, *((OVL_MARK,) if steamos else ()), *(("content",) if p in silent else ()), *(("mtime",) if p in fats else ()))
+        skip = (*skip, *((OVL_MARK,) if steamos else ()), *(("content",) if p in silent else ()), *(("mtime", "size") if p in journals else ()), *(("mtime",) if p in fats else ()))
         return strict_moved(a, b, any(under(p, f) for f in fats), skip)
 
     moved, went, came, aliases, compressed = {}, set(), set(), set(), 0
@@ -4675,6 +4687,8 @@ def strict(old_path, new_path, layout, without, listing):
         print(f"left out: modes, owners and attributes on the FAT at {', '.join(fats)}: its mount's")
     if silent:
         print(f"left out: the content of {', '.join(sorted(silent))}: the kernel writes it in place, without a new time")
+    if journals:
+        print(f"left out: the time and size of {', '.join(sorted(journals))}: newfs's new one, not the backup's")
     if steamos:
         print(f"left out: {OVL_MARK}, what each {OVL_ORIGIN} names: load's boot stage writes those anew")
     if compressed:

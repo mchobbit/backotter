@@ -4,7 +4,7 @@
 
 use super::tests::{assert_order, events_with, mkfs_leaves, names, of_kind, opts_of, restored};
 use super::*;
-use crate::load::late::{self, Kind, Late};
+use crate::load::late::Late;
 use crate::load::shared::mounted_tests::{Bench, TOP, TS, chain, layout, two_snapshots};
 use crate::testutil::Tree;
 use std::cell::RefCell;
@@ -477,87 +477,6 @@ fn a_full_disk_is_said_first() {
     c.late = Some(Late::default());
     let text = failed_text(&c, "sh", &st, &err, &tail);
     assert!(text.starts_with("sh failed (exit status: 1): No space left on device"), "{text}");
-}
-
-fn of(name: &str, kind: Kind) -> Late {
-    Late {
-        fs: "u".into(),
-        name: Some(name.into()),
-        kind,
-        ..Late::default()
-    }
-}
-
-/// `late::Run` by itself: which steps run, and with what `STATE`.
-#[test]
-fn whose_turn_it_is() {
-    let mut r = Run::default();
-    let (a, b) = (of("a", Kind::Makes), of("b", Kind::Makes));
-    assert_eq!((r.turn(&a), r.state(&a, &[])), (Turn::Run, None));
-    // Its flag only: it is there.
-    r.fail(&of("a", Kind::ReadOnly), "sh failed", Some(1));
-    assert_eq!(r.turn(&a), Turn::Run);
-    r.fail(&a, "sh failed (exit status: 1):\n    x\n    last", Some(1));
-    assert_eq!(r.state(&b, &[]), None);
-    assert_eq!(r.failed[1].cause, "last");
-    assert_eq!((r.turn(&a), r.turn(&of("a", Kind::Quota)), r.turn(&b)), (Turn::Skip, Turn::Skip, Turn::Run));
-    // A quota that is full is as good as a full disk, but only on that btrfs.
-    r.fail(&b, "x: Disk quota exceeded", Some(1));
-    assert_eq!(r.state(&of("c", Kind::Makes), &[]), Some(late::NO_ROOM));
-    assert_eq!(r.state(&of("c", Kind::Mounts), &[]), None);
-    let other = Late { fs: "v".into(), ..of("c", Kind::Makes) };
-    assert_eq!(r.state(&other, &[]), None);
-    r.fail(&of("c", Kind::Makes), "no room is left for it", Some(late::EXIT_NO_ROOM));
-    assert!(r.failed[3].skipped && !r.failed[2].skipped);
-    // What the backup hasn't got is no failure, but where the undoing fails.
-    r.fail(&other, "ls: not found", Some(late::EXIT_NOT_THERE));
-    assert_eq!((r.turn(&other), r.failed.len()), (Turn::Skip, 5));
-    r.undone(4, Some(Left::default()), None);
-    assert!(r.failed[4].is_absent && !Missing::of(&r.failed[4..], 1).is_failure());
-    r.undone(
-        4,
-        None,
-        Some("sh failed (exit status: 1): Read-only file system"),
-    );
-    assert!(!r.failed[4].is_absent && Missing::of(&r.failed[4..], 1).is_failure());
-    assert!(
-        r.failed[4].text().contains("Read-only file system"),
-        "{}",
-        r.failed[4].text()
-    );
-    // A step for all of them that fails keeps none of them.
-    let all = Late { fs: "v".into(), ..Late::default() };
-    r.fail(&all, "sync failed", Some(1));
-    assert_eq!(r.turn(&of("d", Kind::Makes)), Turn::Run);
-    r.fail(&Late { kind: Kind::Opens, ..all.clone() }, "mount failed", Some(32));
-    let d = Late { fs: "v".into(), ..of("d", Kind::Makes) };
-    assert!(matches!(r.turn(&d), Turn::Fail(_)) && r.turn(&all) == Turn::Skip);
-    assert!(r.owed().is_empty());
-}
-
-/// The mark read back is what was written; one that can't be read hides
-/// nothing.
-#[test]
-fn the_mark_of_the_missing() {
-    let mut r = Run::default();
-    r.fail(&Late { at: Some("/s/a".into()), beside: vec!["/s/info.xml".into()], ..of("a \"b\"\n", Kind::Makes) }, "x", Some(1));
-    r.fail(&of("c", Kind::Quota), "x", Some(1));
-    r.fail(&of("c", Kind::Mounts), "x", Some(1));
-    let m = Missing::of(&r.failed, 5);
-    assert_eq!(Missing::read(&m.mark()), m);
-    assert_eq!(m.names(), ["a \"b\"\n", "c"]);
-    assert!(
-        m.text()
-            .starts_with("2 of 5 btrfs snapshots weren't restored completely: "),
-        "{}",
-        m.text()
-    );
-    let due = Missing { due: true, ..m };
-    assert_eq!(Missing::read(&due.mark()), due);
-    for bad in ["", "{", "{}", "[]", "{\"missing\": []}"] {
-        let m = Missing::read(bad);
-        assert!(m.due && !m.all.is_empty(), "{bad}");
-    }
 }
 
 /// `chain`, with a line of fstab for @s/2, which nothing had mounted.
@@ -1347,5 +1266,51 @@ fn timeshifts_record_stays_for_the_other_one() {
         assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
         assert_eq!(r.b.path(&info).exists(), stays, "{bad}: {err}");
         assert_eq!(err.contains("info.json"), !stays, "{bad}: {err}");
+    }
+}
+
+/// A subvolume nested in a snapshot that is in its place, where a symlink is on the way
+/// to it now: it comes back as a directory.  The user is told, not the log alone, in the
+/// text and in the events, once.  With a folder there nothing is said.
+#[test]
+fn a_nested_one_that_comes_back_as_a_directory_is_said() {
+    let snapshot = "@s/.snapshots/7/snapshot";
+    let nested = format!("{snapshot}/w/d");
+    let v = layout(
+        &[
+            (257, "@home", 0, false),
+            (258, snapshot, 257, true),
+            (259, &nested, 0, false),
+        ],
+        &[("/home", "@home"), ("/mnt/top", "")],
+        &[("/home", "subvol=@home")],
+    );
+    let said = format!(
+        "warning: {nested}: comes back as a directory, not as a subvolume, as {snapshot}/w is a symlink now"
+    );
+    for is_link in [true, false] {
+        for how in [&["--only", "restore"][..], &["--only", "restore", "--json"]] {
+            let r = Restore::new("nested-link", v.clone());
+            // As after a restart: there, with files, and not known to be whole.
+            r.b.subvolume(snapshot);
+            let real = r.b.top(snapshot).join("real");
+            std::fs::create_dir(&real).unwrap();
+            let w = r.b.top(snapshot).join("w");
+            if is_link {
+                std::os::unix::fs::symlink("real", &w).unwrap();
+            } else {
+                std::fs::create_dir(&w).unwrap();
+            }
+            let (code, evs, err) = r.load(how);
+            assert_eq!(code, EXIT_OK, "{err}");
+            assert_eq!(r.b.id(&nested).is_none(), is_link, "{err}");
+            assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0, "{err}");
+            let times = usize::from(is_link);
+            let line = format!("bko-holt load: restore: {said}\n");
+            assert_eq!(err.matches(&line).count(), times, "{how:?}: {err}");
+            let warnings = of_kind(&evs, "warning");
+            let its = warnings.iter().filter(|e| e.get_str("text") == Some(&said));
+            assert_eq!(its.count(), times, "{how:?}: {evs:?}");
+        }
     }
 }

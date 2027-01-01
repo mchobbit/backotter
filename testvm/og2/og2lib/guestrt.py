@@ -20,7 +20,8 @@ One job, one unit (a guest and a filesystem), trees from the job's seed until th
   oracles   the OS's listings (listings.py), fsmeta.py records (Linux guests with python3) and
             rt_nodes, source against restore (blame: the restorer); rt_nodes of the two tools'
             snapshots of one source (blame: rustic-bko, parity.py's rule); a backup or restore
-            that exits non-zero (blame: that tool)
+            that exits non-zero (blame: that tool); a snapshot rt_nodes can't list whole: HARNESS,
+            after the tree's findings are written (tool or rig: a person has to look)
   findings  one raw guest finding a (tool, direction, kind, entry kind, attr, value class), with a
             case (artifacts/cases/N.case: the tree, the direction, inner.env) and its replay
             command (s3/replay.sh in a fork item's files/).  Every S3 finding is a fork finding:
@@ -225,8 +226,20 @@ def versions_of(text):
     return out
 
 
+def nodes_unread(out):
+    """Why a snapshot of one direction has no whole rt_nodes listing (diffs_of compares none of its
+    nodes then), or None.  nodes.err is of all the listings: its last lines."""
+    rc = read_rc(out)
+    bad = [f"{s} exit {rc[s]}" for s in ("nodes-src", "nodes-src2", "nodes-dst") if rc.get(s)]
+    if not bad:
+        return None
+    err = " | ".join((_read(os.path.join(out, "nodes.err")) or "").strip().splitlines()[-3:])
+    return f"no whole listing of a snapshot ({', '.join(bad)}): {err[-300:] or 'nodes.err is empty'}"
+
+
 def diffs_of(direction, out, tree):
-    """[(tool, direction field, kind, attr, entry kind, detail, path)] of one direction's out/."""
+    """[(tool, direction field, kind, attr, entry kind, detail, path)] of one direction's out/.
+    Nodes are compared only where both listings are whole: the caller asks nodes_unread too."""
     b, r = direction.split("-")
     dfield = f"{TOOL[b]}->{TOOL[r]}"
     rc = read_rc(out)
@@ -256,7 +269,8 @@ def diffs_of(direction, out, tree):
     if rc.get("backup2", 0):
         res.append((r, dfield, "backup exit", "exit", "tree", f"{TOOL[r]} backup exit {rc['backup2']}", ""))
     s2 = _read(os.path.join(out, "src2.nodes"))
-    if (b, r) == ("restic", "rustic") and sn is not None and s2 is not None:      # once a tree (not rustic-restic too)
+    if (b, r) == ("restic", "rustic") and sn is not None and s2 is not None and \
+            not rc.get("nodes-src") and not rc.get("nodes-src2"):                  # once a tree (not rustic-restic too)
         for p, k, a, ek, d in LS.node_diffs(LS.parse_nodes(sn), LS.parse_nodes(s2), atime_ok):
             res.append(("rustic", PARITY, k, a, ek, "parity (restic-bko's snapshot -> rustic-bko's): " + d, p))
     return res
@@ -458,13 +472,17 @@ class Runner:
         self.summary["findings"] += len(raws)
 
     def analyse(self, tree, res, label):
-        """The findings of one tree's directions (written); [SIG] of them.  False: not-covered."""
+        """The findings of one tree's directions (written); [SIG] of them.  False: not-covered.
+        Harness, once they are all written, if a snapshot had no whole listing."""
         from . import sig as SIG
-        sigs = []
+        sigs, unread = [], []
         for d, (st, irc, o) in sorted(res.items()):
             if not self.check_inner(label, d, irc, o):
                 return False
             ds = diffs_of(d, o, tree)
+            why = nodes_unread(o)
+            if why:
+                unread.append(f"{label} {d}: {why}")
             self.summary["directions"] += 1
             if not ds:
                 continue
@@ -476,6 +494,8 @@ class Runner:
                     sigs.append(SIG.of(r)[2])
                 except Og2Error:
                     pass
+        if unread:
+            raise Harness("; ".join(unread))
         return sigs
 
     # replay of committed cases
@@ -508,7 +528,7 @@ class Runner:
                         got.add(SIG.of(r)[2])
                     except Og2Error:
                         pass
-                result = "fail" if s in got else "pass"
+                result = "fail" if s in got else "error" if nodes_unread(o) else "pass"
             rows.append({"sig": s, "kind": "vm-guest", "result": result, "unit": self.unit, "t": utc_now()})
         if rows:
             from . import append_jsonl

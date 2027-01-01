@@ -136,6 +136,17 @@ and hostid).  Step S3 proves it, by comparing each guest's offline dump
 with a dump made on the running guest; the only differences allowed are
 the running-system fields (kernel, command line, NVRAM order).
 
+A state file that is there but can't be taken (not readable, no JSON, another
+schema, an entry no open writes) isn't "no source": a dump by root in another root than init's is then
+refused (exit 3), as its layout could lack boot environments and carry the
+altroot in ZFS mount points.  The way out is `source close`, `source open` and
+the dump again.  Where the close refuses the file too (`state_unreadable`), so
+does an open, whose altroot is mounted: only a restart of the rescue system
+closes everything then.  An ESP that nothing mounts, on a disk with a `/` in
+its kernel name (AoE's `etherd/e0.0`), is such an entry at every open: the
+refusal names it, and the way out is an open and a dump without that disk (the
+dump reads no such disk anyway).  On the running system no dump goes by the file.
+
 ### 3. The backup
 
 Unchanged: the tree mounted at /mnt/bko-src goes through
@@ -808,7 +819,8 @@ user's instruction, 2026-12-09).
   - gpt-auto's ESP at /boot or /efi;
   - every other ESP that nothing mounts at `/run/bko-esp/PARTUUID`, on a
     tmpfs over the root's /run that carries its mode, owner, xattrs and
-    times.
+    times.  (Those that share a PARTUUID, on cloned disks: at their volume
+    IDs, else their kernel names; holt-json.md, `esp_copy`.)
 
   The document lists them in `extra`, and the state file lists the
   `/run/bko-esp` ones as `tree_esps`.  The dump puts those in boot.esps

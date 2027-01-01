@@ -395,7 +395,7 @@ Timeshift snapshots.
   `set-default 5` still sets the superblock's incompat flag
   `default_subvol`, which only set-default sets. load now runs
   `set-default` of the top level when the source's default is 5 and it
-  has the flag (`default_subvol_flag_kept`).
+  has the flag (`default_subvol_flag_is_set_again_by_the_top_level`).
 - **Timeshift:** the plan's note names the 3 snapshots; the restored
   machine has no `timeshift-btrfs`, `timeshift --list` finds none, and
   grub-mkconfig writes no grub-btrfs.cfg. judge.py's `timeshift_left_out()`

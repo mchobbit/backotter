@@ -59,7 +59,7 @@
 # Tests write their temporary files in /mnt/bko-ram/bko-audit/JOB (removed
 # after the job): the reservation's DISK_GIB covers them.
 #
-#   BKO_AUDIT_RUST  the Rust toolchain (default 1.94.1): rustup's toolchain
+#   BKO_AUDIT_RUST  the Rust toolchain (default 1.95.0): rustup's toolchain
 #                   of that name, else the default one if it is that version
 #   BKO_AUDIT_GO    the go binary (default ~/sdk/goVERSION/bin/go for the
 #                   go.mod's toolchain line, else go from PATH)
@@ -99,7 +99,7 @@ step() {
 }
 
 rust_env() {
-    local want=${BKO_AUDIT_RUST:-1.94.1}
+    local want=${BKO_AUDIT_RUST:-1.95.0}
     unset RUSTUP_TOOLCHAIN
     if rustup toolchain list 2>/dev/null | grep -q "^$want-"; then
         export RUSTUP_TOOLCHAIN=$want

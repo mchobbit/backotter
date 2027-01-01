@@ -58,7 +58,7 @@ class Spec(unittest.TestCase):
         self.sf = rows_guest.load_spec(REPO)
 
     def test_ninety_four_guests_and_the_exclusion(self):
-        self.assertEqual(len(self.sf.names()), 126)   # 121 (dragonfly6-uefi, mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, ultramarine45, steamos3, debian14, rocky10-thinlvm, lubuntu2604, peppermint, sparky), and A6's five arm64 guests
+        self.assertEqual(len(self.sf.names()), 127)   # 122 (kinoite45, dragonfly6-uefi, mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, ultramarine45, steamos3, debian14, rocky10-thinlvm, lubuntu2604, peppermint, sparky), and A6's five arm64 guests
         self.assertNotIn("freebsd15-builder", self.sf.names())
         # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS; deepin25 too, 2026-12-14, and openkylin, 2026-12-26)
         self.assertEqual(sorted(self.sf.data["excluded"]), ["debian13-4kn", "debian13-hostile", "deepin25", "freebsd15-builder",
@@ -86,7 +86,7 @@ class Spec(unittest.TestCase):
         self.assertEqual(new, sorted(["alpine324-uefi", "alpine324-lvm", "alpine324-luks", "guix15", "guix15-bios", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "leap16",
                                       "openbsd8-crypt", "uc24",
                                       "endeavouros", "endeavouros-grub", "manjaro", "fedora44-raid", "ubuntu26-raid", "rocky10-raid5", "rocky10-thinlvm", "lubuntu2604", "peppermint", "sparky",
-                                      "freebsd15-mirror", "hardenedbsd15-zfs", "solus49", "omnios60", "omnios60-mirror", "ubuntu26-luks", "chimera", "kinoite44",
+                                      "freebsd15-mirror", "hardenedbsd15-zfs", "solus49", "omnios60", "omnios60-mirror", "ubuntu26-luks", "chimera", "kinoite44", "kinoite45",
                                       "chimera-uefi", "chimera-zfs", "gentoo", "gentoo-systemd", "cachyos-zfs", "anduinos2", "neon24", "garuda", "biglinux", "vanilla3",
                                       "oi2610", "oi2610-bios", "pikaos4", "pikaos4-luks", "proxmox9", "proxmox9-mirror",
                                       "microos", "aeon", "ubuntu24-uefi", "ubuntu24-luks", "elementary8", "elementary8-luks",
@@ -148,9 +148,13 @@ class Spec(unittest.TestCase):
         from t2lib import guest_judge as J
         with open(os.path.join(REPO, "testvm/test2/guest/limits.json"), encoding="utf-8") as f:
             d = json.load(f)
-        self.assertEqual(sorted(d), ["ghostbsd26-zfs", "kali", "kdelinux", "kinoite44", "mageia10", "mageia10-luks", "microos", "omnios60", "omnios60-mirror", "pclinuxos", "pclinuxos-bios", "pearos2611", "pikaos4", "pikaos4-luks",
+        self.assertEqual(sorted(d), ["ghostbsd26-zfs", "kali", "kdelinux", "kinoite44", "kinoite45", "mageia10", "mageia10-luks", "microos", "omnios60", "omnios60-mirror", "pclinuxos", "pclinuxos-bios", "pearos2611", "pikaos4", "pikaos4-luks",
                                      "slackware15", "slackware15-uefi", "steamos3", "vanilla3"])
         self.assertEqual(sorted(d["kinoite44"]), ["after:boot-state", "after:failed-units", "after:fstab", "image:free"])
+        # kinoite45's are kinoite44's lines, carried before its first GuestTest2 run (bazzite45-aurora.md, What P4 did)
+        self.assertEqual({k: v["lines"] for k, v in d["kinoite45"].items()}, {k: v["lines"] for k, v in d["kinoite44"].items()})
+        for c in d["kinoite45"].values():
+            self.assertTrue(c["why"].startswith("carried from kinoite44, "), c["why"])
         # PikaOS (pikaos.md): its one apt suite, pika, is rolling (sid's), with no -security suite
         for g in ("pikaos4", "pikaos4-luks"):
             self.assertEqual(d[g]["image:sources"]["lines"], ["no -security suite in apt's sources"])
@@ -178,10 +182,11 @@ class Spec(unittest.TestCase):
         for g in ("slackware15", "slackware15-uefi"):
             self.assertEqual(sorted(d[g]), ["after:fstab", "after:shadow"])
             self.assertEqual(d[g]["after:shadow"]["lines"], ["/dev/pts is shadowed by a later mount on /dev/pts"])
-        # PCLinuxOS (pclinuxos.md PC3): fstab's proc line mounts /proc again at every boot, binfmt_misc with it
+        # PCLinuxOS (pclinuxos.md PC3): fstab's proc line mounts /proc again at every boot, binfmt_misc with it;
+        # with dracut's initramfs (2026-12-31), /dev/pts, /dev/shm and /run are mounted twice
         for g in ("pclinuxos", "pclinuxos-bios"):
             self.assertEqual(sorted(d[g]), ["after:shadow"])
-            self.assertEqual(d[g]["after:shadow"]["lines"], [f"{p} is shadowed by a later mount on {p}" for p in ("/proc", "/proc/sys/fs/binfmt_misc")])
+            self.assertEqual(d[g]["after:shadow"]["lines"], [f"{p} is shadowed by a later mount on {p}" for p in ("/dev/pts", "/dev/shm", "/proc", "/proc/sys/fs/binfmt_misc", "/run")])
         # Mageia (mageia.md D-B): lm_sensors and mdmonitor fail at every boot of the stock guest, so degraded
         for g in ("mageia10", "mageia10-luks"):
             self.assertEqual({k: v["lines"] for k, v in d[g].items()},

@@ -700,6 +700,10 @@ the user says so.
   (`HOLD_DAYS`, by `BUILD_TIME` in Portage's copy of the binhost's index).
   A new package, a rebuild, and a version whose builds have had other USE
   flags for 3 days (charset-normalizer 3.5.2) still stop the update by name.
+  When the plan with `--exclude` fails because the binhost's other builds need
+  a newer version than the installed one (2026-12-31: glibc 2.44-r9 not built,
+  2.44-r7 built and needed), only the version not built is masked, for that
+  update, and the plan is made once more.
   Not covered: a package the binhost stops building altogether is held back
   on every update, and only the `held back` line says so.
 - **Stage3 pruning.** A guest whose rebuild inputs were lost can't be
@@ -715,7 +719,7 @@ the user says so.
 - **genkernel, ugrd, UKIs** (`uki_generator`), **shim**, and installkernel
   layouts other than `grub`/`compat` (systemd-boot's `bls` among them):
   refused by `load` with a message naming them. Since gentoo-finish.md
-  (code only, "Status"): ugrd (GF7), the `bls` layout (GF5) and the `uki`
+  (tried on its guests, "Status"): ugrd (GF7), the `bls` layout (GF5) and the `uki`
   layout with the prebuilt `generic-uki` (GF8) are planned; genkernel,
   shim, dracut- and ukify-made UKIs and the other layouts stay refused,
   and Secure Boot with the owner's own keys is refused too (GF1(c)).

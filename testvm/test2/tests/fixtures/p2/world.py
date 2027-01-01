@@ -287,6 +287,13 @@ UEFI.add("openkylin")
 NEW_GUESTS.add("openkylin")
 PM["apt"] += " openkylin"
 PM_OF["openkylin"] = "apt"
+# kinoite45 (2026-12-28, docs/design/bazzite45-aurora.md "What P4 did"): SticTest2's (kinoite44's
+# check) and GuestTest2's, and a HoltTest2 source (family F), UEFI.
+GUESTS.append("kinoite45")
+UEFI.add("kinoite45")
+NEW_GUESTS.add("kinoite45")
+PM["rpm-ostree"] += " kinoite45"
+PM_OF["kinoite45"] = "rpm-ostree"
 # dragonfly6-uefi (2026-12-28, make-dragonfly.sh --uefi): GuestTest2's and a HoltTest2 source
 # (family BSD), dragonfly6 on GPT started by UEFI, its rescuer dragonfly6's; held until its first
 # PASS; no SticTest2 check.

@@ -268,6 +268,8 @@ class Words(unittest.TestCase):
         self.assertTrue(P.is_mono("lovelace   2 backups"))
         self.assertFalse(P.is_mono("  sftp://nas.local/backotter/lovelace"))
         self.assertFalse(P.is_mono("plain text"))
+        self.assertTrue(P.is_mono("  [ ] Make partitions\n  [ ] Finish"), "the stages, before the first runs")
+        self.assertFalse(P.is_mono("[!] One line of prose"))
 
     def test_matches(self):
         self.assertTrue(P.matches(" f3 A9c1", "F3A9C1"))

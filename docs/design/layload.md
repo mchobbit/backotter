@@ -629,8 +629,9 @@ live on.
   (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core), where the backup has the
   image of a raw volume beside it; `--leave-out-disk` is the other way there.
   Where the volume group is on that system's own disk too, that way isn't
-  there, and an LV on the data disk whose files were mounted is refused as
-  well (`on_a_tied_lv`; the user, 2026-12-28).
+  there, and what was mounted on the data disk is refused as well: an LV, and
+  on KDE Linux, Tiny Hat and Ubuntu Core a plain partition or an md array too
+  (`on_a_tied_disk`; the user, 2026-12-28).
 - Raw volumes (`raw_volume` in the dump, `load/rawvol.rs`): an unmounted LV
   that is a Qubes volume, a thin snapshot or the origin of one, or that
   holds a partition table or nothing load can make, comes back as its
@@ -844,26 +845,32 @@ efivarfs bound in):
      nothing, and its note names kernels that still have an image in
      /boot.  ugrd (GF7) remakes each `/boot/initramfs-K.img` in the chroot
      as installkernel's hook does, `ugrd --no-rotate --kver K` into a new
-     file that gets the old image's mode and owner and then replaces it
+     file that gets the old image's mode, owner, ACL, xattrs and SELinux
+     label (`cp --attributes-only`) and then replaces it
      (a failed run leaves the restored one), with the restored
      `config.toml` as it is, host-only and validated against the restored
      mounts; refused without ugrd installed, with a detached header or a
-     key file missing at the dump.  The `bls` layout with systemd-boot
+     key file missing at the dump.  An image that is a symlink stays one:
+     the file it leads to is remade, or the step fails if that isn't a
+     regular file of the restored system.  The `bls` layout with systemd-boot
      (GF5): dracut remakes the initrd each systemd-boot entry names on the
      ESP, `ESP/TOKEN/KVER/initrd` (plain `DRACUT_ONE_IMAGE`: the ESP is
      vfat), only for entries under this machine's entry token (else its
      machine ID); another system's or a hand-written entry is kept with a
      note, and none under the token while others exist (a reinstalled
-     ESP) is refused.  The `uki` layout (GF8): only the dist-kernel's
+     ESP) is refused.  The kernel's version is KVER, or the entry's
+     own `version` where only that has modules (`version_by_entry` in the
+     dump); where an older dump has the entry's without saying so, the
+     image stays, with a note.  The `uki` layout (GF8): only the dist-kernel's
      prebuilt `generic-uki` with no generator, kept as restored in
-     `ESP/EFI/Linux` (each checked against the dump's size), nothing
-     remade.  Refused by name: genkernel, an unknown generator (images in
+     `ESP/EFI/Linux` (each checked against the dump's size, or noted where
+     the dump has none), nothing remade.  Refused by name: genkernel, an unknown generator (images in
      /boot, no install.conf, no dracut), dracut- and ukify-made UKIs, other
      layouts, an image at `/lib/modules/K/initrd` (but not the kept
      generic UKI's own, from the backup); at plan time also a ZFS
-     root and split-usr (a musl CHOST is a note).  All of GF1-GF8 is code
-     only so far: the guests that test it aren't built (gentoo.md,
-     "Status").  installkernel's `.old` copies come back as they were,
+     root and split-usr (a musl CHOST is a note).  HoltTest1 has passed on
+     the guests of GF1-GF8; the five new ones aren't published yet
+     (gentoo.md, "Status").  installkernel's `.old` copies come back as they were,
      with a note;
    - booster (PikaOS, docs/design/pikaos.md; `booster.yaml`'s keys under
      `boot.initramfs.booster`): `booster build --force --kernel-version K
@@ -1025,6 +1032,11 @@ efivarfs bound in):
      `grub-install --target=x86_64-efi --bootloader-id=debian --no-nvram`
      and a copy to `EFI/boot/bootx64.efi`; then one `update-grub` (os-prober
      off) and no initramfs rebuild.  `efi_entries` makes `TrueNAS-N`.
+   - MX Linux and antiX beside another system on the ESP: `grub-install`
+     goes to `EFI/MX` (`EFI/antiX`).  Then `EFI/debian/grub.cfg`, where the
+     Debian that it leads to isn't restored, gets the content of
+     `EFI/MX/grub.cfg` (docs/design/mx.md, "An ESP shared with a real
+     Debian").
    - rEFInd (PikaOS): nothing installed.  Its binaries, drivers, theme and
      `refind.conf` (in `EFI/refind` and `EFI/BOOT`) come back with the ESP,
      and `refind_linux.conf` with /boot; only the NVRAM entry is made, when
@@ -1256,6 +1268,10 @@ and keep working.  So `boot` changes NVRAM as little as it can:
    still exists, leave it; if not, create it (`efibootmgr --create` with the
    recorded description, disk, partition and file, and its optional data:
    UCS-2 text as `--unicode`, anything else by `--append-binary-args`).
+   Optional data that the dump doesn't hold whole (a wrong digit in it, a
+   `load_option_hex` that lost or gained digits, or none at all) isn't
+   guessed at: the entry is made without it, and a note says so.  A wrong
+   digit before it does no harm.
 2. Restore the recorded `BootOrder` for these entries, keeping every other
    entry where the firmware has it.
 3. Never delete or change entries that don't point at a restored partition:
@@ -1278,7 +1294,9 @@ restored system.
 `close` takes what is already closed as closed, so it can run again, and
 after a stop or a failure in an earlier stage (bko-rescue's Start again runs
 `--only close` first): with nothing mounted at the target itself it runs
-`bko-holt umount-tree` there instead of `umount --recursive`, and each
+`bko-holt umount-tree` there instead of `umount --recursive` (umount-tree
+first follows the links and `..` on the target's path, which mountinfo has
+without them; until 2026-12-30 it found nothing mounted there), and each
 closer asks first whether its pool is imported (`zpool list`), its mapping
 open (`cryptsetup status`), its group there (`vgs`) or its array's node
 there, and says so and goes on when it isn't.  What is there and won't let
@@ -1358,7 +1376,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
 - `--commit` lets the writing stages write.  Without it they print their
   commands.
 - `--map SRC=DST` maps a source disk (its kernel name in the JSON, e.g. `vda`)
-  to a target disk (`/dev/nvme0n1`, or a `/dev/disk/by-id` link).
+  to a target disk (`/dev/nvme0n1`, or a `/dev/disk/by-id` link).  A path
+  that leads to no device is no disk, even if its last part is a disk's
+  name (`/mnt/backups/sda`).
 - `--erase DEV` allows a target disk that isn't blank to be wiped.  It names
   the whole disk, once per disk, in any form `--map` takes (`/dev/sdb`,
   `sdb`, or a `/dev/disk/by-id` link).  There's no "erase everything" flag.
@@ -1393,8 +1413,14 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   than being a problem; `plan` says as what (see `assemble`).  Not a raw
   volume that load makes something on (a LUKS container, LVM, md, ZFS, a
   btrfs over other devices too): that is refused with it or without, and the
-  source must be dumped and backed up again (qubes.md).  One LV each
-  time; a name that isn't such an LV is a problem.  Also a boot area the
+  source must be dumped and backed up again (qubes.md).  One name each
+  time; one that answers for nothing is a problem.  Also what no backup has
+  and a target holds now (`only_copy`; only-copy-rule.md): `DEV`, a partition,
+  disk, array or LV by its name in the layout (`sda3`); a ZFS pool, one of its
+  devices, or a volume or dataset of it (with all below it); a partition,
+  array or container with content that only udev has a name for, which is
+  erased, with nothing made there; and a target that isn't blank (`/dev/vdb`),
+  for what bko-backup left out.  Also a boot area the
   dump has no copy of (2026-12-22, `boot_area_missing`; load/bootarea.rs):
   a partition, or the whole source disk for boot code in none; the restore
   goes on without it, and `plan` says what is left to do.  A disk that
@@ -1443,14 +1469,27 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   partition of an md array there that nothing had mounted, is refused
   only in a restore in place, until `--accept-empty` names it or
   `--leave-out-disk` the disk (`only_copy`; the user, 2026-12-28); bko-rescue
-  and bko-stick-restore offer both.  So a disk
+  and bko-stick-restore offer both.  The rule behind these, for every kind of
+  device, for a ZFS pool's volumes and unmounted datasets, and for what only
+  udev has a name for (BitLocker, ReiserFS), is in only-copy-rule.md.  So a disk
   with raw volumes alone may be left out too.  Such a pool whose disk can't be left out, as it is on the system's
   own disk, wholly or with one device, is refused until `--accept-empty`
   names one of its devices.  SRC is the layout's name for it (`sdb`, or
   `disk/by-id/ata-X` where `dump --disk` was given a link).  Each stage
   needs the same.  Any other system's (2026-12-22, load/unmakeable.rs): a
   disk whose partition table load can't make and that the system doesn't
-  need; what the backup has of it goes into the filesystem above.  A path of
+  need; what the backup has of it goes into the filesystem above.  On NixOS
+  and Guix System the initrd mounts some places by what was built into it:
+  those whose fstab line has `x-initrd.mount` (NixOS's /nix/store, /var/lib,
+  /var/lib/nixos and /var/log) and the store.  A disk with one can be left
+  out all the same (2026-12-30), for the files are all restored and the old
+  disk may be there still; the dump's warning, the plan's problem and the
+  note say that without it the system won't start by itself until its
+  configuration is changed (with the old disk attached it may: the store
+  there can lack the backup's generation), and how (from an installer, with
+  /boot and the ESP mounted too; NixOS: `nixos-enter` and
+  `nixos-rebuild boot`; Guix: `chroot` and `guix system reconfigure`), as
+  fstab, which the note else says to edit, is made anew there.  A path of
   the system on a device that the dump has on no disk may be on any of them,
   so none is left out then: FreeBSD's `/dev/ufs/usr`, in a slice's bsdlabel,
   or an image file's device, as the file may be there.  Not so FUSE, a CD
@@ -1571,8 +1610,10 @@ The tool erases disks.  So:
    counts (in status, as one of the disks the stage is done on or not) only
    by its record, which says the disk was wiped.  The target is named by
    what sysfs says of it, which holds while the disk stays attached: its
-   kernel name, its size, and the serial and WWID its driver gives
-   (`device/serial`, `device/wwid`, empty when there are none); not by
+   kernel name, its size, and its serial and WWID: its driver's
+   (`device/serial`, `device/wwid`), else the block device's own
+   (`/sys/block/NAME/serial`, a virtio disk's; `/sys/block/NAME/wwid`, an
+   NVMe namespace's), empty when there are none; not by
    udev's `ID_SERIAL_SHORT` or `ID_WWN`, which change with udev's database
    and would make a rerun wipe a disk load had restored.  The source's own
    disk as found has the source's table (or, with no table, the source's
@@ -1959,10 +2000,10 @@ the file system.  What dump and load do (2026-12-27), each with its test:
 |---|---|
 | dump **will** record the size for every ext4 with `orphan_file` | `probe/ext.rs` `orphan_file_size` |
 | dump **won't** stop or warn where it can't read the size: it leaves it out | the same |
-| load **will** make the file as big as the source's, however small that is, whenever the dump has the size | `load/commands/tests.rs` `an_ext4s_orphan_file_is_as_big_as_the_sources`; with a real mke2fs, `tests/realtools.rs` `load_makes_an_ext4s_orphan_file_as_big` |
-| load **won't** make it bigger than 512 blocks or 8 MiB, the most that every kernel mounts.  Where the source's was bigger, a note in the plan **will** say so | the same two; `a_note_says_when_the_orphan_file_isnt_the_sources_size` |
+| load **will** make the file as big as the source's, however small that is, whenever the dump has the size | `load/commands/tests/ext.rs` `an_ext4s_orphan_file_is_as_big_as_the_sources`; with a real mke2fs, `tests/realtools.rs` `load_makes_an_ext4s_orphan_file_as_big` |
+| load **won't** make it bigger than 512 blocks or 8 MiB, the most that every kernel mounts.  Where the source's was bigger, a note in the plan **will** say so | the same two; `a_smaller_orphan_file_than_the_sources_is_said` |
 | `--fit` and `--fit-largest` **won't** change the size, though they change the number of blocks (resize2fs doesn't either).  They never change the block size | `a_fitted_ext4_keeps_the_sources_orphan_file` |
-| Where the layout doesn't have the size (an older dump, or Mondo's), load **will** ask for 512 blocks (8 MiB at most) if the file system has 2^21 blocks or more, which is 8 GiB with 4096-byte blocks.  The plan **won't** have a note about it, but for the next two rows | `an_orphan_file_of_unknown_size_is_the_usual_one`; `a_note_says_...` |
+| Where the layout doesn't have the size (an older dump, or Mondo's), load **will** ask for 512 blocks (8 MiB at most) if the file system has 2^21 blocks or more, which is 8 GiB with 4096-byte blocks.  The plan **won't** have a note about it, but for the next two rows | `an_orphan_file_of_unknown_size_is_the_usual_one`; `an_orphan_file_of_unknown_size_is_said_where_it_may_differ` |
 | With blocks of 32 or 64 KiB, those 8 MiB are 256 or 128 blocks, most likely fewer than the source had: there a note **will** say that the size isn't known | the same two |
 | It **will** ask for the same where mke2fs might make one that doesn't mount ("Too big", below; with bigalloc clusters of more than 512 blocks, at any size), and there too a note **will** say that the size isn't known | the same two |
 | Anywhere else without the size, load **won't** ask for one: mke2fs chooses, and the command is as it always was | `an_orphan_file_of_unknown_size_is_the_usual_one` |
@@ -2636,9 +2677,12 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   key and its keyslot in `boot` (Gentoo, gentoo-finish.md GF6a and GF7).
   load refuses a dmcrypt entry whose device the layout doesn't restore,
   whose key file wasn't there or isn't in the backup, and a detached
-  header or loop file.  Where the dump recorded which slot dmcrypt's key
-  file opens (`content.crypttab_key_file`; 2026-12-26), that slot comes back
-  as crypttab's does, above, and the new passphrase never takes its cost:
+  header or loop file.  What dmcrypt's `options=` tell cryptsetup of the key
+  (`-l`/`--keyfile-size`, `--keyfile-offset`, `-S`/`--key-slot`) makes its
+  keyslot as crypttab's `keyfile-size=`, `keyfile-offset=` and `key-slot=`
+  do.  Where the dump recorded which slot dmcrypt's key file opens
+  (`content.crypttab_key_file`; 2026-12-26), that slot comes back as
+  crypttab's does, above, and the new passphrase never takes its cost:
   LUKS2, the first keyslot's that no token holds and no recorded key file
   opened, or, when `key_files` has all the others, the first of those (such
   a file holds the passphrase itself: `gentoo-luks`); LUKS1, the first
@@ -2731,7 +2775,8 @@ btrfs geometry and features.
   f2fs, nilfs2, JFS (not with an external log), bcachefs (on one device,
   unencrypted), FAT and swap, and on the other systems their own (UFS/FFS,
   HAMMER2, BFS, ZFS).  NTFS and exFAT partitions, say a Windows install next
-  to Linux, are left empty, and `plan` says so;
+  to Linux, are left empty, and `plan` says so (and refuses to erase one that
+  nothing had mounted on its own disk, until `--accept-empty`);
 - multipath, dm-integrity and dm-verity devices;
 - a PCLinuxOS root on LUKS, LVM or md RAID (its nash image;
   docs/design/pclinuxos.md).
@@ -2773,7 +2818,7 @@ is that the half that erases disks is also on every machine that's backed
 up, which is why `plan` is the default, nothing is written without
 `--commit`, and disks in use are refused.
 
-It keeps dump's rules: no dependencies, builds with Debian 13's cargo, and
+It keeps dump's rules: no dependencies, builds with cargo alone, and
 the system's own tools for every write.
 
 ## Decisions (2026-11-05)

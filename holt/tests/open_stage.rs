@@ -177,8 +177,12 @@ fn open_makes_nothing_and_opens_what_assemble_makes() {
                 );
             }
         }
+        // But for a UFS that a power cut may have left dirty (FreeBSD).
         if assemble.iter().all(Cmd::is_note) {
-            assert!(open.is_empty(), "{guest}: assemble makes nothing, open has {all:?}");
+            assert!(
+                all.iter().all(|w| w.contains("fsck_ffs -fp")),
+                "{guest}: assemble makes nothing, open has {all:?}"
+            );
         }
         seen += 1;
     }

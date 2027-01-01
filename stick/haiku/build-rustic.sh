@@ -70,6 +70,9 @@ WORK=${BKO_WORK:-$HOME/backotter-work}
 BKO_BIN=${BKO_BIN:-$WORK/bko-bin}
 port=${1:-2430}
 REPO=https://github.com/mchobbit/rustic
+# Rust issue 164297: Rust before 1.100.0 can silently make wrong code.  This flag stops it.
+# Every build of ours gets it, whatever its Rust; when it may go: docs/rust-fault-164297.md.
+UNROLL_FIX='-C llvm-args=-unroll-runtime=false'
 # haiku_devel: crti.o and the like.  zstd_devel: see the build below.
 PACKAGES="rust_bin gcc binutils haiku_devel zstd_devel cmake make perl pkgconfig"
 kdl() {  # the PANIC: line, if the guest's serial log shows Haiku's kernel debugger
@@ -356,7 +359,7 @@ start_cargo() {  # attempt $attempt, with $jobs
     # build-backotter.sh.  zstd from the system: iana-time-zone links Haiku's
     # libbe, which uses libzstd.so, and the zstd crate's own copy has hidden
     # symbols, which ld refuses to an executable whose libraries need them.
-    T=60 ssh_g "bash ~/build/bko-build.sh start $attempt env -u PROJECT_VERSION ZSTD_SYS_USE_PKG_CONFIG=1 $fast cargo build --release --offline --locked $jobs" </dev/null ||
+    T=60 ssh_g "bash ~/build/bko-build.sh start $attempt env -u PROJECT_VERSION ZSTD_SYS_USE_PKG_CONFIG=1 RUSTFLAGS='$UNROLL_FIX' $fast cargo build --release --offline --locked $jobs" </dev/null ||
         fail start "couldn't start cargo in the guest"
     sleep 5
     if poll_guest && [[ $g_rc == - && $g_teams == 0 ]]; then
@@ -455,6 +458,6 @@ ssh_g "cat $bin" >"$BKO_BIN/haiku/rustic-bko.part"
 chmod 755 "$BKO_BIN/haiku/rustic-bko.part"
 mv "$BKO_BIN/haiku/rustic-bko.part" "$BKO_BIN/haiku/rustic-bko"
 printf '%s\nrustic_core %s\n%s, built natively in haiku6%s\n' \
-    "$commit" "$core" "$(echo "$toolchain" | paste -sd ' ' - | sed 's/ gcc / and gcc /')" "$fast_note" \
+    "$commit" "$core" "$(echo "$toolchain" | paste -sd ' ' - | sed 's/ gcc / and gcc /') $UNROLL_FIX" "$fast_note" \
     >"$BKO_BIN/haiku/rustic-commit"
 ls -l "$BKO_BIN/haiku/rustic-bko"

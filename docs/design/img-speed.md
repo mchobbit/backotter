@@ -1229,12 +1229,14 @@ reservation:
 
 | platform | Rust target | std | toolchain (D10) | sysroot |
 |---|---|---|---|---|
-| freebsd | x86_64-unknown-freebsd | rustup, tier 2 | pinned 1.94.1 | from freebsd14 (so it runs on 14 and 15, as today) |
-| netbsd | x86_64-unknown-netbsd | rustup, tier 2 | pinned 1.94.1 | netbsd11 |
-| illumos | x86_64-unknown-illumos | rustup, tier 2 | pinned 1.94.1 | omnios60 (omnios58 until 2026-12-19) |
-| openbsd | x86_64-unknown-openbsd | tier 3: `-Zbuild-std` | pinned 1.94.1 with its rust-src (as built, I11: not a nightly) | openbsd8 (libc.so of that release: OpenBSD binaries link libc dynamically) |
-| dragonfly | x86_64-unknown-dragonfly | tier 3: `-Zbuild-std` | pinned 1.94.1 with its rust-src (as built, I11) | dragonfly6, copied as the others are (not the `dragonfly-cross` cache, whose lock is build-rustic.sh's) |
+| freebsd | x86_64-unknown-freebsd | rustup, tier 2 | pinned 1.95.0 | from freebsd14 (so it runs on 14 and 15, as today) |
+| netbsd | x86_64-unknown-netbsd | rustup, tier 2 | pinned 1.95.0 | netbsd11 |
+| illumos | x86_64-unknown-illumos | rustup, tier 2 | pinned 1.95.0 | omnios60 (omnios58 until 2026-12-19) |
+| openbsd | x86_64-unknown-openbsd | tier 3: `-Zbuild-std` | pinned 1.95.0 with its rust-src (as built, I11: not a nightly) | openbsd8 (libc.so of that release: OpenBSD binaries link libc dynamically) |
+| dragonfly | x86_64-unknown-dragonfly | tier 3: `-Zbuild-std` | pinned 1.95.0 with its rust-src (as built, I11) | dragonfly6, copied as the others are (not the `dragonfly-cross` cache, whose lock is build-rustic.sh's) |
 | haiku | x86_64-unknown-haiku | tier 3 | needs Haiku's own cross GCC and libroot | **stays a VM build** (D9) |
+
+(1.94.1 until 2026-12-28, as in the records below.)
 
 The link goes through clang and lld with `--sysroot`, as DragonFly's
 rustic-bko does. Each sysroot is copied once from a throwaway copy of the
@@ -1398,15 +1400,20 @@ following, and these steps follow it:
   So the same tests are also built natively in the same guest boot, with the
   build image's Rust, and run from the same tree. The step passes when every
   test that passes natively also passes cross-built. The guest is therefore
-  the build image, not the bare test guest. illumos's needs 8 GiB, because its
-  fork and exec reserve swap for a child's whole address space. The RAM-disk
-  reservation is 8 GiB since 2026-12-18 (it was 3): holt-cross.sh's target/
-  (4.2 GB for openbsd's tests) stays only until the guest has the
-  executables, but QEMU's -snapshot file there takes every guest write, 7.8
-  GB at its peak in openbsd's native tests. The scope's memory limit counts
-  those tmpfs pages, so at 3 + 6 GiB every E2 job of ref-20261218-bsd5 hit
-  memory.high, and openbsd's guest, throttled and swapped out to zram,
-  stopped answering ssh mid-build. On illumos the native build's target/ is
+  the build image, not the bare test guest. It has 8 GiB, and cargo 2 jobs
+  there, since 2026-12-29, on every system: rustc of the lib
+  test alone takes 4.8 to 5.4 GiB (4 GiB, all but illumos's, killed it). The
+  RAM-disk reservation is 8 GiB since 2026-12-18 (it was 3), dragonfly's
+  8.5 since 2026-12-29, as QEMU's
+  -snapshot file there takes every guest write, and both builds go without
+  debug information and incremental's caches: with them, holt-cross.sh's
+  target/ and the executables' copies in the guest filled a small host's 10
+  GiB, and QEMU paused the netbsd, openbsd and illumos guests of
+  ref-20261228T2253. holt-e2.sh's header has the figures ("Room"). The
+  scope's memory limit counts those tmpfs pages, so at 3 + 6 GiB every E2 job
+  of ref-20261218-bsd5 hit memory.high, and openbsd's guest, throttled and
+  swapped out to zram, stopped answering ssh mid-build.
+  On illumos the native build's target/ is
   in /var/tmp (the root pool), not /tmp, a tmpfs that draws on the same swap
   reservation: ref-20261218-oi6's omnios60 guest failed rustc's exec of gcc
   for the lib test link with ENOMEM. The native build also runs with
@@ -2270,7 +2277,7 @@ this spec's speedups 2 and 7.
   older content kept its older mtime, cargo saw no change, and the run tested
   the replaced content's build), and runs `cargo test --offline`
   there under the host's `cmp-run.sh --reserve 2 4` (WEAR_TAG
-  `holt-warm:TAG`), with Rust `HOLT_RUST_TOOLCHAIN` (1.94.1, build-holt.sh's
+  `holt-warm:TAG`), with Rust `HOLT_RUST_TOOLCHAIN` (1.95.0, build-holt.sh's
   rule, not the host's rustup default, which differs: 1.94.1 on Chopin,
   1.85.1 on the others), the target dir kept beside src and TMPDIR in the
   RAM disk (`testvm/holt-warm-host.sh test`). The spec's "prune" half:
@@ -2548,6 +2555,9 @@ this spec's speedups 2 and 7.
     and `RUSTC_BOOTSTRAP=1` for `-Zbuild-std`, because the nightly
     (DragonFly rustic's nightly-2026-10-31) has a std whose OpenBSD
     `current_exe` panics. E2's step 2 found it (§8.2).
+    *Since 2026-12-28* the pin is 1.95.0 for both, with 1.94.1's
+    `current_exe`. It is a new build kind, so E2 has to pass on it
+    (`holt-ref.py run PLAT... --repin`) before HoltTest2 ships it.
 11. **D11. When a cross build may ship.** *Recommend:* after E2 (§8.2) passes
     on two consecutive holt-change rounds, platform by platform. The VM
     build then runs as a reference weekly and on every toolchain or guest

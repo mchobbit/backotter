@@ -31,6 +31,14 @@
 -A clippy::module_name_repetitions
 # similar_names: on-disk field names (s_blocks, s_block) mirror the formats
 -A clippy::similar_names
+# collapsible_if, manual_is_multiple_of, duration_suboptimal_units,
+# unnecessary_debug_formatting: since msrv 1.95 they ask for let chains,
+# is_multiple_of(), Duration::from_mins() and a path's display(); the older
+# forms are fine
+-A clippy::collapsible_if
+-A clippy::manual_is_multiple_of
+-A clippy::duration_suboptimal_units
+-A clippy::unnecessary_debug_formatting
 # unsafe: each block a SAFETY comment, one unsafe operation per block
 -W clippy::undocumented_unsafe_blocks
 -W clippy::multiple_unsafe_ops_per_block
@@ -53,9 +61,10 @@ src/other/bsdlabel.rs
 src/other/geli.rs
 src/other/softraid.rs
 src/other/labelled.rs
+src/load/ufsid.rs
 
 [clippy.toml]
-msrv = "1.85"
+msrv = "1.95"
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-indexing-slicing-in-tests = true

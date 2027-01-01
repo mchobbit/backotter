@@ -1799,6 +1799,35 @@
     "established": false
    }
   },
+  "kinoite45": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-fedora.sh",
+    "testvm/fedora/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.ostree",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#rpm-ostree"
+   ],
+   "checks": {
+    "pm": "rpm-ostree",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-bls",
+     "kernel": "K-ostree",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "Fedora Kinoite 45 (docs/design/bazzite45-aurora.md), the same rules as kinoite44. Its origin is quay.io/fedora/fedora-kinoite:45, so a --try or an update pulls what that tag names then. The boot entries start with /boot and fstab mounts /boot ro, both new on 45. established false until its first GuestTest2 run"
+  },
   "kubuntu2604": {
    "kind": "ssh",
    "plat": "linux",

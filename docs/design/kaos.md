@@ -628,7 +628,8 @@ system):
   installs nothing for Limine on UEFI: the binary and `limine.conf` come
   back with the ESP. It recreates the source's entries as they were, so the
   label "KaOS with Limine Bootloader" and the loader
-  `\limine\BOOTX64.EFI` come back (unit test `kaos_dracut_and_limine`).
+  `\limine\BOOTX64.EFI` come back (unit test
+  `a_plan_for_kaos_remakes_its_images_and_keeps_limine`).
 - **bs1-luks.**
   - `lk_kaos` checks os-release `ID=kaos`.
   - `lk_current_image` returns `/boot/initramfs-linux.img` on KaOS (only

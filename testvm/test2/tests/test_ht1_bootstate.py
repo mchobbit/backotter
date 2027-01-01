@@ -210,6 +210,17 @@ class Compared(Guest):
                 self.assertEqual((p.stdout.splitlines(), p.stderr), (left, ""))
                 self.assertEqual((self.r / "logs/bootstate-raw.txt").exists(), guest == "peppermint")
 
+    def test_mageia_s_mdmonitor(self):
+        """systemd's race for the PID file of a monitor that ends at once: up on the source, failed on the restored disk."""
+        case = TEXT[TEXT.index('\nFLAKY_UNITS=""\n'):TEXT.index("\nbootstate() {\n") + 1]
+        both, sensors = "degraded|lm_sensors.service|mdmonitor.service", "degraded|lm_sensors.service"
+        for guest, said, left in (("mageia10-luks", both, sensors), ("mageia10", both, sensors), ("mageia10-luks", "degraded|mdmonitor.service", "running"),
+                                  ("mageia10", "degraded|sshd.service|mdmonitor.service", "degraded|sshd.service"), ("fedora44-uefi", both, both)):
+            with self.subTest(guest=guest, said=said):
+                p = bash(f"set -uo pipefail\nG={guest} R={self.r} BOOTSTATE=x\nsshk() {{ tr '|' '\\n' <<< '{said}'; }}\n" + case
+                         + function(HT1, "bootstate") + "bootstate k\n")
+                self.assertEqual((p.stdout.splitlines(), p.stderr), (left.split("|"), ""))
+
     def test_the_others_are_known(self):
         for s in ("running", "degraded", "easyos-init", "66", "openrc", "dinit", "s6", "shepherd", "rc.d-chkconfig runlevel 3",
                   "slackware-rc runlevel 3", "runit", "sysv-rc runlevel 5"):

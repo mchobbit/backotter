@@ -10,7 +10,7 @@
 #   --host   the host (default: testvm/pick-host --reserve 4 8 with the
 #            guests below); it needs sudo (losetup, mdadm, LVM, zpool), the
 #            mkfs tools, cryptsetup, sgdisk, sfdisk, mtools, xorriso,
-#            grub-mkimage (x86_64-efi), qemu-img and rustup's 1.85.1
+#            grub-mkimage (x86_64-efi), qemu-img and rustup's 1.95.0
 #   --keep   leave the host's work directory (it is removed otherwise)
 #
 # On the host it works in /mnt/bko-ram/d9-samples-STAMP under
@@ -30,7 +30,7 @@ GUESTS=(debian13 freebsd15 dragonfly6 haiku6 redox)
 
 if [[ ${1:-} == --on-host ]]; then
     W=$2
-    export PATH=$HOME/.cargo/bin:$PATH:/usr/sbin:/sbin
+    export PATH=$HOME/.cargo/bin:$PATH:/usr/sbin:/sbin RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-1.95.0} RUSTUP_AUTO_INSTALL=0
     cd "$W"
     mkdir -p img out
     I=$W/img

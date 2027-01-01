@@ -985,6 +985,30 @@
     "entry:testvm/test2/stic/limits.json#kinoite44"
    ]
   },
+  "kinoite45": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/kinoite45/**",
+    "testvm/stictest1/kinoite44/fixture.sh",
+    "testvm/stictest1/kinoite44/inner.sh",
+    "testvm/stictest1/kinoite44/fatattr.py",
+    "testvm/stictest1/kinoite44/ostree.sh",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/kinoite44/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#kinoite45"
+   ],
+   "notes": "kinoite44's check on Kinoite 45: check.sh is its own, all that runs in the guest and the judge are kinoite44's files, unchanged"
+  },
   "leap16": {
    "os": "linux",
    "bins": [

@@ -2334,6 +2334,8 @@ fn run_core(
                 // the tree's /dev, /proc, /sys or /run, as by a boot stage that failed, the
                 // copy is refused until close and mount have run. Alternative: unmount it
                 // without asking. User, 2027-01-01.
+                // (Where close would shut a container that can't be opened again, the
+                // text says to unmount those places instead. The user wasn't asked that.)
                 if again.is_empty() {
                     let over = over_the_tree(&opts.target, &b.mount_points, sys);
                     if !over.is_empty() {
@@ -4462,13 +4464,12 @@ fn over_the_tree(target: &str, mount_points: &[String], sys: &Sys) -> Vec<String
     let all = crate::mounts::parse_mountinfo(&info);
     let places = super::logcopy::HOST_BINDS.iter().map(|d| format!("{target}/{d}"));
     let over = |at: &String| {
-        let mut there = all.iter().filter(|m| m.target == *at);
-        if mount_points.contains(at) {
-            // (The first one is the backup's own file system.)
-            there.count() > 1
-        } else {
-            there.any(|m| !crate::mounts::hidden(&all, m))
-        }
+        let Some(seen) = crate::mounts::seen_at(&all, at) else {
+            return false;
+        };
+        // (The backup's own file system there isn't on another at that place.)
+        let on_another = || all.iter().any(|m| m.id == seen.parent && m.target == *at);
+        !mount_points.contains(at) || on_another()
     };
     places.filter(over).collect()
 }
@@ -8339,6 +8340,12 @@ mod tests {
         let places = ["/mnt/bko-target", "/mnt/bko-target/run"];
         assert_eq!(over(&own, &places), "");
         let bound = format!("{own}54 40 0:26 / /mnt/bko-target/run rw - tmpfs tmpfs rw\n");
+        assert_eq!(over(&bound, &places), "/run");
+        // The same tree and /run, mounted again over themselves: nothing of this
+        // system's is there, until it is bound there once more.
+        let anew = format!("{own}70 36 253:19 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n71 70 8:1 / /mnt/bko-target/run rw - ext4 /dev/vdb5 rw\n");
+        assert_eq!(over(&anew, &places), "");
+        let bound = format!("{anew}72 71 0:26 / /mnt/bko-target/run rw - tmpfs tmpfs rw\n");
         assert_eq!(over(&bound, &places), "/run");
         // Two boot stages', one on the other.
         let twice = format!("{TREE}50 36 0:6 / /mnt/bko-target/dev rw - devtmpfs udev rw\n60 50 0:6 / /mnt/bko-target/dev rw - devtmpfs udev rw\n");

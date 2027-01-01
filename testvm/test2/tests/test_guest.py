@@ -179,10 +179,11 @@ class Spec(unittest.TestCase):
         for g in ("slackware15", "slackware15-uefi"):
             self.assertEqual(sorted(d[g]), ["after:fstab", "after:shadow"])
             self.assertEqual(d[g]["after:shadow"]["lines"], ["/dev/pts is shadowed by a later mount on /dev/pts"])
-        # PCLinuxOS (pclinuxos.md PC3): fstab's proc line mounts /proc again at every boot, binfmt_misc with it
+        # PCLinuxOS (pclinuxos.md PC3): fstab's proc line mounts /proc again at every boot, binfmt_misc with it;
+        # with dracut's initramfs (2026-12-31), /dev/pts, /dev/shm and /run are mounted twice
         for g in ("pclinuxos", "pclinuxos-bios"):
             self.assertEqual(sorted(d[g]), ["after:shadow"])
-            self.assertEqual(d[g]["after:shadow"]["lines"], [f"{p} is shadowed by a later mount on {p}" for p in ("/proc", "/proc/sys/fs/binfmt_misc")])
+            self.assertEqual(d[g]["after:shadow"]["lines"], [f"{p} is shadowed by a later mount on {p}" for p in ("/dev/pts", "/dev/shm", "/proc", "/proc/sys/fs/binfmt_misc", "/run")])
         # Mageia (mageia.md D-B): lm_sensors and mdmonitor fail at every boot of the stock guest, so degraded
         for g in ("mageia10", "mageia10-luks"):
             self.assertEqual({k: v["lines"] for k, v in d[g].items()},

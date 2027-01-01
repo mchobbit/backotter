@@ -93,14 +93,14 @@
  },
  "pclinuxos": {
   "after:shadow": {
-   "lines": ["/proc is shadowed by a later mount on /proc", "/proc/sys/fs/binfmt_misc is shadowed by a later mount on /proc/sys/fs/binfmt_misc"],
-   "why": "fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
+   "lines": ["/dev/pts is shadowed by a later mount on /dev/pts", "/dev/shm is shadowed by a later mount on /dev/shm", "/proc is shadowed by a later mount on /proc", "/proc/sys/fs/binfmt_misc is shadowed by a later mount on /proc/sys/fs/binfmt_misc", "/run is shadowed by a later mount on /run"],
+   "why": "Since the 2026-12 update dracut-mkinitrd replaces mkinitrd and nash, and dracut's initramfs hands its own /dev/pts, /dev/shm and /run on to the system, over which the boot scripts mount them again as before; the boot is otherwise clean (GuestTest2 t2v-20261231T1624-089d, both guests, both attempts). With mkinitrd's image: fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
   }
  },
  "pclinuxos-bios": {
   "after:shadow": {
-   "lines": ["/proc is shadowed by a later mount on /proc", "/proc/sys/fs/binfmt_misc is shadowed by a later mount on /proc/sys/fs/binfmt_misc"],
-   "why": "fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
+   "lines": ["/dev/pts is shadowed by a later mount on /dev/pts", "/dev/shm is shadowed by a later mount on /dev/shm", "/proc is shadowed by a later mount on /proc", "/proc/sys/fs/binfmt_misc is shadowed by a later mount on /proc/sys/fs/binfmt_misc", "/run is shadowed by a later mount on /run"],
+   "why": "Since the 2026-12 update dracut-mkinitrd replaces mkinitrd and nash, and dracut's initramfs hands its own /dev/pts, /dev/shm and /run on to the system, over which the boot scripts mount them again as before; the boot is otherwise clean (GuestTest2 t2v-20261231T1624-089d, both guests, both attempts). With mkinitrd's image: fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
   }
  },
  "pearos2611": {

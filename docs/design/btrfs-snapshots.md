@@ -673,7 +673,10 @@ over the free space: the user hasn't settled their values yet.  Their place is
 - *The scripts that call load* (`load_through` in `bko-stick-lib` and `bs1-common`) compare
   the restored files with the backup after `restore`, so before these snapshots are made.
   They leave out the places that status names (`snapshots_missing`: `at`, `gone`,
-  `kept_at`; and `own_files`, the list itself where the top level is in the tree), and say how many are made later.  After 7 from `--through close`
+  `kept_at`; and `own_files`, the list itself where the top level is in the tree).
+  Those made later they compare after load's end, by metadata, with a list of them that they
+  took from the backup before `boot` (live-first.md, slice 11), and they name which were
+  compared and which are missing.  After 7 from `--through close`
   `bko-stick-restore` says `RESULT: PARTIAL` with the names and
   ends with 5; `bs1-restore` and `bko-realworld-1a`, which are tests, fail with
   them.  If status can't name them, a difference may be theirs: the scripts say

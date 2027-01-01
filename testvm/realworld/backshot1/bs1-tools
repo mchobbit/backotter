@@ -77,8 +77,8 @@ DYNLOAD_DROP = ("_test*", "*_test.*", "*_test_*", "xx*", "_xx*")
 # bs1-efi, bs1-list, bs1-manifest, ostree_paths.py), and ssl: test_bs1_tools.py
 # checks this covers them.  verify imports each in the chroot.
 VERIFY_IMPORTS = ("argparse", "base64", "binascii", "collections", "ctypes", "datetime", "difflib",
-                  "fcntl", "fnmatch", "glob", "hashlib", "importlib.machinery", "importlib.util", "json",
-                  "os", "random", "re", "shutil", "socket", "sqlite3", "ssl", "stat", "string", "struct",
+                  "fcntl", "fnmatch", "glob", "gzip", "hashlib", "importlib.machinery", "importlib.util",
+                  "itertools", "json", "os", "random", "re", "shutil", "socket", "sqlite3", "ssl", "stat", "string", "struct",
                   "subprocess", "sys", "tempfile", "time", "urllib.parse", "uuid", "zlib")
 # pkg's repository for bash and python3: FreeBSD 15's ports one (F5).
 REPO = os.environ.get("BS1_TOOLS_REPO", "FreeBSD-ports")

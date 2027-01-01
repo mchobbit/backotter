@@ -99,12 +99,6 @@ load_through() {
     say "WARNING: the system is restored, but not all its btrfs snapshots are; it is made to start all the same"
 }
 
-# later_words: what the result says of LATER.
-later_words() {
-    [[ $LATER -eq 0 ]] ||
-        say "$LATER btrfs snapshot(s) were left for load to make after the comparison with the backup, and weren't compared; load checks the contents of each that it makes."
-}
-
 # lacking FILE text|later|places: of the snapshots missing by load's status in
 # FILE, what load says of each that failed (once load has ended with 7, one that
 # it still says isn't made yet is missing too), the names of those that it makes
@@ -146,6 +140,244 @@ for l in open(sys.argv[1], encoding="utf-8", errors="surrogateescape"):
         p = l.rstrip("\n")[6:-1].rstrip("/")
         n += any(p == a or p.startswith(a + "/") for a in at)
 print(n)' "$2"
+}
+
+# ---- the btrfs snapshots that load makes after boot --------------------------
+# (bs1-restore has the same.)
+# They aren't there yet when the restored tree is compared, and are in none of
+# its mounts afterwards (docs/design/live-first.md).  So the backup's list of
+# them is kept while its password is there, and after load's end their btrfs's
+# are mounted once more, read-only, and compared with that list.
+LATE_RC=0       # late_compare's: 1 where one differs, 2 where one couldn't be compared
+LATE_WORDS=     # the file with its words
+
+# late_list DIR STATUS TREE SNAPSHOT:PATH RUSTIC...: for each that load makes
+# after boot (by its status in the JSON file STATUS), what the backup has of it,
+# to DIR (private: it has every name); and which btrfs of TREE it will be on.
+late_list() {
+    [[ $LATER -gt 0 ]] || return 0
+    step "keeping the backup's list of the $LATER btrfs snapshot(s) that load makes after boot"
+    mkdir -p -m 700 "$1"
+    late_snapshots list "$@" 2>>"$LOG" || say "WARNING: that didn't work: they can't be compared after they are made"
+}
+
+# late_compare DIR RUSTIC...: after load's end, those of late_list with that list:
+# late_words, and LATE_RC.
+late_compare() {
+    local d opened=no
+    [[ $LATER -gt 0 ]] || return 0
+    step "comparing the btrfs snapshots that load made after boot with the backup"
+    while IFS= read -r d; do [[ -e $d ]] || opened=yes; done < <(cat "$1/devices" 2>/dev/null)
+    # (Close shut it: LUKS, LVM, an array.)
+    [[ $opened == no ]] || run "${LOAD[@]}" --only open --commit || say "WARNING: what load closed couldn't be opened again"
+    "${LOAD[@]}" --only status --json >"$1/status.json" 2>>"$LOG"
+    # (In mounts of its own, which go with it.)
+    LATE_LACKING=${#LACKING[@]} late_snapshots compare "$@" >"$1/words" 2>>"$LOG"
+    LATE_RC=$?
+    [[ -s $1/words ]] || { LATE_RC=2; echo "The $LATER btrfs snapshot(s) that load made after boot weren't compared with the backup: that failed (see the log)." >"$1/words"; }
+    [[ $opened == no ]] || run "${LOAD[@]}" --only close --commit || say "WARNING: load's close stage ended with an error"
+    LATE_WORDS=$1/words
+    late_words
+}
+
+# late_words: which of them were compared, and which are missing.
+late_words() {
+    local x
+    [[ $LATER -eq 0 || ! -s ${LATE_WORDS:-} ]] || while IFS= read -r x; do say "$x"; done <"$LATE_WORDS"
+}
+
+late_snapshots() {
+    local own=()
+    [[ $1 == list ]] || own=(unshare -m)
+    ${own[@]+"${own[@]}"} python3 -c '
+import datetime, gzip, itertools, json, os, re, subprocess, sys
+
+mode, out = sys.argv[1:3]
+FIELDS = ("type", "size", "mode", "uid", "gid", "mtime", "extended attributes")
+
+def under(p, top):
+    return p == top or p.startswith(top + "/")
+
+def shown(s):
+    return re.sub("[\x00-\x1f\x7f]", "?", s)
+
+def row(e):
+    """What a restore puts back of the entry E of rustic-bko ls: its path, then FIELDS."""
+    kind = e.get("type")
+    what = [kind, e.get("linktarget"), e.get("linktarget_raw"), e.get("device")]
+    if kind == "dir" and e.get("inode") == 2:
+        # Where a subvolume in the snapshot was: the kernel makes up the rest of it.
+        return [e["path"], what] + [None] * 6
+    m = re.match(r"(.{19})(?:\.(\d+))?(.*)", e.get("mtime") or "")
+    when = m and [int(datetime.datetime.fromisoformat(m[1] + m[3].replace("Z", "+00:00")).timestamp()), (m[2] or "").rstrip("0")]
+    attrs = sorted([a["name"], a.get("value")] for a in e.get("extended_attributes") or [])
+    return [e["path"], what, e.get("size", 0) if kind == "file" else None, e.get("mode"), e.get("uid"), e.get("gid"), when, attrs]
+
+def entries(*args):
+    """The entries of rustic-bko ls, which prints one JSON list in one line."""
+    sep = b",{\"path\":"        # (In a name or a value its quotes would be escaped.)
+    p = subprocess.Popen(RUSTIC + ["ls", "--json", "--long", *args], stdout=subprocess.PIPE)
+    rest = p.stdout.read(1) and b","
+    for chunk in iter(lambda: p.stdout.read(1 << 20), b""):
+        *whole, rest = (rest + chunk).split(sep)
+        yield from (json.loads(sep[1:] + x) for x in whole if x)
+    rest = rest.rstrip()
+    if p.wait() != 0 or not rest.endswith(b"]"):
+        raise RuntimeError("rustic-bko ls %s: exit status %d" % (args[-1], p.returncode))
+    if rest != b",]":
+        yield json.loads(sep[1:] + rest[:-1])
+
+def memory_is_low():
+    """Whether under 1 GiB is free: the list may be in memory, which the restore needs."""
+    try:
+        return int(re.search(r"MemAvailable: *(\d+)", open("/proc/meminfo").read())[1]) < 1 << 20
+    except (OSError, TypeError):
+        return False
+
+def keep(snap, at, path):
+    """Writes the list of the snapshot at AT in the backup to PATH; False: the backup has none."""
+    head, name = at.rsplit("/", 1)
+    top = [e for e in entries(snap + (head or "/")) if e["path"] == name]
+    if not top:
+        return False
+    with gzip.open(path, "wt", compresslevel=6) as f:
+        for n, e in enumerate(itertools.chain([dict(top[0], path="")], entries("--recursive", snap + at))):
+            if n % 10000 == 0 and memory_is_low():
+                raise RuntimeError("too little memory for the list of it")
+            f.write(json.dumps(row(e)) + "\n")
+    return True
+
+def make_lists(status, tree, snap):
+    found = subprocess.run(["findmnt", "-R", "-l", "-v", "-J", "-o", "TARGET,SOURCE,FSTYPE,FSROOT", tree], stdout=subprocess.PIPE)
+    mounts = [(m["target"][len(tree):], m["source"], m["fstype"], m["fsroot"].rstrip("/")) for m in json.loads(found.stdout)["filesystems"]]
+    index = []
+    for x in json.load(open(status)).get("snapshots_missing") or []:
+        if x.get("state") != "not-made-yet":
+            continue
+        at, path = x["at"], x["path"]
+        top, dev, fs, root = max((m for m in mounts if under(at, m[0])), key=lambda m: len(m[0]))
+        is_it = fs == "btrfs" and root + at[len(top):] == "/" + path
+        new = {"path": path, "at": at, "devs": [dev] if is_it else sorted({m[1] for m in mounts if m[2] == "btrfs"})}
+        new["list"] = "%s/%d.gz" % (out, len(index))
+        try:
+            new["absent"] = not keep(snap.rstrip("/"), at, new["list"])
+        except (OSError, RuntimeError, ValueError) as e:
+            new["why"] = str(e)
+            if os.path.exists(new["list"]):
+                os.unlink(new["list"])
+        index.append(new)
+    json.dump(index, open(out + "/index.json", "w"))
+    with open(out + "/devices", "w") as f:
+        f.writelines(sorted({d + "\n" for x in index for d in x["devs"]}))
+
+def differences(was, now):
+    """What of the rows WAS and NOW differs, None for one that is not there."""
+    if now is None:
+        return [] if was[1][0] == "socket" else ["in the backup, not restored"]      # (A restore makes no socket.)
+    if was is None:
+        return ["restored, not in the backup"]
+    # The kernel adds this one to a file that is compressed (bs1-manifest, compress_property).
+    gained = [a for a in now[7] or [] if a[0] == "btrfs.compression" and a[0] not in [b[0] for b in was[7] or []]]
+    now = now[:7] + [now[7] and [a for a in now[7] if a not in gained]]
+    words = {"mode": oct}
+    return ["%s %s, restored %s" % (k, *map(words.get(k, json.dumps), (a, b))) for k, a, b in zip(FIELDS, was[1:], now[1:])
+            if a != b and (k == "type" or a is not None and b is not None)]
+
+def compare(x, top, left, log):
+    """How many entries the snapshot X has, in the btrfs mounted at TOP, and how many
+    differ, but for what is at LEFT: other snapshots, which are missing."""
+    base = top + "/" + x["path"]
+    there = (row(dict(e, path=e["path"][len(base) + 1:])) for e in entries(base))
+    wait, n, bad = ({}, {}), 0, 0       # a side each: what the other one has not had yet
+    def differ(was, now):
+        nonlocal n, bad
+        n += 1
+        name = x["at"] + "/" + (was or now)[0]
+        what = [] if any(under(name, p) for p in left) else differences(was, now)
+        if what:
+            bad += 1
+            log.write("%s: %s\n" % (shown(name), "; ".join(what)))
+    with gzip.open(x["list"], "rt") as f:
+        for both in itertools.zip_longest((json.loads(line) for line in f), there):
+            for i, r in enumerate(both):
+                if r is None:
+                    continue
+                other = wait[1 - i].pop(r[0], None)
+                if other is None:
+                    wait[i][r[0]] = r
+                else:
+                    differ(*((other, r) if i else (r, other)))
+    for r in wait[0].values():
+        differ(r, None)
+    for r in wait[1].values():
+        differ(None, r)
+    return n, bad
+
+def compare_all():
+    index = json.load(open(out + "/index.json"))
+    try:
+        said = json.load(open(out + "/status.json")).get("snapshots_missing") or []
+    except (OSError, ValueError):
+        said = []
+    said = [x for x in said if x.get("state") != "inexact"]     # (Those have their files.)
+    left = [p for x in said for p in [x.get("at"), x.get("kept_at")] + (x.get("gone") or []) if p]
+    tops, why_not = {}, {}
+    for i, dev in enumerate(sorted({d for x in index for d in x["devs"]})):
+        top = "%s/top%d" % (out, i)
+        os.makedirs(top, exist_ok=True)
+        p = subprocess.run(["mount", "-t", "btrfs", "-o", "ro,subvolid=5,noatime,rescue=nologreplay", dev, top], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if p.returncode == 0:
+            tops[dev] = top
+        else:
+            why_not[dev] = "%s can\x27t be mounted again: %s" % (dev, p.stdout.decode(errors="replace").strip())
+    verdicts = {"same": [], "differs": [], "missing": [], "absent": [], "not compared": []}
+    log = open(out + "/differences.txt", "w", errors="surrogateescape")
+    for x in index:
+        name = shown(x["path"])
+        mine = next((y for y in said if (y.get("path"), y.get("at")) == (x["path"], x["at"])), {})
+        on = [tops[d] for d in x["devs"] if d in tops and os.path.isdir(tops[d] + "/" + x["path"])]
+        closed = [why_not[d] for d in x["devs"] if d in why_not]
+        if x.get("absent") or mine.get("state") == "not-in-backup":
+            verdict, text = "absent", name
+        elif mine:
+            verdict, text = "missing", shown(mine.get("text") or name)
+        elif x.get("why"):
+            verdict, text = "not compared", "%s: %s" % (name, x["why"])
+        elif not on and closed:
+            verdict, text = "not compared", "%s: %s" % (name, closed[0])
+        elif not on:
+            verdict, text = "missing", name + ": it isn\x27t there"
+        elif len(on) > 1:
+            verdict, text = "not compared", name + ": more than one btrfs has one of that name"
+        else:
+            try:
+                n, bad = compare(x, on[0], left, log)
+                os.unlink(x["list"])
+                verdict = "differs" if bad else "same"
+                text = "%s (%d entries)" % (name, n) if not bad else "%s: %d of %d entries (%s/differences.txt)" % (name, bad, n, out)
+            except (OSError, RuntimeError, ValueError, EOFError) as e:
+                verdict, text = "not compared", "%s: %s" % (name, e)
+        verdicts[verdict].append(text)
+    log.close()
+    for top in tops.values():
+        subprocess.run(["umount", top])
+    same, differs = verdicts["same"], verdicts["differs"]
+    print("Of %d btrfs snapshot(s) that load makes after boot, %d were compared with the backup after its end (names, types, sizes, owners, modes, times and extended attributes; the contents load checks itself):" % (len(index), len(same) + len(differs)))
+    for key, words in (("same", "the same as in the backup"), ("differs", "DIFFERS from the backup"), ("missing", "MISSING"),
+                       ("absent", "missing, as the backup hasn\x27t got it"), ("not compared", "NOT COMPARED")):
+        for text in verdicts[key]:
+            print("  %s: %s" % (words, text))
+    # (Of one that load itself names as missing, its caller says so.)
+    wrong = differs or verdicts["missing"] and os.environ["LATE_LACKING"] == "0"
+    return 1 if wrong else 2 if verdicts["not compared"] else 0
+
+if mode == "list":
+    status, tree, snap, *RUSTIC = sys.argv[3:]
+    make_lists(status, tree, snap)
+else:
+    RUSTIC = sys.argv[3:]
+    sys.exit(compare_all())
+' "$@"
 }
 
 save_rustic_log() {     # save_rustic_log NAME

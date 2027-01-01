@@ -340,6 +340,8 @@ say "differences: $changes (the list is in diff.txt)"
 # (Unnamed, theirs can't be told from others: the run fails for them at its end.)
 [[ $changes -eq 0 || $UNNAMED == yes ]] || die "$changes files differ from the backup after the restore"
 
+late_list "$RUN/late" "$LOGDIR/lacking.json" "$TGT" "latest:$SRC" "${RUSTIC[@]}"
+
 step "redoing the boot loader"
 load_through close "$LOGDIR" || die "bko-holt load --through close failed (exit $?)"
 
@@ -350,6 +352,8 @@ tee -a "$LOG" <"$LOGDIR/status.txt"
 [[ $rc -eq 0 ]] && load_ended "$LOGDIR/status.txt" ||
     die "the disks don't match the layout (status.txt)"
 
+late_compare "$RUN/late" "${RUSTIC[@]}"
+
 step "reading the restored system's layout"
 find_roots
 [[ ${#ROOTS[@]} -eq 1 && ${ROOTS[0]} == "$ROOT" ]] || die "the restored system's root isn't on $ROOT"
@@ -359,7 +363,8 @@ must umount --recursive "$SRC"
 release_src
 run efibootmgr -v
 
-later_words
+late_words
 [[ ${#LACKING[@]} -eq 0 ]] || die "not all btrfs snapshots are restored: $(printf '%s; ' "${LACKING[@]}")"
+[[ $LATE_RC -eq 0 ]] || die "the btrfs snapshots that load made after boot differ from the backup, or couldn't be compared with it (the words above)"
 STEP=done RESULT=PASS REASON=
 exit 0

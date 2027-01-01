@@ -308,18 +308,22 @@ class Stick(Base):
                                                      "esp_gone", "esp_words", "espcopy_words", "mkinitfs_words", "left_out_words",
                                                      "accept_empty_screen", "accept_empty_confirm", "luks_defaults_confirm", "lacking_words"))
         own += re.search(r"^ESPCOPY=.*\n", STICK.read_text(), re.M).group(0)       # as the script starts them
-        own += "".join(function(LIB, n) for n in ("step", "die", "confirm_word", "load_through", "later_words", "lacking", "load_ended"))
+        own += "".join(function(LIB, n) for n in ("step", "die", "confirm_word", "load_through", "lacking", "load_ended", "late_list", "late_compare", "late_words"))
         return self.bash(f"""set -uo pipefail
 WORK={t}/work LOG={t}/work/run.log BIN={t}/holt STACKSPY={BIN}/bko-stick-stacks TGT=/mnt/bko-target CFG={t}/cfg BK={t}/bk PROBE={t}/probe PWF={t}/pw
 STEP=starting RESULT=FAIL REASON= DRY={'yes' if dry else 'no'} ERASING=no LOADED=no REDO=no TO_MENU=no BK_MNT=no OWN_MNT=no PW_OURS=no
 ANY=no BKPART=p4 BKDISK= STICK=sdz MID=m MREL=m HOST=h OS=Deepin SNAP_ID=1 SNAP_WHEN=now SNAP_BYTES=1 SNAPARG=1:/
 PARTIAL_N= HEALED=no BUILT_DEGRADED=no ROOTMETA=no ONLY_DISK=yes REPO=/r PW=/p LAYOUT={t}/run/layout.json
-DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() LACKING=() UNNAMED=no LATER=0 nh={2 if kept else 0}
+DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() LACKING=() UNNAMED=no LATER=0 LATE_RC=0 LATE_WORDS= nh={2 if kept else 0}
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --map vda=/dev/vdb --erase /dev/vdb --only-disk vdb)
 {own}
 snap_text() {{ :; }}
 os_of() {{ return 1; }}
 meta_compare() {{ cp "$7" {t}/compared-without 2>/dev/null; [[ ! -e {t}/differs ]]; }}
+late_snapshots() {{
+    echo "late $1" >>{t}/calls
+    if [[ $1 == list ]]; then echo /dev/vdb2 >"$2/devices"; else cat {t}/late-words; return "$(cat {t}/late-rc)"; fi
+}}
 trap finish EXIT
 {lines(STICK, 'step "planning the restore"')}""", answer + "\n" if answer else "")
 
@@ -386,26 +390,50 @@ trap finish EXIT
     # Two that load makes after boot, as its status has them before it.
     LATE = [{"path": f"@s/{n}", "state": "not-made-yet", "at": f"/s/{n}", "gone": [], "text": f"@s/{n}: not made yet"} for n in (8, 9)]
 
-    def test_snapshots_that_load_makes_after_boot(self):
-        """They aren't there when the tree is compared: the comparison is told, and the result says so."""
+    # Load opens once more what it closed, for the comparison after its end.
+    OPEN = "--only open --commit"
+    AFTER = [OPEN, ASKS, LET_GO]
+
+    def late(self, after=(), rc=0, words="Of 2 btrfs snapshot(s)"):
         self.lacks(self.LATE)
-        (self.t / "lacks-after").write_text("[]")
+        for name, text in (("lacks-after", json.dumps(after)), ("late-rc", str(rc)), ("late-words", words + "\n")):
+            (self.t / name).write_text(text)
+
+    def test_snapshots_that_load_makes_after_boot(self):
+        """They aren't there when the tree is compared: the comparison is told.  The backup's list of
+        them is kept before the boot stage, which wipes the password, and compared after load's end."""
+        self.late()
         r, load = self.go()
-        self.assertEqual((r.returncode, load), (0, self.FIRST), r.stdout + r.stderr)
-        self.assertIn("RESULT: PASS", r.stdout)
-        self.assertIn("2 btrfs snapshot(s) were left for load to make after the comparison", r.stdout)
+        self.assertEqual((r.returncode, load), (0, self.FIRST + self.AFTER), r.stdout + r.stderr)
+        self.assertLess(self.calls.index("late list"), self.calls.index("load " + CLOSE_W))
+        self.assertEqual(self.calls[-4:], ["load " + self.OPEN, "load " + self.ASKS, "late compare", "load " + LET_GO])
+        self.assertIn("Of 2 btrfs snapshot(s)", r.stdout.split("RESULT: PASS")[1])
         self.assertNotIn("not made yet", r.stdout)
         self.assertEqual(json.loads((self.t / "compared-without").read_text())["snapshots_missing"], self.LATE)
 
+    def test_a_late_snapshot_that_differs_or_cant_be_compared(self):
+        """One that isn't as in the backup is a failed check; one that couldn't be compared is only said."""
+        for rc, want, result in ((1, 3, "RESULT: FAIL: btrfs snapshots aren't as in the backup"), (2, 0, "RESULT: PASS")):
+            self.late(rc=rc, words="what was found")
+            r, _ = self.go()
+            self.assertEqual(r.returncode, want, r.stdout + r.stderr)
+            self.assertIn(result, r.stdout)
+            self.assertIn("what was found", r.stdout)
+
+    def test_no_late_snapshots(self):
+        r, load = self.go()
+        self.assertEqual((r.returncode, load), (0, self.FIRST), r.stdout + r.stderr)
+        self.assertNotIn("late list", self.calls)
+        self.assertNotIn("after boot", r.stdout)
+
     def test_a_snapshot_that_load_could_not_make_after_boot(self):
         """Named, one that load never came to as well."""
-        self.lacks(self.LATE)
-        (self.t / "lacks-after").write_text(json.dumps([dict(self.LATE[0], state="incomplete", text="@s/8: failed"), self.LATE[1]]))
+        self.late([dict(self.LATE[0], state="incomplete", text="@s/8: failed"), self.LATE[1]])
         r, load = self.go()
-        self.assertEqual((r.returncode, load), (5, [PLAN, RESTORE_W, self.ASKS, CLOSE_W, self.ASKS, STATUS]), r.stdout + r.stderr)
+        self.assertEqual((r.returncode, load), (5, [PLAN, RESTORE_W, self.ASKS, CLOSE_W, self.ASKS, STATUS] + self.AFTER), r.stdout + r.stderr)
         for x in ("@s/8: failed", "@s/9: not made yet"):
             self.assertIn("missing snapshot: " + x, (self.t / "work" / "RESULT").read_text())
-        self.assertIn("2 btrfs snapshot(s) were left for load to make after the comparison", r.stdout)
+        self.assertIn("Of 2 btrfs snapshot(s)", r.stdout)
 
     def test_missing_snapshots_that_status_cant_name(self):
         """What the comparison finds then may be theirs: no failed check, but said."""
@@ -809,8 +837,10 @@ class Words(Base):
 
     def test_one_function(self):
         self.assertEqual(function(STICK, "kept_refusal"), function(BS1_RESTORE, "kept_refusal"))
-        for n in ("load_through", "later_words", "lacking", "load_ended", "lacking_removed"):
+        for n in ("load_through", "lacking", "load_ended", "lacking_removed"):
             self.assertEqual(function(LIB, n), function(BS1_COMMON, n))
+        for n in ("late_list", "late_compare", "late_words", "late_snapshots"):
+            self.assertEqual(function(LIB, n), function(BS1_RESTORE, n))
 
     def test_lacking_removed(self):
         """Of rustic-bko diff's lines, those of a snapshot that failed: what the
@@ -841,6 +871,10 @@ class Words(Base):
             self.assertRegex(text, r'load_through restore "\$\w+"')
             self.assertRegex(text, r'load_through close "\$\w+" \|\| die ')
             self.assertRegex(text, r'&& load_ended "\$\w+/status.txt" \|\|\n    die ')
+            # The snapshots that come after boot: listed before it, compared after load's end.
+            order = [text.index(x) for x in ("\nlate_list ", "\nload_through close ", "\n[[ $rc -eq 0 ]] && load_ended ", "\nlate_compare ")]
+            self.assertEqual(order, sorted(order), path)
+            self.assertRegex(text, r"\n\[\[ \$LATE_RC -(eq 0|ne 1) \]\] \|\|\s+die ")
             self.assertRegex(text, r"\[\[ \$\{#LACKING\[@\]\} -eq 0 \]\] \|\| *\n? *(die |\{ RESULT=PARTIAL .*exit 5; \})")
 
     def test_kept_refusal(self):

@@ -85,12 +85,6 @@ load_through() {
     say "WARNING: the system is restored, but not all its btrfs snapshots are; it is made to start all the same"
 }
 
-# later_words: what the result says of LATER.
-later_words() {
-    [[ $LATER -eq 0 ]] ||
-        say "$LATER btrfs snapshot(s) were left for load to make after the comparison with the backup, and weren't compared; load checks the contents of each that it makes."
-}
-
 # lacking FILE text|later|places: of the snapshots missing by load's status in
 # FILE, what load says of each that failed (once load has ended with 7, one that
 # it still says isn't made yet is missing too), the names of those that it makes

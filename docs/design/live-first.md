@@ -307,6 +307,15 @@ Left: the guest tests of section 6, and the comparison.
 
 **Slice 10.** `space.rs` (early figures, `missing`), `shared.rs` (reversed order, its bases), `late.rs` (the next one is tried). Tests: both orders against every subset of a small set; one big one in the middle; no figures; the note's names are the ones skipped; `a_full_disk_ends_the_snapshots` changes. `testvm/holttest1d/judge.py:2967` must accept reversed IDs [M].
 
+**Slice 11.** Built: `late_list`, `late_compare` and `late_snapshots`, the same text in `bko-stick-lib` and `bs1-restore`.
+- *Before load's boot stage*, while the password is there: the backup's list of each late snapshot goes to a private directory, packed (about 10 bytes an entry). It isn't made with under 1 GiB of memory free.
+- *After load's end*: what close shut (LUKS, LVM, an array) is opened with `--only open`. Each btrfs is mounted read-only with `rescue=nologreplay`, in mounts that only the comparison sees, so nothing is written to it. Then `--only close`.
+- Compared: names, types, sizes, owners, modes, times and extended attributes (so labels and ACLs too), and the snapshot's own directory. Not the contents, which load reads back.
+- The result names each one: the same, different, missing, not in the backup, or not compared and why.
+- A difference, or one that isn't there though load said nothing of it: FAIL in all three. One that couldn't be compared: FAIL in the two tests, only said by `bko-stick-restore`, as the restore may be fine (a container that had only a temporary key can't be opened again).
+- `bko-realworld-1a` refuses every system with btrfs, so there it never has anything to do.
+- Tried on a real btrfs in LUKS2 with rustic-bko, as root, with a stand-in for load: not yet in a guest with load itself.
+
 ## 5. What changes in the restored system
 
 **Contents, modes, owners, labels, attributes, links and times: meant to be the same as today, for every layout.** That is the aim, not a result; the comparison has to show it.
@@ -334,7 +343,7 @@ Smaller risks, each to be looked at in the comparison:
 2. For each: `fsmeta-compare.txt`, `fsjudge.txt`, `snaps-judge.txt`, `report.txt` side by side: every line that only one has.
 3. A table of all subvolume IDs: source, old, new. The space used, old and new.
 4. MicroOS: labels of all mount points in every slot. Garuda: `grub.cfg` and `grub-btrfs.cfg`, old against new.
-The three scripts that compare before boot (bko-stick-restore, bs1-restore, bko-realworld-1a) don't see late snapshots any more. `ht1.sh` still does.
+The three scripts (bko-stick-restore, bs1-restore, bko-realworld-1a) compare the rest before boot, as before, and the late snapshots after load's end (slice 11). `ht1.sh` compares everything, as before.
 
 ## 6. The tests that prove the promise (guests, after slice 8)
 
@@ -364,7 +373,7 @@ Kept risk, as the user accepted: programs of the restored system run as root in 
 | `mlock`; zeroing at a text-mode signal | drop | 3.5 |
 | Bases in either direction (D 201) | one case only | 3.1 |
 | Compression option on TOP's mount (D 197) | put off | not needed for the promise. [NV: whether late snapshots are written uncompressed today] |
-| Comparing the late ones in the three scripts after load's end (D 443-446) | put off | **Choice 4** |
+| Comparing the late ones in the three scripts after load's end (D 443-446) | built, slice 11 | **Choice 4** |
 | `snapshots_skipped` in the plan's JSON | put off | the note names them |
 | Unreached subvolumes | the design's stage 3 | |
 | `fit.rs` | nothing to do | done already [M] |

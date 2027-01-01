@@ -156,6 +156,10 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   Exception (user, 2026-12-27): the five `-arm64` guests may run on Bigfoot,
   in `bko.slice`, by `testvm/arm64/a6-run.sh` or by a t2 run that names
   `--hosts bigfoot`; never another guest, never in a batch or by default.
+- The testbeds x13, a100 and g3 each have a USB keyboard that is driven over WiFi
+  (a Raspberry Pi: `root@x13keyboard.local` and so on), for keys where SSH can't
+  reach: firmware, boot menus, passphrase prompts.  Read docs/usb-keyboards.md
+  before you use one: the keys go to a real PC, perhaps in another session's test.
 - Choubox is no longer a farm host (user, 2026-12-13): it is the BackShot1
   testbed `g3`, renamed that day, a disabled row under its old name in
   testvm/hosts.json. The user approved wiping it, its data saved on Bigfoot.

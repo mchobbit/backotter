@@ -3972,8 +3972,8 @@ A testbed whose conf has `TYPIST` and `TYPIST_SERIAL` has a Raspberry Pi
 plugged in as a USB keyboard, and the Pi can type the passphrase in place of
 the person.  x13, a100 and g3 each have their own (`root@x13keyboard.local`,
 `root@a100keyboard.local`, `root@g3keyboard.local`; their files and set-up:
-`typist/`).  BackShot1All uses it by itself.  By hand, with `wait-host` or
-`restart`:
+`typist/`; to press other keys with them: `docs/usb-keyboards.md`).
+BackShot1All uses it by itself.  By hand, with `wait-host` or `restart`:
 
     BS1_TYPE_KEY=drive backshot1 --on x13 restart
 

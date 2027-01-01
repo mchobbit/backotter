@@ -2,7 +2,8 @@
 
 They make a Raspberry Pi a plain USB keyboard (US layout, works in the
 firmware and GRUB too) that is driven over SSH.  What BackShot1 does with
-it: `../README.md`, "The Pi that types".  There are three Pis, each plugged
+it: `../README.md`, "The Pi that types".  How to press keys with it:
+`docs/usb-keyboards.md`.  There are three Pis, each plugged
 into its own testbed, all with the same three files:
 
 | Pi | testbed |

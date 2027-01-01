@@ -268,33 +268,132 @@ fn mounts_or_stop() -> Result<Vec<Mount>, Stop> {
     mounts_now().map_err(|e| Stop::new(Exit::Failed, "target", format!("mountinfo: {e}")))
 }
 
+/// The mount on top at `TARGET_DIR`, if there is one.
+fn own_mount() -> Result<Option<Mount>, Stop> {
+    // The last there is the one on top.
+    Ok(mounts_or_stop()?
+        .into_iter()
+        .rfind(|m| m.target == TARGET_DIR))
+}
+
+/// How often a mount for writing is tried again while the drive is in use,
+/// and the time between two tries.  `status`, the one command that mounts the
+/// drive without the lock, takes some seconds.
+const BUSY_TRIES: u32 = 30;
+const BUSY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Whether mount(8), which ended as O, was refused with EBUSY.  Its exit
+/// status doesn't tell, so its words do: util-linux's, or `BusyBox`'s, which
+/// are glibc's or musl's.
+fn refused_as_busy(o: &tool::Out) -> bool {
+    let said = |words: &str| o.stderr.contains(words);
+    !o.ok() && (said("already mounted") || said("esource busy"))
+}
+
+/// The mount just made at `TARGET_DIR` made read-only (the mount alone, not
+/// its file system), and checked.  One that can't be is taken away.
+fn make_read_only() -> Result<(), String> {
+    use ns::sys::{MS_BIND, MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_RDONLY, MS_REMOUNT};
+    let flags = MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC;
+    let done = ns::sys::mount(None, TARGET_DIR, None, flags, None)
+        .map_err(|e| e.to_string())
+        .and_then(|()| match own_mount() {
+            Ok(Some(m)) if m.options.split(',').any(|o| o == "ro") => Ok(()),
+            Ok(_) => Err("the mount table doesn't show it read-only".into()),
+            Err(e) => Err(e.text),
+        });
+    if done.is_err() {
+        let _ = ns::sys::umount2(TARGET_DIR, ns::sys::MNT_DETACH);
+    }
+    done
+}
+
 /// Mounts DEV, whose node's number is RDEV, at `TARGET_DIR`, and checks
 /// that the folder there is on it.  DRY: read-only.
-fn mount_at_target_dir(dev: &str, rdev: u64, dry: bool) -> Result<(), Stop> {
-    // autorewritten
+///
+/// A file system mounted elsewhere, as in another bko-backup's namespace, is
+/// only mounted again the same way: Linux refuses one read-only and one
+/// read-write mount of it (EBUSY; not of a btrfs).  So:
+///
+/// - DRY, and a run has it read-write: mounted read-write too, and that mount
+///   made read-only before anything is opened on it.  Nobody else can reach
+///   it meanwhile: it is in this namespace, which has this one thread.
+/// - Not DRY, and a `status` has it read-only: tried again every PAUSE,
+///   `BUSY_TRIES` times, then put off.
+fn mount_at_target_dir(
+    dev: &str,
+    rdev: u64,
+    dry: bool,
+    pause: Duration,
+    say: &mut dyn FnMut(&str),
+) -> Result<(), Stop> {
+    const READ_ONLY: &str = "ro,nosuid,nodev,noexec";
+    const WRITABLE: &str = "nosuid,nodev,noexec";
     let failed = |e: String| Stop::new(Exit::Failed, "target", e);
     let not_mounted = |why: String| Stop::new(Exit::Failed, "target_mount_failed", why);
     crate::state::ensure_dir(Path::new(TARGET_DIR)).map_err(failed)?;
-    let opts = if dry {
-        "ro,nosuid,nodev,noexec"
-    } else {
-        "nosuid,nodev,noexec"
+    // None: mounted.  Some: busy, and what mount(8) said.
+    let mount = |opts: &str| -> Result<Option<String>, Stop> {
+        let o = tool::system(
+            "mount",
+            &["-o", opts, "--", dev, TARGET_DIR],
+            Duration::from_secs(300),
+        )
+        .map_err(failed)?;
+        if o.ok() {
+            return Ok(None);
+        }
+        let why = o.why(&tool::shown("mount", &["-o", opts, dev, TARGET_DIR]));
+        if refused_as_busy(&o) {
+            Ok(Some(why))
+        } else {
+            Err(not_mounted(why))
+        }
     };
-    let o = tool::system(
-        "mount",
-        &["-o", opts, "--", dev, TARGET_DIR],
-        Duration::from_secs(300),
-    )
-    .map_err(failed)?;
-    if !o.ok() {
-        let shown = tool::shown("mount", &["-o", opts, dev, TARGET_DIR]);
-        return Err(not_mounted(o.why(&shown)));
+    if dry {
+        // Read-only once more right before the other way: the run may have
+        // ended, and then the other way would be what makes the file system
+        // read-write.
+        if mount(READ_ONLY)?.is_some() && mount(READ_ONLY)?.is_some() {
+            if let Some(why) = mount(WRITABLE)? {
+                return Err(not_mounted(why));
+            }
+            make_read_only().map_err(|e| {
+                not_mounted(format!(
+                    "{dev}, mounted at {TARGET_DIR}, couldn't be made read-only: {e}"
+                ))
+            })?;
+        }
+    } else {
+        let mut tries = 0;
+        while let Some(why) = mount(WRITABLE)? {
+            if STOP.load(Ordering::SeqCst) {
+                let text = "stopped by a signal";
+                return Err(Stop::new(Exit::Failed, "interrupted", text));
+            }
+            if tries == BUSY_TRIES {
+                // DECISION(drive-in-use-puts-off): a run whose drive stays in use is put off
+                // (exit 4), as for a busy system. Alternative: it fails (exit 1). Default, not
+                // asked.
+                return Err(Stop::new(
+                    Exit::Deferred,
+                    "target_busy",
+                    format!(
+                        "the backup drive ({dev}) is in use, so it can't be mounted for writing ({why}): try again later"
+                    ),
+                ));
+            }
+            if tries == 0 {
+                say(&format!(
+                    "the backup drive {dev} is in use (by `bko-backup status`?): waiting for it, {} s at most",
+                    (pause * BUSY_TRIES).as_secs()
+                ));
+            }
+            tries += 1;
+            std::thread::sleep(pause);
+        }
     }
-    // The last there is the one on top.
-    let own = mounts_or_stop()?
-        .into_iter()
-        .rfind(|m| m.target == TARGET_DIR);
-    if own.is_some_and(|m| on_drive(&m, rdev)) {
+    if own_mount()?.is_some_and(|m| on_drive(&m, rdev)) {
         Ok(())
     } else {
         Err(not_mounted(format!(
@@ -484,7 +583,7 @@ impl Host for System {
                 PathBuf::from(at)
             }
             None => {
-                mount_at_target_dir(&dev, rdev, dry)?;
+                mount_at_target_dir(&dev, rdev, dry, BUSY_PAUSE, say)?;
                 say(&format!(
                     "the backup drive {dev} mounted at {TARGET_DIR} (in this run's namespace only)"
                 ));
@@ -1206,6 +1305,114 @@ mod tests {
             symlink("/dev/null", "/dev/disk/by-uuid/R").unwrap();
             mounts(&["40 22 1:3 / /media/usb rw - btrfs x rw"]);
             assert_eq!(mount("R", false), is_at.replace("/N", "/dev/null"));
+        });
+    }
+
+    /// The drive in use, mounted the other way elsewhere (`tests/target_root.rs`
+    /// has the kernel's own answers), as in `the_target_mounted`.
+    #[test]
+    fn the_target_in_use() {
+        boxed("the_target_in_use", || {
+            put("/N", "");
+            symlink("/N", "/dev/disk/by-uuid/U").unwrap();
+            let ours = "50 22 0:45 / /run/bko-backup/target rw - btrfs /N rw";
+            let run = |dry| {
+                let mut s = System::default();
+                let told = told(|say| s.mount_target("U", dry, say));
+                log() + &told.replace(TARGET_DIR, "TARGET")
+            };
+            // The first TRIES get EBUSY, in these WORDS.
+            let busy = |tries: u32, words: &str| {
+                put("/run/busy", &"x\n".repeat(tries as usize));
+                mounts(&[]);
+                tool(
+                    "mount",
+                    &format!(
+                        "echo \"$2\" >>/run/log\nif read -r x; then cat >/run/left; cat /run/left >/run/busy; echo '{words}' >&2; exit 32; fi </run/busy\ncp /run/after /proc/thread-self/mountinfo"
+                    ),
+                );
+            };
+            let words = "mount: TARGET: /N already mounted or mount point busy.";
+            let (read_only, writable) = ("ro,nosuid,nodev,noexec\n", "nosuid,nodev,noexec\n");
+            let mounted = "the backup drive /N mounted at TARGET (in this run's namespace only)\nSome(\"TARGET\")";
+            let waits = "the backup drive /N is in use (by `bko-backup status`?): waiting for it, 30 s at most\n";
+            put("/run/after", &table(&[ours]));
+            busy(1, words);
+            let again = format!("{writable}{writable}{waits}{mounted}");
+            assert_eq!(run(false), again);
+            // The run ended after the first try: read-only, as ever.
+            busy(1, words);
+            assert_eq!(run(true), format!("{read_only}{read_only}{mounted}"));
+            // What the kernel does to the mount is a file system of the
+            // test's own: only this mount is read-only after it.
+            let top = || {
+                let flags = ns::sys::MS_NOSUID;
+                let data = Some("mode=0700");
+                ns::sys::mount(Some("t"), TARGET_DIR, Some("tmpfs"), flags, data).unwrap();
+            };
+            let in_it = format!("{TARGET_DIR}/file");
+            let tried = format!("{read_only}{read_only}{writable}");
+            for words in [
+                words,
+                "mount: mounting /N on TARGET failed: Device or resource busy",
+                "mount: mounting /N on TARGET failed: Resource busy",
+            ] {
+                top();
+                put(
+                    "/run/after",
+                    &table(&[&ours.replace("rw -", "ro,nosuid -")]),
+                );
+                busy(2, words);
+                assert_eq!(run(true), format!("{tried}{mounted}"), "{words}");
+                let e = std::fs::write(&in_it, "").unwrap_err();
+                assert_eq!(e.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
+                ns::sys::umount2(TARGET_DIR, 0).unwrap();
+            }
+            // Not shown read-only: it doesn't stay.
+            top();
+            put("/run/after", &table(&[ours]));
+            busy(2, words);
+            let why =
+                "Failed target_mount_failed: /N, mounted at TARGET, couldn't be made read-only: ";
+            let table_says = "the mount table doesn't show it read-only";
+            assert_eq!(run(true), format!("{tried}{why}{table_says}"));
+            assert!(ns::sys::umount2(TARGET_DIR, 0).is_err());
+            // (No mount there at all.)
+            busy(2, words);
+            assert!(run(true).starts_with(&format!("{tried}{why}Invalid argument")));
+            // Busy for another reason, and for anything but EBUSY no more tries.
+            busy(3, words);
+            let refused = format!(
+                "Failed target_mount_failed: `mount -o nosuid,nodev,noexec /N TARGET` exited 32: {words}"
+            );
+            assert_eq!(run(true), format!("{tried}{refused}"));
+            busy(1, "bad superblock");
+            let bad = refused.replace(words, "bad superblock");
+            assert_eq!(
+                run(true),
+                format!("{read_only}{}", bad.replace("-o ", "-o ro,"))
+            );
+            // For good: put off.  A signal ends the wait.
+            busy(100, words);
+            let quick = || {
+                let target = |say: &mut dyn FnMut(&str)| {
+                    mount_at_target_dir("/N", 0, false, Duration::ZERO, say)
+                };
+                let told = told(target).replace(TARGET_DIR, "TARGET");
+                (log().lines().count(), told)
+            };
+            let why = refused.split_once(": ").unwrap().1;
+            let off = format!(
+                "Deferred target_busy: the backup drive (/N) is in use, so it can't be mounted for writing ({why}): try again later"
+            );
+            let waits = waits.replace("30 s", "0 s");
+            assert_eq!(quick(), (31, format!("{waits}{off}")));
+            STOP.store(true, Ordering::SeqCst);
+            assert_eq!(
+                quick(),
+                (1, "Failed interrupted: stopped by a signal".into())
+            );
+            STOP.store(false, Ordering::SeqCst);
         });
     }
 

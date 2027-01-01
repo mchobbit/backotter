@@ -12,7 +12,9 @@
 //! change, which leaves the snapshot's old copy beside the new one: one
 //! backup to `check`, `check --repair` and the next run, which forgets the
 //! copy left over.  A third dump that fails: one more finding, tagged and
-//! said with the others, a signal or not.  The newest checked backup's
+//! said with the others, a signal or not.  The list of the snapshots that
+//! fails right after the save, or that a signal stops: step 10's findings
+//! are tagged, and the saved snapshot is named.  The newest checked backup's
 //! system.json not to be read: the state isn't given a `layouts-since` of
 //! the run's own.
 
@@ -680,7 +682,8 @@ fn a_cut_tag_change_leaves_one_backup() {
 /// changed, then its third dump fails: the snapshot is tagged with all
 /// three and the run says all three.  A signal, whenever it comes (it may
 /// be what killed the dump's tool), ends the run once the tags are
-/// written, as without them the snapshot would be kept for good.
+/// written, as without them the snapshot would be kept for good; with
+/// nothing found too, it names the snapshot saved.
 #[test]
 fn a_failed_third_dump_is_one_more_finding() {
     let Some(mut t) = Test::new("biglinux") else {
@@ -694,6 +697,7 @@ fn a_failed_third_dump_is_one_more_finding() {
         (true, true, Signal::Dump),
         (false, true, Signal::Dump),
         (true, false, Signal::Dump),
+        (false, false, Signal::Dump),
         (true, false, Signal::Saved),
         (true, false, Signal::Deleted),
     ]
@@ -703,7 +707,7 @@ fn a_failed_third_dump_is_one_more_finding() {
         let case = format!("found {found}, the dump fails {fails}, signal {signal:?}");
         eprintln!("== {case}");
         let mut tags = Vec::new();
-        let mut why = vec!["stays bko-unchecked"];
+        let mut why = Vec::new();
         if found {
             t.overflowed = vec!["LVM snapshot vg/bko-backup-20261221-101500.0 of vg/srv".into()];
             t.after_read = vec![(t.tree.join(format!("boot/efi/new{n}")), b"x".to_vec())];
@@ -737,6 +741,8 @@ fn a_failed_third_dump_is_one_more_finding() {
         for w in why {
             assert!(e.text.contains(w), "{case}: {w}: {e:?}");
         }
+        let stays = format!("{} stays bko-unchecked", rep.snapshot_words());
+        assert!(e.text.ends_with(&stays), "{case}: {stays}: {e:?}");
         assert_eq!(result.get_str("text"), Some(e.text.as_str()), "{case}");
         // Tagged, each copy of it, and the result's ID one of them.
         let first = rep.first_id.unwrap();
@@ -754,5 +760,89 @@ fn a_failed_third_dump_is_one_more_finding() {
             assert_eq!(has, want, "{case}: {log}");
         }
     }
+    t.passes();
+}
+
+/// The first list of the snapshots after the save fails (a server's
+/// hiccup), or a signal stops it: what step 10 found is said all the same,
+/// and tagged after a signal (a hiccup there is the tag change's own, and
+/// said); with nothing found the run names the snapshot it saved, with a
+/// signal's own code.
+#[test]
+fn a_failed_list_after_the_save_hides_nothing() {
+    let Some(mut t) = Test::new("debian13-4kn") else {
+        return;
+    };
+    let real = std::env::var("BKO_BACKUP_TEST_RUSTIC").unwrap();
+    let (saved, listing) = (t.drive.join("../saved"), t.drive.join("../listing"));
+    let script = format!(
+        "#!/bin/sh
+case \" $* \" in
+*' --help '*) ;; # (The version check's.)
+*' backup '*) {real} \"$@\" && : >{saved}; exit ;;
+*' snapshots '*) if [ -e {saved} ]; then
+    /bin/rm {saved}; : >{listing}
+    [ ! -e {listing}.hangs ] || exec /bin/sleep 600
+    echo '[ERROR] the server hiccuped' >&2; exit 1
+fi ;;
+esac
+exec {real} \"$@\"
+",
+        saved = saved.display(),
+        listing = listing.display(),
+    );
+    t.put_rustic(script.as_bytes());
+    let hangs = t.drive.join("../listing.hangs");
+    for (n, (found, signal)) in [(true, true), (true, false), (false, true), (false, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let case = format!("found {found}, signal {signal}");
+        eprintln!("== {case}");
+        let mut tags = vec!["bko-backup", "bko-unchecked"];
+        if found {
+            t.overflowed = vec!["LVM snapshot vg/bko-backup-20261221-101500.0 of vg/srv".into()];
+            t.after_read = vec![(t.tree.join(format!("boot/efi/new{n}")), b"x".to_vec())];
+            if signal {
+                tags.extend(["inconsistent:boot", "inconsistent:overflow"]);
+            }
+        }
+        for f in [&listing, &hangs] {
+            let _ = std::fs::remove_file(f);
+        }
+        if signal {
+            write(&hangs, b"");
+            let (listing, stop) = (listing.clone(), t.stop);
+            std::thread::spawn(move || {
+                for _ in 0..60_000 {
+                    if listing.exists() {
+                        return stop.store(true, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+        }
+        let (done, rep, result, log) = t.run(false);
+        t.overflowed.clear();
+        let e = done.expect_err(&case);
+        let (code, why) = match (found, signal) {
+            (_, true) => ("interrupted", "stopped by a signal"),
+            (true, _) => ("inconsistent", "the server hiccuped"),
+            _ => ("readback_failed", "the server hiccuped"),
+        };
+        assert_eq!((e.exit, e.code), (Exit::Failed, code), "{case}: {e:?}");
+        let stays = format!("{} stays bko-unchecked", rep.snapshot_words());
+        assert!(e.text.contains(why) && e.text.ends_with(&stays), "{e:?}");
+        let boot = "the boot file system /boot/efi changed";
+        assert_eq!(e.text.contains(boot), found, "{e:?}");
+        assert!(!e.text.contains("nothing saved"), "{e:?}");
+        assert_eq!(result.get_str("code"), Some(code), "{case}");
+        let snaps = t.rustic().snapshots().unwrap();
+        let s = snaps.iter().find(|s| Some(&s.id) == rep.id.as_ref());
+        let mut has: Vec<&str> = s.unwrap().tags.iter().map(String::as_str).collect();
+        has.sort_unstable();
+        assert_eq!(has, tags, "{case}: {log}");
+    }
+    t.put_rustic(&std::fs::read(real).unwrap());
     t.passes();
 }

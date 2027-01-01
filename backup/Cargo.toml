@@ -64,6 +64,10 @@ name = "drive_root"
 harness = false
 
 [[test]]
+name = "target_root"
+harness = false
+
+[[test]]
 name = "stick_image_root"
 harness = false
 

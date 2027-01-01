@@ -898,7 +898,10 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     `check`'s and `check --repair`'s), the drive is synced (`syncfs`) and
     each file under `repo/` dropped from memory
     (`posix_fadvise(DONTNEED)`).  A drive that can't be synced fails the
-    check.  A read step 14 left owed comes first.  It is owed while
+    check.  The first list of the snapshots since the save is this step's:
+    if it fails, or a signal stops it (`interrupted`), step 10 has tagged
+    and said what it found, and the message names the saved snapshot.
+    A read step 14 left owed comes first.  It is owed while
     a snapshot carries `bko-read-owed` (step 14), whatever state says;
     with none carrying it, state's `read-all` and `read-packs` are stale
     and removed.  Owed, and state's `read-packs` parses and names only
@@ -1126,6 +1129,15 @@ this spec left it open, and what later steps fill in:
   The folder opened must have the drive's device number, but on btrfs,
   which has numbers of its own: nothing goes to another file system.
   Absent: exit 4.
+  Two commands that each mount it in their own namespace: Linux refuses
+  (EBUSY) a read-only mount beside a read-write one, and the other way
+  round; btrfs allows both.  A dry run or `status` that is refused tries
+  read-only once more, then mounts it as the run has it and makes that
+  mount alone read-only, checked before anything is opened on it.  A run
+  (or `check`, `prune`, `setup`) that is refused tries again for 30 s, as
+  `status` is short, then is put off: exit 4, `target_busy`.  Root test
+  tests/target_root.rs (loop devices of its own; skipped without root, so
+  the kernel's real EBUSY is tested only by a run as root).
 - Busy (exit 4): dpkg, rpm, xbps and apk locks held (fcntl or flock,
   through /proc/locks), pacman's lock file, zypper's pid, an `emerge`
   process, an active updater unit (bs1-common's list).

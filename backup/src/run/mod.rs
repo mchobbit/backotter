@@ -232,7 +232,8 @@ pub trait Host {
     ///
     /// # Errors
     ///
-    /// It is there but couldn't be mounted.
+    /// It is there but couldn't be mounted; put off (exit 4) when it stays in
+    /// use, so that it can't be mounted for writing.
     fn mount_target(
         &mut self,
         uuid: &str,
@@ -1264,7 +1265,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         known,
     } = saved?;
     after_step(h, &sp, &window, &req, &faults, &mut opened, rep)?;
-    stopped(h)?;
+    stopped(h).map_err(|s| unchecked(rep, s.code, s.text))?;
     // 11. Read-back.
     let host = host_of(&layout, &st.install_id);
     // The drive's or server's own files, never this machine's copies.
@@ -2257,7 +2258,6 @@ fn backup_step(
             rep.say(&format!("  {w}"));
         }
     }
-    o.snaps = o.r.snapshots().map_err(|e| failed("snapshots", e))?;
     Ok(SavedDoc {
         text,
         since,
@@ -2275,7 +2275,19 @@ fn unchecked(rep: &Report, code: &'static str, why: impl std::fmt::Display) -> S
     )
 }
 
-/// Run step 11.
+/// `unchecked` for a rustic-bko call that failed: `interrupted` when a signal
+/// stopped it (or the stop flag kept it from starting), so `status` shows the
+/// real cause.
+fn unchecked_call(rep: &Report, e: &crate::rustic::Failed) -> Stop {
+    if e.interrupted() {
+        unchecked(rep, "interrupted", format!("stopped by a signal: {e}"))
+    } else {
+        unchecked(rep, "readback_failed", e)
+    }
+}
+
+/// Run step 11.  Its first list of the snapshots is the first since the save:
+/// step 10 has tagged what it found by now, whatever becomes of the list.
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -2299,12 +2311,11 @@ fn readback(
     rep.say("reading the backup back");
     o.r.fresh()
         .map_err(|e| unchecked(rep, "readback_failed", e))?;
+    o.snaps = o.r.snapshots().map_err(|e| unchecked_call(rep, &e))?;
     let paid = owed::pay(&o.r, &st.dir, &o.repository_id, &o.snaps, &mut |l| {
         rep.say(l);
     })?;
-    o.snaps =
-        o.r.snapshots()
-            .map_err(|e| unchecked(rep, "readback_failed", e))?;
+    o.snaps = o.r.snapshots().map_err(|e| unchecked_call(rep, &e))?;
     let mut share = None;
     if paid == owed::Paid::Packs {
         let c = decide::newest_checked(&o.snaps, host, Some(&id)).map(|s| s.id.clone());

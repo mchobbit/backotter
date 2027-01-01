@@ -204,8 +204,8 @@ fn least(mut from: u64, mut end: u64, test: impl Fn(u64) -> bool) -> u64 {
 /// nothing where its defaults make the same groups.  And a note, where they
 /// can't be, or may not be, the source's.
 // DECISION(dragonfly-ufs-groups): cylinder groups that newfs can't be told to
-// make: at least as many inodes as the source's, or else the most that an -i
-// gives, and a note. Alternative: refuse. Default, not asked.
+// make: at least as many inodes as the source's, and a note. Alternative:
+// refuse. Default, not asked.
 pub(super) fn density_words(
     words: &[String],
     content: &Value,
@@ -272,22 +272,18 @@ pub(super) fn density_words(
     }
     // No such groups: at least as many inodes.
     let wanted = count.saturating_mul(inodes);
-    let total = |g: &Groups| g.count * g.inodes;
+    let enough = |g: Groups| g.count * g.inodes >= wanted;
     let too_few = least(STEADY_DENSITY, MOST_DENSITY, |d| {
-        newfs.groups(d, None).is_some_and(|g| total(&g) < wanted)
+        newfs.groups(d, None).is_some_and(|g| !enough(g))
     });
-    let made = |d| newfs.groups(d, None).map(|g| (d, g));
-    let from = (too_few - STEADY_DENSITY).max(LEAST_DENSITY);
-    let mut below = (from..too_few).rev().filter_map(made);
-    let most = below.find(|(_, g)| total(g) >= wanted).or_else(|| {
-        // It can't make so many: the most, which one of the smallest it
-        // takes gives.
-        let most = (from..too_few + STEADY_DENSITY).filter_map(made);
-        most.max_by_key(|(_, g)| total(g))
+    let mut below = ((too_few - STEADY_DENSITY).max(LEAST_DENSITY)..too_few).rev();
+    let most = below.find_map(|d| {
+        let made = newfs.groups(d, None).filter(|g| enough(*g));
+        made.map(|g| (d, g))
     });
     let note = match most.map(|(_, g)| g).or(by_default) {
         g if same(g) => None,
-        Some(g) => Some(format!("{} groups of {} inodes, {} in all", g.count, g.inodes, total(&g))),
+        Some(g) => Some(format!("{} groups of {} inodes, {} in all", g.count, g.inodes, g.count * g.inodes)),
         None => Some("what newfs makes by default".to_string()),
     }
     .map(|new| format!("this UFS had {count} cylinder groups of {inodes} inodes, {wanted} in all, and bko-holt knows no options of DragonFly's newfs that make the same: the new one gets {new}"));
@@ -520,39 +516,18 @@ mod tests {
             note.ends_with("gets 73 groups of 40576 inodes, 2962048 in all"),
             "{note}"
         );
-        // No newfs makes so many: the most that an -i gives.
+        // No newfs makes so many: its default, and the note says so.
         for source in [
             content(u64::MAX, u64::MAX, u64::MAX),
             content(1, u64::MAX, 1),
         ] {
             let (more, note) = of(&source);
-            assert_eq!(more, "-i 173");
+            assert_eq!(more, "");
             assert!(
-                note.ends_with("gets 85 groups of 39680 inodes, 3372800 in all"),
+                note.ends_with("gets 6 groups of 21632 inodes, 129792 in all"),
                 "{note}"
             );
         }
-    }
-
-    /// A UFS that newfs, with this disk's sectors, can't give as many inodes
-    /// gets the most that any -i gives, not its default's 17 groups of 2912. (A
-    /// `DragonFly` 6.4's newfs made these on such a disk.)
-    #[test]
-    fn the_most_inodes_where_as_many_cant_be() {
-        let (words, bytes) = (words(4096, 4096, 31), 1_582_184 * 512);
-        let (more, note) = density_words(&words, &content(97, 7360, 0), bytes, 4096);
-        assert_eq!(more, ["-i", "1385"]);
-        let note = note.unwrap();
-        assert!(
-            note.ends_with("gets 49 groups of 10944 inodes, 536256 in all"),
-            "{note}"
-        );
-        let newfs = Newfs::new(&words, bytes, 4096).unwrap();
-        let most = (LEAST_DENSITY..20000)
-            .filter_map(|d| newfs.groups(d, None))
-            .map(|g| g.count * g.inodes)
-            .max();
-        assert_eq!(most, Some(536_256));
     }
 
     /// Without the source's numbers, or with words dumpfs -m doesn't print,

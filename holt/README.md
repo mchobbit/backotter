@@ -408,7 +408,7 @@ cylinders per group (`-c`) of a UFS.  Where newfs's defaults would give other
 cylinder groups than the source's, `load` works those options out from the
 groups and inodes in the dump (`src/other/dflynewfs.rs`), and `plan` has a
 note where they can't be the same: the new UFS then gets at least as many
-inodes, or, where no `-i` makes so many, the most that one does.
+inodes, if newfs can make so many.
 
 On FreeBSD and MidnightBSD `load` makes no UEFI boot entry in the PC's
 firmware, as it does on Linux.  A PC without an entry for the restored EFI

@@ -1049,7 +1049,7 @@ if ((${#SDISKS[@]})); then
 fi
 # t2-only-end
 # t2-only: target-bus
-if [[ -n $TBUS ]]; then
+if [[ -n ${TBUS:-} ]]; then
     [[ $SBUS == virtio && ${#imgs[@]} == 1 && ${#SBLK[@]} == 0 && $uefi == 1 && $GARCH == amd64 && -z $GTPM ]] ||
         { echo "HT_TARGET_BUS: $G isn't an amd64 UEFI guest of one virtio disk of 512-byte sectors, with no TPM" >&2; exit 2; }
     [[ " ${fw[*]} " == *" --disk-serials "* ]] || { echo "HT_TARGET_BUS: $G's vm-run-options give its disk no --disk-serials, which cmp-bus.py knows it by" >&2; exit 2; }
@@ -1192,7 +1192,7 @@ dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_
 [[ -z ${HT_SOURCE_PREP_KEY:-} ]] || ht_note "set for a test: HT_SOURCE_PREP_KEY=1"
 # t2-only-end
 # t2-only: target-bus
-[[ -z $TBUS ]] || ht_note "set for a test: HT_TARGET_BUS=$TBUS: the source's disk is virtio, the target and the restored boot's NVMe"
+[[ -z ${TBUS:-} ]] || ht_note "set for a test: HT_TARGET_BUS=$TBUS: the source's disk is virtio, the target and the restored boot's NVMe"
 # t2-only-end
 # A transactional-update guest's own history of slots (docs/design/aeon.md, M5).
 case $G in microos*|aeon*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/microos-tu.sh ;; esac
@@ -1443,7 +1443,7 @@ vdb_blank() {
     return 2
 }
 # t2-only: target-bus
-[[ -z $TBUS ]] || eval "$(declare -f vdb_blank | sed 's,/dev/vdb,/dev/nvme0n1,')"
+[[ -z ${TBUS:-} ]] || eval "$(declare -f vdb_blank | sed 's,/dev/vdb,/dev/nvme0n1,')"
 # t2-only-end
 # rescuer_kernel (RKERN): the kernel and initrd in R/rescuer.qcow2, copied out
 # (R/rescuer-vmlinuz, R/rescuer-initrd), and RKARGS, the QEMU options that boot
@@ -5516,7 +5516,7 @@ phase_rebuild() {
         say "note: the rescuer is $(basename "$RESCUER_IMG")'s system booted by SeaBIOS on its own kernel: the Debian 13 rescuer's can't mount $G's XFS (metadir)"
     fi
 # t2-only: target-bus
-    if [[ -n $TBUS ]]; then
+    if [[ -n ${TBUS:-} ]]; then
         map=(--map "${SD[0]}=nvme0n1") erase=(--erase /dev/nvme0n1) decoy=/dev/vdb disks=(--disk "$R/decoy.qcow2")
         RKARGS+=(-drive "if=none,id=ht1target,format=qcow2,file=${dst[0]}" -device nvme,drive=ht1target,serial=ht1target)
     fi
@@ -6030,7 +6030,7 @@ phase_verify() {
     [[ -z ${UCFDE:-} ]] || dvfw=(--tpm "$R/restored-same.tpm" --uefi-vars "$R/restored-same-vars.fd")
 # t2-only-end
 # t2-only: target-bus
-    [[ -z $TBUS ]] || dvfw+=(--disk-bus "$TBUS")
+    [[ -z ${TBUS:-} ]] || dvfw+=(--disk-bus "$TBUS")
 # t2-only-end
     local t0=$SECONDS
     CONSOLE_KEY=$ckey vm_up "${dst[0]}" "$R/logs/restored-serial.log" --snapshot "${fw[@]}" "${dvfw[@]}" "${BS2_VFW[@]}" "${extra_dst[@]}"
@@ -6180,7 +6180,7 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
     ! steamos_is || [[ ! -s $R/logs/restored-steamos-origins.json ]] || preboot=(--steamos-preboot "$R/logs/restored-steamos-origins.json")
     ! steamos_is || [[ ! -s $R/logs/source-steamos-origins.json ]] || preboot+=(--steamos-source "$R/logs/source-steamos-origins.json")
 # t2-only: target-bus
-    if [[ -n $TBUS ]]; then
+    if [[ -n ${TBUS:-} ]]; then
         mv "$R/dumps/dst.json" "$R/dumps/dst-$TBUS.json"
         python3 -I "$HERE/cmp-bus.py" "$jsrc" "$R/dumps/dst-$TBUS.json" > "$R/dumps/dst.json" 2> "$R/logs/cmp-bus.txt" ||
             bad "the restored dump as on the source's bus: $(tail -n 1 "$R/logs/cmp-bus.txt")"

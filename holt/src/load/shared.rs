@@ -145,8 +145,8 @@ pub struct Plan {
     /// In the order they are made: the live system's first, then the others.  Of
     /// each group, each family's in its contents' (`gen`), which is the source's ID
     /// order but after a rollback, the families interleaved by source ID, each after
-    /// its base.  Where not all may fit, the others in the reverse of that order
-    /// (`newest_first`).
+    /// its base.  Where not all may fit, the others in the reverse of that order, but for
+    /// those that something goes by the ID of (`newest_first`).
     pub shared: Vec<Shared>,
     /// The mounted snapshots that, made again as snapshots, would lose an ID
     /// something goes by: made by format and mounted by the mount stage, as
@@ -908,7 +908,7 @@ fn plan_making(
     let free = live.iter().fold(next, |n, (_, a)| step(a, n, &ids).0);
     let mut groups = [live, interleave(late, free, &ids)];
     if is_short {
-        newest_first(&mut groups, origin);
+        newest_first(&mut groups, line_ids, origin);
         give_bases(&mut groups);
     }
     let mut assign = |path: &str, id: Option<u64>, notes: &mut Vec<String>| -> u64 {
@@ -981,18 +981,25 @@ fn live_first<'a>(
     [live, late]
 }
 
-/// The others, of the two groups, in the reverse of their order.  Each is made from the
-/// nearest one that is there by then.  That is, along the line of what it would be made
-/// from in the source's order: the first of those that is there, or that something there
-/// is a copy of (ORIGIN), or would be made from.
+/// The others, of the two groups, in the reverse of their order; but first, in their own,
+/// those with one of LINE_IDS, which something goes by, so that they have it here too.
+/// Each is made from the nearest one that is there by then.  That is, along the line of
+/// what it would be made from in the source's order: the first of those that is there, or
+/// that something there is a copy of (ORIGIN), or would be made from.
 fn newest_first<'a>(
     [live, late]: &mut [Vec<(String, Shared)>; 2],
+    line_ids: &BTreeSet<u64>,
     origin: impl Fn(&str) -> Option<&'a str>,
 ) {
     // DECISION(newest-snapshots-first): where not all btrfs snapshots fit, by the backup's
     // figures, load makes the newest first, and the IDs of the others change. Alternative: the
     // source's order, in which the newest would be the ones left out. User, 2026-12-25.
-    late.reverse();
+    let is_by_id = |a: &Shared| ids_of(a).flatten().any(|id| line_ids.contains(&id));
+    let all = std::mem::take(late).into_iter();
+    let (by_id, mut rest): (Vec<_>, Vec<_>) = all.partition(|(_, a)| is_by_id(a));
+    rest.reverse();
+    *late = by_id;
+    late.append(&mut rest);
     // Each, what it is made from in the source's order, and what it is a copy of.
     let all = live.iter().chain(&*late);
     let all = all.map(|(_, a)| (a.path.clone(), a.source_base.clone(), origin(&a.path)));
@@ -1043,6 +1050,12 @@ pub fn plan_mounted(subs: &[Sub], mounts: &[Mount], others: &[String], f: &Facts
     let parts = own.iter().filter(|o| o.is_part);
     let mut kept: BTreeMap<String, String> =
         parts.map(|o| (o.path.clone(), String::new())).collect();
+    // (To fill one in place for the newest first alone could cost a live one its ID.)
+    let mut line_ids = f.line_ids.clone();
+    if f.is_short {
+        let by_id = own.iter().filter(|o| (f.needs_id)(o).is_some());
+        line_ids.extend(by_id.filter_map(|o| o.id));
+    }
     let mut plan = loop {
         let all = own.iter().cloned();
         let (filled, make): (Vec<_>, Vec<_>) = all.partition(|o| kept.contains_key(&o.path));
@@ -1051,7 +1064,7 @@ pub fn plan_mounted(subs: &[Sub], mounts: &[Mount], others: &[String], f: &Facts
             mounts,
             others,
             (&make, &filled),
-            f.line_ids,
+            &line_ids,
             (f.is_live, f.is_short),
         );
         // One filled in place is made by format, which can cost another its
@@ -1595,9 +1608,16 @@ mod tests {
     /// others are made the newest first.  As in the source's order, each comes after its
     /// base, and its subvolumes after theirs, and the IDs go up.
     fn newest(subs: &[Sub], ms: &[Mount]) -> Vec<(String, String, u64)> {
+        newest_by_id(subs, ms, &[])
+    }
+
+    /// The same, where something goes by the IDs BY_ID: these, and the live ones', are as
+    /// in the source's order.
+    fn newest_by_id(subs: &[Sub], ms: &[Mount], by_id: &[u64]) -> Vec<(String, String, u64)> {
         let of = |is_short| {
             let live: LiveRule<'_> = &|_, ro| !ro;
-            plan_among(subs, ms, &[], &BTreeSet::new(), (live, is_short))
+            let by_id = by_id.iter().copied().collect();
+            plan_among(subs, ms, &[], &by_id, (live, is_short))
         };
         let (old, new) = (of(false), of(true));
         for p in [&old, &new] {
@@ -1621,6 +1641,10 @@ mod tests {
         let paths =
             |p: &Plan| -> BTreeSet<String> { p.shared.iter().map(|x| x.path.clone()).collect() };
         assert_eq!(paths(&old), paths(&new));
+        let keeps = |x: &&Shared| !x.readonly || by_id.contains(&x.id.unwrap());
+        for x in old.shared.iter().filter(keeps) {
+            assert_eq!(x.new_id, new.get(&x.path).unwrap().new_id, "{new:?}");
+        }
         let its = new.shared.iter();
         its.map(|x| (x.path.clone(), x.base.clone(), x.new_id))
             .collect()
@@ -1695,6 +1719,27 @@ mod tests {
                 ("@s/1", "@w/1", 263),
             ])
         );
+    }
+
+    /// Of those, one that something goes by the ID of keeps it, and comes first.
+    #[test]
+    fn what_goes_by_an_id_finds_it_with_the_newest_first() {
+        let subs = [
+            sub("@", 256, "r", None, false),
+            sub("@w", 257, "w", Some("r"), false),
+            sub("@1", 258, "s1", Some("w"), true),
+            sub("@2", 259, "s2", Some("s1"), true),
+            sub("@3", 260, "s3", Some("s2"), true),
+        ];
+        let ms = [m("/", "@"), m("/mnt/top", "")];
+        let of = |by_id: &[u64]| newest_by_id(&subs, &ms, by_id)[1..].to_vec();
+        let all = [("@3", "@w", 260), ("@2", "@3", 261), ("@1", "@2", 262)];
+        assert_eq!(of(&[]), made(&all));
+        let all = [("@1", "@w", 258), ("@3", "@1", 260), ("@2", "@3", 261)];
+        assert_eq!(of(&[258]), made(&all));
+        assert_eq!(of(&[258, 260]), made(&all));
+        let all = [("@2", "@w", 259), ("@3", "@2", 260), ("@1", "@2", 261)];
+        assert_eq!(of(&[259]), made(&all));
     }
 
     /// One that can't have its own ID doesn't get one that a line of fstab goes by.

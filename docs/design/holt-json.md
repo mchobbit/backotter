@@ -2452,8 +2452,8 @@ load/seeds.rs), `live_may_not_fit` (`fstype`, `id`, `needed_bytes`,
 `most_bytes`: the live system may not fit the btrfs or ZFS pool made here, by
 the dump's figures, and the restore goes on; load/space.rs, 2026-12-26),
 `snapshots_may_not_fit` (`fstype`, `id`, `snapshots`: the paths of the btrfs
-snapshots that by those figures will or may be missing at the end;
-empty if that isn't known; `needed_bytes` with all of them, `most_bytes`: the restore
+snapshots that by those figures may be missing at the end, often all of them;
+empty if that isn't known; beside a `live_may_not_fit` too; `needed_bytes` with all of them, `most_bytes`: the restore
 goes on, makes those that the live system needs, then the others, the newest first, and
 leaves out each that finds no room; docs/design/live-first.md, 3.9), and `other` (among them, audit B5's
 WARNING notes on BIOS boot code a restore doesn't write back: a disk that

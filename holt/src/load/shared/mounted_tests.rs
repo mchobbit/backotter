@@ -278,7 +278,10 @@ pub(crate) fn two_snapshots() -> Value {
 /// `chain` in an older dump, without figures, of a btrfs that had more in use than fits
 /// here beside what stays free.
 pub(crate) fn short_chain() -> Value {
-    let mut v = chain();
+    short(chain())
+}
+
+fn short(mut v: Value) -> Value {
     let at = ["storage", "disks", "0", "partitions", "2", "content"];
     let c = v.at_mut(&at).unwrap();
     // (Its partition has 14.2 GB, and a tenth stays free.)
@@ -997,6 +1000,36 @@ fn in_which_order_they_are_made() {
     for (sub, base) in [("@s/3", "@home"), ("@s/2", "@s/3"), ("@s/1", "@s/2")] {
         at(&b, &made(sub, base));
     }
+    // What something goes by the ID of keeps that then, and the live ones with it.
+    for (line, is_mounted) in [("nofail", true), ("noauto", false)] {
+        let mut at = vec![("/home", "@home"), ("/mnt/top", "")];
+        at.extend(is_mounted.then_some(("/mnt/old", "@s/1")));
+        let v = layout(
+            &[
+                (257, "@home", 0, false),
+                (258, "@work", 257, false),
+                (259, "@s/1", 257, true),
+                (260, "@s/2", 257, true),
+                (261, "@s/3", 257, true),
+            ],
+            &at,
+            &[
+                ("/home", "subvol=@home"),
+                ("/srv", "subvolid=258,noauto"),
+                ("/mnt/old", &format!("subvolid=259,{line}")),
+            ],
+        );
+        for (v, all) in [
+            (v.clone(), ["@work", "@s/1", "@s/2", "@s/3"]),
+            (short(v), ["@work", "@s/1", "@s/3", "@s/2"]),
+        ] {
+            let b = repo_plan(&v);
+            assert_eq!(order(&b), all, "{line}");
+            let lost = |n: &&String| n.contains("finds nothing to mount");
+            assert_eq!(b.notes.iter().find(lost), None, "{line}");
+            assert!(!b.notes.iter().any(|n| n.contains("filled in place")));
+        }
+    }
     // A live copy of one that keeps its place is made before that is filled.
     let v = layout(
         &[
@@ -1583,7 +1616,11 @@ impl snapshots::Host for On<'_> {
         Ok(code.unwrap().try_into().unwrap())
     }
 
-    fn run_watched(&self, argv: &[&str], is_low: &dyn Fn() -> bool) -> Result<Option<u8>, String> {
+    fn run_watched(
+        &self,
+        argv: &[&str],
+        is_low: snapshots::IsLow<'_>,
+    ) -> Result<Option<u8>, String> {
         if let Some(d) = &self.b.disks {
             (d.before)();
             let said = std::fs::File::create(self.b.path("said")).unwrap();
@@ -1594,7 +1631,8 @@ impl snapshots::Host for On<'_> {
             return code;
         }
         let code = self.run(argv)?;
-        Ok(Some(code).filter(|_| !is_low()))
+        let low = is_low(false)?;
+        Ok(Some(code).filter(|_| !low))
     }
 
     /// What is free by the next line of the file `free`.
@@ -1781,6 +1819,47 @@ fn when_a_btrfs_is_low() {
     }
     let (free, unwritten) = (0, 9);
     assert!(!snapshots::Room { free, unwritten }.is_low(0));
+}
+
+/// Where only what isn't on the disk yet makes it low, the archiver waits until that is
+/// there.  It goes on if there is room then, and is killed if not.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_archiver_waits_until_the_room_is_known() {
+    let b = Bench::new("waits");
+    let pid = b.path("pid");
+    for (last, code) in [
+        (Ok(false), Ok(Some(7))),
+        (Ok(true), Ok(None)),
+        (Err("no".to_string()), Err("no".into())),
+    ] {
+        b.write("pid", "");
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "echo $$ >\"$0\"; sleep 1; exit 7"]).arg(&pid);
+        let stat = |pid: &str| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+            stat.map(|s| s.rsplit(") ").next().unwrap()[..1].to_string())
+        };
+        let synced = std::cell::Cell::new(0);
+        let is_low = |syncs: bool| {
+            let pid = b.read("pid");
+            if !syncs {
+                return Ok(pid.ends_with('\n') && synced.get() == 0);
+            }
+            synced.set(synced.get() + 1);
+            // (The signal may take a moment.)
+            let mut tries = 0..100;
+            let is_stopped = tries.any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                stat(pid.trim()).unwrap() == "T"
+            });
+            assert!(is_stopped);
+            last.clone()
+        };
+        assert_eq!(snapshots::watched(&mut c, &is_low), code);
+        assert_eq!(synced.get(), 1);
+        assert!(stat(b.read("pid").trim()).is_err(), "it is gone");
+    }
 }
 
 /// The archiver runs a second time, cloning nothing, as a wrong file may have

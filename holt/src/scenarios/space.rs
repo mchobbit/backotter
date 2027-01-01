@@ -116,10 +116,16 @@ fn opts(args: &[&str]) -> Options {
 }
 
 fn built(v: &Value, args: &[&str]) -> Built {
+    built_on(v, args, vec![])
+}
+
+/// The same, where the targets of some disks have so many bytes.
+fn built_on(v: &Value, args: &[&str], target_bytes: Vec<(String, u64)>) -> Built {
     let l = Layout::from_json(v.clone()).unwrap();
     let to = |d: &str| (d.to_string(), d.replace("vd", "vt"));
     let m = Mapping {
         pairs: l.disks.iter().map(|d| to(&d.name)).collect(),
+        target_bytes,
         ..Mapping::default()
     };
     commands::build(&l, &opts(args), &m)
@@ -446,27 +452,34 @@ fn snapshots_that_dont_fit_are_named() {
     let n = notes(&b, NoteCode::SnapshotsMayNotFit);
     assert_eq!(n.len(), 1, "{:?}", b.coded_notes());
     let t = &n[0].text;
-    // The newest first; once big finds no room, old is tried.
+    // The newest first, which may have what the dump counted for the others: up to all
+    // that it holds.
     assert!(
-        t.contains(&format!(
-            "root/big (won't be there: {}), root/old (may be missing: {} to {})",
-            human(9 * GIB),
-            human(GIB / 2),
-            human(GIB)
-        )),
+        t.contains("root/new (up to 8 GiB), root/big (up to 9 GiB), root/old (up to 1 GiB)."),
         "{t}"
     );
-    assert!(!t.contains("root/new"), "{t}");
     assert!(t.contains("ends with exit status 7"), "{t}");
     assert!(!t.contains("before the system can start"), "{t}");
-    assert_eq!(named(&n[0]), ["root/big", "root/old"]);
-    // Old surely fits beside new.
+    assert_eq!(named(&n[0]), ["root/new", "root/big", "root/old"]);
+    // (The sum has each file once.)
+    let mut all = n[0].fields.iter();
+    let (_, all) = all.find(|(k, _)| *k == "needed_bytes").unwrap();
+    assert_eq!(all.as_u64(), Some(size / 10 * 9 + 10 * GIB));
+    // A file that all three have, and only the oldest was counted with.
     let mut v = fedora();
     live(&mut v, size / 10 * 9 - meta - 3 * GIB, 0, 0);
-    let big = ("big", 9 * GIB, 9 * GIB);
-    snapshots(&mut v, &[("old", GIB / 2, GIB), big, ("new", GIB, 2 * GIB)]);
+    snapshots(&mut v, &[("1", 7 * GIB, 7 * GIB), ("2", 0, 0), ("3", 0, 0)]);
     let n = notes(&built(&v, &REPO), NoteCode::SnapshotsMayNotFit);
-    assert_eq!(named(&n[0]), ["root/big"]);
+    assert_eq!(named(&n[0]), ["root/3", "root/2", "root/1"]);
+    // Those of another subvolume that come first, and fit.
+    let subs = btrfs(&mut v).get_mut("subvolumes").unwrap();
+    for s in subs.as_array_mut().unwrap() {
+        if s.get_str("path").is_some_and(|p| p.ends_with("/3")) {
+            s.put("parent_uuid", "bc000000-0000-4000-8000-000000000007");
+        }
+    }
+    let n = notes(&built(&v, &REPO), NoteCode::SnapshotsMayNotFit);
+    assert_eq!(named(&n[0]), ["root/2", "root/1"]);
 
     // They fit: no warning.
     let mut v = fedora();
@@ -519,6 +532,63 @@ fn snapshots_that_dont_fit_are_named() {
             .contains("how much 1 of its snapshots hold isn't known")),
         "{all:?}"
     );
+}
+
+/// Where the live system was measured and not all snapshots were, and the source had more
+/// in use than fits, there is the same warning, with the names of those known.
+#[test]
+fn snapshots_that_werent_measured_may_not_fit() {
+    let mut v = fedora();
+    let size = size(&v);
+    live(&mut v, GIB, GIB, 0);
+    snapshots(&mut v, &[("1", MIB, MIB), ("2", MIB, MIB)]);
+    let subs = btrfs(&mut v).get_mut("subvolumes").unwrap();
+    for s in subs.as_array_mut().unwrap() {
+        if s.get_u64("id") >= Some(300) {
+            set_at(s, &["space"], Value::Null);
+        }
+    }
+    let of = |used: u64| {
+        let re = |k: &str| {
+            let t = v.compact();
+            let at = t.find(&format!("\"{k}\":")).unwrap() + k.len() + 3;
+            let end = at + t[at..].find([',', '}']).unwrap();
+            format!("{}{used}{}", &t[..at], &t[end..])
+        };
+        let b = built(&crate::json::parse(&re("bytes_used")).unwrap(), &REPO);
+        let n = notes(&b, NoteCode::SnapshotsMayNotFit);
+        (order(&b).join(" "), n)
+    };
+    let (order, n) = of(size);
+    assert_eq!((&*order, n.len()), ("root/2 root/1", 1));
+    assert!(named(&n[0]).is_empty(), "{n:?}");
+    let t = &n[0].text;
+    for said in [
+        "Which will be missing isn't known",
+        "how much 2 of its snapshots hold isn't known",
+    ] {
+        assert!(t.contains(said), "{t}");
+    }
+    let (order, n) = of(GIB);
+    assert_eq!((&*order, n.len()), ("root/1 root/2", 0));
+}
+
+/// Where the live system leaves less than what stays free, every other snapshot is named.
+#[test]
+fn a_live_system_that_takes_all_leaves_no_room_for_snapshots() {
+    let mut v = fedora();
+    let size = size(&v);
+    live(&mut v, size / 10 * 9, 0, 0);
+    let b = built(&v, &REPO);
+    assert_eq!(notes(&b, NoteCode::LiveMayNotFit).len(), 1);
+    assert!(notes(&b, NoteCode::SnapshotsMayNotFit).is_empty());
+    snapshots(&mut v, &[("1", MIB, MIB), ("2", MIB, MIB)]);
+    let b = built(&v, &REPO);
+    assert_eq!(notes(&b, NoteCode::LiveMayNotFit).len(), 1);
+    let n = notes(&b, NoteCode::SnapshotsMayNotFit);
+    assert_eq!(named(&n[0]), ["root/2", "root/1"]);
+    let said = "there is no room for any of them: root/2, root/1.";
+    assert!(n[0].text.contains(said), "{n:?}");
 }
 
 /// `mounted_tests::layout`'s btrfs, with what the dump says of it: the live
@@ -623,8 +693,8 @@ fn an_old_snapshot_takes_no_live_ones_room() {
     let n = said(&v(5 * GIB / 2, 2 * GIB));
     let t = &n[0].text;
     let is_named = ["@s/1", "@s/2", "@work"].map(|s| t.contains(&format!("{s} (")));
-    // (The newest old one is small, and is there.)
-    assert_eq!(is_named, [true, false, false], "{t}");
+    // (The newest old one may have what was counted for the other.)
+    assert_eq!(is_named, [true, true, false], "{t}");
     // The live one alone is too much: no other can help.
     let b = built(&v(0, 4 * GIB), &REPO);
     assert_eq!(notes(&b, NoteCode::LiveMayNotFit).len(), 1);
@@ -669,6 +739,55 @@ fn a_late_snapshots_step_has_what_stays_free() {
     assert_eq!(keep(Some(size - GIB), None), Some(GIB / 2));
     assert_eq!(keep(Some(size - GIB), Some(GIB / 2)), Some(GIB / 4));
     assert_eq!(keep(Some(size - GIB), Some(2 * GIB)), Some(GIB / 2));
+    // But never so little that the watch comes too late.
+    for free in [0, 9, GIB / 2] {
+        assert_eq!(keep(Some(size - GIB), Some(free)), Some(256 * MIB));
+    }
+}
+
+/// On a whole disk it goes by the size of the target; also of a second one in the btrfs.
+#[cfg(target_os = "linux")]
+#[test]
+fn some_space_stays_free_on_a_whole_disk() {
+    use crate::load::shared::mounted_tests::layout;
+    let v = layout(
+        &[(257, "@home", 0, false), (258, "@s/1", 257, true)],
+        &[("/home", "@home"), ("/mnt/top", "")],
+        &[("/home", "subvol=@home")],
+    );
+    let size = size(&v);
+    let keep = |v: &Value, bytes: u64| {
+        let b = built_on(v, &REPO, vec![("vdc".into(), bytes)]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let all = b.stage(crate::load::Stage::Snapshots).iter();
+        let mut all = all.flat_map(|c| c.argv.windows(2));
+        let said = all.find(|w| w[0] == "--keep-free");
+        said.map(|w| w[1].parse::<u64>().unwrap())
+    };
+    let disks = |v: &mut Value, content: Value| {
+        let all = v.at_mut(&["storage", "disks"]).unwrap();
+        let all = all.as_array_mut().unwrap();
+        let mut disk = all[0].clone();
+        disk.put("name", "vdc");
+        disk.put("partitions", Value::Arr(vec![]));
+        disk.put("partition_table", Value::Null);
+        disk.put("content", content);
+        all.push(disk);
+    };
+    let at = ["storage", "disks", "0", "partitions", "2", "content"];
+    let mut whole = text(&v, &[("vda3", "vdc")]);
+    let content = whole.at(&at).unwrap().clone();
+    let parts = whole.at_mut(&["storage", "disks", "0", "partitions"]);
+    parts.unwrap().as_array_mut().unwrap().pop();
+    disks(&mut whole, content);
+    assert_eq!(keep(&whole, 20 * GIB), Some(2 * GIB));
+
+    let both = "\"devices\":[\"vda3\",\"vdc\"]";
+    let mut two = text(&v, &[("\"devices\":[\"vda3\"]", both)]);
+    let mut content = two.at(&at).unwrap().clone();
+    content.put("devid", 2u64);
+    disks(&mut two, content);
+    assert_eq!(keep(&two, 20 * GIB), Some((size + 20 * GIB) / 10));
 }
 
 /// What the dump took a live snapshot to be made from may be made after it here: then
@@ -1126,11 +1245,9 @@ fn a_warning_gives_both_ends_where_something_compresses() {
     live(&mut v, 2 * GIB, GIB, 0);
     snapshots(&mut v, &[("big", 2 * size, 2 * size)]);
     let n = notes(&built(&v, &REPO), NoteCode::SnapshotsMayNotFit);
-    let said = format!(
-        "root/big (won't be there: {} to {})",
-        human(size),
-        human(2 * size)
-    );
+    let said = format!("the snapshots need {} to {}", human(size), human(2 * size));
+    assert!(n[0].text.contains(&said), "{}", n[0].text);
+    let said = format!("root/big (up to {})", human(2 * size));
     assert!(n[0].text.contains(&said), "{}", n[0].text);
 }
 
@@ -1397,7 +1514,7 @@ fn a_shrink_is_refused_only_if_the_backup_says_so_too() {
     snapshots(&mut v, &[("old", 7 * GIB, 7 * GIB)]);
     let (p, n, asked) = to(&v, 6 * GIB, 10 * GIB, &[]);
     assert_eq!((p.len(), asked), (0, 0), "{p:?}");
-    assert!(n.contains("root/old (won't be there: 7 GiB)"), "{n}");
+    assert!(n.contains("root/old (up to 7 GiB)"), "{n}");
 
     // Smaller than mkfs.btrfs makes: refused, and no switch.
     let most = size(&fedora()) - 80 * MIB;

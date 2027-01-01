@@ -481,7 +481,7 @@ too: somebody works in it.
   4. Each is mounted where the source had it.  `boot` and `close` find it
      there.
 - `snapshots` makes the others, in the same order; or the newest first, where by the
-  dump's figures not all may fit (live-first.md, 3.9).  It doesn't mount them in the restored
+  dump's figures not all may fit (live-first.md, 3.9), after those that something goes by the ID of.  It doesn't mount them in the restored
   tree, as `close` comes next: fstab does that at the first start.
 - The plan says if the ID changes, and gives the old and the new one.
 
@@ -710,6 +710,9 @@ Limits:
   it.
 - While a late snapshot is written, half of the space that stays free for the system may be
   used for a moment, and a little more by a fast archiver (live-first.md, 3.9).
+- An archiver that is stopped for lack of room is killed, and so doesn't end the `rclone` it
+  started for an rclone repository: that runs on until the restart.  The rescue images have
+  no `rclone`.
 - Where an earlier run made old snapshots, a live one may find no room.  Load doesn't
   delete them; the message says which may go.
 
@@ -727,6 +730,8 @@ rewrite that.  So, for both ("line" below):
 - One that failed, or found no room, keeps its ID: what has it stays in its place,
   empty.  The next run restores the files into that subvolume.  That is so also
   where nothing mounts it at the restore (`nofail`, not mounted at the dump).
+- Where not all snapshots may fit, those with such an ID are made before the newest ones, so
+  that they and the live ones have the ID that they have in the source's order.
 - The plan gives such an ID to no other subvolume.  If a snapshot can't have its own
   (one with a higher ID was made before it), a note says so and what to write there:
   the line finds nothing to mount.  A mounted snapshot is filled in place then, and

@@ -2451,6 +2451,9 @@ pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGKILL: i32 = 9;
 pub const SIGTERM: i32 = 15;
+/// Linux's numbers: only its btrfs needs them (load/snapshots.rs).
+pub const SIGSTOP: i32 = 19;
+pub const SIGCONT: i32 = 18;
 
 /// The signals that stop a `load --json` (holt-json.md, J7 and open
 /// question 6): SIGTERM, and SIGHUP and SIGINT taken the same way.

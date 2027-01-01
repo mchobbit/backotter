@@ -684,7 +684,7 @@ impl snapshots::Host for ShBtrfs<'_> {
         Ok(u8::from(!ok))
     }
 
-    fn run_watched(&self, argv: &[&str], _: &dyn Fn() -> bool) -> Result<Option<u8>, String> {
+    fn run_watched(&self, argv: &[&str], _: snapshots::IsLow<'_>) -> Result<Option<u8>, String> {
         self.run(argv).map(Some)
     }
 

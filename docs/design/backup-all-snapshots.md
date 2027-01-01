@@ -245,8 +245,9 @@ order, newest first, but in the order in which load makes the snapshots now
 ("Why in the order of making").  So stage 1b can't use `adds_bytes` and
 `adds_most_bytes` for mode 2 as they are: it needs figures measured newest
 first, or another way to foresee what fits.  (Since 2027-01-01 load makes the newest
-first where not all may fit, and its warning says that the figures are an estimate for
-that: live-first.md, 3.9.)
+first where not all may fit, and its warning names every one that may be missing by the
+most that each can take then.  As a file that several share may come with any of them, those
+are often all: live-first.md, 3.9.)
 
 Per btrfs.  In both modes the unreached subvolumes that aren't snapshots come
 first (stage 3).
@@ -256,7 +257,8 @@ made here, at most 50 GiB.  Where that file system isn't smaller than the
 source's, also at most half of what the source had free: a restore writes a
 little more than the source held, so to reserve all of it would cost a
 snapshot on every disk of the same size.  There is no least amount, for the
-same reason.
+same reason.  (As built, 2027-01-01, there is one while the snapshots are written: 256 MiB,
+or a tenth of a smaller file system.  With less the watch comes too late.)
 
 **The room** is the unallocated space and what is free in data chunks, less
 the reserve, less the metadata still to come (twice with DUP), less one
@@ -294,7 +296,9 @@ that day's.
 
 **IDs in mode 2 are the reverse of the source's.**  That does no harm: load
 assigns quota groups by path (step 6), a `subvolid=` in fstab or a boot entry
-names a live one, Snapper goes by numbers and btrbk by names and UUIDs.
+mostly names a live one, Snapper goes by numbers and btrbk by names and UUIDs.
+(Where it names another, as with `noauto`, that one is made before the newest and keeps its
+ID: 2027-01-01.)
 Timeshift may keep IDs in `info.json` (to check in stage 3).  Only the rule
 above is misled at a later restore, where a tool has no order of its own or
 two tools are compared: it may then prefer an older one, and names what it
@@ -621,8 +625,8 @@ fit".
 | Case, first match | Load |
 |---|---|
 | `live_sure_bytes` > size, nothing compresses on the target, and the backup is whole | **refuses** |
-| live need + metadata + reserve > size | warns: the live system may not fit, and no snapshot will |
-| the snapshots don't all fit the room | warns, and names those that don't, newest first: *won't fit* if it wouldn't by `adds_bytes` either, else *is tried* |
+| live need + metadata + reserve > size | warns: the live system may not fit, and, in a warning of its own that names them, no snapshot will |
+| the snapshots don't all fit the room | warns, and names those that may not, newest first |
 | else | one line with the figures |
 | no figures | warns only if the source used more than the target holds |
 
@@ -683,10 +687,9 @@ Where not all may fit, load makes the live ones first, then the others, the newe
 > hold 119 GiB; the live system takes about 61.2 GiB, and 11.9 GiB stay
 > free.  That leaves 45.9 GiB, and the snapshots need 81.4 GiB to 96.0 GiB.  Load
 > restores the live system first, then the snapshots, the newest first; one that finds
-> no room is left out, and the next older one is tried.  By the estimate these will or
-> may be missing: .snapshots/9/snapshot (won't be there: 4 GiB to 5 GiB), ...  It goes
-> by what each added on the source, where the oldest was made first, so it may be others
-> too.  The restore goes on without those, names them at its end and ends with exit
+> no room is left out, and the next older one is tried.  By the estimate these may be
+> missing: .snapshots/9/snapshot (up to 50 GiB), ...  What several of them share counts for
+> each, so some of these may be there.  The restore goes on without those, names them at its end and ends with exit
 > status 7; they stay in the backup.  Restore to a bigger disk to have them all
 
 ## Leaving snapshots out

@@ -138,7 +138,7 @@ fn both() -> Value {
         now.push(its);
         v.at_mut(&["storage"]).unwrap().put(key, Value::Arr(now));
     }
-    // (40 MiB were free on each, so 20 stay free.)
+    // (40 MiB were free on each, so the least stays free: 256.)
     for part in ["1", "2"] {
         let at = ["storage", "disks", "0", "partitions", part, "content"];
         let c = v.at_mut(&at).unwrap();
@@ -182,7 +182,7 @@ impl Machine {
         for (img, uuid) in [("first", FIRST), ("second", SECOND)] {
             sh(
                 &dir,
-                &format!("truncate -s 160M {img}; mkfs.btrfs -q -U {uuid} {img}"),
+                &format!("truncate -s 500M {img}; mkfs.btrfs -q -U {uuid} {img}"),
             );
         }
         let mut m = Self {
@@ -417,6 +417,45 @@ fn some_space_stays_free_on_a_real_btrfs() {
     let (code, _, err) = m.r.load(&["--through", "close"]);
     assert_eq!(code, EXIT_OK, "{err}");
     m.is_finished("once it fits");
+}
+
+/// What compresses takes less than btrfs's counters say before it is on the disk: the
+/// archiver isn't stopped for that.
+#[test]
+#[ignore = "root only: a loop device, btrfs"]
+fn what_compresses_finds_room_on_a_real_btrfs() {
+    use crate::load::snapshots::{Host, IsLow, Real, watched};
+    let t = crate::testutil::TempDir::new("stage-zstd");
+    let dir = std::fs::canonicalize(t.path()).unwrap();
+    sh(
+        &dir,
+        "truncate -s 2G img; mkfs.btrfs -q -m single img; mkdir on
+         for i in $(seq 250); do head -c 1000 /dev/urandom; head -c 3000 /dev/zero; done >a",
+    );
+    let disk = Loop::new(&dir.join("img"));
+    sh(&dir, &format!("mount -o compress=zstd:1 {} on", disk.0));
+    let (on, keep) = (dir.join("on"), 512 << 20);
+    let (looks, syncs) = (Cell::new(0), Cell::new(0));
+    let is_low: IsLow<'_> = &|is_sure| {
+        looks.set(looks.get() + 1);
+        if is_sure {
+            syncs.set(syncs.get() + 1);
+            Real.sync(&on).unwrap();
+        }
+        Ok(Real.room(&on).unwrap().is_low(keep))
+    };
+    // COUNT times the million bytes, which take about a quarter.
+    let write = |count: u32| {
+        let mut c = Command::new("sh");
+        let script = format!("for i in $(seq {count}); do cat a; done >on/b");
+        watched(c.args(["-c", &script]).current_dir(&dir), is_low)
+    };
+    let fits = write(4700);
+    let (n, free) = (syncs.get(), Real.room(&on).unwrap());
+    let too_much = write(9000);
+    sh(&dir, "umount on");
+    println!("{n} waits of {} looks; {free:?} left", looks.get());
+    assert_eq!((fits, too_much), (Ok(Some(0)), Ok(None)));
 }
 
 /// The power fails before any command of the stage and of close.  After the restart

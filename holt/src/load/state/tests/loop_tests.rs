@@ -131,7 +131,7 @@ impl Host for Disk {
         Ok(0)
     }
 
-    fn run_watched(&self, argv: &[&str], _: &dyn Fn() -> bool) -> Result<Option<u8>, String> {
+    fn run_watched(&self, argv: &[&str], _: snapshots::IsLow<'_>) -> Result<Option<u8>, String> {
         Host::run(self, argv).map(Some)
     }
 

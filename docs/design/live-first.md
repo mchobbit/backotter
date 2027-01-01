@@ -223,14 +223,19 @@ The user's decision stands: go on, keep some space free, skip what would use it,
 **How the order is chosen** (slice 10; `build` in load/commands.rs, `newest_first` in load/shared.rs).
 - `build` makes the plan in the source's order. Its space check, which comes last, notes each btrfs that may not hold all. If there is one with snapshots made after boot, `build` makes the plan again, with the newest first on those btrfs's. Otherwise the first plan stands, so nothing changes where all fit.
 - *Not all fit* if: the live system may not fit beside the reserve; or the sum of `adds_most_bytes` is over what is left. If figures are missing: if the source's `bytes_used` and the reserve are over the size.
+- *What goes by an ID.* A late snapshot that a line of fstab (`noauto`, `nofail`) or a boot entry mounts by its ID, or a mounted one that needs its ID for another reason, is made before the newest, in the source's order. So it keeps its ID, and so do the live ones. Otherwise the line would find nothing to mount; or the snapshot would be filled in place, which could cost a live one its ID.
 - *What each is made from.* The next newer one of its family; the newest from the live subvolume, or its nearest live relative. One that has a live copy is made from that copy. So two that were next to each other on the source still share.
 - *The IDs.* The newest keeps its ID if it can. The older ones get the IDs after it, as an ID can't be lower than one given before. The plan has a note for each.
-- *The names before the erase* are an estimate. The dump measured what each adds after the older ones; newest first, the sum is about the same, but not each one's part. The warning says so. Without figures it says that it isn't known which will be missing.
+- *The names before the erase* are an estimate. The dump counts a file that several snapshots share for the oldest of them; newest first, it comes with the newest, or with the next one that finds room. So the sum is about the same, but not each one's part. The warning therefore names each one that may be missing by the most that it can take, never one as surely missing. Where one family holds all the snapshots, those are usually all of them. Exact names need a second measurement in the dump, newest first.
+- Where not all were measured and the source had more in use than fits, or there are no figures, it says that it isn't known which will be missing. Where the live system leaves less than what stays free, it names them all.
 - *Those filled in place* still come before the others, as others may be made from them; the newest of them first.
 
 **How the reserve is watched** (slice 9; `Room` and `watched` in load/snapshots.rs). The plan has the figure: `fill` of a late snapshot has `--keep-free BYTES`. A live one has none, as it must be made.
+- At least 256 MiB stay free while a late one is written, or a tenth of a btrfs under 2.5 GiB, also where the reserve is less: a source with nothing free gave a reserve of 0, and so no watch. With less than about 200 MiB the watch comes too late (the table below). A source with less than 512 MiB free can so lose a snapshot that would just have fitted.
+- Of a btrfs on a whole disk, or with one among its devices, the target's size counts.
 - *Too little is left* if `statvfs` has less than the reserve; or if it has less than half of it once what is written but not on the disk yet is taken off (`bytes_may_use` and `bytes_reserved` of the data, in /sys/fs/btrfs/UUID/allocation).
-- Then the archiver is killed, the step ends with 29, the snapshot is deleted, and the next is tried.
+- If so, the archiver is paused (SIGSTOP), what is written is brought to the disk, and load looks again: data that compresses takes less than the counters say. With enough room then, it goes on.
+- Otherwise the archiver is killed, the step ends with 29, the snapshot is deleted, and the next is tried.
 - When the archiver has ended well, load syncs and looks once more: with less than the reserve free, the snapshot doesn't count as whole.
 - Where /sys has no such counters (a btrfs that keeps data and metadata together), `statvfs` alone counts.
 
@@ -242,6 +247,7 @@ Measured by hand on Cinqcent, 2027-01-01 (kernel 7.3.4; btrfs's of 1 to 8 GiB in
 | `statvfs` less the two counters | right to 1 MiB for data that doesn't compress. The design's sum (unallocated and free in data chunks) gives the same, with more to read |
 | the same, with zstd and data that compresses to half | 0.2 to 1.1 GiB too low, as the counters have it uncompressed. Stopped by that alone, rustic-bko left 1317 and 1453 MiB free where 1024 were to stay |
 | so what isn't written may take half of the reserve | compressed: 1074 and 1079 MiB were left of 1024, which is right. Not compressed: 458 and 470 MiB, until the snapshot is deleted |
+| so the writer is paused and all is brought to the disk before that is believed (Czerny, 2027-01-01) | 4.8 GB that compress to a quarter, 512 MiB to keep: at the lowest 1038 MiB were free and 987 not written, and 581 MiB were left at the end. So it went on, where it was stopped before |
 | how fast rustic-bko writes | up to 1.4 GiB a second. Looking once a second it was 590 MiB past the limit, ten times a second 8 to 110 MiB. A look takes about 60 microseconds |
 | the disk, copied as rustic-bko was stopped | 2 to 3 GiB free, as little of the snapshot was on it. It could be mounted, and took 300 MB of new files |
 | after `btrfs subvolume delete`, `filesystem sync` and `subvolume sync` | not all room was back in 2 of 3 tries with 60,000 files; after one more `filesystem sync` it was. Load now does that too |
@@ -357,7 +363,7 @@ Left: the guest tests of section 6, and the comparison.
 | A live one newer than a late one: MicroOS | subvolume IDs. Slot 7: source 284, today 286, then **284** (its `/etc` 285, and `etc.syncpoint` in that 286: the source's too). Slots 1, 2, 4, 5, 6: source 258, 269, 276, 279, 282; today 275, 277, 279, 282, 284; then 287, 289, 291, 294, 296 |
 | KDE Linux | The `/etc` layers: `etc_202611270255.mstack` keeps 267; `.etc.1795820164`: source 262, today 268, then 266. The snapshot of `/home/tester`: source 266, today **266**, then 268: it loses the source's ID |
 | Live copies of old snapshots | less sharing, so more room used; the same contents |
-| Not all fit (slices 9, 10) | IDs reversed; which snapshots are missing: the oldest |
+| Not all fit (slices 9, 10) | IDs reversed, but not of those that something goes by the ID of; which snapshots are missing: the oldest |
 | Any with late ones, stopped after boot | the late ones missing, quotas off, `.bko-holt-state` in the top level; a failed one's `info.xml` has another name; a read-only live parent of a late one may be writable |
 | A finished one | no trace: close deletes the list. The log in `/var/log/bko-holt` has nothing of the stage |
 
@@ -427,7 +433,7 @@ whether `--only mount` leaves a system alone that was used since; whether any pr
 Status, 2026-12-31:
 - **1**: yes, live first. User, 2026-12-31. It replaces their choice of 2026-12-26.
 - **2**: only when the figures say that not all fit. That is the design's own rule (its mode 1 and mode 2, agreed 2026-12-25).
-- **3**: the values that load's warning uses. Default, not asked.
+- **3**: the values that load's warning uses. Default, not asked. Since 2027-01-01 at least 256 MiB while a late snapshot is written (3.9), also not asked.
 - **4**: built, as the user decided on 2026-12-25 (backup-all-snapshots.md, "Who calls load"): slice 11, about 200 lines, after slice 8.
 
 

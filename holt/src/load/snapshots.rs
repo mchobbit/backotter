@@ -57,6 +57,7 @@ use super::status::boot_marker;
 use super::unflag::{Kernel, Walked, clear_tree};
 use crate::json::{Obj, Value};
 use crate::report::human;
+use crate::sys::{SIGCONT, SIGSTOP};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -190,19 +191,33 @@ impl Room {
     }
 }
 
+/// Whether too little room is left; with `true`, once all that is written is on the disk.
+pub(crate) type IsLow<'a> = &'a dyn Fn(bool) -> Result<bool, String>;
+
 /// Runs C: its exit status, as a shell has it; None: `IS_LOW` said so, and it was killed.
-pub(crate) fn watched(c: &mut Command, is_low: &dyn Fn() -> bool) -> Result<Option<u8>, String> {
+pub(crate) fn watched(c: &mut Command, is_low: IsLow<'_>) -> Result<Option<u8>, String> {
     let name = c.get_program().to_string_lossy().into_owned();
     let wrong = |e| format!("{name}: {e}");
     let mut child = c.spawn().map_err(wrong)?;
+    let pid = i32::try_from(child.id()).unwrap_or(0);
+    let send = |signal| pid > 0 && crate::sys::send_signal(pid, signal);
     loop {
         if let Some(s) = child.try_wait().map_err(wrong)? {
             return Ok(Some(exit_of(s)));
         }
-        if is_low() {
+        let mut low = is_low(false);
+        if low == Ok(true) {
+            // Compressed it may take less: so it waits until that is known.
+            send(SIGSTOP);
+            low = is_low(true);
+            if low == Ok(false) {
+                send(SIGCONT);
+            }
+        }
+        if low != Ok(false) {
             // (It leaves nothing to clean up: its snapshot is deleted.)
             child.kill().and_then(|()| child.wait()).map_err(wrong)?;
-            return Ok(None);
+            return low.map(|_| None);
         }
         std::thread::sleep(LOOK);
     }
@@ -219,7 +234,7 @@ pub(crate) trait Host {
     /// Runs ARGV, with this process's output: its exit status, as a shell has it.
     fn run(&self, argv: &[&str]) -> Result<u8, String>;
     /// The same, as `watched`.
-    fn run_watched(&self, argv: &[&str], is_low: &dyn Fn() -> bool) -> Result<Option<u8>, String>;
+    fn run_watched(&self, argv: &[&str], is_low: IsLow<'_>) -> Result<Option<u8>, String>;
     /// Runs ARGV: whether it ended well, and what it printed.
     fn ask(&self, argv: &[&str]) -> Result<(bool, String), String>;
     /// Whether P is a subvolume's root.
@@ -256,7 +271,7 @@ impl Host for Real {
         s.map(exit_of).map_err(|e| format!("{}: {e}", argv[0]))
     }
 
-    fn run_watched(&self, argv: &[&str], is_low: &dyn Fn() -> bool) -> Result<Option<u8>, String> {
+    fn run_watched(&self, argv: &[&str], is_low: IsLow<'_>) -> Result<Option<u8>, String> {
         watched(Command::new(argv[0]).args(&argv[1..]), is_low)
     }
 
@@ -667,9 +682,12 @@ impl Snap<'_> {
         }
     }
 
-    /// Whether the btrfs has less room than KEEP.
-    fn is_low(&self, keep: u64) -> bool {
-        self.host.room(&self.top).is_some_and(|r| r.is_low(keep))
+    /// Whether the btrfs has less room than KEEP; SYNCS: once all is on the disk.
+    fn is_low(&self, keep: u64, syncs: bool) -> Done<bool> {
+        if syncs {
+            self.host.sync(&self.top).map_err(of(&self.top))?;
+        }
+        Ok(self.host.room(&self.top).is_some_and(|r| r.is_low(keep)))
     }
 
     /// The first step: NEW_ID is its ID in the plan; something goes `BY_ID`.
@@ -818,12 +836,12 @@ impl Snap<'_> {
             let Some(keep) = f.keep_free else {
                 return self.host.run(&a);
             };
-            let code = self.host.run_watched(&a, &|| self.is_low(keep))?;
-            if code == Some(0) {
-                // (Now what it wrote is known to the byte.)
-                self.host.sync(&self.top).map_err(of(&self.top))?;
+            let code = self
+                .host
+                .run_watched(&a, &|syncs| self.is_low(keep, syncs))?;
+            if code == Some(0) && self.is_low(keep, true)? {
+                return Ok(low);
             }
-            let code = code.filter(|c| *c != 0 || !self.is_low(keep));
             Ok(code.unwrap_or(low))
         };
         let code = match &f.live {

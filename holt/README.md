@@ -676,7 +676,8 @@ hand, then `--only boot`.
   (`target` or `swap`), `key_path` and `key_mode` (`key=` split at its
   last `:` as dmcrypt splits it), `key_present`, `header`, `loop_file`,
   `remdev` and `cryptsetup_options`; `other_lines` are those that
-  aren't plain settings.  `key_file` is a `reg` key's path; a gpg key
+  aren't plain settings, and the settings after a `target=` or `swap=`
+  that can't be read.  `key_file` is a `reg` key's path; a gpg key
   is `PATH:gpg`, and a key on `remdev=`'s removable device `PATH:REMDEV`
   (crypttab's `path:device`), which load asks --key-file for.  A
   `swap=` with no `key=` is dmcrypt's random-key swap (`-d

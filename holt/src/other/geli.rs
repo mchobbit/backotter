@@ -147,6 +147,34 @@ fn rc_flags_var(provider: &str) -> Option<String> {
     }
 }
 
+/// The key files (-k) in FLAGS, `geli attach`'s, and whether they have -p,
+/// read as its getopt does ("Cdj:k:n:pr" and v: lib/geom/eli/geom_eli.c,
+/// releng/15.0): a value is the rest of its word, else the next word, and the
+/// first word that is no flag, or `--`, ends them.  A file named twice stays
+/// twice: geli hashes it twice, which makes another key than once.
+fn attach_flags(flags: &str) -> (Vec<String>, bool) {
+    let (mut files, mut no_pass) = (Vec::new(), false);
+    let mut words = flags.split_whitespace();
+    while let Some(letters) = words.next().and_then(|w| w.strip_prefix('-')) {
+        if letters.is_empty() || letters.starts_with('-') {
+            break;
+        }
+        let mut rest = letters.chars();
+        while let Some(c) = rest.next() {
+            no_pass |= c == 'p';
+            if matches!(c, 'j' | 'k' | 'n') {
+                let value = Some(rest.as_str()).filter(|v| !v.is_empty());
+                let value = value.or_else(|| words.next());
+                if c == 'k' {
+                    files.extend(value.map(str::to_string));
+                }
+                break;
+            }
+        }
+    }
+    (files, no_pass)
+}
+
 /// The key files that unlock a provider known by any of `names`, in order:
 /// loader.conf's `geli_X_keyfileN_name` (N's order, for a boot provider), then
 /// rc.conf's `geli_X_flags`' -k (rc.d/geli, for one in `geli_devices`, or in
@@ -207,26 +235,12 @@ pub fn keyfiles(
             .filter(|f| !f.is_empty())
             .or_else(|| get(rc, "geli_default_flags"))
             .unwrap_or_default();
-        let mut w = flags.split_whitespace();
-        while let Some(a) = w.next() {
-            if a == "-p" {
-                no_pass = true;
-            } else if a == "-k" {
-                if let Some(f) = w.next() {
-                    if !files.iter().any(|x| x == f) {
-                        files.push(f.to_string());
-                    }
-                }
-            } else if a.starts_with('-') && !a.starts_with("--") && a.len() > 2 {
-                // Joined flags (-pk FILE): -p, then -k's argument.
-                no_pass |= a.contains('p');
-                if a.ends_with('k') {
-                    if let Some(f) = w.next() {
-                        files.push(f.to_string());
-                    }
-                }
-            }
-        }
+        let (flag_files, flag_p) = attach_flags(&flags);
+        no_pass = flag_p;
+        // Of the loader's and the flags', one that both name counts once.
+        let new = |f: &String| !files.contains(f);
+        let more: Vec<String> = flag_files.into_iter().filter(new).collect();
+        files.extend(more);
     }
     (files, no_pass)
 }
@@ -248,6 +262,13 @@ impl Source {
             parse_conf(&texts.join("\n"))
         };
         let mut rc = conf(super::geom::rc_conf_files(sys));
+        // sh takes single quotes too; the loader doesn't (stand/lua/config.lua).
+        for (_, v) in &mut rc {
+            let inside = v.strip_prefix('\'').and_then(|v| v.split_once('\''));
+            if let Some((inside, _)) = inside {
+                *v = inside.to_string();
+            }
+        }
         // rc.subr's geli_make_list: the providers fstab mounts at each start,
         // then geli_devices.  (Not the root's, which the loader opens.)
         let fstab = crate::mounts::parse_fstab(&sys.read("/etc/fstab").unwrap_or_default());
@@ -1563,6 +1584,59 @@ pub(crate) mod tests {
         assert_eq!(keyfiles(&n(&["ada3"]), &[], &rc), (vec![], false));
         let rc = parse_conf("geli_devices=\"ada4\"\ngeli_default_flags=\"-pk /k\"\n");
         assert_eq!(keyfiles(&n(&["ada4"]), &[], &rc), (n(&["/k"]), true));
+    }
+
+    /// rc.d/geli's flags as `geli attach` takes them, by getopt (geom_eli.c,
+    /// releng/15.0: C, d, p, r, v, and j, k, n with a value).
+    #[test]
+    fn geli_flags_as_getopt_reads_them() {
+        let n = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let loader = parse_conf("geli_ada1_keyfile0_name=\"/l.key\"\n");
+        for (flags, files, no_pass) in [
+            // A value is the rest of its word, else the next word.
+            ("-k/etc/geli/da1.key", &["/etc/geli/da1.key"][..], false),
+            ("-k/root/backup.key", &["/root/backup.key"], false),
+            ("-pk/k", &["/k"], true),
+            ("-pk /k", &["/k"], true),
+            ("-rvk /k -dp", &["/k"], true),
+            ("-k /a -k/b", &["/a", "/b"], false),
+            // Of j and n too: neither a p nor a k in it is a flag.
+            ("-j/etc/pk -k /k", &["/k"], false),
+            ("-rj -pk -n0 -k /k", &["/k"], false),
+            ("-n 1 -p", &[], true),
+            // No value, and what getopt leaves alone.
+            ("-k", &[], false),
+            ("-p -- -k /k", &[], true),
+            ("", &[], false),
+            // geli hashes a file it is given twice, twice.
+            ("-k /k -pk/k", &["/k", "/k"], true),
+        ] {
+            let rc = parse_conf(&format!("geli_devices=\"ada1\"\ngeli_ada1_flags=\"{flags}\"\n"));
+            assert_eq!(keyfiles(&n(&["ada1"]), &[], &rc), (n(files), no_pass), "{flags}");
+        }
+        // One the loader has too is the same key, said once.
+        for flags in ["-k /l.key", "-pk /l.key", "-k/l.key"] {
+            let rc = parse_conf(&format!("geli_devices=\"ada1\"\ngeli_ada1_flags=\"{flags}\"\n"));
+            assert_eq!(keyfiles(&n(&["ada1"]), &loader, &rc).0, n(&["/l.key"]), "{flags}");
+        }
+    }
+
+    /// rc.conf is sh, which takes single quotes too.  The loader doesn't: a
+    /// key file so named there isn't loaded, and keeps its quotes here.
+    #[test]
+    fn geli_flags_in_single_quotes() {
+        let t = crate::testutil::Tree::new("geli-quotes");
+        t.file(
+            "/etc/rc.conf",
+            "geli_devices='da1 da2'\ngeli_da1_flags='-k /root/da1.key'\ngeli_da2_flags='-p -k /k'  # a comment\n",
+        );
+        t.file("/boot/loader.conf", "geli_da1_keyfile0_name='/l.key'\n");
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let source = Source::read(&sys);
+        let keys = |name: &str| keyfiles(&[name.to_string()], &[], &source.rc);
+        assert_eq!(keys("da1"), (vec!["/root/da1.key".to_string()], false));
+        assert_eq!(keys("da2"), (vec!["/k".to_string()], true));
+        assert_eq!(source.loader[0].1, "'/l.key'");
     }
 
     /// OG4 C-NAMES, user item (cnames-3): FreeBSD's GEOM provider of GPT

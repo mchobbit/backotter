@@ -145,7 +145,9 @@ plus:
 - **Passphrase or key file.** The metadata doesn't say. So `dump` reads where
   FreeBSD keeps it: `loader.conf`'s `geli_PROV_keyfileN_load/_type/_name`
   (key files the loader loads for a boot provider) and `rc.conf`'s
-  `geli_devices` and `geli_PROV_flags` (`-p`, `-k FILE` for rc.d/geli).
+  `geli_devices` and `geli_PROV_flags` (`-p`, `-k FILE` for rc.d/geli,
+  read as `geli attach`'s getopt reads them: `-k/FILE` and `-pk FILE` too;
+  rc.conf's values may be in single quotes, the loader's not).
   Since 2026-12-31 it also reads the files that the loader and rc.d/geli read
   after those, the last setting of a name winning: `loader.conf.d/*.conf`, then
   `loader.conf.local`; `rc.conf.local`, then `rc.conf.d/geli` in `/etc` and in

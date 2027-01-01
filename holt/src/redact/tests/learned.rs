@@ -147,6 +147,9 @@ a:b:12 => Hostname a:b & Label INPUT
  /etc/my.key  || /etc/my.key:LABEL=K => KeyFile /etc/my.key
 /devices/k => KeyFile /devices/k
 /dev/sdb1 || / || /etc/keys/ || none => -
+[other_lines]
+key=/etc/my.key || key="/etc/my.key:gpg" # a || {"KEY": ["key='/etc/my.key'"]} => KeyFile /etc/my.key
+source=/etc/my.key || key=/dev/sdb1 || key=$(x) || key= => -
 [keylocation]
  file:///etc/my.key  || {"KEY": {"value": "file:///etc/my.key", "source": "file:///no"}} => KeyFile /etc/my.key
 file:///home/ada/k => User ada & KeyFile /home/ada/k

@@ -47,12 +47,12 @@ fn is_swap(e: &Value) -> bool {
 
 impl Builder<'_> {
     /// Problems and notes of `storage.dmcrypt`'s entries (above), and a note
-    /// for each line that isn't a setting dump knows.
+    /// for each line that isn't a setting dump knows, or whose volume it doesn't.
     pub(crate) fn dmcrypt_problems(&mut self) {
         let layout = self.layout;
         let other_lines = layout.arr(&["storage", "dmcrypt", "other_lines"]);
         for line in other_lines.iter().filter_map(Value::as_str) {
-            self.notes.push(format!("/etc/conf.d/dmcrypt: {line:?} isn't a plain setting bko-holt reads (dmcrypt runs each line as shell): restored as it is, not checked"));
+            self.notes.push(format!("/etc/conf.d/dmcrypt: {line:?} isn't a plain setting, or bko-holt can't tell which volume it is for (dmcrypt runs each line as shell): restored as it is, not checked, and a key file it names gets no keyslot"));
         }
         for e in layout.arr(&["storage", "dmcrypt", "entries"]) {
             self.dmcrypt_entry(e);
@@ -321,7 +321,7 @@ mod tests {
         // autorewritten
         let line = |l: &str| {
             format!(
-                "N /etc/conf.d/dmcrypt: {l} isn't a plain setting bko-holt reads (dmcrypt runs each line as shell): restored as it is, not checked"
+                "N /etc/conf.d/dmcrypt: {l} isn't a plain setting, or bko-holt can't tell which volume it is for (dmcrypt runs each line as shell): restored as it is, not checked, and a key file it names gets no keyslot"
             )
         };
         let swap = "name 'z'; type 'swap'; key_mode 'gpg'";

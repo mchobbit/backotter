@@ -674,6 +674,13 @@ impl Collector {
             "key_file" | "keyfile" | "key" | "keyfiles" | crate::keylink::RESOLVED => {
                 self.key_path(t);
             }
+            // dmcrypt's lines that are no entry's (mounts::parse_dmcrypt).
+            "other_lines" => {
+                let key = t.strip_prefix("key=").and_then(crate::mounts::shell_value);
+                if let Some(path) = key {
+                    self.key_path(&path);
+                }
+            }
             _ if prop == "keylocation" => {
                 if let Some(path) = t.strip_prefix("file://") {
                     // A home is one only where a path starts.

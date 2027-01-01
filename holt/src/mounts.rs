@@ -685,48 +685,57 @@ const DMCRYPT_OTHER: &[&str] = &[
 /// /etc/conf.d/dmcrypt, read as dmcrypt reads it (one line at a time, a
 /// `target=` or `swap=` line starting an entry) but never run: the
 /// entries, and the lines that are neither blank, a comment, nor one of
-/// the plain settings dmcrypt knows (said, not guessed at).
+/// the plain settings dmcrypt knows (said, not guessed at).  After a
+/// `target=` or `swap=` line that can't be read, the settings of its entry
+/// are such lines too, not the entry before's.
 pub fn parse_dmcrypt(text: &str) -> (Vec<DmcryptEntry>, Vec<String>) {
     // autorewritten
     let mut entries = Vec::new();
     let mut other = Vec::new();
+    let mut unnamed = false;
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if take_setting(line, &mut entries).is_none() {
+        if take_setting(line, &mut entries, &mut unnamed).is_none() {
             other.push(line.to_string());
         }
     }
     (entries, other)
 }
 
-/// Takes LINE's setting into ENTRIES.  None, and nothing done, for a line that
-/// isn't a plain setting dmcrypt knows, or is one of an entry before there is
-/// any.
-fn take_setting(line: &str, entries: &mut Vec<DmcryptEntry>) -> Option<()> {
+/// Takes LINE's setting into ENTRIES.  None, and ENTRIES as it was, for a line
+/// that isn't a plain setting dmcrypt knows, or is one of an entry before there
+/// is any, or of an UNNAMED one: the last `target=` or `swap=` couldn't be read.
+fn take_setting(line: &str, entries: &mut Vec<DmcryptEntry>, unnamed: &mut bool) -> Option<()> {
     // autorewritten
     let (name, value) = line.split_once('=')?;
     if !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
         return None;
     }
+    let starts_entry = matches!(name, "target" | "swap");
+    if starts_entry {
+        *unnamed = true; // Until its value is read.
+    }
     // An empty value is as good as none, and undoes an earlier one.
     let value = Some(shell_value(value)?).filter(|v| !v.is_empty());
+    if starts_entry {
+        *unnamed = false;
+        entries.push(DmcryptEntry {
+            name: value.unwrap_or_default(),
+            swap: name == "swap",
+            ..DmcryptEntry::default()
+        });
+        return Some(());
+    }
+    let entry = entries.last_mut().filter(|_| !*unnamed);
     let slot = match name {
-        "target" | "swap" => {
-            entries.push(DmcryptEntry {
-                name: value.unwrap_or_default(),
-                swap: name == "swap",
-                ..DmcryptEntry::default()
-            });
-            return Some(());
-        }
-        "source" => &mut entries.last_mut()?.source,
-        "key" => &mut entries.last_mut()?.key,
-        "header" => &mut entries.last_mut()?.header,
-        "loop_file" => &mut entries.last_mut()?.loop_file,
-        "remdev" => &mut entries.last_mut()?.remdev,
-        "options" => &mut entries.last_mut()?.options,
+        "source" => &mut entry?.source,
+        "key" => &mut entry?.key,
+        "header" => &mut entry?.header,
+        "loop_file" => &mut entry?.loop_file,
+        "remdev" => &mut entry?.remdev,
+        "options" => &mut entry?.options,
         _ if DMCRYPT_OTHER.contains(&name) || name.starts_with("rc_") => return Some(()),
         _ => return None,
     };
@@ -737,7 +746,7 @@ fn take_setting(line: &str, entries: &mut Vec<DmcryptEntry>) -> Option<()> {
 /// A shell word's value: quotes taken off, a trailing comment dropped.  None
 /// for what isn't one plain word (`$`, backquotes, an unclosed quote): dmcrypt
 /// evals each line, and that is shell this reader won't guess at.
-fn shell_value(v: &str) -> Option<String> {
+pub(crate) fn shell_value(v: &str) -> Option<String> {
     // autorewritten
     let v = v.trim();
     let quote = v.chars().next().filter(|c| matches!(c, '\'' | '"'));
@@ -2068,6 +2077,35 @@ foo=bar
             parse_dmcrypt(&lines.join("\n")),
             (vec![], lines.map(str::to_string).to_vec())
         );
+    }
+
+    /// After a `target=` or `swap=` line that can't be read, the settings are
+    /// of an entry nobody knows: none goes to the one before.
+    #[test]
+    fn dmcrypt_settings_after_an_unreadable_name() {
+        let entry = |name: &str, key: &str| DmcryptEntry {
+            name: name.into(),
+            source: Some(format!("UUID={name}")),
+            key: Some(key.into()),
+            ..DmcryptEntry::default()
+        };
+        let settings = [
+            "source=UUID=B",
+            "key=/etc/k2",
+            "header=/h",
+            "loop_file=/l",
+            "remdev=/r",
+            "options=-q",
+        ];
+        for start in ["target=\"$NAME\"", "swap=`x`", "target='b", "target=b c", r"swap=a\b"] {
+            let lost = [&[start], &settings[..]].concat();
+            let (entries, other) = parse_dmcrypt(&format!(
+                "target=A\nsource=UUID=A\nkey=/etc/k1\n{}\nwait=5\ntarget=C\nsource=UUID=C\nkey=/etc/k3\n",
+                lost.join("\n")
+            ));
+            assert_eq!(entries, [entry("A", "/etc/k1"), entry("C", "/etc/k3")], "{start}");
+            assert_eq!(other, lost, "{start}");
+        }
     }
 
     /// The path and mode of `key=`, whether dmcrypt knows the mode, and

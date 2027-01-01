@@ -2,9 +2,11 @@
 # btrfs mode, of a root that changes between them, beside the one
 # big-first-boot took at the guest's first boot (and any its updates added),
 # so that every run's source has Timeshift snapshots under the top level's
-# timeshift-btrfs/snapshots/ for load to leave out with its note
-# (docs/design/biglinux.md, decision 3 and BL4), and grub-btrfs's submenu
-# lists them.  Offline: nothing is downloaded.
+# timeshift-btrfs/snapshots/, and grub-btrfs's submenu lists them.  A backup
+# of what is mounted hasn't got them, so load leaves them out with its note
+# (docs/design/biglinux.md, decision 3 and BL4).  With HT_TOP_ROW=1 the backup
+# has them, and load must bring them back (docs/design/unreached-subvolumes.md).
+# Offline: nothing is downloaded.
 # Run as root in the guest's throwaway overlay.  Its last line is not
 # REBOOT: the source isn't rebooted after it.
 set -eu

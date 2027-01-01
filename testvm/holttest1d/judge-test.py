@@ -5779,6 +5779,80 @@ class TimeshiftLeftOut(unittest.TestCase):
             self.assertNotIn("left out", out)
 
 
+class TopRow(unittest.TestCase):
+    """biglinux with the row that says the backup has the btrfs's top level
+    (docs/design/unreached-subvolumes.md): in the dump that load was given
+    (--row), or in the source's own.  What the row covers must come back."""
+
+    biglinux, TS = TimeshiftLeftOut.biglinux, TimeshiftLeftOut.TS
+    UUID = "ac84b05f-63a3-4f7d-bafa-1c337613895c"
+
+    def row(self, src, exclude=("/@", "/@home"), **other):
+        d = copy.deepcopy(src)
+        d["storage"]["backup_sources"] = [{"path": "/", "from": "/", "device": "vda2", "fstype": "btrfs", "subvol": "/@"},
+                                          dict({"path": f"/.bko-holt/btrfs/{self.UUID}", "from": None, "device": "vda2", "fstype": "btrfs",
+                                                "subvol": "/", "exclude": list(exclude)}, **other)]
+        return d
+
+    def judge(self, src, dst, row=None):
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(row, f)
+            f.flush()
+            return Fit.judge(self, src, dst, *(["--row", f.name] if row else []))
+
+    def test_a_missing_timeshift_snapshot_is_a_difference(self):
+        src, less = self.biglinux(["@", "@home", *self.TS]), self.biglinux(["@", "@home", self.TS[0]])
+        rc, out = self.judge(src, less, self.row(src))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f'DIFF storage.btrfs.0.subvolumes.3.path: "{self.TS[1]}" -> "<absent>"', out)
+        self.assertNotIn("left out", out)
+        self.assertEqual(self.judge(src, src, self.row(src))[0], 0)
+
+    def test_the_sources_own_row(self):
+        src, less = self.biglinux(["@", "@home", *self.TS]), self.biglinux(["@", "@home"])
+        rc, out = self.judge(self.row(src), self.row(less))
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("left out", out)
+
+    def test_one_that_the_row_leaves_out_is_excused(self):
+        src, less = self.biglinux(["@", "@home", *self.TS]), self.biglinux(["@", "@home", self.TS[0]])
+        for x in (self.TS[1], self.TS[1].rpartition("/")[0]):
+            rc, out = self.judge(src, less, self.row(src, ["/@", "/@home", "/" + x]))
+            self.assertEqual(rc, 0, out)
+            self.assertIn(f"load doesn't make them): 1: {self.TS[1]}", out)
+
+    def test_what_is_no_row(self):
+        src, less = self.biglinux(["@", "@home", *self.TS]), self.biglinux(["@", "@home"])
+        for other in ({"from": "/mnt"}, {"fstype": "xfs"}, {"path": "/.bko-holt/btrfs/11111111-1111-4111-8111-111111111111"}):
+            self.assertEqual(self.judge(src, less, self.row(src, **other))[0], 0, other)
+
+    def files(self, d, **has):
+        d = copy.deepcopy(d)
+        for v in d["storage"]["btrfs"][0]["subvolumes"]:
+            name = v["path"].removeprefix("<FS_TREE>/")
+            if name in has:
+                v["space"] = {"has_files": has[name]}
+        return d
+
+    def test_a_subvolume_that_came_back_empty(self):
+        plain = self.biglinux(["@", "@home", "data", "database"])
+        full, empty = self.files(plain, data=True, database=True), self.files(plain, data=False, database=True)
+        why = "DIFF emptied: data: it had files on the source, the backup has them, and it is empty here"
+        rc, out = self.judge(full, empty, self.row(full))
+        self.assertEqual((rc, out.count("DIFF")), (1, 1), out)
+        self.assertIn(why, out)
+        for name, src, dst, row in (
+                ("no row", full, empty, None),
+                ("the row leaves it out", full, empty, self.row(full, ["/@", "/@home", "/data"])),
+                ("empty on the source", empty, empty, self.row(full)),
+                ("the restored dump doesn't say", full, self.files(plain), self.row(full)),
+                ("all there", full, full, self.row(full))):
+            rc, out = self.judge(src, dst, row)
+            self.assertEqual(rc, 0, f"{name}: {out}")
+        # (A name that only begins with an excluded one isn't excluded.)
+        self.assertIn(why.replace("data:", "database:"), self.judge(full, self.files(plain, data=True, database=False), self.row(full, ["/@", "/data"]))[1])
+
+
 class SharedSnapshotIds(unittest.TestCase):
     """kdelinux (K7): @system/.etc.EPOCH, a read-write snapshot of
     @system/etc (ID 262 on the source), is a shared snapshot, made after the
@@ -6725,6 +6799,57 @@ class FsSnapshotHoles(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("DIFF holes gained: 1", out)
         self.assertIn("DIFF allocation lost: 1", out)
+
+
+class FsTop(unittest.TestCase):
+    """judge.py fs --top: the records of a btrfs's top level, without what is
+    mounted, which the two systems' own records have."""
+
+    H = FsSnapshotHoles
+    DATE = "timeshift-btrfs/snapshots/2026-11-14_04-34-40"
+
+    def judge(self, before, after, live_before=None, live_after=None):
+        layout = {"storage": {"btrfs": [{"uuid": "u", "mounted_subvolumes": [{"target": "/", "subvol": "/@"}, {"target": "/home", "subvol": "/@home"}]}],
+                              "backup_sources": [{"path": "/.bko-holt/btrfs/u", "from": None, "fstype": "btrfs"}]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            f = [os.path.join(tmp, str(i)) for i in range(5)]
+            for path, d in zip(f, (before, after, layout, live_before or {}, live_after or {})):
+                with open(path, "w") as o:
+                    json.dump(d, o)
+            r = subprocess.run([sys.executable, "-I", JUDGE, "fs", FSMETA, *f[:2], "--top", *f[2:]], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_no_rule_of_the_boot_stage_holds(self):
+        src = {".": meta("dir"), "boot": meta("dir"), "boot/grub": meta("dir"), "boot/grub/grub.cfg": meta("file"), "boot/initramfs-7.0-x86_64.img": meta("file"),
+               f"{self.DATE}/@/boot/grub/grub.cfg": meta("file"), f"{self.DATE}/info.json": meta("file")}
+        self.assertEqual(self.judge(src, src)[0], 0)
+        for p in src:
+            new = copy.deepcopy(src)
+            new[p]["mtime"] += 1
+            rc, out = self.judge(src, new)
+            self.assertEqual(rc, 1, f"{p}: {out}")
+            self.assertRegex(out, rf"(?m)^DIFF mtime( \(dirs\))?: 1: {re.escape(p)}$")
+        gone = {k: v for k, v in src.items() if not k.endswith("info.json")}
+        self.assertIn(f"DIFF missing: 1: {self.DATE}/info.json", self.judge(src, gone)[1])
+
+    def holes(self, snap, live, rsnap, rlive, sub="@", at=""):
+        p = f"{self.DATE}/{sub}/{self.H.LIVE}"
+        return self.judge({p: meta("file", **snap)}, {p: meta("file", **rsnap)},
+                          {at + self.H.LIVE: meta("file", **live)}, {at + self.H.LIVE: meta("file", **rlive)})
+
+    def test_holes_of_the_live_copy(self):
+        H = self.H
+        for sub, at in (("@", ""), ("@home", "home/")):
+            rc, out = self.holes(H.DENSE, H.SPARSE, H.RESTORED, H.RESTORED, sub, at)
+            self.assertEqual(rc, 0, out)
+            self.assertIn(H.WHY, out)
+        for name, args in (("other bytes", (dict(H.DENSE, sha256="aa"), H.SPARSE, dict(H.RESTORED, sha256="aa"), H.RESTORED)),
+                           ("not the live copy's", (H.DENSE, H.SPARSE, H.RESTORED, dict(H.RESTORED, blocks=83040, hole_blocks=128))),
+                           ("mounted nowhere", (H.DENSE, H.SPARSE, H.RESTORED, H.RESTORED, "@old")),
+                           ("another's live copy", (H.DENSE, H.SPARSE, H.RESTORED, H.RESTORED, "@home"))):
+            rc, out = self.holes(*args)
+            self.assertEqual(rc, 1, f"{name}: {out}")
+            self.assertNotIn(H.WHY, out, name)
 
 
 class FsTransactional(unittest.TestCase):

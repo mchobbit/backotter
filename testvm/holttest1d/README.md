@@ -1861,6 +1861,35 @@ settings and these:
   names those that must be missing.  Verify then still reports them as FAILs:
   its judges don't know this setting.
 
+## The btrfs's top level
+
+What no mount of a btrfs system shows (BigLinux's Timeshift snapshots, the
+files of the top level itself) is in no backup of the running system, and load
+leaves it out.  `HT_TOP_ROW=1`, set for every phase, puts it in the backup, and
+load must bring it back (docs/design/unreached-subvolumes.md):
+
+    HT_TOP_ROW=1 HT_SOURCE_PREP=prep/biglinux-timeshift.sh ht1.sh biglinux RUN
+
+- **source**: the dump for load (`share/layout.json`, kept as
+  `dumps/src-row.json`) gets a row for the top level.  It leaves out every
+  mounted subvolume.  The source's own dump, `dumps/src.json`, gets none, as
+  the restored system's dump has none to compare it with.
+- **backup**: rustic-bko backs up the top level too, and merges the two
+  snapshots into one.  fsmeta records it (`srctop-meta.json`).
+- **verify**: the restored top level's record must be the source's
+  (`logs/fsjudge-top.txt`).  No rule of the boot stage excuses a difference
+  there.  The judge of the dumps no longer excuses a missing Timeshift
+  snapshot, nor a subvolume that had files and has none.  The check that
+  snapshots share their extents takes in the writable ones and those that no
+  mount shows.
+
+It goes with a plain run or `HT_VARIANT=smaller`, also with the settings of
+"Late snapshots", and writes no ledger row: its lines are `# t2-only: top-row`
+blocks, which key no Test2 cell
+(`testvm/test2/tests/test_ht1_toprow.py` tests them).  fsmeta's records hold
+every file of every such snapshot, so reserve more memory than for the plain
+run; the record and the boot of the restored disk run in turn.
+
 ## Comparison runs
 
 Settings for the fsmeta/judge comparisons of one bko-holt against another

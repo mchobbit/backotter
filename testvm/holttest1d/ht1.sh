@@ -408,6 +408,18 @@ if [[ -n ${HT_LACKS:-}${HT_LATE_DAMAGE:-}${HT_LATE_CUT:-} ]]; then
     ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_LACKS, HT_LATE_DAMAGE and HT_LATE_CUT are not the plain cell's run)" >&2; }
 fi
 # t2-only-end
+# t2-only: top-row
+# HT_TOP_ROW=1 (README "The btrfs's top level"), for every phase: the backup also has
+# what no mount of the source shows, the top level of the btrfs that / is on, and the
+# dump that load is given has the row that says so (docs/design/unreached-subvolumes.md).
+# Load must then bring all of it back.
+if [[ -n ${HT_TOP_ROW:-} ]]; then
+    [[ $HT_TOP_ROW == 1 ]] || { echo "HT_TOP_ROW: 1 or unset, not $HT_TOP_ROW" >&2; exit 2; }
+    [[ $VARIANT =~ ^(smaller)?$ && -z $RF_VARIANT && -z $JSON_RUN && -z $RESCUE && -z $ROLOG && -z $LUNREAD && -z ${HT_REFORMAT:-} ]] ||
+        { echo "HT_TOP_ROW goes with a plain run or HT_VARIANT=smaller" >&2; exit 2; }
+    ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_TOP_ROW is not the plain cell's run)" >&2; }
+fi
+# t2-only-end
 # t2-only: uc24-fde
 # (uc24-fde, HoltTest1's cell c, below: no Test2 cell, so no ledger row.)
 [[ $G != uc24-fde ]] || ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (uc24-fde has no cell)" >&2; }
@@ -1156,6 +1168,9 @@ HT_ZIP=(src-meta.json dst-meta.json)
 # t2-only: json
 [[ -z $JSON_RUN ]] || HT_ZIP+=(dst-meta-json.json)
 # t2-only-end
+# t2-only: top-row
+[[ -z ${HT_TOP_ROW:-} ]] || HT_ZIP+=(srctop-meta.json dsttop-meta.json)
+# t2-only-end
 # Settings that change what a run checks, or its rescuer: its report names them.
 dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_RESCUER_IMG HT_RESCUER_UEFI_IMG HT_SOURCE_PREP HT_BOOT_EACH_DISK HT_NVRAM HT_REFORMAT HT_POOLS HT_GNOMEOS_D_NOSB HT_GUEST_DIR; do [[ -z ${!v:-} ]] || dbg+=" $v=${!v}"; done
 [[ -z $dbg ]] || ht_note "set for debugging or tests:$dbg"
@@ -1164,6 +1179,9 @@ dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_
 # t2-only-end
 # t2-only: late
 [[ -z ${HT_LACKS:-}${HT_LATE_CUT:-} ]] || ht_note "set for a test:${HT_LACKS:+ HT_LACKS=$HT_LACKS}${HT_LATE_DAMAGE:+ HT_LATE_DAMAGE=$HT_LATE_DAMAGE}${HT_LATE_CUT:+ HT_LATE_CUT=$HT_LATE_CUT}"
+# t2-only-end
+# t2-only: top-row
+[[ -z ${HT_TOP_ROW:-} ]] || ht_note "set for a test: HT_TOP_ROW=1"
 # t2-only-end
 # t2-only: redump
 ((${#REDUMP_NAMES[@]} == 0)) || ht_note "set for a test: HT_SOURCE_REDUMP=$HT_SOURCE_REDUMP"
@@ -1396,8 +1414,85 @@ rawvol_unstage() {
     if mountpoint -q "$b" 2>/dev/null; then umount "$b" 2>/dev/null || umount -l "$b"; fi
     rm -rf "$RAWVOLSTAGE"
 }
+# t2-only: top-row
+# HT_TOP_ROW's row, in a dump of its own beside the source's (dumps/src-row.json), and
+# what it leaves out: each mounted subvolume, so all below it too.
+TOP_MP=$R/top-mnt
+top_row_add() {
+    if ! python3 -I - "$R/dumps/src.json" > "$R/dumps/src-row.json" 2> "$R/logs/top-row.err" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+st = d["storage"]
+root = next((b for b in st["backup_sources"] if b["path"] == "/" and b["fstype"] == "btrfs"), None)
+fs = next((f for f in st.get("btrfs") or [] if any(m["target"] == "/" for m in f["mounted_subvolumes"])), None)
+if not root or not fs:
+    sys.exit("/ is on no btrfs")
+mounted = {m["subvol"] for m in fs["mounted_subvolumes"]}
+if "/" in mounted:
+    sys.exit("the btrfs's top level is mounted, so the backup has all of it")
+st["backup_sources"].append({
+    "path": "/.bko-holt/btrfs/" + fs["uuid"], "from": None, "device": root["device"], "fstype": "btrfs", "subvol": "/",
+    "mount": {"device": "UUID=" + fs["uuid"], "fstype": "btrfs", "options": "ro,noatime,subvolid=5"},
+    "exclude": sorted(s for s in mounted if not any(s.startswith(m + "/") for m in mounted)),
+    "note": "added by ht1.sh (HT_TOP_ROW)"})
+json.dump(d, sys.stdout, indent=2)
+PY
+    then bad "HT_TOP_ROW: no row for the btrfs's top level: $(tail -n 1 "$R/logs/top-row.err")"; return 1; fi
+    cp "$R/dumps/src-row.json" "$S/layout.json"
+    ok "the dump for load has a row for the btrfs's top level, without $(top_row | tail -n +2 | tr '\n' ' ')(dumps/src-row.json)"
+}
+top_row() {  # its UUID, then each path that it leaves out, a line each
+    python3 -I -c 'import json, sys
+b = next(b for b in json.load(open(sys.argv[1]))["storage"]["backup_sources"] if b["path"].startswith("/.bko-holt/btrfs/"))
+print(b["path"].rpartition("/")[2], *b["exclude"], sep="\n")' "$R/dumps/src-row.json"
+}
+# The top level of the disk that vm-mount has at MP, read-only at TOP_MP, and top_umount.
+top_mount() {  # MP
+    local uuid dev
+    uuid=$(top_row | head -n 1)
+    dev=$(findmnt -Rrno UUID,SOURCE "$1" | awk -v u="$uuid" '$1 == u { sub(/\[.*/, "", $2); print $2; exit }')
+    mkdir -p "$TOP_MP"
+    [[ -n $uuid && -n $dev ]] && mount -t btrfs -o ro,noatime,subvolid=5 "$dev" "$TOP_MP" && return
+    bad "mount the top level of the btrfs ${uuid:-(no row in dumps/src-row.json)} that $1 shows"; return 1
+}
+top_umount() { ! mountpoint -q "$TOP_MP" 2>/dev/null || umount "$TOP_MP" || umount -l "$TOP_MP"; rmdir "$TOP_MP" 2>/dev/null; }
+top_record() {  # src|dst
+    local x skip=()
+    while IFS= read -r x; do skip+=(--skip "${x#/}"); done < <(top_row | tail -n +2)
+    python3 "$T/compare/fsmeta.py" record "$TOP_MP" "$(ht_meta_new "$1top")" "${skip[@]}" > "$R/logs/fsmeta-$1top.log" 2>&1 ||
+        { bad "fsmeta record of the btrfs's top level (logs/fsmeta-$1top.log)"; return 1; }
+}
+# The top level, backed up at the row's path, in one snapshot with the rest: the merge
+# has the time of the newer of the two, which it deletes, so "latest" is the merged one.
+top_backup() {  # RUSTIC ARG...
+    local x globs=()
+    while IFS= read -r x; do globs+=(--glob "!$(printf %s "$TOP_MP$x" | sed 's/[][\\*?{}]/\\&/g')"); done < <(top_row | tail -n +2)
+    if "$@" backup --set-atime yes --as-path "$SRC_MP/.bko-holt/btrfs/$(top_row | head -n 1)" "${globs[@]}" "$TOP_MP" >> "$R/logs/backup.log" 2>&1 &&
+        "$@" merge --delete >> "$R/logs/backup.log" 2>&1; then
+        ok "rustic-bko backup of the btrfs's top level, merged with the rest ($(du -sh "$S/repo" | cut -f1))"
+    else
+        bad "rustic-bko backup of the btrfs's top level (logs/backup.log)"; return 1
+    fi
+}
+# The restored top level against the source's.
+top_judge() {
+    local f=$R/logs/fsjudge-top.txt
+    if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta srctop)" "$(ht_meta dsttop)" \
+        --top "$R/dumps/src-row.json" "$(ht_meta src)" "$(ht_meta dst)" > "$f" 2>&1; then
+        ok "fsmeta: the btrfs's top level, and the subvolumes that no mount shows, as the source's ($(tail -n 1 "$f"))"
+    else
+        bad "fsmeta: the btrfs's top level: $(grep '^DIFF' "$f" | head -5 | tr '\n' ' ')(logs/fsjudge-top.txt)"
+    fi
+}
+# t2-only-end
 HT_MOUNTED=""
 ht_release() { [[ $VARIANT != bs2 ]] || { bs2_repo_release; bs2_rescuer_keep; }; rawpart_unstage; rawvol_unstage; rm -f "$R/img-key" "$R/img-key.pub"; [[ -n $HT_MOUNTED ]] && mountpoint -q "$HT_MOUNTED" && "$T/vm-umount" "$HT_MOUNTED" >/dev/null 2>&1; rmdir "$SRC_MP" "$DST_MP" 2>/dev/null; [[ $VARIANT != bs2 ]] || bs2_dst_release; }
+# t2-only: top-row
+if [[ -n ${HT_TOP_ROW:-} ]]; then
+    eval "$(declare -f ht_release | sed '1s/ht_release/ht_release_rest/')"
+    ht_release() { top_umount; ht_release_rest; }
+fi
+# t2-only-end
 
 # ConnectTimeout is SSH_CTO (ht1-lib.sh, 30 s: a rescuer's sshd busy after a
 # big write can take longer than 5 s to answer); vm_wait's polls keep their
@@ -2339,6 +2434,17 @@ EOF
     done
 done
 echo end'
+# t2-only: top-row
+# HT_TOP_ROW: writable snapshots too (Timeshift's), and those that no mount shows, by a
+# mount of the top level while SNAPS runs.
+[[ -z ${HT_TOP_ROW:-} ]] || SNAPS='top=$(mktemp -d) && mount -t btrfs -o noatime,subvolid=5 "$(findmnt -no SOURCE / | sed "s/\[.*//")" "$top" || exit 1
+btrfs() {
+    if [ "$1 $2 $3" = "subvolume list -r" ]; then
+        { command btrfs subvolume list -r "$4"; command btrfs subvolume list -s "$4"; } | sed "s/.* path /x path /" | sort -u
+    else command btrfs "$@"; fi
+}
+'"${SNAPS%echo end}"'umount "$top" && rmdir "$top" && echo end'
+# t2-only-end
 # Tiny Hat (docs/design/tinyhat.md, "Tests": HoltTest1 1Obscure, TH6;
 # tinyhat64): / is an overlay of TINYHAT's squashfs and THDATA's upper, so
 # the restore's proof is what the system shows, not what a root holds.
@@ -5006,6 +5112,9 @@ phase_source() {
     [[ -z ${UCFDE:-} ]] || ucfde_left
 # t2-only-end
     cp "$R/dumps/src.json" "$S/layout.json"
+# t2-only: top-row
+    [[ -z ${HT_TOP_ROW:-} ]] || top_row_add
+# t2-only-end
     [[ $VARIANT != bs2 ]] || bs2_after_source
 }
 
@@ -5106,6 +5215,12 @@ phase_backup() {
         if ht_join; then recorded=1; else say "note: the source's record beside its backup failed (logs/fsmeta-src-beside.log): made again after it"; fi
     fi
     ((recorded)) || python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
+# t2-only: top-row
+    if [[ -n ${HT_TOP_ROW:-} ]]; then
+        top_mount "$SRC_MP" && top_backup "${rustic[@]}" && top_record src
+        top_umount
+    fi
+# t2-only-end
     steamos_origins "$SRC_MP" source "$R/dumps/src.json"
     esp_record "$SRC_MP" src >> "$R/logs/esp-record.log" 2>&1 || bad "record the source's ESPs that nothing mounts (logs/esp-record.log)"
     truenas_record "$SRC_MP" src
@@ -6005,6 +6120,9 @@ restored_journal() {
 # 64 MiB count for more in a smaller one).  Nothing where either is unknown.
 verify_need() {
     local vm f js; f=$(ht_meta src)
+# t2-only: top-row
+    [[ -z ${HT_TOP_ROW:-} ]] || return 0   # (the top level's records come on top: in turn)
+# t2-only-end
     vm=$(awk -F'\t' '$1 == "source" { a = $5 } END { print a }' "$R/logs/phases.tsv" 2>/dev/null)
     [[ $vm =~ ^[1-9][0-9]*$ && -s $f ]] || return 0
     if [[ $f == *.zst ]]; then js=$(zstd -dcq -- "$f" | wc -c); else js=$(stat -c %s "$f"); fi
@@ -6029,6 +6147,13 @@ verify_tree() {
     if (trap '' TERM INT HUP; exec "$T/vm-mount" --ro "${extra_dst[@]}" "${key[@]}" "${dst[0]}" "$DST_MP") > "$R/logs/verify-mount.log" 2>&1; then
         HT_MOUNTED=$DST_MP
         python3 "$T/compare/fsmeta.py" record "$DST_MP" "$(ht_meta_new dst)" "${BS2_FSMETA[@]}" > "$R/logs/fsmeta-dst.log" 2>&1
+# t2-only: top-row
+        local toprec=0
+        if [[ -n ${HT_TOP_ROW:-} ]]; then
+            top_mount "$DST_MP" && top_record dst && toprec=1
+            top_umount
+        fi
+# t2-only-end
         [[ $VARIANT != bs2 ]] || bs2_after_dst_record
         steamos_origins "$DST_MP" restored
         esp_record "$DST_MP" dst >> "$R/logs/esp-record.log" 2>&1 || bad "record the restored ESPs that nothing mounts (logs/esp-record.log)"
@@ -6070,6 +6195,9 @@ verify_tree() {
         else
             bad "fsmeta: $(grep '^DIFF' "$R/logs/fsjudge.txt" | head -5 | tr '\n' ' ')"
         fi
+# t2-only: top-row
+        ((!toprec)) || top_judge
+# t2-only-end
         if [[ -f $R/esp/src-uuids ]]; then
             local whose="proxmox-boot-tool's ESPs"; [[ ! -f $R/esp/src-kind ]] || whose="TrueNAS's ESPs"
             if python3 "$HERE/judge.py" esp "$R/esp" > "$R/logs/espjudge.txt" 2>&1; then
@@ -6290,6 +6418,10 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
     # The IDs load's plan gives the btrfs snapshots it makes after the restore.
     # (None with bko-rescue, whose restore is no stage of ours.)
     local plan=(); [[ ! -s $R/logs/rebuild-plan.txt ]] || plan=(--plan "$R/logs/rebuild-plan.txt")
+# t2-only: top-row
+    # (The row isn't in the source's own dump: what it covers must be there.)
+    [[ -z ${HT_TOP_ROW:-} ]] || plan+=(--row "$R/dumps/src-row.json")
+# t2-only-end
     # (--reformat first: --degraded has to come right before the dumps.)
     if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${plan[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"

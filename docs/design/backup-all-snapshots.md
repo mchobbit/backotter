@@ -2,8 +2,9 @@
 
 Status: proposed 2026-12-25.  **Stages 1 and 2 agreed by the user
 2026-12-25** (relayed), revised the same day after a review; the rest is a
-proposal.  Since 2026-12-26 most of stages 1a and 2 is built; the notes
-"As built" say where that differs from the plan.  ZFS has its own document,
+proposal.  Since 2026-12-26 most of stages 1a and 2 is built, and since
+2027-01-01 stage 1b; the notes "As built" and [live-first.md](live-first.md)
+say where that differs from the plan.  ZFS has its own document,
 [backup-all-zfs-snapshots.md](backup-all-zfs-snapshots.md), whose stages come
 after these.  Mounted snapshots that share with the live system are designed
 in [btrfs-snapshots.md](btrfs-snapshots.md), "Mounted snapshots"; this builds
@@ -725,7 +726,7 @@ Not `--snapshots`: load's `--snapshot` already names the *backup* to restore.
 | | |
 |---|---|
 | Older backup, new load | no row: "not in this backup"; the rest as today, and live first |
-| New backup, load since 2026-12-14 | leaves `/.bko-holt/**` out: as today, its notes still say "not in the backup" |
+| New backup, load since 2026-12-14 | leaves `/.bko-holt/**` out: as today, its notes still say "not in the backup".  But since 2026-12-28 it takes the row for the files themselves, and no longer asks before it erases an unmounted subvolume: for stage 4 to settle ([unreached-subvolumes.md](unreached-subvolumes.md), section 7) |
 | New backup, load before that, or an older one with raw volumes in the layout | puts the unmounted subvolumes' files in the root's `/.bko-holt/btrfs`: they take room there, and could fill a small root.  A note in the backup's README |
 | Older dump, new backup tools | no row and nothing more: dump and tools ship together |
 | Stock restic or rustic | reads it all; a whole restore puts those files in `/.bko-holt/btrfs/UUID` |
@@ -782,10 +783,10 @@ Each can be tested and merged by itself.
 
 | | What | Done when |
 |---|---|---|
-| 1a (agreed) | **A failed snapshot stops nothing**, in today's order (below) | the tests marked 1a pass on Tumbleweed |
-| 1b (agreed) | **Live first**, for the snapshots saved today: the `snapshots` stage, the live check and its record, the two modes, the secrets, Go on | the failure tests pass on Tumbleweed, Garuda and MicroOS |
+| 1a (built) | **A failed snapshot stops nothing**, in today's order (below) | the tests marked 1a pass on Tumbleweed |
+| 1b (built; on main since 2027-01-01, dfebec2f2) | **Live first**, for the snapshots saved today: the `snapshots` stage, the live check and its record, the two modes, the secrets, Go on.  As built: [live-first.md](live-first.md) | the failure tests pass on Tumbleweed, Garuda and MicroOS |
 | 2 (built, but for the last) | **The space check**, with the recorded sizes (btrfs and ZFS), the skipped ones named before the erase, `--no-space-check` and load's `--fs-snapshots none` | the estimate tests below give their errors |
-| 3 | **Restore of unreached subvolumes**: the row, step 5, `NotMade` replaced | BigLinux with a hand-made row |
+| 3 (next) | **Restore of unreached subvolumes**: the row, step 5, `NotMade` replaced.  Build plan: [unreached-subvolumes.md](unreached-subvolumes.md) | BigLinux with a hand-made row |
 | 4 | **The dump and the backup tools** write the row: stick, BackShot1, then bko-backup | BigLinux and Nobara end to end |
 | 5 | **Leaving out**: the switch at the backup, patterns, kinds, tags, the screens | plan and dump name each one left out |
 | 6, 7 | the two fork changes | the same results, less time |
@@ -798,7 +799,7 @@ btrfs is complete after 5.
 These decisions change: stick-stacks.md D8; biglinux.md Decision 3 (its option
 C is this); nobara.md gap (a); bko-backup's `uncovered_subvol`; bs1-backup's
 header.  Restore output changes in 1b and 3, so both need the user's approval
-and an fsmeta comparison.
+and an fsmeta comparison (1b has both, 2027-01-01).
 
 ### Stage 1a: the small first part
 

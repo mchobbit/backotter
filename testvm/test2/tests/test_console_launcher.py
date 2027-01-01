@@ -14,6 +14,7 @@ menu from there, and back.  No host, no VM."""
 import importlib.util
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -262,6 +263,51 @@ class LinuxLoop(LoopCases, unittest.TestCase):
                          r.stderr)
         r, log = self.lib().run('n=0\nstick_busy_elsewhere() { n=$((n + 1)); [ $n -eq 2 ]; }\nlaunch', codes=(1, 0))
         self.assertEqual(log, ["run ", "stty sane", "menu busy", "run ", "stty sane", "menu left"], r.stderr)
+
+    def typed_early(self, screen, typed=b"\nr"):
+        """SCREEN after a second in which TYPED came in, on a pty, then "m": what was shown."""
+        lib = self.lib()
+        # No program is run, as after a restore the stick's may be unreadable.
+        stubs = "".join(f'{c}() {{ echo "END {c}"; }}\n' for c in ("systemctl", "hard_reboot", "hard_poweroff"))
+        body = (f'BKO_CONSOLE_LIB=1 . "{lib.script}"\n{stubs}echo WORKING; sleep 1; PATH=/nonexistent; '
+                f'{screen}; echo BACK')
+        ours, theirs = os.openpty()
+        p = subprocess.Popen([self.SHELL, "-c", body], stdin=theirs, stdout=theirs, stderr=theirs,
+                             start_new_session=True)
+        os.close(theirs)
+        got = b""
+
+        def upto(mark):
+            nonlocal got
+            end = time.monotonic() + 20
+            while mark not in got and time.monotonic() < end:
+                if select.select([ours], [], [], 0.2)[0]:
+                    try:
+                        got += os.read(ours, 4096)
+                    except OSError:     # Linux: the other end is closed.
+                        return
+        try:
+            upto(b"WORKING")
+            os.write(ours, typed)
+            upto(b"menu ")
+            time.sleep(0.5)
+            os.write(ours, b"m\n")
+            upto(b"BACK\r\n")
+            p.wait(20)
+        finally:
+            p.kill()
+            p.wait()
+            os.close(ours)
+        return got.decode(errors="replace")
+
+    def test_keys_typed_during_a_run_dont_answer_its_result_screen(self):
+        # A whole line and half a one: after a PASS that Enter would power the PC off, or start
+        # the restored system.
+        for screen in ("result_screen 0", "restore_result_screen 0 any"):
+            got = self.typed_early(screen)
+            self.assertIn("BACK", got, screen)
+            self.assertNotIn("not found", got, screen)
+            self.assertNotIn("END", got, screen)
 
     def test_a_dry_runs_menu_refuses_5_and_6(self):
         lib = self.lib()

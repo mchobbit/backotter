@@ -2,6 +2,8 @@
 
 Status: built on branch `feat/freebsd-boot-screen` (user, 2026-12-27: FreeBSD's own boot screen is ugly;
 make it pretty, as close as possible to the Linux image's GRUB design "Hello", with a good text version).
+Since 2027-01-01 its first screen has the same three rows as the Linux stick's (user: the BSD stick's look and use should
+be identical to the Linux stick's), on branch `feat/freebsd-backup-row`.
 
 FreeBSD's loader shows BackOtter's menu, not its own. FreeBSD's files stay as they are: `/boot/lua/loader.lua`
 reads `/boot/lua/local.lua` if there is one, just before the menu, and ours puts BackOtter's menu in the place
@@ -10,7 +12,7 @@ of `menu.run`.
 | File | What it is |
 |------|------------|
 | `stick/freebsd/loader/local.lua` | The hook. If anything fails, FreeBSD's menu comes, with its countdown |
-| `stick/freebsd/loader/backotter-backup.lua` | Not of the boot screen: the row "Back up this PC to this stick" in FreeBSD's menu, seen only when that comes (`freebsd-stick-backup.md`, "How the menu entry works"; provisional, user to decide) |
+| `stick/freebsd/loader/backotter-backup.lua` | What starts a backup, for the row "Back up this PC" here and for the entry in FreeBSD's menu, seen only when that comes (`freebsd-stick-backup.md`, "How the menu entry works") |
 | `stick/freebsd/loader/backotter.lua` | The menu, its keys, the text versions |
 | `stick/freebsd/loader/backotter-picture.lua` | The version with pictures |
 | `stick/freebsd/loader/backotter-places.lua` | Where the pictures stand on each kind of screen (written by the art script) |
@@ -27,16 +29,46 @@ of `menu.run`.
 - **The kernel's messages** have dark slate (`#1F2937`, the Linux splash's colour) behind them, not black
   (`kern.vt.color.0.rgb` in `loader.conf`). A BIOS PC's text screen stays black.
 - **If the kernel can't be loaded:** a plain page and the loader's prompt. The page says whether the kernel's file is missing
-  or can't be read, and quotes the loader's last message. `boot` there starts BackOtter, not the maintenance shell; `menu`
-  brings the menu back.
+  or can't be read, and quotes the loader's last message. `boot` there starts BackOtter, not the maintenance shell and not
+  a backup, whatever was tried before; `menu` brings the menu back.
 
-First screen: Start BackOtter (Enter, `b`), Other Options... (`o`), Restart (`r`). Other Options: Show more messages
-(`v`), Safe mode (`m`, FreeBSD's), Maintenance shell (`s`, single user), Console (`c`), FreeBSD loader prompt
-(`p`), Plain text screen (`t`; only where there are pictures), Back (Esc). Every letter works on both screens, the
-digits choose a row, Esc on the first screen goes to the loader's prompt, and any key but Enter stops the countdown.
+First screen, with the Linux stick's rows, words and icons:
+
+- **Restore this PC** (`r`) starts BackOtter: bko-rescue comes. Enter and the countdown's end do the same.
+- **Back up this PC** (`b`) starts it with `bko.stick-backup=1`, so that the backup to the stick begins by itself. Nothing
+  is written before its password and `YES`. The text versions have no second line for a row, so they say "Back up this PC
+  to this stick", as the console's item 5.
+- **Other Options...** (`o`).
+
+Other Options: Show more messages (`v`), Safe mode (`m`, FreeBSD's), Maintenance shell (`s`, single user), Console (`c`),
+FreeBSD loader prompt (`p`), Plain text screen (`t`; only where there are pictures), Reboot (`e`), Back (Esc). Every letter
+works on both screens, the digits choose a row, Esc on the first screen goes to the loader's prompt, and any key but Enter
+stops the countdown.
+
+FreeBSD's own menu, when it comes, keeps its letters: there `b` and `r` are FreeBSD's, and the backup's entry has `U`.
 
 "Plain text screen" is our own text version in the loader's graphical terminal. It helps when the pictures are
 slow or garbled: `t` works blind.
+
+## Differences from the Linux stick's start
+
+The goal is that both sticks look and work the same (user, 2027-01-01). The first screen's rows, words, icons and colours
+are the same. What still differs:
+
+| On the FreeBSD stick | Why | Can it go? |
+|---|---|---|
+| A BIOS PC gets a text screen with a pixel otter, no pictures | FreeBSD's BIOS loader is built without graphics | Yes, with a loader that we build from FreeBSD's sources |
+| After the menu the kernel's messages show, on dark slate, and no splash | FreeBSD's splash also hides every question that the kernel asks ("No splash" below) | Not with FreeBSD's own splash |
+| The menu starts "Restore this PC" by itself after 10 s; the Linux menu waits for a key | The image has always done so; a PC without a keyboard still starts | Yes, one line in `boot-tail.release`; the user's choice |
+| "Restore this PC" opens bko-rescue; on Linux it runs the plain-text `bko-stick-restore` | FreeBSD has no such program (freebsd-stick-backup.md) | Yes, if both open bko-rescue |
+| The top two rows run from the stick; on Linux from RAM | The FreeBSD image has no way to run from RAM | Not looked into |
+| The name is "BackOtter for FreeBSD", not "BackOtter" | So that one can tell which stick it is | Yes, the user's choice |
+| The evening picture after Enter says "Starting BackOtter..." and has the loader's messages below it | They are the only sign that it loads, and the place where an error shows | The words yes; the messages no |
+| Rows have letters and digits, and the text versions show the letters | Serial lines and BIOS PCs, where the arrow keys aren't all told apart | GRUB could get letters too |
+| Other Options has Show more messages, Safe mode, Maintenance shell, Console, FreeBSD loader prompt and Plain text screen | These are how FreeBSD's loader helps a PC that doesn't start | No, but the same words could be used where Linux gets such a row |
+| Other Options has no serial-console rows | One row, Console, sets the console for every start | No need: it does the same |
+| Other Options has no "BackOtter menu", plain or with safe graphics | "Restore this PC" is that start; the kernel's text console needs no graphics driver | No need |
+| Other Options has no dry run, no "run from RAM", no "UEFI firmware settings", no "Boot from next volume" | Not built; the dry run needs a variable that the console reads | The dry run and the firmware settings: yes |
 
 ## Facts about FreeBSD 15.1's loader
 
@@ -66,7 +98,7 @@ From its sources and from boots in QEMU (2026-12-28).
   firmware also names the two spare bits of each pixel counts as 32. There `t` (Plain text screen) works blind.
 - **A damaged kernel is reported as "can't find 'kernel'"**: the loader tries several places, and each message replaces the one
   before. So the menu looks for the file itself.
-- **Keys on a serial line:** a lost `ESC` must not make Down (`ESC [ B`) the letter B, which starts; so `[` alone counts as
+- **Keys on a serial line:** a lost `ESC` must not make Down (`ESC [ B`) the letter B, which starts a backup; so `[` alone counts as
   `ESC [`. `CR LF` and `CR NUL` are one Enter. A byte 0 is an arrow key only where there is a BIOS screen.
 - The loader has some 64 MB of memory for all this; one picture across a 3840x2160 screen would take 33. So big ones are cut into pieces.
 - QEMU's own fault, not the menu's: on a screen of 1366x768 everything is skewed, since QEMU draws 1360 columns.
@@ -96,9 +128,13 @@ screen shows only the logo, for good, `?` and Enter bring nothing, and the seria
   FreeBSD's own `core.lua`.
 - The pictures have no automatic boot test: boot-test's guests have a serial port, so OVMF gives them the text version.
   After a change, look at them: `-serial none`, UEFI, at several sizes.
+- `testvm/realworld/freebsd-menus-qemu.py`, cases `row:bios` and `row:uefi`: the row "Back up this PC" starts the backup on
+  the first console, up to its password question, once per boot.
 
 ## Changing the pictures
 
 `stick/art/make-freebsd-art.py` draws all of them again and writes the digests. It needs the modules of the GRUB design Hello;
-until those are in `stick/art/` too, `--hello DIR` says where they are. When the rows change, change them in
-`backotter.lua` (`M.first`, `M.options`) and in the script (`FIRST`, `OPTIONS`); the tests compare the two.
+until those are in `stick/art/` too, `--hello DIR` says where they are. The first screen's words and icons come from there
+(`grub_menus.FIRST_ROWS`, `hello.SUBTITLES`, `hello.TILES`): `M.first` in `backotter.lua` must have the same titles. When the
+rows of Other Options change, change them in `backotter.lua` (`M.options`) and in the script (`OPTIONS`). The tests compare
+both.

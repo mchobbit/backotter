@@ -34,14 +34,12 @@ How sure each statement is:
 
 ### Backing up
 
-1. Boot the PC from the stick, and pick `5) Back up this PC to this stick`
+1. Boot the PC from the stick, and pick **Back up this PC** in the first menu
+   (freebsd-boot-screen.md; key `B`), as on Linux.
+   Or, once BackOtter runs, pick `5) Back up this PC to this stick`
    in the console's menu: Tab and then `s` on bko-rescue's first screen opens
    a shell, and `menu` there opens that menu.  (A new stick's first screen
    starts in a text field, which would take the `s` without the Tab.)
-   *Provisional, user to decide:* this design wants the row **Back up this PC
-   to this stick** in the first menu too.  BackOtter's boot screen
-   (freebsd-boot-screen.md) has no such row.  Only FreeBSD's own menu has it,
-   which comes when the boot screen can't.
 2. The stick shows what it found: the system, its disks (model, serial,
    size), the used space, the room on the stick, and what won't be saved.
 3. Type a backup password, twice on the first run, once later.
@@ -73,22 +71,25 @@ The console menu also gets `6) Restore a backup`, which starts bko-rescue.
 ### How the menu entry works
 
 Built in step 6 (2026-12-28), and joined the same day with BackOtter's boot
-screen, which was made at the same time.
+screen, which was made at the same time.  The boot screen's row came on
+2027-01-01 (user: "Build the row", and make the stick's use the same as the
+Linux stick's).
 
-- **Normally nobody sees the loader entry** (provisional, user to decide).  It
-  is in FreeBSD's own menu, and BackOtter's boot screen comes in that menu's
-  place, without such a row.  So a backup starts from item 5 of the console's
-  menu.  bko-rescue has no row for it either: its shell opens that menu.  A row
-  on the boot screen needs a letter (`p` is the loader's prompt there), new
-  pictures, and the user's approval of the new look.
-- **The loader entry** is `stick/freebsd/loader/backotter-backup.lua`.  The
-  image's `/boot/lua/loader.lua` loads `/boot/lua/local.lua` by itself, after
-  `loader.conf` and before the menu, and that loads the boot screen first and
-  then this file.  When the boot screen can't come, FreeBSD's menu does, and
-  the entry is its second line, key `P`.  It sets `bko.stick-backup=1` in the
-  kernel's environment and boots.  The first line stays the default, by Enter
-  or when the countdown ends, and is called "Boot BackOtter rescue".  If
-  anything in the file fails, FreeBSD's own menu comes up without the entry.
+- **The row** "Back up this PC" is the second one on BackOtter's boot screen,
+  as on the Linux stick.  Item 5 of the console's menu does the same later.
+  bko-rescue has no row for it: its shell opens that menu.
+- **What both loader menus run** is `M.boot()` in
+  `stick/freebsd/loader/backotter-backup.lua`.  It sets `bko.stick-backup=1` in
+  the kernel's environment and boots, not single user.  If the boot fails, it
+  takes the variable away again: whatever is started next is no backup.  The
+  default, by Enter or when the countdown ends, stays the rescue.
+- **The entry in FreeBSD's own menu** is for when the boot screen can't come.
+  The image's `/boot/lua/loader.lua` loads `/boot/lua/local.lua` by itself, after
+  `loader.conf` and before the menu, and that puts the boot screen in the menu's
+  place first and then adds this entry to FreeBSD's menu.  It is the second
+  line there, key `U` (`B` and `R` are FreeBSD's).  The first line is called
+  "Boot BackOtter rescue".  If adding it fails, FreeBSD's menu comes up
+  without the entry.
 - **The console** (`stick/bsd/console`) reads the variable with `kenv` and
   starts the backup once per boot, on the primary console only: the first name
   in the sysctl `kern.console`.  The release image's is the screen (`ttyv0`).
@@ -970,8 +971,8 @@ Its cases are run by name; the results of 2026-12-28:
 
 | Case | What it shows | Result |
 |---|---|---|
-| `menu:bios`, `menu:uefi` | On the serial console: the default starts the rescue and no backup; `P` starts the backup, once per boot, on the first console; nothing written before `YES`; keys typed while a stand-in for a backup runs don't answer the result screen | PASS |
-| `item5:bios`, `item5:uefi` | The stick as users have it: BackOtter's boot screen comes, without a row for a backup; Tab, `s`, `menu` and item 5 on a new stick start the backup, up to its password question; nothing written | PASS |
+| `menu:bios`, `menu:uefi` | On the serial console: the default starts the rescue and no backup; `P` (since 2027-01-01 `U`) starts the backup, once per boot, on the first console; nothing written before `YES`; keys typed while a stand-in for a backup runs don't answer the result screen | PASS |
+| `item5:bios`, `item5:uefi` | The stick as users have it: BackOtter's boot screen comes (then without a row for a backup; the case `row` tests it now); Tab, `s`, `menu` and item 5 on a new stick start the backup, up to its password question; nothing written | PASS |
 | `screen:bios`, `screen:uefi` | The same as `menu` with the release image's settings, on the screen | PASS, screenshots looked at |
 | `full:freebsd15-ufs:bios` | A backup from the loader's entry and one from item 5, both listed by bko-rescue; the newest restored through its own screens to a blank disk, which boots; 0 writes to the PC's disk by the backups | PASS |
 | `full:freebsd15:uefi` | The same with ZFS | PASS |
@@ -1124,7 +1125,7 @@ Taken while building (2026-12-28), each as the safer or simpler choice:
   backups, type no `YES`: that would format it (stick-promises.md, W6).
 - **M3.** While bko-rescue holds a chosen backup open for a restore, a backup
   isn't started on another console.
-- **M4.** A backup from the loader's entry (normally hidden, section 1) runs on the first console only.  On
+- **M4.** A backup from the first menu runs on the first console only.  On
   the release image that is the screen, also for a PC driven over a serial
   line; there, use item 5.
 - **M5.** The first line of FreeBSD's own menu reads "Boot BackOtter rescue", not "Boot

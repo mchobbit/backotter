@@ -97,15 +97,15 @@ What changes from the memstick:
 - `/boot/lua/local.lua` and `/boot/lua/backotter*.lua`, with the pictures in
   `/boot/images/backotter/`: BackOtter's menu.  FreeBSD's `loader.lua` reads
   `local.lua` just before its own menu; no file of FreeBSD's changes.
-- `backotter-backup.lua`, one of these, adds the entry "Back up this PC to this
-  stick" to FreeBSD's own menu.  That menu comes only when BackOtter's can't,
-  so normally nobody sees the entry: a backup starts from item 5 of the
-  console's menu (`../../docs/design/freebsd-stick-backup.md`, "How the menu
-  entry works").  Provisional: the user decides whether BackOtter's boot screen
-  gets such a row.  The loader's Lua has no `table` library.  `build.sh` stops
-  when the parent's loader no longer looks for `local.lua`, when its menu isn't
-  the one the entry was written for, when a tool that the backup runs is
-  missing, or when the image is over 4 GiB, where the stick's own backups begin.
+- `backotter-backup.lua`, one of these, starts a backup to the stick for that
+  menu's row "Back up this PC".  It also adds the entry "Back up this PC to this
+  stick" to FreeBSD's own menu, which comes only when BackOtter's can't
+  (`../../docs/design/freebsd-stick-backup.md`, "How the menu entry works").
+  Item 5 of the console's menu starts a backup too.  The loader's Lua has no
+  `table` library.  `build.sh` stops when the parent's loader no longer looks
+  for `local.lua`, when its menu isn't the one the entry was written for, when a
+  tool that the backup runs is missing, or when the image is over 4 GiB, where
+  the stick's own backups begin.
 - getty runs BackOtter's console (`/usr/local/lib/backotter/console`, from
   `../bsd/`) as root on `ttyv0` and the serial console (`ttyu0`-`ttyu3`, on
   whichever is the console): `gettytab` entries `backotter` and

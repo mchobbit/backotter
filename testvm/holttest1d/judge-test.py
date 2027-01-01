@@ -5752,7 +5752,8 @@ class SharedSnapshotIds(unittest.TestCase):
     @system/etc (ID 262 on the source), is a shared snapshot, made after the
     main restore, so after etc.mstack.v/'s subvolumes (263..267) that format
     makes: it gets 268 (load's plan note).  Its ID and its qgroup's are
-    compared as 268; anything else about the IDs still counts."""
+    compared as 268; anything else about the IDs still counts.  Since load
+    makes the live ones first, only its plan says which ID each gets."""
 
     judge = Geli.judge
     # (path, source ID, ID here, a snapshot's origin's path)
@@ -5814,28 +5815,141 @@ class SharedSnapshotIds(unittest.TestCase):
     def more(self, *here):
         return self.SUBS + [(p, a, b, o) for (p, a, o), b in zip(self.MORE, here)]
 
+    AFTER = "a subvolume made after it on the source is made first here"
+    GAP = "too many IDs before it are no subvolume's here"
+    UUID = "2925f3bf-e7f3-40b4-8b04-66046ae6a4c5"
+
+    def planned(self, src, dst, *moves, why=AFTER, uuid=UUID, head="# bko-holt load plan for /mnt/share/layout.json\n"):
+        """judge.py --plan, the plan announcing MOVES ("PATH: ID A on the source, B here")."""
+        with tempfile.TemporaryDirectory() as tmp:
+            s, t, p = (os.path.join(tmp, n) for n in ("src.json", "dst.json", "plan.txt"))
+            for path, d in ((s, src), (t, dst)):
+                with open(path, "w") as f:
+                    json.dump(d, f)
+            with open(p, "w") as f:
+                f.write(f"{head}#\n# Notes:\n" + "".join(f"#   - btrfs {uuid}: {m} ({why})\n" for m in moves) + "\n# ---- partition ----\n")
+            r = subprocess.run([sys.executable, "-I", JUDGE, "--plan", p, s, t], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    def differs(self, subs, *moves, **kw):
+        rc, out = self.planned(self.kde(False, subs), self.kde(True, subs), *moves, **kw)
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"(?m)^DIFF storage\.btrfs\.0\.subvolumes\.\d+\.id")
+        return out
+
+    # cmp1's and cmp2's kdelinux: the live /etc is made first and gets the ID of a snapper
+    # snapshot, which is made last; the newest /etc layer, a snapshot too, keeps its own above it.
+    SNAPPER = "@system/home/tester/.snapshots/1/snapshot"
+    LIVE = [(p, a, 266 if a == 262 else b, o) for p, a, b, o in SUBS] + [(SNAPPER, 266, 268, "@system/home/tester")]
+    ETC = "@system/.etc.1795820164: ID 262 on the source, 266 here"
+    SLOT = SNAPPER + ": ID 266 on the source, 268 here"
+
+    def test_live_first_as_the_plan_says(self):
+        rc, out = self.planned(self.kde(False, self.LIVE), self.kde(True, self.LIVE), self.ETC, self.SLOT)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("(each as load's plan announced it): @system/.etc.1795820164 262 -> 266\n", out)
+
+    def test_a_move_the_plan_has_not(self):
+        """None announced; another ID; another source ID; another filesystem's."""
+        self.differs(self.LIVE)
+        self.differs(self.LIVE, self.SLOT)
+        self.assertIn(".id: 269 -> 266", self.differs(self.LIVE, self.ETC.replace("266", "269")))
+        self.assertNotIn("as load's plan announced", self.differs(self.LIVE, self.ETC.replace("262", "263")))
+        self.differs(self.LIVE, self.ETC, uuid="2925f3bf-0000-40b4-8b04-66046ae6a4c5")
+
+    def test_an_announced_move_that_did_not_happen(self):
+        kept = [(p, a, a, o) for p, a, b, o in self.LIVE]
+        self.assertIn(".id: 266 -> 262", self.differs(kept, self.ETC))
+
+    def test_a_move_load_had_no_reason_for(self):
+        """The plan announces it, and it happened; but no later one was made
+        before it, or it is no snapshot, here or on the source."""
+        last = [s for s in self.SUBS if s[1] <= 262]
+        self.differs(last, self.ETC.replace("266", "268"))
+        above = [s for s in self.SUBS if s[1] < 262] + [("@system/.etc.1795820164", 262, 263, "@system/etc"), ("@system/home/tester", 264, 264, None)]
+        self.differs(above, self.ETC.replace("266", "263"))
+        plain = [(p, a, b, None if a == 262 else o) for p, a, b, o in self.LIVE]
+        self.differs(plain, self.ETC)
+        for src, dst in ((plain, self.LIVE), (self.LIVE, plain)):
+            rc, out = self.planned(self.kde(False, src), self.kde(True, dst), self.ETC)
+            self.assertEqual(rc, 1, out)
+            self.assertNotIn("as load's plan announced", out)
+
+    def test_a_snapper_snapshot_made_before_it(self):
+        """The later one may be snapper's, whose own ID isn't compared."""
+        subs = [s for s in self.SUBS if s[1] < 262] + [("@system/.etc.1795820164", 262, 263, "@system/etc"), (self.SNAPPER, 264, 262, "@system")]
+        rc, out = self.planned(self.kde(False, subs), self.kde(True, subs), self.ETC.replace("266", "263"))
+        self.assertEqual(rc, 0, out)
+
+    def test_too_many_ids_before_it(self):
+        """More than load burns: the next free one, which is lower."""
+        for gap, want in ((4097, 0), (4096, 1)):
+            subs = [s for s in self.SUBS if s[1] < 262] + [("@system/.etc.1795820164", 259 + gap, 259, "@system/etc")]
+            rc, out = self.planned(self.kde(False, subs), self.kde(True, subs), f"@system/.etc.1795820164: ID {259 + gap} on the source, 259 here", why=self.GAP)
+            self.assertEqual(rc, want, out)
+
+    def notes(self, subs):
+        return [f"{p}: ID {a} on the source, {b} here" for p, a, b, _ in subs if a != b]
+
     def test_the_newest_first(self):
-        """Where not all may fit, load makes the newest first."""
-        subs = self.more(269, 270)
-        rc, out = self.judge(self.kde(False, subs), self.kde(True, subs))
+        """Where not all may fit, load makes the newest first.  Only its plan
+        says so: without one, or where it has another order, each is a DIFF."""
+        subs, other = self.more(269, 270), self.more(270, 269)
+        rc, out = self.planned(self.kde(False, subs), self.kde(True, subs), *self.notes(subs))
         self.assertEqual(rc, 0, out)
         self.assertIn("@system/.etc.1795820166 260 -> 270", out)
+        self.differs(subs, *self.notes(other))
+        rc, out = self.judge(self.kde(False, subs), self.kde(True, subs))
+        self.assertEqual(rc, 1, out)
+        rc, out = self.planned(self.kde(False, other), self.kde(True, other), *self.notes(other))
+        self.assertEqual(rc, 0, out)
+
+    def test_what_is_no_plan(self):
+        """It is said, and the strict rule holds, as with none given."""
+        for subs, want in ((self.SUBS, 0), (self.LIVE, 1)):
+            rc, out = self.planned(self.kde(False, subs), self.kde(True, subs), *self.notes(subs), head="ssh: connect to host\n")
+            self.assertEqual(rc, want, out)
+            self.assertIn("no plan to compare the btrfs snapshots' IDs with: ", out)
+
+    @unittest.skipUnless(os.path.exists(os.path.join(HERE, "../../holt/src/load/shared.rs")), "no source of bko-holt here")
+    def test_the_notes_are_loads(self):
+        """A change of load's words, or of the gap it burns, fails here."""
+        text = ""
+        for n in ("shared.rs", "plan.rs", "commands/btrfsplan.rs"):
+            with open(os.path.join(HERE, "../../holt/src/load", n)) as f:
+                text += f.read()
+        for w in ('"{path}: ID {id} on the source, {next} here ({why})"', f'"{self.AFTER}"', f'"{self.GAP}"', "<= 4096;",
+                  '"# bko-holt load plan for {}\\n"', '"#   - {x}\\n"', 'format!("btrfs {uuid}: {n}")'):
+            self.assertIn(w, text)
 
     def test_differences_that_still_count(self):
-        """Not a snapshot; nothing after it on the source; another
-        subvolume past it here; or three moved in neither order."""
+        """With no plan: not a snapshot; nothing after it on the source;
+        another subvolume past it here; or three moved in another order."""
         plain = [(p, a, b, None if p.startswith("@system/.etc") else o) for p, a, b, o in self.SUBS]
         last = [s for s in self.SUBS if s[1] < 262 or s[0].startswith("@system/.etc")]
         past = [(p, a, 269 if a == 263 else b, o) for p, a, b, o in self.SUBS]
-        mixed = self.more(270, 269)
-        for name, subs in (("plain", plain), ("last", last), ("past", past)):
+        for name, subs in (("plain", plain), ("last", last), ("past", past), ("live", self.LIVE), ("mixed", self.more(270, 269)),
+                           ("reversed", self.more(269, 270))):
             rc, out = self.judge(self.kde(False, subs), self.kde(True, subs))
             self.assertEqual(rc, 1, f"{name}: {out}")
             self.assertIn("DIFF storage.btrfs.0.subvolumes", out, name)
             self.assertNotIn("compared with their IDs here", out, name)
-        rc, out = self.judge(self.kde(False, mixed), self.kde(True, mixed))
-        self.assertEqual(rc, 1, out)
-        self.assertNotIn("compared with their IDs here", out)
+
+    @unittest.skipUnless(BASH44, "an empty array under set -u needs bash 4.4 (the Mac has 3.2)")
+    def test_ht1_gives_the_plan(self):
+        with open(os.path.join(HERE, "ht1.sh")) as f:
+            s = f.read()
+        line = re.search(r"(?m)^    local plan=\(\).*$", s)[0]
+        self.assertIn('"${plan[@]}" "${how[@]}" "$jsrc"', s)
+        for text, want in (("x", "--plan\n"), ("", "\n"), (None, "\n")):
+            with tempfile.TemporaryDirectory() as t:
+                os.mkdir(os.path.join(t, "logs"))
+                if text is not None:
+                    with open(os.path.join(t, "logs/rebuild-plan.txt"), "w") as f:
+                        f.write(text)
+                r = subprocess.run(["bash", "-euc", f'R=$1\nf() {{\n{line}\nprintf "%s\\n" "${{plan[@]}}"; }}\nf', "_", t], capture_output=True, text=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual(r.stdout.replace(f"{t}/logs/rebuild-plan.txt\n", ""), want)
 
 
 class EspProxmox(unittest.TestCase):
@@ -8887,7 +9001,7 @@ class SteamOsDumps(unittest.TestCase):
             s = f.read()
         a = s.index("    local preboot=()\n")
         part = s[a:s.index("    # (--reformat first", a)]
-        self.assertIn('judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${how[@]}" "$jsrc"', s[a:a + 1500])
+        self.assertIn('judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${plan[@]}" "${how[@]}" "$jsrc"', s[a:a + 1500])
         for is_, have, want in (("true", ("source", "restored"), ["--steamos-preboot", "restored", "--steamos-source", "source"]),
                                 ("true", ("source",), ["--steamos-source", "source"]), ("true", (), []), ("false", ("source", "restored"), [])):
             with tempfile.TemporaryDirectory() as t:

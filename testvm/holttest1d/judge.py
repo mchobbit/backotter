@@ -5,6 +5,7 @@ exits 1 if any field outside IGNORED differs.
 
 Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-ports] [--reformat MOUNT=TYPE]...
                 [--steamos-preboot DST-ORIGINS.json] [--steamos-source SRC-ORIGINS.json]
+                [--plan LOAD-PLAN.txt]
                 [--grow BYTES | --fit BYTES [--fit-pct PCT | --fit-lv] | --degraded] SRC.json DST.json
        judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--drifted] [--reformat MOUNT=TYPE]...
                [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
@@ -58,6 +59,10 @@ Parrot OS 7 restore's boot chain record (ht1.sh's PARROT_BOOT, parrot-boot.sh)
 to the source's: the LUKS1 key slots, the initrds, /boot's flags and
 compression property, GRUB's cryptomount, the ESP, the console's prompts
 (judge_parrot); the key slots' known difference is a KNOWN line, not a DIFF.
+
+--plan FILE is the plan that load printed for the restore (`load --only plan`).
+Its notes say which btrfs snapshots get another ID here, and which; each must
+have that one, and every other subvolume its own (shared_snapshot_ids).
 
 --grow BYTES is for a restore onto disks BYTES bigger than the source's: a
 disk's size, GPT's last usable LBA and backup header, and the protective MBR's
@@ -2964,42 +2969,101 @@ def _subvol_id(v):
     return i if isinstance(i, int) and not isinstance(i, bool) else None
 
 
-def shared_snapshot_ids(src, dst):
+# A note of load's plan (load/shared.rs, `plan_among`): a snapshot that gets another ID here.
+PLAN_MOVED = re.compile(r"#   - btrfs (\S+): (.+): ID (\d+) on the source, (\d+) here "
+                        r"\((?:a subvolume made after it on the source is made first here|too many IDs before it are no subvolume's here)\)")
+
+
+def plan_moved_ids(path):
+    """{btrfs UUID: {subvolume path: (ID on the source, ID here)}}, as the
+    notes of load's plan at PATH announce them; None, said in a line, when
+    it can't be read or isn't a plan."""
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            lines = f.read().split("\n")
+        if any(x.startswith("# bko-holt load plan for ") for x in lines):
+            out = {}
+            for m in filter(None, map(PLAN_MOVED.fullmatch, lines)):
+                out.setdefault(m[1], {})[m[2]] = (int(m[3]), int(m[4]))
+            return out
+        why = "not load's plan"
+    except OSError as e:
+        why = str(e)
+    print(f"no plan to compare the btrfs snapshots' IDs with: {path}: {why}")
+    return None
+
+
+def btrfs_ids(d):
+    """[{subvolume path: its ID}] of D's btrfs filesystems, snapper's slots
+    too, whose IDs btrfs_by_path takes out."""
+    return [{str(v.get("path") or "").removeprefix("<FS_TREE>/"): v["id"] for v in fs.get("subvolumes") or [] if _subvol_id(v) is not None}
+            for fs in (d.get("storage") or {}).get("btrfs") or []]
+
+
+def moved_as_planned(sa, sb, told, ids_a, ids_b):
+    """{source ID: ID here} that load's plan announced (TOLD: path to both).
+    One is left out, and so a DIFF if it moved, unless its source ID is the
+    dump's, it is a snapshot on both sides, and the move has one of load's two
+    reasons: a subvolume with a later ID on the source has an earlier one here
+    (or isn't here), or more than 4096 IDs before it were free.  IDS_A and
+    IDS_B are btrfs_ids' of the two."""
+    m = {}
+    for p, (a, b) in told.items():
+        if p not in sa or p not in sb or sa[p]["id"] != a or not (sa[p].get("parent_uuid") and sb[p].get("parent_uuid")):
+            continue
+        if a - b > 4096 or any(i > a and ids_b.get(q, 0) < b for q, i in ids_a.items()):
+            m[a] = b
+    return m
+
+
+def moved_unplanned(sa, sb):
+    """The same with no plan to go by, so only what every restore in the
+    source's order gives: each moved subvolume is a snapshot on both sides;
+    every other one's ID is past none of theirs here; each had a subvolume
+    after it on the source; and they keep their source order."""
+    moved = [p for p in sa if p in sb and sa[p]["id"] != sb[p]["id"]
+             and sa[p].get("parent_uuid") and sb[p].get("parent_uuid")]
+    rest_a = [v["id"] for p, v in sa.items() if p not in moved]
+    rest_b = [v["id"] for p, v in sb.items() if p not in moved]
+    if any(sb[p]["id"] <= max(rest_b, default=0) or sa[p]["id"] >= max(rest_a, default=0) for p in moved):
+        return {}
+    if sorted(moved, key=lambda p: sb[p]["id"]) != sorted(moved, key=lambda p: sa[p]["id"]):
+        return {}
+    return {sa[p]["id"]: sb[p]["id"] for p in moved}
+
+
+def shared_snapshot_ids(src, dst, plan=None, ids=None):
     """A btrfs snapshot load makes after the main restore, as a snapshot of
     its restored base so that it shares its extents (a shared snapshot:
     docs/design/btrfs-snapshots.md, restore step 4), gets the next free ID
-    when a subvolume after it on the source was made first, by format: the
-    plan's note "ID 262 on the source, 268 here" (KDE Linux's
-    @system/.etc.EPOCH, a snapshot of @system/etc, before its
-    etc.mstack.v/ subvolumes).  btrfs IDs can't be set, only burnt up to.
+    when a subvolume after it on the source was made first: the plan's note
+    "ID 262 on the source, 268 here" (KDE Linux's @system/.etc.EPOCH, a
+    snapshot of @system/etc, before its etc.mstack.v/ subvolumes).  btrfs
+    IDs can't be set, only burnt up to.  Which ID each gets depends on what
+    load makes first (format's, then the live ones, then the late ones, and
+    those the newest first where not all may fit: docs/design/live-first.md),
+    and a later one may still get its own, above a moved one's (KDE Linux:
+    262 -> 266, and 267 as it was).  The dumps don't say that; the plan does.
+    So with PLAN (plan_moved_ids'; IDS: btrfs_ids of the two dumps), each
+    must have the very ID it announced, and every other its source ID
+    (moved_as_planned).  With none, the strict rule (moved_unplanned).
     Such a subvolume's source ID, and what names it (its level-0 qgroup, a
     qgroup's parents, a subvolume's parent and top_level, the default
-    subvolume), become its ID here, in SRC, where all of this holds for its
-    filesystem: each moved subvolume is a snapshot on both sides; every
-    other subvolume's ID is past none of theirs here (and is compared as
-    usual); each moved one had a subvolume after it on the source; and the
-    moved ones keep their source order, or have exactly the reverse of it
-    (load makes the newest first where not all may fit).  Otherwise nothing
-    changes, and the IDs are DIFFs.  Snapper's slots are btrfs_by_path's.  The (path, source
-    ID, ID here) of each moved."""
+    subvolume), become its ID here, in SRC.  Otherwise nothing changes, and
+    the IDs are DIFFs.  Snapper's slots are btrfs_by_path's.  The (path,
+    source ID, ID here) of each moved."""
     out = []
     pairs = zip((src.get("storage") or {}).get("btrfs") or [], (dst.get("storage") or {}).get("btrfs") or [])
-    for fa, fb in pairs:
+    for n, (fa, fb) in enumerate(pairs):
         sa = {str(v.get("path")): v for v in fa.get("subvolumes") or [] if _subvol_id(v) is not None}
         sb = {str(v.get("path")): v for v in fb.get("subvolumes") or [] if _subvol_id(v) is not None}
-        moved = [p for p in sa if p in sb and sa[p]["id"] != sb[p]["id"]
-                 and sa[p].get("parent_uuid") and sb[p].get("parent_uuid")]
-        if not moved:
+        if plan is None:
+            m = moved_unplanned(sa, sb)
+        else:
+            m = moved_as_planned(sa, sb, plan.get(fa.get("uuid")) or {}, ids[0][n], ids[1][n])
+        if not m:
             continue
-        rest_a = [v["id"] for p, v in sa.items() if p not in moved]
-        rest_b = [v["id"] for p, v in sb.items() if p not in moved]
-        if any(sb[p]["id"] <= max(rest_b, default=0) or sa[p]["id"] >= max(rest_a, default=0) for p in moved):
-            continue
-        order = sorted(moved, key=lambda p: sa[p]["id"])
-        if sorted(moved, key=lambda p: sb[p]["id"]) not in (order, order[::-1]):
-            continue
-        m = {sa[p]["id"]: sb[p]["id"] for p in moved}
-        out += [(p, sa[p]["id"], sb[p]["id"]) for p in sorted(moved, key=lambda p: sb[p]["id"])]
+        out += sorted(((p, v["id"], m[v["id"]]) for p, v in sa.items() if v["id"] in m), key=lambda x: x[2])
         for v in fa.get("subvolumes") or []:
             for k in ("id", "parent", "top_level"):
                 if isinstance(v.get(k), int) and v[k] in m:
@@ -6357,7 +6421,7 @@ def main():
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
     reforms = []
-    preboot = disk = None
+    preboot = disk = plan = None
 # t2-only: bs2
     if "--no-nvram" in sys.argv[1:-2]:   # (blank_nvram(): BackShot2's only)
         sys.argv.remove("--no-nvram")
@@ -6370,7 +6434,7 @@ def main():
         luks_made.append(sys.argv[i + 1])
         del sys.argv[i:i + 2]
 # t2-only-end
-    while sys.argv[1] in ("--steamos-preboot", "--steamos-source", "--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--grow", "--fit", "--fit-pct", "--fit-plan", "--reformat", "--fit-lv"):
+    while sys.argv[1] in ("--steamos-preboot", "--steamos-source", "--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--grow", "--fit", "--fit-pct", "--fit-plan", "--reformat", "--fit-lv", "--plan"):
         if sys.argv[1] in ("--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--fit-lv"):
             flags.add(sys.argv.pop(1))
             continue
@@ -6380,6 +6444,8 @@ def main():
             preboot = steamos_record(sys.argv[2])
         elif sys.argv[1] == "--steamos-source":
             disk = steamos_record(sys.argv[2])
+        elif sys.argv[1] == "--plan":
+            plan = plan_moved_ids(sys.argv[2])
         elif sys.argv[1] == "--grow":
             grow = int(sys.argv[2])
         elif sys.argv[1] == "--fit":
@@ -6401,8 +6467,9 @@ def main():
     degraded = sys.argv[1] == "--degraded"
     if degraded:
         del sys.argv[1]
-    src = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[1]))))
-    dst = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[2]))))
+    src, dst = (md_by_name(illumos_normalise(load_json(p))) for p in sys.argv[1:3])
+    ids = btrfs_ids(src), btrfs_ids(dst)
+    src, dst = btrfs_by_path(src), btrfs_by_path(dst)
     illumos_clones(src, dst)
     for x in zfs_left_out(src, dst):
         print(x)
@@ -6445,10 +6512,11 @@ def main():
     fs_thins = {w for w in fs_thin_lvs(src) & fs_thin_lvs(dst) if (w[0], src_thins[w][1].get("thin_pool")) not in snap_pools}
     fs_pools = fs_thin_pools(src, fs_thins) & fs_thin_pools(dst, fs_thins)
     timeshift = timeshift_left_out(src)
-    shared_moved = shared_snapshot_ids(src, dst)
+    shared_moved = shared_snapshot_ids(src, dst, plan, ids)
     if shared_moved:
         print("btrfs snapshots load made after the main restore, sharing their bases' extents, compared with their IDs here "
-              "(a subvolume after each on the source was made first, by format; load's plan notes it): "
+              + ("(a subvolume after each on the source was made first, by format; load's plan notes it): " if plan is None else
+                 "(each as load's plan announced it): ")
               + ", ".join(f"{p} {a} -> {b}" for p, a, b in shared_moved))
 # t2-only: bs2
     bn = blank_nvram(src, dst) if "--no-nvram" in flags else None

@@ -1104,7 +1104,8 @@ class Step(Compare):
         echo = "import os, sys; print('allowed:', os.environ['TMPDIR'], *sys.argv[1:]); print('differences: 0')"
         files = f"{self.t}/layout.json {self.t}/attempt/after.json"
         for reformat, plan, opts in ((None, None, ""), ("/=xfs\n/home=ext4\n", None, "--reformat /=xfs --reformat /home=ext4 "),
-                                     (None, "#   nvme0n1 -> /dev/vdb: fitted with --fit-largest 75%: 64 GiB\n", "--fit-pct 75 ")):
+                                     (None, "#   nvme0n1 -> /dev/vdb: fitted with --fit-largest 75%: 64 GiB\n",
+                                      f"--plan {self.t}/attempt/plan.txt --fit-pct 75 ")):
             with self.subTest(opts):
                 out, _ = self.step(self.drive(layout=echo), {}, {}, reformat=reformat, plan=plan)
                 self.assertIn(f"        allowed: {self.t}/attempt {opts}{files}\n", out)

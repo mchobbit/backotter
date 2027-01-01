@@ -708,6 +708,8 @@ if [[ -s $ATTEMPT/reformat ]]; then
         layout_args+=(--reformat "$m=$ty")
     done <"$ATTEMPT/reformat"
 fi
+# The IDs load's plan gives the btrfs snapshots it makes after the restore.
+[[ ! -s $ATTEMPT/plan.txt ]] || layout_args+=(--plan "$ATTEMPT/plan.txt")
 # bs1-restore --fit-largest, onto a disk of another size: the PCT, as load's
 # plan says it fitted the layout (nothing on a disk of the source's size).
 fit=$(sed -n 's/^# .*: fitted with --fit-largest \([0-9]*\)%: .*/\1/p' "$ATTEMPT/plan.txt" 2>/dev/null | head -n 1)

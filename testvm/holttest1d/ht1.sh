@@ -5471,7 +5471,7 @@ phase_rebuild() {
     # (bs2: the preparation's repository bound again for a run from here on, and
     # the chmod kept out of it: read-only, the preparation's; ht1-bs2.sh.)
     if [[ $VARIANT == bs2 ]]; then bs2_repo_again || return; bs2_share_readable; else chmod -R a+rX "$S"; fi
-    rm -f "$R/rescuer.qcow2" "${dst[@]}"
+    rm -f "$R/rescuer.qcow2" "$R/logs/rebuild-plan.txt" "${dst[@]}"   # (verify judges by this rebuild's plan only)
     if [[ $VARIANT == img ]]; then
         qemu-img create -q -f qcow2 -b "$RESCUER_IMG" -F raw "$R/rescuer.qcow2" 16G
         rm -f "$R/img-key" "$R/img-key.pub"; ssh-keygen -q -t ed25519 -N '' -C ht1-img -f "$R/img-key" || { bad "rescue image: no run key"; return; }
@@ -5703,12 +5703,10 @@ PY
     # t2-only-end
     local stages=()
     # oneshot: the whole rebuild as one command; `status` after it must show
-    # every stage it can see done.
-    if [[ $VARIANT == oneshot ]]; then stages=(oneshot)
-    else
-        read -ra stages < <(ht_load_stages "$R/logs/rebuild-plan.txt" sshk "$rkey" "$RHOLT load /mnt/share/layout.json ${map[*]} ${repo[*]} --only plan")
-        ((${#stages[@]})) || { harness "load's plan couldn't be read: ssh got no answer (logs/rebuild-plan.txt)"; kept_or_down; return; }
-    fi
+    # every stage it can see done.  (Its plan is read too: verify's judge.py --plan.)
+    read -ra stages < <(ht_load_stages "$R/logs/rebuild-plan.txt" sshk "$rkey" "$RHOLT load /mnt/share/layout.json ${map[*]} ${repo[*]} --only plan")
+    ((${#stages[@]})) || { harness "load's plan couldn't be read: ssh got no answer (logs/rebuild-plan.txt)"; kept_or_down; return; }
+    [[ $VARIANT != oneshot ]] || stages=(oneshot)
     # HT_RESUME: close after restore, Go on by opening (goon: status's
     # resume.stages, run in its place), then a reboot and Go on by opening
     # again (reboot: open under --json, then the stages after it).
@@ -6267,8 +6265,11 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
     local preboot=()
     ! steamos_is || [[ ! -s $R/logs/restored-steamos-origins.json ]] || preboot=(--steamos-preboot "$R/logs/restored-steamos-origins.json")
     ! steamos_is || [[ ! -s $R/logs/source-steamos-origins.json ]] || preboot+=(--steamos-source "$R/logs/source-steamos-origins.json")
+    # The IDs load's plan gives the btrfs snapshots it makes after the restore.
+    # (None with bko-rescue, whose restore is no stage of ours.)
+    local plan=(); [[ ! -s $R/logs/rebuild-plan.txt ]] || plan=(--plan "$R/logs/rebuild-plan.txt")
     # (--reformat first: --degraded has to come right before the dumps.)
-    if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
+    if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${plan[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"
     else
         bad "the dumps differ: $(grep -c '^DIFF' "$R/logs/judge.txt") fields (logs/judge.txt)"

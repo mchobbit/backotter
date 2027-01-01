@@ -4486,7 +4486,8 @@ It needs only the two files, so an attempt that is over can be compared too:
 
     testvm/realworld/backshot1/bs1-layout RUN/layout.json RUN/restores/STAMP/after.json
 
-with `--reformat MOUNT=TYPE` for each line of the attempt's `reformat`, and
+with `--reformat MOUNT=TYPE` for each line of the attempt's `reformat`,
+`--plan RUN/restores/STAMP/plan.txt` (the IDs load gave btrfs snapshots), and
 `--fit-pct PCT` if its `plan.txt` says `fitted with --fit-largest PCT%`.
 
 Of the 80 pairs of dumps kept from 2026-11-16 to 2026-12-21 (on Bigfoot), 54

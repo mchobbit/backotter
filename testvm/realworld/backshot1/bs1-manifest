@@ -3984,6 +3984,14 @@ META_EXPECTED = [
     # (gentoo-2.18-20261201-135939; docs/design/gentoo-finish.md).
     (r"boot/initramfs-[^/]+\.img", "load's dracut made the initramfs again, 0600",
      lambda a, b, moved: written_again(a, b) and became(moved, "0o100644", "0o100600")),
+    # load's log-copy puts this restore's log over the one a source that was
+    # itself restored has: its directory 0700 and the file 0600, where a
+    # bko-holt before 2026-11-22 (a9de440cb) had left 0755 and 0644
+    # (aerynos-2026.11-20261118-165316 and ubuntu-26.10-20261119-061810).
+    (r"var/log/bko-holt", "load's log-copy made its log's directory 0700",
+     lambda a, b, moved: written_again(a, b) and became(moved, "0o40755", "0o40700")),
+    (r"var/log/bko-holt/load\.log", "load's log-copy replaced an older bko-holt's log, 0600",
+     lambda a, b, moved: written_again(a, b) and became(moved, "0o100644", "0o100600")),
     # What load's grub-install makes anew has no entry: load gives it back the
     # source's metadata (bko-holt grub-meta), only its content and times move.
 ]

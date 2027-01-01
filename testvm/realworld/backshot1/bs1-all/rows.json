@@ -159,7 +159,7 @@
     "selinux"
    ],
    "est_min": 50,
-   "notes": "cycle refuses ostree: steps mode. check-boot of the default deployment only; the rollback isn't booted (Q7).",
+   "notes": "cycle refuses ostree: steps mode. check-boot of the default deployment only; the rollback isn't booted (Q7). selinux excuses the image's own denials (tuned's chcon, mac_admin).",
    "mode": "steps",
    "halves": [
     "A",

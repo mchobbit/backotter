@@ -180,6 +180,18 @@ fn carry_out(cmd: Command) -> Result<Exit, Stop> {
         Command::StickRepair { stick } => {
             stick::cmd::repair_this_machine(stick.as_deref(), &mut Report::default())?;
         }
+        Command::StickWrite {
+            image,
+            manifest,
+            device,
+        } => {
+            let ask = stick::image::Ask {
+                image: image.into(),
+                manifest: manifest.map(Into::into),
+                device,
+            };
+            return stick::image::write_this_machine(&ask, &mut Report::default());
+        }
         Command::Check { full, repair } => {
             run::check_this_machine(full, repair, &mut Report::default())?;
         }

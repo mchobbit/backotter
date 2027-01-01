@@ -116,7 +116,10 @@ class GuestPart(unittest.TestCase):
 class MakeTestRelease(unittest.TestCase):
     def test_usage(self):
         for args, say in ((["OUT"], "usage:"), (["--arm64"], "--arm64 HOST"), (["--arm64", "-oProxyCommand=x", "OUT", "0.9.1"], "--arm64 HOST"),
-                          (["--arm64", "m@host; ls", "OUT", "0.9.1"], "--arm64 HOST"), (["--arm64", "m@host", "OUT"], "usage:")):
+                          (["--arm64", "m@host; ls", "OUT", "0.9.1"], "--arm64 HOST"), (["--arm64", "m@host", "OUT"], "usage:"),
+                          (["--image"], "--image FILE"), (["--image", "/nowhere.img", "OUT", "0.9.1"], "not '/nowhere.img'"),
+                          (["--image", TESTVM, "OUT", "0.9.1"], "--image FILE"), (["--image", __file__, "OUT"], "usage:"),
+                          (["--image", __file__, "--arm64", "x", "OUT", "0.9.1"], "--arm64 HOST"), (["--images", __file__, "OUT", "0.9.1"], "unknown: --images")):
             r = subprocess.run(["bash", os.path.join(TESTVM, "make-test-release.sh"), *args], capture_output=True, text=True)
             self.assertEqual((r.returncode, say in r.stderr), (2, True), (args, r.stderr))
 

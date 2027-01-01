@@ -287,6 +287,7 @@ bko-backup run [--dry-run] [--json] [--no-stick]
 bko-backup status [--json]
 bko-backup stick [--stick ID] [--allow-fixed-disk /dev/X]
 bko-backup stick repair [--stick ID]
+bko-backup stick write [--manifest FILE] [--device /dev/X] IMAGE
 bko-backup check [--full] [--repair]
 bko-backup prune [--dry-run]
 bko-backup verify-release [--older] [--list] MANIFEST [FILE...]
@@ -321,6 +322,11 @@ bko-backup --version [--json]
   config partition; `stick.json` written again when it alone is bad;
   else, or when that fails, a reformat, only after the user types `YES`
   (stick-config.md, "Repairing the config partition").
+- `stick write`: ERASES a USB stick and writes a signed rescue image to it, after the
+  user types `ERASE` at a terminal; compares it, and puts a BackOtter stick's own
+  settings and records back.  Then `stick`, when setup was done.  It needs no setup.
+  Its 5 means: the image is good, but the settings or this computer's record aren't on
+  the stick (distribution.md, "Writing the USB stick" and "Built (DI5)").
 - `check`: `check --read-data` of the newest snapshot (`--full`: of the
   whole repository).  Never untags anything.  `--repair`: the damaged
   repository path (Run step 13, open question 19).

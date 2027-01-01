@@ -37,6 +37,7 @@ use bko_holt::json::Value;
 use bko_holt::mounts::{Mount, parse_mountinfo};
 use bko_holt::stick::Marker;
 use bko_holt::sys::Sys;
+use std::path::Path;
 
 /// The command line's choice of stick.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -80,6 +81,9 @@ pub struct Disk {
     pub parts: Vec<Part>,
     /// Why it is in use (condition 3), one phrase each; none: it isn't.
     pub in_use: Vec<String>,
+    /// Where it is mounted: the places of the first phrases of `in_use`, in
+    /// their order.
+    pub mounted: Vec<String>,
 }
 
 impl Disk {
@@ -233,7 +237,7 @@ fn disk(sys: &Sys, name: String, mounts: &[Mount], swaps: &[String]) -> Option<D
     };
     let mut nodes = vec![node(&name, &devno)];
     nodes.extend(parts.iter().map(|p| node(&p.name, &p.devno)));
-    let in_use = uses(sys, &nodes, mounts, swaps);
+    let (in_use, mounted) = uses(sys, &nodes, mounts, swaps);
     let udev_trimmed = |key| {
         udev(sys, &devno, key)
             .map(|v| v.trim().to_string())
@@ -248,14 +252,38 @@ fn disk(sys: &Sys, name: String, mounts: &[Mount], swaps: &[String]) -> Option<D
             .read_trim(&format!("{base}/device/model"))
             .or_else(|| udev_trimmed("ID_MODEL")),
         serial: udev_trimmed("ID_SERIAL_SHORT")
-            .or_else(|| sys.read_trim(&format!("{base}/device/serial"))),
+            .or_else(|| sys.read_trim(&format!("{base}/device/serial")))
+            .or_else(|| usb_serial(sys, &base)),
         removable: sys.read_u64(&format!("{base}/removable")) == Some(1),
         usb,
         parts,
         in_use,
+        mounted,
         devno,
         name,
     })
+}
+
+/// The serial of the USB device that the disk at BASE is on, for a system
+/// without udev.
+fn usb_serial(sys: &Sys, base: &str) -> Option<String> {
+    let link = sys.readlink(base)?;
+    let disk = Path::new("/sys").join(link.trim_start_matches("../"));
+    // Only the first one up: above it are its hub and the USB controller.
+    let device = disk
+        .ancestors()
+        .map(|p| p.display().to_string())
+        .find(|p| sys.exists(&format!("{p}/idVendor")))?;
+    let serial = sys.read_trim(&format!("{device}/serial"))?;
+    // The device's own words, which go to the terminal: as udev, no white space or controls.
+    let plain = |c: char| {
+        if c.is_whitespace() || c.is_control() {
+            '_'
+        } else {
+            c
+        }
+    };
+    Some(serial.chars().map(plain).collect())
 }
 
 /// The partitions of the disk at BASE in sysfs, by number.
@@ -286,10 +314,17 @@ struct Node<'a> {
 }
 
 /// Why the disk of NODES (itself, then its partitions) is in use, one
-/// phrase each (condition 3).
-fn uses(sys: &Sys, nodes: &[Node<'_>], mounts: &[Mount], swaps: &[String]) -> Vec<String> {
+/// phrase each (condition 3), and the places where it is mounted, whose
+/// phrases come first.
+fn uses(
+    sys: &Sys,
+    nodes: &[Node<'_>],
+    mounts: &[Mount],
+    swaps: &[String],
+) -> (Vec<String>, Vec<String>) {
     // autorewritten
     let mut why = Vec::new();
+    let mut places = Vec::new();
     for m in mounts {
         // By its source too: a btrfs mount has a device number of its own.
         let mounted = nodes
@@ -300,6 +335,7 @@ fn uses(sys: &Sys, nodes: &[Node<'_>], mounts: &[Mount], swaps: &[String]) -> Ve
             // A mount older than the tool's namespace is in both tables.
             if !why.contains(&phrase) {
                 why.push(phrase);
+                places.push(m.target.clone());
             }
         }
     }
@@ -317,7 +353,7 @@ fn uses(sys: &Sys, nodes: &[Node<'_>], mounts: &[Mount], swaps: &[String]) -> Ve
     }
     // Two holders' names that aren't UTF-8 can read the same.
     why.dedup();
-    why
+    (why, places)
 }
 
 /// The ISO 9660 primary volume descriptor's signature, 32769 bytes in.
@@ -362,6 +398,18 @@ pub fn find(m: &mut dyn Media, ask: &Ask, level: Level) -> Finding {
         }
     }
     found
+}
+
+/// The image marker of the disk D; None: it has none.
+///
+/// # Errors
+///
+/// As `marker_on`'s.
+pub(super) fn marker_of(m: &mut dyn Media, d: &Disk) -> Result<Option<Marker>, String> {
+    let Some(p1) = iso_partition(m.sys(), d) else {
+        return Ok(None);
+    };
+    Ok(marker_on(m, &p1)?.map(|(marker, _)| marker))
 }
 
 /// The image marker on the ISO 9660 of P1, and the same as a document;
@@ -782,7 +830,7 @@ mod tests {
     use bko_holt::fatfs::testimg::{Geometry, Node, dir, fat, file};
     use bko_holt::testutil::Tree;
     use std::cell::Cell;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     /// The fixture's first stick as said, plugged in as sdc.
     const SDC: &str = "/dev/sdc (Cruzer Blade, 0.0 GB, serial AA0001)";
@@ -874,7 +922,7 @@ mod tests {
         fn mkfs(&mut self, dev: &str, _label: &str, _serial: &str) -> Result<(), String> {
             panic!("mkfs {dev}")
         }
-        fn confirm(&mut self, prompt: &str) -> bool {
+        fn confirm(&mut self, prompt: &str, _word: &str) -> bool {
             panic!("confirm {prompt}")
         }
         fn new_uuid(&mut self) -> Result<String, String> {
@@ -1006,6 +1054,35 @@ mod tests {
         }
     }
 
+    /// Alpine's: no udev, and `device/serial` can't be read.
+    #[test]
+    fn a_usb_disks_serial_without_udev() {
+        let tree = Tree::new("bko-backup-serial");
+        let sys = Sys::sysroot(tree.root(), true);
+        let controller = "/sys/devices/pci0000:00/0000:00:1c.0/usb2";
+        let device = format!("{controller}/2-1");
+        let disk = format!("{device}/2-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb");
+        tree.file(&format!("{disk}/dev"), "8:16\n")
+            // (A folder: it can't be read.)
+            .dir(&format!("{disk}/device/serial"))
+            .file(&format!("{controller}/idVendor"), "1d6b\n")
+            .file(&format!("{controller}/serial"), "0000:00:1c.0\n")
+            .file(&format!("{device}/idVendor"), "46f4\n")
+            .symlink("/sys/block/sdb", &disk.replacen("/sys", "..", 1));
+        let serial = || the_disk(&sys).serial;
+        assert_eq!(serial(), None, "not the controller's");
+        for (text, want) in [
+            (" \n", None),
+            ("BLANK1\n", Some("BLANK1")),
+            (" A\x1b[2J \u{e9}\n", Some("A_[2J_\u{e9}")),
+        ] {
+            tree.file(&format!("{device}/serial"), text);
+            assert_eq!(serial().as_deref(), want, "{text:?}");
+        }
+        tree.file("/run/udev/data/b8:16", "E:ID_SERIAL_SHORT=udev-1\n");
+        assert_eq!(serial().as_deref(), Some("udev-1"), "udev's first");
+    }
+
     #[test]
     fn udevs_first_line_of_a_key_decides() {
         // autorewritten
@@ -1063,6 +1140,7 @@ mod tests {
                 "/dev/sdb2 is part of a ZFS pool",
             ]
         );
+        assert_eq!(the_disk(&sys).mounted, ["/by number", "/by-name", "/whole"]);
     }
 
     #[test]
@@ -1834,6 +1912,7 @@ mod tests {
                 usb: true,
                 parts: Vec::new(),
                 in_use: Vec::new(),
+                mounted: Vec::new(),
             },
             marker: bko_holt::stick::parse_marker(&fixture::marker()).unwrap(),
             marker_doc: Value::Null,

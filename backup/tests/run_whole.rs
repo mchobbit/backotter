@@ -32,6 +32,9 @@
     reason = "one run after another, as a machine makes them"
 )]
 
+#[path = "data/release/offer.rs"]
+mod offer;
+
 use bko_backup::exit::{Exit, Stop};
 use bko_backup::installid::InstallId;
 use bko_backup::run::report::Report;
@@ -345,6 +348,19 @@ fn stick_written(t: &mut Test, r: &Rustic, rep: &Report, seq: u64) {
         rep2.stick.as_ref().and_then(|v| v.get_str("answer")),
         Some("up_to_date")
     );
+}
+
+/// `stick write` on T's stick, which ends well: what it says at its end.
+fn image_written(t: &mut Test) -> Vec<String> {
+    let fx = t.stick.as_mut().unwrap();
+    fx.set_removable("sdc", true);
+    fx.yes = true;
+    let offer = offer::Offer::new();
+    let (done, mut said) = offer.write_file(t, &offer.image);
+    assert!(matches!(done, Ok(Exit::Checked)), "{done:?} {said:?}");
+    let disk = std::fs::read(t.stick.as_ref().unwrap().tree.p("/dev/sdc")).unwrap();
+    assert!(disk.starts_with(&offer::image()));
+    said.split_off(said.len() - 2)
 }
 
 /// The stick, holding backup SEQ, given a later copy of this repository's
@@ -787,6 +803,17 @@ fn whole_runs() {
     write(&tree.join("boot/efi/EFI/BOOT/BOOTX64.EFI"), &noise(6, 4096));
     write(&tree.join("var/lib/dpkg/status"), b"Package: base-files\n");
 
+    // The rescue image on a stick, before any backup.
+    t.stick = Some(stick_fixture());
+    assert_eq!(
+        image_written(&mut t),
+        [
+            "There is no checked backup yet. The next one writes this computer's record to the stick, if it is plugged in.",
+            "You can take the stick out. Try it once: start this computer from it."
+        ]
+    );
+    t.stick = None;
+
     // A dry run: nothing written.
     let (d, rep) = run(&mut t, true);
     assert_eq!(code(&d), Exit::Checked, "{d:?}");
@@ -1103,6 +1130,13 @@ fn whole_runs() {
     assert_eq!(seq(&paths.state), before + 1);
     stick_written(&mut t, &r, &rep, before + 1);
     later_on_the_stick(&mut t, &r, before + 1);
+    // The rescue image on another stick: with the newest backup's record.
+    t.stick = Some(stick_fixture());
+    image_written(&mut t);
+    let files = t.stick.as_ref().unwrap().files("sdc");
+    let record = &files[&format!("backotter/machines/{ID_A}/system.json")];
+    let record = bko_holt::json::parse(std::str::from_utf8(record).unwrap()).unwrap();
+    assert!(record.get_u64("sequence") > Some(before), "{before}");
     t.stick = None;
 
     // Partial: a file it can't read (not as root).

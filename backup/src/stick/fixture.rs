@@ -10,6 +10,11 @@
 //! fixture changes them.  A mount hands out the folder, and the unmount packs
 //! it into the image again: what find.rs, `copy_of` and bko-holt's `stick`
 //! document then read is what the write left, through the FAT reader.
+//!
+//! The whole disk in `/dev` is a file of its own, all zeros: `take` gives it to
+//! `stick write`, and `reread` makes the partitions of a stick never written,
+//! or none, by whether anything was written to its start.  (A `ReadOnly` one
+//! keeps those it has.)
 
 #![allow(
     clippy::unwrap_used,
@@ -18,7 +23,8 @@
     reason = "test fixtures: a setup failure fails the test"
 )]
 
-use super::find::{Ask, Level, Stick};
+use super::find::{Ask, Disk, Level, Stick};
+use super::raw::Taken;
 use super::{Media, StickJsonStep};
 use bko_holt::bytes::MemSource;
 use bko_holt::fatfs::testimg::{Node, dir, fat16, file};
@@ -102,6 +108,16 @@ pub enum Busy {
     Claimed,
 }
 
+/// How a disk takes what is written to it (`take`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flash {
+    Good,
+    /// Every write fails.
+    ReadOnly,
+    /// It takes all, and reads as zeros.
+    Forgets,
+}
+
 /// How a config partition differs from the image's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadFat {
@@ -141,6 +157,8 @@ pub struct Fixture {
     read: Vec<String>,
     /// The config partitions, by their devices.
     parts: BTreeMap<String, Part>,
+    /// How each stick is attached, and its minor device number.
+    disks: BTreeMap<String, (StickKind, u32)>,
     mounted: Option<String>,
     /// The mounts made.
     log: Vec<String>,
@@ -177,6 +195,23 @@ pub struct Fixture {
     /// Run once, after the next unmount (a sector that doesn't keep what
     /// was written to it).
     pub after_unmount: Option<AtConfirm>,
+    /// Whether a person is at the terminal.
+    pub terminal: bool,
+    /// The word that the last `confirm` asked for.
+    pub word: String,
+    /// Where `resolve` leads, by the link.
+    pub links: BTreeMap<String, String>,
+    /// The places `unmount_for_all` was asked for.
+    pub closed: Vec<String>,
+    /// What `unmount_for_all` fails with.
+    pub close_fails: Option<String>,
+    /// Run once, at the next `unmount_for_all`, before it does anything.
+    pub at_close: Option<AtConfirm>,
+    /// Run once, at the next `take`, when the disk is open.
+    pub at_take: Option<AtConfirm>,
+    pub flash: Flash,
+    /// What `reread` fails with when it is to wait for partitions.
+    pub reread_fails: Option<String>,
 }
 
 /// The name of DISK's partition N: `sdc3`, but `loop7p3` after a digit.
@@ -293,6 +328,7 @@ impl Fixture {
             markers: BTreeMap::new(),
             read: Vec::new(),
             parts: BTreeMap::new(),
+            disks: BTreeMap::new(),
             mounted: None,
             log: Vec::new(),
             free: 200 << 20,
@@ -310,6 +346,15 @@ impl Fixture {
             stick_json_steps: Vec::new(),
             unmount_fails: false,
             after_unmount: None,
+            terminal: true,
+            word: String::new(),
+            links: BTreeMap::new(),
+            closed: Vec::new(),
+            close_fails: None,
+            at_close: None,
+            at_take: None,
+            flash: Flash::Good,
+            reread_fails: None,
         };
         fx.add_stick(disk, kind, None);
         fx
@@ -320,8 +365,9 @@ impl Fixture {
     /// a loop device has none.
     pub fn add_stick(&mut self, disk: &str, kind: StickKind, id: Option<&str>) {
         // autorewritten
-        let major = if kind == StickKind::Loop { 7 } else { 8 };
         let minor = self.next_devno;
+        self.disks.insert(disk.into(), (kind, minor));
+        let major = Self::major(kind);
         // Room for its partitions' numbers, as sd disks have it.
         self.next_devno += 16;
         let base = format!("/sys/block/{disk}");
@@ -342,10 +388,11 @@ impl Fixture {
         tree.file(&format!("{base}/dev"), format!("{major}:{minor}\n"))
             .file(&format!("{base}/size"), format!("{sectors}\n"))
             .file(&format!("{base}/removable"), format!("{removable}\n"))
-            .dir(&format!("{base}/holders"))
-            .file(&format!("/dev/{disk}"), "");
+            .dir(&format!("{base}/holders"));
+        self.zeros(&format!("/dev/{disk}"), sectors * 512);
+        let tree = &self.tree;
         if kind != StickKind::Loop {
-            let serial = if self.parts.is_empty() {
+            let serial = if self.disks.len() == 1 {
                 "AA0001"
             } else {
                 "BB0001"
@@ -356,7 +403,25 @@ impl Fixture {
                     format!("E:ID_SERIAL_SHORT={serial}\n"),
                 );
         }
+        self.add_partitions(disk, id);
+    }
 
+    fn major(kind: StickKind) -> u32 {
+        if kind == StickKind::Loop { 7 } else { 8 }
+    }
+
+    /// The file P, BYTES zeros that take no room.
+    fn zeros(&self, p: &str, bytes: u64) {
+        self.tree.file(p, "");
+        let file = std::fs::File::options().write(true).open(self.tree.p(p));
+        file.unwrap().set_len(bytes).unwrap();
+    }
+
+    /// DISK's partitions, those of a new stick but for its `stick_id` ID.
+    fn add_partitions(&mut self, disk: &str, id: Option<&str>) {
+        let (kind, minor) = self.disks[disk];
+        let (major, base) = (Self::major(kind), format!("/sys/block/{disk}"));
+        let tree = &self.tree;
         // Puts partition N in sysfs, and gives its device number.
         let partition = |n: u32, sectors: u64| {
             let at = format!("{base}/{}", part_name(disk, n));
@@ -383,6 +448,7 @@ impl Fixture {
         tree.file(&p1, iso);
         self.markers.insert(p1, Some(marker()));
         partition(2, 1024);
+        self.zeros(&format!("/dev/{}", part_name(disk, 2)), 1024 * 512);
         partition(3, SECTORS);
 
         let config = Part {
@@ -394,6 +460,65 @@ impl Fixture {
         let dev = Self::config_dev(disk);
         self.parts.insert(dev.clone(), config);
         self.pack(&dev);
+    }
+
+    /// DISK's partitions gone, a test's own too, as `reread` finds a disk whose
+    /// start is zeros.
+    pub fn drop_partitions(&mut self, disk: &str) {
+        let base = format!("/sys/block/{disk}");
+        for name in self.sys.list(&base) {
+            let at = format!("{base}/{name}");
+            if !self.sys.exists(&format!("{at}/partition")) {
+                continue;
+            }
+            let dev = format!("/dev/{name}");
+            let devno = self.sys.read_trim(&format!("{at}/dev")).unwrap();
+            let _ = std::fs::remove_file(self.tree.p(&format!("/run/udev/data/b{devno}")));
+            let _ = std::fs::remove_file(self.tree.p(&dev));
+            std::fs::remove_dir_all(self.tree.p(&at)).unwrap();
+            self.markers.remove(&dev);
+            self.parts.remove(&dev);
+        }
+    }
+
+    /// DISK's partition N made to hold B, whatever is there now: no stick's.
+    pub fn set_partition(&mut self, disk: &str, n: u32, b: &[u8]) {
+        let (kind, minor) = self.disks[disk];
+        let name = part_name(disk, n);
+        let at = format!("/sys/block/{disk}/{name}");
+        let devno = format!("{}:{}\n", Self::major(kind), minor + n);
+        self.tree
+            .file(&format!("{at}/dev"), devno)
+            .file(&format!("{at}/partition"), format!("{n}\n"))
+            .file(&format!("{at}/size"), format!("{}\n", b.len() / 512))
+            .dir(&format!("{at}/holders"))
+            .file(&format!("/dev/{name}"), b);
+    }
+
+    /// DISK's partition N mounted at AT, as TABLE (`self` or `1`) has it.
+    pub fn mounted_at(&mut self, table: &str, disk: &str, n: u32, at: &str) {
+        let table = format!("/proc/{table}/mountinfo");
+        let (_, minor) = self.disks[disk];
+        let dev = format!("/dev/{}", part_name(disk, n));
+        let mounts = self.sys.read(&table).unwrap_or_default();
+        let line = format!("77 22 8:{} / {at} rw - vfat {dev} rw\n", minor + n);
+        self.tree.file(&table, mounts + &line);
+    }
+
+    /// The machine with another stick: DISK, removable and on USB, its one
+    /// partition a FAT labelled LABEL that holds NODES.
+    pub fn with_fat(disk: &str, label: &str, nodes: &[Node]) -> Self {
+        let mut fx = Fixture::with_stick(disk, StickKind::Usb);
+        fx.set_removable(disk, true);
+        fx.drop_partitions(disk);
+        fx.set_partition(disk, 1, &fat16(8192, 7, label, nodes));
+        fx
+    }
+
+    /// DISK as sysfs has it: removable, or not.
+    pub fn set_removable(&mut self, disk: &str, is: bool) {
+        let at = format!("/sys/block/{disk}/removable");
+        self.tree.file(&at, format!("{}\n", u8::from(is)));
     }
 
     /// The device of DISK's config partition.
@@ -694,8 +819,77 @@ impl Media for Fixture {
         Ok(())
     }
 
-    fn confirm(&mut self, prompt: &str) -> bool {
+    fn at_terminal(&self) -> bool {
+        self.terminal
+    }
+
+    fn resolve(&self, dev: &str) -> String {
+        self.links.get(dev).map_or(dev, String::as_str).to_string()
+    }
+
+    fn unmount_for_all(&mut self, at: &str) -> Result<(), String> {
+        if let Some(meanwhile) = self.at_close.take() {
+            meanwhile(self);
+        }
+        self.closed.push(at.into());
+        if let Some(why) = &self.close_fails {
+            return Err(why.clone());
+        }
+        for table in ["/proc/self/mountinfo", "/proc/1/mountinfo"] {
+            let Some(text) = self.sys.read(table) else {
+                continue;
+            };
+            let is_there = |l: &&str| l.split(' ').nth(4) != Some(at);
+            let left: Vec<&str> = text.lines().filter(is_there).collect();
+            self.tree.file(table, left.join("\n") + "\n");
+        }
+        Ok(())
+    }
+
+    /// Refused, as by Linux's `O_EXCL`, while anything uses the disk.
+    fn take(&mut self, d: &Disk) -> Result<Taken, String> {
+        let dev = format!("/dev/{}", d.name);
+        let now = super::find::disks(&self.sys, None);
+        let used = now.iter().any(|n| n.name == d.name && !n.in_use.is_empty());
+        if used || self.claimed.contains(&dev) {
+            return Err("is in use: mounted or held".into());
+        }
+        let path = self.tree.p(&dev);
+        let open = |write| std::fs::File::options().read(true).write(write).open(&path);
+        let (lock, io) = (open(false), open(self.flash != Flash::ReadOnly));
+        let (lock, io) = (lock.unwrap(), io.unwrap());
+        lock.try_lock().unwrap();
+        if let Some(meanwhile) = self.at_take.take() {
+            meanwhile(self);
+        }
+        let back = if self.flash == Flash::Forgets {
+            self.zeros("/forgotten", d.bytes);
+            self.tree.p("/forgotten")
+        } else {
+            path
+        };
+        let seq = self.tree.p(&format!("/sys/block/{}/diskseq", d.name));
+        Ok(Taken::new(lock, io, back, d.bytes, seq))
+    }
+
+    fn reread(&mut self, d: &Disk, parts: bool) -> Result<(), String> {
+        if self.flash == Flash::ReadOnly {
+            return Ok(());
+        }
+        let disk = std::fs::read(self.tree.p(&format!("/dev/{}", d.name))).unwrap();
+        self.drop_partitions(&d.name);
+        if disk[..4096].iter().any(|&b| b != 0) {
+            self.add_partitions(&d.name, None);
+        }
+        match &self.reread_fails {
+            Some(why) if parts => Err(why.clone()),
+            _ => Ok(()),
+        }
+    }
+
+    fn confirm(&mut self, prompt: &str, word: &str) -> bool {
         self.asked.push(prompt.into());
+        self.word = word.into();
         if let Some(meanwhile) = self.at_confirm.take() {
             meanwhile(self);
         }
@@ -822,7 +1016,7 @@ mod tests {
     fn the_machine_with_a_stick_of_each_kind() {
         // autorewritten
         let system = [
-            r#"/dev: nvme0n1=4096 bytes nvme0n1p1=2048 bytes sdc1=34816 bytes sdc3=16777216 bytes sdc="""#,
+            r"/dev: nvme0n1=4096 bytes nvme0n1p1=2048 bytes sdc1=34816 bytes sdc2=524288 bytes sdc3=16777216 bytes sdc=18907136 bytes",
             r#"/proc/self: mountinfo="22 1 259:1 / / rw,relatime - ext4 /dev/nvme0n1p1 rw\n""#,
             r#"/proc: swaps="Filename\tType\tSize\tUsed\tPriority\n""#,
             r#"/sys/block/nvme0n1/device: model="Samsung SSD 990 PRO 1TB\n""#,
@@ -1005,9 +1199,9 @@ mod tests {
 
         // The closure comes after the prompt and before the answer, once.
         fx.at_confirm = Some(Box::new(|fx| fx.yes = fx.asked == ["Sure?"]));
-        assert!(fx.confirm("Sure?"));
+        assert!(fx.confirm("Sure?", "YES"));
         fx.yes = false;
-        assert!(!fx.confirm("Again?"));
+        assert!(!fx.confirm("Again?", "YES"));
         assert_eq!(fx.asked, ["Sure?", "Again?"]);
     }
 

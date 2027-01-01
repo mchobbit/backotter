@@ -11,6 +11,8 @@
 //!   fixed disk, written by a file-copying tool, repartitioned or
 //!   reformatted, another machine's copy there, or a later one of this
 //!   machine's repository), 1 failed.
+//!   (`bko-backup stick write` does the same once its image is on the stick:
+//!   `stick_started`.)
 //! - `bko-backup stick repair [--stick ID]`: the same checks as a write,
 //!   but of the config partition's number and size only; `fsck.vfat -a`,
 //!   then `-n` to see it is clean, and the label, serial and `stick.json`
@@ -44,7 +46,7 @@ fn failed(code: &'static str, why: impl std::fmt::Display) -> Stop {
     Stop::new(Exit::Failed, code, why.to_string())
 }
 
-fn no_media() -> Stop {
+pub(super) fn no_media() -> Stop {
     failed("internal", "this host has no sticks to look for")
 }
 
@@ -426,8 +428,17 @@ fn own_system(
 ///
 /// As the module says.
 pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> {
-    // autorewritten
     h.start(Start::Check, &mut |l| rep.say(l))?;
+    stick_started(h, ask, rep)
+}
+
+/// `stick` once the lock and the namespace are held.
+///
+/// # Errors
+///
+/// As `stick`.
+pub(super) fn stick_started(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> {
+    // autorewritten
     let paths = h.paths().clone();
     let st = state::load(&paths.state)?;
     let programs = h.open_bundle(&mut |l| rep.say(l))?;
@@ -687,7 +698,7 @@ fn make_again(
         stick.disk.words(),
         id.unwrap_or("(a new one at the next write)")
     );
-    if !m.confirm(&prompt) {
+    if !m.confirm(&prompt, "YES") {
         let tried = tried.map_or_else(String::new, |why| format!("{dev}: {why}; "));
         return Err(Stop::new(
             Exit::Refused,
@@ -816,7 +827,7 @@ fn how_to_make_room(e: &std::io::Error) -> String {
 }
 
 /// A `stick.json` for S's image, its `stick_id` ID.
-fn stick_json(s: &Stick, id: Option<&str>) -> Value {
+pub(super) fn stick_json(s: &Stick, id: Option<&str>) -> Value {
     bko_holt::json::Obj::new()
         .set("format", "backotter-stick")
         .set("schema", 1u64)

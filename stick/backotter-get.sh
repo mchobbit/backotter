@@ -38,12 +38,14 @@ usage() {
 From the site: curl -fsSL https://kotter.dev/sh | sh -s -- install
 
   install   installs BackOtter, or upgrades it
-  image     downloads the rescue image, which starts a computer from a USB stick
+  image     downloads the rescue image, which starts a computer from a USB stick,
+            and offers to write the stick
   try       shows how BackOtter sees this computer, without installing it
   remove    removes BackOtter; your backups, settings and password stay
 
-  --yes         go on without asking. It never starts setup, never changes between
-                package and tarball, and gets no image after an install
+  --yes         go on without asking. It never starts setup, never writes a stick,
+                never changes between package and tarball, and gets no image after
+                an install
   --package     install the .deb or .rpm         --tarball   install the plain programs
   --version V   this version (X.Y.Z), also an older one
   --to FOLDER   put the image there, as a plain file
@@ -751,7 +753,7 @@ root_remove() {
 # ---- Root: the rescue image ----
 
 # image FROM NAME VERSION OLDER: from the user's folder to CACHE/VERSION, with the release's list and
-# signature beside it, by which it can be checked later (DI5 finds it by these names).
+# signature beside it, by which it can be checked later (bko-backup stick write finds it by these names).
 root_image() {
     signed_list "$1" "$4"
     listed image "$2" "$3"
@@ -1356,13 +1358,29 @@ kept $F_VERSION $F_NAME"*)
     write_stick
 }
 
-# DI5: `bko-backup stick write IMAGE` comes here, with a question.  Until then this says what can't be done.
+# write_stick: the image kept here, on a USB stick.  bko-backup asks for the word ERASE itself.
+# DECISION(get-stick-asks): with a terminal and without --yes it asks, default no; else it prints the
+# command. Alternative: --yes starts it. Default, not asked.
 write_stick() {
-    say "The rescue image is in $CACHE/$F_VERSION/$F_NAME." \
-        "Kept only here, it is no help when this computer's disk fails: write it to a USB stick." \
-        "BackOtter can't write the stick yet. Until it can:" \
-        "  1. The image's folder is root's, so get a copy: ${SUDO}cp $CACHE/$F_VERSION/$F_NAME ." \
-        "  2. Write the copy with a tool you know, such as GNOME Disks (\"Restore Disk Image\"). That erases the stick."
+    w_image=$CACHE/$F_VERSION/$F_NAME w_in=$TARBALL
+    ! whole "$PACKAGE" || w_in=$PACKAGE
+    say "Kept only here, the image is no help when this computer's disk fails: it belongs on a USB stick."
+    if ! "$w_in/bko-backup" --help 2>/dev/null | grep -q 'stick write'; then
+        say "The BackOtter here can't write a stick yet. Upgrade it, then run this again: backotter-get install"
+        return 0
+    fi
+    w_later="To write a stick later: ${SUDO}bko-backup stick write $w_image"
+    if [ -z "$TTY" ] || [ -n "$YES" ] ||
+        ! ask "Write it to a USB stick now? That erases the stick. Plug it in first. [y/N]" n; then
+        say "$w_later"
+        return 0
+    fi
+    trap : INT   # (it is bko-backup's own meanwhile)
+    as_root_here "writing the USB stick" "$w_in/bko-backup" stick write "$w_image"
+    w_status=$?
+    trap 'exit 130' INT
+    case $w_status in 0) return 0 ;; 5) exit 1 ;; esac   # (5: the stick is good, and it said what to do)
+    stop "$w_status" "$w_later"
 }
 
 do_image() {
@@ -1408,6 +1426,8 @@ plain_image() {
     fi
     case $F_NAME in *.xz) say "Unpack it with: xz -d $F_NAME" ;; esac
     say "It is no help on the disk of the computer that fails: write it to a USB stick, with a tool you know. That erases the stick."
+    [ "$d_platform $d_arch" != "linux $ARCH" ] ||
+        say "BackOtter can write the stick itself once it is installed: backotter-get image"
 }
 
 # ---- Try it ----
@@ -1498,7 +1518,7 @@ do_menu() {
     fi
     say "BackOtter backs up this computer, so that an empty disk can become it again." \
         "This computer: $NAME, ${ARCH:-$(uname -m)}. BackOtter: $(what_is_here)." '' \
-        "  1  $m_install" "  2  Get the rescue image" "  3  Try it without installing$m_try" \
+        "  1  $m_install" "  2  Get the rescue image, and write it to a USB stick" "  3  Try it without installing$m_try" \
         "  4  Remove BackOtter$m_remove" "  q  Quit"
     while [ -z "$WORD" ]; do
         printf 'Choice: ' >&2

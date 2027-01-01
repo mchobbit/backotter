@@ -56,6 +56,7 @@ show) eval "u=\${$#}"; shift
         ActiveState) v=inactive
             for s in active activating deactivating reloading; do [ ! -e "$U/$s/$u" ] || v=$s; done ;;
         SubState) if [ -e "$U/autorestart/$u" ]; then v=auto-restart; else v=start; fi ;;
+        Job) v=$(cat "$U/job/$u" 2>/dev/null); [ -n "$v" ] || continue ;;
         Triggers) v=$(cat "$U/triggers/$u" 2>/dev/null) ;;
         *) exit 9 ;;
         esac
@@ -77,14 +78,23 @@ case "$*" in --unit=bs1-hold-inhibit\ --collect\ systemd-inhibit\ *) touch "$T/u
 
 
 # The fake sleep: each unit of T/u/done-after (a count of sleeps) finishes
-# when its count runs out: inactive, or active should T/u/then-active have it.
+# when its count runs out: inactive, or active should T/u/then-active have it,
+# or a job of the boot's (T/u/job).  An active one of T/u/runs ends by itself so.
 SLEEP_BIN = r"""#!/bin/sh
 echo "sleep $*" >>"$T/log"
+for f in "$T"/u/runs/*; do
+    [ -e "$f" ] || continue
+    n=$(($(cat "$f") - 1)); u=${f##*/}
+    if [ "$n" -gt 0 ]; then echo "$n" >"$f"; else rm -f "$f" "$T/u/active/$u"; fi
+done
 for f in "$T"/u/done-after/*; do
     [ -e "$f" ] || continue
     n=$(($(cat "$f") - 1)); u=${f##*/}
     if [ "$n" -gt 0 ]; then echo "$n" >"$f"; continue; fi
     rm -f "$f" "$T/u/activating/$u" "$T/u/deactivating/$u"
+    if [ -e "$T/u/job/$u" ]; then       # its job's turn: it starts, and runs for two sleeps
+        rm "$T/u/job/$u"; touch "$T/u/active/$u"; echo 2 >"$T/u/runs/$u"; continue
+    fi
     [ ! -e "$T/u/then-active/$u" ] || touch "$T/u/active/$u"
 done
 """
@@ -120,7 +130,8 @@ class Units(unittest.TestCase):
             w = words(common, n)
             self.assertTrue(w, n)
             theirs |= {base(u) for u in w}
-        self.assertEqual({base(u) for u in words(HOLD.read_text(), "HOLD_UNITS")} & theirs, set())
+        for n in ("HOLD_UNITS", "FINISH_UNITS"):
+            self.assertEqual({base(u) for u in words(HOLD.read_text(), n)} & theirs, set(), n)
 
     def test_posix(self):
         for sh in SHELLS:
@@ -140,7 +151,8 @@ class Case(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.t, True)
         (self.t / "bin").mkdir()
         for d in ("loaded", "active", "masked", "fail-mask", "fail-stop", "fail-start", "fail-unmask",
-                  "activating", "deactivating", "reloading", "autorestart", "triggers", "done-after", "then-active"):
+                  "activating", "deactivating", "reloading", "autorestart", "triggers", "done-after", "then-active",
+                  "job", "runs"):
             (self.t / "u" / d).mkdir(parents=True)
         self.root = self.t / "root"
         (self.root / "run").mkdir(parents=True)
@@ -333,6 +345,52 @@ class Hold(Case):
         r, log = self.go("on", BS1_HOLD_WAIT="0")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stderr.count("apt-daily-upgrade.service is still activating"), 1)
+
+    REALIGN = "pear-firmware-realign.service"
+
+    def test_a_boots_one_job_runs_to_its_end(self):
+        """pearOS's pear-firmware-realign.service is Type=simple, so active
+        while its pacman works: never stopped, waited for, then masked."""
+        self.unit(self.REALIGN, "active")
+        (self.t / "u/runs" / self.REALIGN).write_text("3\n")
+        r, log = self.go("on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(f"systemctl stop {self.REALIGN}", log)
+        self.assertEqual(len([ln for ln in log if ln.startswith("sleep ")]), 3)
+        self.assertLess(max(i for i, ln in enumerate(log) if ln.startswith("sleep ")),
+                        log.index(f"systemctl mask --runtime {self.REALIGN}"))
+        self.assertEqual(self.state[-1], f"masked {self.REALIGN}")
+        self.assertEqual(r.stdout.count("waiting for it to finish"), 1)
+        self.assertEqual(r.stdout.splitlines()[-1], "HOLD=on")
+        # Nothing of it is started again.
+        r, log = self.go("off")
+        self.assertEqual((r.returncode, self.state, self.has("masked")), (0, None, []))
+        self.assertNotIn(f"systemctl start {self.REALIGN}", log)
+
+    def test_a_boots_one_job_not_started_yet(self):
+        """The hold came before the network was up (x13, 2027-01-01): inactive,
+        but its start is a job of the boot's.  Not masked until it has run."""
+        self.unit(self.REALIGN)
+        (self.t / "u/job" / self.REALIGN).write_text("231\n")
+        (self.t / "u/done-after" / self.REALIGN).write_text("2\n")
+        r, log = self.go("on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len([ln for ln in log if ln.startswith("sleep ")]), 4)
+        self.assertNotIn(f"systemctl stop {self.REALIGN}", log)
+        self.assertEqual((self.has("active"), self.state[-1]), (["bs1-hold-inhibit.service"], f"masked {self.REALIGN}"))
+
+    def test_a_boots_one_job_done_or_endless(self):
+        self.unit(self.REALIGN)                     # it ran before, as on the restored system
+        r, log = self.go("on")
+        self.assertEqual((r.returncode, self.state[-1]), (0, f"masked {self.REALIGN}"))
+        self.assertFalse([ln for ln in log if ln.startswith("sleep ")])
+        self.go("off")
+        self.unit(self.REALIGN, "active")
+        r, log = self.go("on", BS1_HOLD_WAIT="12")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"{self.REALIGN} hasn't finished after 12s", r.stderr)
+        self.assertNotIn(f"systemctl stop {self.REALIGN}", log)
+        self.assertIn(f"masked {self.REALIGN}", self.state)
 
     def test_on_again_changes_nothing(self):
         self.unit("apt-daily.timer", "active")

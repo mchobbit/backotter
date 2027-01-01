@@ -291,6 +291,39 @@ layout_keys() { [ ! -f "$T/layout-keys" ] || cat "$T/layout-keys"; }
         self.assertIn("the internal disk has not been wiped", self.log)
         self.assert_script_wiped_nothing()
 
+    # --- a kept LUKS2 header, and the drive's key ---
+
+    def kept_header(self, rc):
+        layout = '{"generated": "2026-12-14T10:00:00Z", "disks": [], "storage": {"luks_headers": [{"device": "nvme0n1p3", "file": "h.img"}]}}\n'
+        (self.run_dir / "layout.json").write_text(layout)
+        (self.run_dir / "PHASE1_OK").write_text(hashlib.sha256(layout.encode()).hexdigest() + "\n")
+        (self.run_dir / "h.img").write_text("LUKS")
+        (self.here / "keys/disk-passphrase").write_text("pw")
+        exe(self.t / "fake/cryptsetup", LOGGED + f"exit {rc}\n")
+
+    def test_a_kept_header_the_drives_key_doesnt_open(self):
+        for opts in ((), ("--load-wipes",)):
+            with self.subTest(opts=opts):
+                shutil.rmtree(self.run_dir / "restores", ignore_errors=True)
+                self.kept_header(2)
+                r = self.restore(*opts)
+                self.assertEqual(r.returncode, 1, self.log[-3000:])
+                self.assertIn("doesn't open the kept LUKS2 header h.img", self.log)
+                self.assertIn("nothing has been erased", self.log)
+                self.assertEqual(self.committed(), [])
+                self.assert_script_wiped_nothing()
+                tried = self.called("cryptsetup")
+                self.assertTrue(tried and all("--test-passphrase" in c and c.endswith("/h.img") for c in tried), tried)
+
+    def test_a_kept_header_that_opens_or_cant_be_tried(self):
+        for rc, says in ((0, "the drive's key opens the kept LUKS2 header h.img"), (1, "couldn't be tried with the drive's key (cryptsetup exit 1)")):
+            with self.subTest(rc=rc):
+                shutil.rmtree(self.run_dir / "restores", ignore_errors=True)
+                self.kept_header(rc)
+                r = self.restore("--load-wipes")
+                self.assertEqual(r.returncode, 0, self.log[-3000:])
+                self.assertIn(says, self.log)
+
     # --- the restore itself ---
 
     def test_load_wipes_leaves_release_and_wipe_to_load(self):

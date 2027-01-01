@@ -232,6 +232,17 @@ class Release(unittest.TestCase):
         self.assertIn("/dev/sdz1 at /cdrom", r.stdout)
         self.assertIn("NOT SAFE TO PULL /dev/sdz", r.stdout)
 
+    def test_a_key_partitions_mounts_go(self):
+        """What an unlock left of the stick's key partition (backshot1 key-part)."""
+        (self.t / "parts").write_text("sdz1\nsdz3\nsdz4\nsdz5\n")
+        for at in ("/run/systemd/cryptsetup/keydev-luks-1", "/run/cryptsetup-keydev-home", "/run/backshot1-keydev"):
+            with self.subTest(at=at):
+                (self.t / "log").unlink(missing_ok=True)
+                (self.t / "mounts").write_text(f"/dev/sdz4 /mnt/bs1-backup\n/dev/sdz5 {at}\n")
+                r, log = self.go("mybig512")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(log, ["umount /mnt/bs1-backup", f"umount {at}"])
+
     def test_a_desktop_mounted_every_partition(self):
         """deepin on x13, 2026-12-14: the ESP's mount point with spaces, and BACKOTTER."""
         (self.t / "mounts").write_text("/dev/sdz4 /media/bko/bs1-x13\n/dev/sdz1 /media/bko/Ubuntu-Server\\x2026.10\\x20amd64\n"

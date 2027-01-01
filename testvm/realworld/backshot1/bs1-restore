@@ -741,6 +741,28 @@ while read -r k; do
     [[ -s ${k#*=} ]] || die "no passphrase file ${k#*=}"
     LOAD+=(--key-file "$k")
 done < <(layout_keys "$RUN/layout.json" "$HERE/keys/disk-passphrase")
+# A LUKS2 header the backup kept goes back byte for byte, so only the
+# passphrase of the source's day opens it, not whatever the drive's key is
+# now (deepin-25-20261214-140342 on x13, 2027-01-01: the stick had been
+# changed, and load found out after the wipe).  Each kept header is tried
+# here, on its file, with the key load gets.  cryptsetup's exit 2 is "no key
+# available with this passphrase"; any other failure proves nothing, and is
+# only logged.
+if [[ -z $FREEBSD ]]; then
+    kept=$(python3 -c 'import json, sys
+for h in json.load(open(sys.argv[1])).get("storage", {}).get("luks_headers") or []:
+    if h.get("file"): print(h["file"])' "$RUN/layout.json") || die "can't read the kept LUKS2 headers in the layout; nothing has been erased"
+    while read -r h; do
+        [[ -n $h ]] || continue
+        rc=0
+        cryptsetup open --test-passphrase --batch-mode --key-file "$HERE/keys/disk-passphrase" "$RUN/$h" </dev/null >/dev/null 2>&1 || rc=$?
+        case $rc in
+        0) say "the drive's key opens the kept LUKS2 header $h" ;;
+        2) die "keys/disk-passphrase on the drive doesn't open the kept LUKS2 header $h: this backup was made with another passphrase (backshot1 drive-label own KEYFILE lends the drive the right one); nothing has been erased" ;;
+        *) say "the kept LUKS2 header $h couldn't be tried with the drive's key (cryptsetup exit $rc): going on" ;;
+        esac
+    done <<<"$kept"
+fi
 LOADED=yes
 "${LOAD[@]}" >"$ATTEMPT/plan.txt" 2>&1
 rc=$?

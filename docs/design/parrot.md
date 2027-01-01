@@ -327,6 +327,20 @@ Then the Thinkpad boots it, with the passphrase typed at GRUB. bs1-adopt is
 run, and the backup and restore are done by hand (attended), as with
 Manjaro's GRUB cryptodisk run.
 
+### The A100, 2027-01-01: the LUKS mapping stayed busy
+
+The install was complete, but `cryptsetup close` failed for its 5 s ("Device
+or resource busy"), so the script exited 5 and the mapping stayed open. Less
+than a minute later its open count was 0. What held it wasn't recorded. The
+likely cause is a service that systemd started during the install in a mount
+namespace of its own: it has a copy of the target's mounts, which `umount`
+doesn't reach, until it ends. The script was the same as on 2026-12-27.
+
+Since then the script unmounts such copies, tries the close for up to two
+minutes, names what it sees using the mapping, and says when `umount -R`
+failed and it unmounted lazily. Tested with real mount namespaces, not yet
+on a PC.
+
 ### The A100, 2026-12-27: PASS
 
 Run `parrot-7.5-20261227-165640`, the second of the day, from `main` at

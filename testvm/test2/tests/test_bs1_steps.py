@@ -50,8 +50,12 @@ fi
 REAL = r"""
 case $l in
 'test ! -e /cdrom/.disk/backotter.json') echo "$who marker" >>"$T/log"; [ ! -e "$M/stick" ]; exit ;;
-*'sh -s -- info '*|*'sh -s -- status '*|*'sh -s -- mybig512 '*|*'sh -s -- own '*)
+*'sh -s -- info '*|*'sh -s -- status '*|*'sh -s -- mybig512 '*|*'sh -s -- mybig512-xfs '*|*'sh -s -- key-sum '*|*'sh -s -- own '*)
     echo "$who lanesh ${l#*sh -s -- }" >>"$T/log"; PATH=$T/drivebin:$PATH sh -c "$l"; exit ;;
+*'sh -s -- plan '*|*'sh -s -- make '*)
+    echo "$who keypart ${l#*sh -s -- }" >>"$T/log"; cat >"$T/keypart-script"; cat "$T/keypart-out"; exit "$(cat "$T/keypart-rc" 2>/dev/null || echo 0)" ;;
+*m=/run/bs1-keypart*) echo "$who keyfile" >>"$T/log"; mkdir -p "$T/run"
+    PATH=$T/drivebin:$PATH sh -c "$(printf '%s' "$l" | sed "s#m=/run/bs1-keypart#m=$T/run/kp#; s#^sudo -n sh -c ##; s#^'##; s#'\$##")"; exit ;;
 *disk-passphrase.tmp*) echo "$who pass" >>"$T/log"; PATH=$T/drivebin:$PATH sh -c "$l"; exit ;;
 *'|| exit 0; exit 3'*) echo "$who has-run" >>"$T/log"; PATH=$T/drivebin:$PATH bash -c "$l"; exit ;;
 *'tar -xpf - -C $d/backshot1'*) echo "$who stagetar" >>"$T/log"; printf '%s\n' "$who $l" >>"$T/log"; cat >"$T/stage.tar"; exit 0 ;;
@@ -77,7 +81,7 @@ esac
 # More answers of the fake, after it logs.
 MORE = r"""
 *kernel/hostname*) cat "$M/hostname" 2>/dev/null ;;
-*random/boot_id*) cat "$M/boot_id" ;;
+'cat /proc/sys/kernel/random/boot_id'*) cat "$M/boot_id" ;;
 *'systemctl reboot || reboot'*|*' --reboot-other'*) [ -e "$T/no-reboot" ] || echo 2 >"$M/boot_id"
     [ ! -e "$T/drop-once" ] || echo 1 >"$M/drops" ;;
 """
@@ -514,6 +518,113 @@ class DriveLabel(Case):
         r, _ = self.go("drive-label", "status")
         self.assertEqual(r.stdout, "LABEL=bs1-a100\nMODE=own\n")
 
+    def test_a_key_lent_and_taken_back(self):
+        """own KEYFILE: a backup's older passphrase for its kept LUKS2 header."""
+        (self.t / "keys/x13-disk-passphrase").write_text("older-pass")
+        for _ in (1, 2):
+            r, log = self.go("drive-label", "own", "x13-disk-passphrase")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((self.drive / "keys/disk-passphrase").read_text(), "older-pass")
+            self.assertEqual(stat.S_IMODE((self.drive / "keys/disk-passphrase").stat().st_mode), 0o600)
+            self.assertEqual((self.drive / "keys/disk-passphrase.own").read_text(), "own-pass")
+            self.assertFalse([ln for ln in log if "older-pass" in ln])
+        self.assertEqual((self.t / "label").read_text(), "bs1-a100\n")
+        r, _ = self.go("drive-label", "status")
+        self.assertEqual(r.stdout, "LABEL=bs1-a100\nMODE=own+x13-disk-passphrase\n")
+        # Straight to mybig512's and back: still the drive's own at the end.
+        for word, key in (("mybig512", "mybig512-pass"), ("own", "own-pass")):
+            r, _ = self.go("drive-label", word)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((self.drive / "keys/disk-passphrase").read_text(), key)
+        self.assertFalse((self.drive / "keys/disk-passphrase.own").exists())
+        self.assertFalse((self.drive / "keys/label-mode").exists())
+
+    def test_a_key_not_lent(self):
+        for name, text, rc in (("x13-disk-passphrase", None, 4), ("x13-disk-passphrase", "pass\n", 4),
+                               ("id_ed25519", "x", 2), ("../x-disk-passphrase", None, 2)):
+            with self.subTest(name=name, text=text):
+                if text is not None:
+                    (self.t / "keys" / name).write_text(text)
+                r, log = self.go("drive-label", "own", name)
+                self.assertEqual((r.returncode, [ln for ln in log if "lanesh" in ln]), (rc, []))
+        self.assertEqual((self.drive / "keys/disk-passphrase").read_text(), "own-pass")
+
+    KEYPART = 'NAME="/dev/sda5" LABEL="mybig512" FSTYPE="xfs" PKNAME="/dev/sda" TYPE="part" SERIAL=""\n'
+
+    def key_part(self, key="mybig512-pass"):
+        """The stick has a key partition that holds KEY, mounted at T/kp."""
+        (self.t / "lsblk-P").write_text(STICK_DISK + self.KEYPART)
+        (self.t / "kp/backshot1/keys").mkdir(parents=True, exist_ok=True)
+        (self.t / "kp/backshot1/keys/disk-passphrase").write_text(key)
+        exe(self.t / "drivebin/findmnt", '#!/bin/sh\n[ "$4" != /dev/sda4 ] || echo "$T/drive"\n[ "$4" != /dev/sda5 ] || echo "$T/kp"\n')
+
+    def test_the_key_partition(self):
+        """mybig512-xfs: the key swapped as ever; the label and bs1.conf the drive's own."""
+        self.key_part()
+        conf = (self.drive / "bs1.conf").read_text()
+        for _ in range(2):      # again: nothing more to do, the drive's own key kept
+            r, log = self.go("drive-label", "mybig512-xfs")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((self.t / "label").read_text(), "bs1-a100\n")
+            self.assertEqual((self.drive / "bs1.conf").read_text(), conf)
+            self.assertFalse((self.drive / "bs1.conf.own").exists())
+            self.assertEqual((self.drive / "keys/disk-passphrase").read_text(), "mybig512-pass")
+            self.assertEqual((self.drive / "keys/disk-passphrase.own").read_text(), "own-pass")
+        self.assertFalse([ln for ln in log if "mybig512-pass" in ln])
+        self.assertNotIn(hashlib.sha256(b"mybig512-pass").hexdigest(), r.stdout + r.stderr)
+        r, _ = self.go("drive-label", "status")
+        self.assertEqual(r.stdout, "LABEL=bs1-a100\nMODE=mybig512-xfs\nKEYPART=/dev/sda5\n")
+        r, _ = self.go("drive-info")
+        self.assertIn("KEYPART=/dev/sda5\n", r.stdout)
+        r, _ = self.go("drive-label", "own")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.drive / "keys/disk-passphrase").read_text(), "own-pass")
+        r, _ = self.go("drive-label", "status")
+        self.assertEqual(r.stdout, "LABEL=bs1-a100\nMODE=own\nKEYPART=/dev/sda5\n")
+
+    def test_the_key_partition_refused(self):
+        def state():
+            return (self.t / "label").read_text(), sorted(p.name for p in (self.drive / "keys").iterdir()), (self.drive / "keys/disk-passphrase").read_text()
+        start = state()
+        r, _ = self.go("drive-label", "mybig512-xfs")           # none on the stick
+        self.assertEqual((r.returncode, state()), (4, start))
+        self.assertIn("key-part make first", r.stderr)
+        for key in ("another", ""):                             # not mybig512's key
+            self.key_part(key)
+            r, _ = self.go("drive-label", "mybig512-xfs")
+            self.assertEqual((r.returncode, state()), (4, start))
+            self.assertIn("key-part make again", r.stderr)
+        self.key_part()                                         # two LABEL=mybig512
+        r, _ = self.go("drive-label", "mybig512")
+        self.assertEqual((r.returncode, state()), (4, start))
+        self.assertIn("mybig512-xfs", r.stderr)
+        with open(self.t / "lsblk-P", "a") as f:
+            f.write('NAME="/dev/sdb1" LABEL="mybig512" FSTYPE="xfs" PKNAME="/dev/sdb" TYPE="part" SERIAL=""\n')
+        r, _ = self.go("drive-label", "mybig512-xfs")
+        self.assertEqual((r.returncode, state()), (4, start))
+        self.assertIn("/dev/sdb1", r.stderr)
+
+    def test_the_key_partition_from_a_relabelled_drive(self):
+        r, _ = self.go("drive-label", "mybig512")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.key_part()
+        r, _ = self.go("drive-label", "mybig512-xfs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.t / "label").read_text(), "bs1-a100\n")
+        self.assertIn("BACKUP_LABEL=bs1-a100", (self.drive / "bs1.conf").read_text())
+        self.assertEqual((self.drive / "keys/disk-passphrase.own").read_text(), "own-pass")
+
+    def test_the_key_partition_not_mountable_here(self):
+        """A system with no XFS: said, and the label is set all the same."""
+        self.key_part()
+        exe(self.t / "drivebin/findmnt", '#!/bin/sh\n[ "$4" != /dev/sda4 ] || echo "$T/drive"\n')
+        exe(self.t / "drivebin/mktemp", '#!/bin/sh\nmkdir "$T/kpm" && echo "$T/kpm"\n')
+        exe(self.t / "drivebin/mount", '#!/bin/sh\nexit 32\n')
+        r, _ = self.go("drive-label", "mybig512-xfs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("isn't checked here", r.stderr)
+        self.assertFalse((self.t / "kpm").exists())
+
     def test_resumes_after_the_relabel(self):
         (self.t / "label").write_text("mybig512\n")     # relabelled, nothing else done
         r, _ = self.go("drive-label", "mybig512")
@@ -549,6 +660,71 @@ class DriveLabel(Case):
         for args in (["drive-label"], ["drive-label", "x13"], ["drive-label", "own", "x"]):
             r, log = self.go(*args)
             self.assertEqual((r.returncode, [ln for ln in log if not ln.endswith(" check")]), (2, []))
+
+
+class KeyPart(Case):
+    OUT = "T label: gpt\nT /dev/sda4 : start= 1, size= 2\nKEY_START=32505856\nKEY_SECTORS=1048576\n"
+
+    def setUp(self):
+        super().setUp()
+        (self.t / "keys/mybig512-disk-passphrase").write_text("mybig512-pass")
+        self.machine("192.0.2.54", A100)
+        (self.state(A100) / "rescue-ip").write_text("192.0.2.54\n")
+        (self.t / "keypart-out").write_text(self.OUT)
+        exe(self.t / "drivebin/umount", '#!/bin/sh\n[ ! -d "$T/run/kp" ] || mv "$T/run/kp" "$T/kp-after"; mkdir "$T/run/kp"\n')
+
+    def test_make(self):
+        (self.t / "keypart-out").write_text(self.OUT + "KEY_PART=/dev/sda5\n")
+        r, log = self.go("key-part", "make", "--stick-serial", "STICK1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.t / "keypart-script").read_text(), (BS1 / "bs1-key-part").read_text())
+        self.assertIn("backotter@192.0.2.54 keypart make STICK1 bs1-a100", log)
+        key = self.t / "kp-after/backshot1/keys/disk-passphrase"
+        self.assertEqual((key.read_text(), stat.S_IMODE(key.stat().st_mode)), ("mybig512-pass", 0o600))
+        self.assertFalse((self.t / "run/kp").exists())
+        self.assertIn("mount -t xfs /dev/sda5", (self.t / "drive-log").read_text())
+        self.assertFalse([ln for ln in log if "mybig512-pass" in ln])
+        self.assertEqual(r.stdout, "KEY_START=32505856\nKEY_SECTORS=1048576\nKEY_PART=/dev/sda5\n")
+        table, = self.state(A100).glob("stick-table-*.sfdisk")
+        self.assertEqual(table.read_text(), "label: gpt\n/dev/sda4 : start= 1, size= 2\n")
+        self.assertTrue(self.locks.exists())        # a step of the testbed's
+
+    def test_plan_writes_nothing(self):
+        r, log = self.go("key-part", "plan", "--stick-serial", "STICK1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "KEY_START=32505856\nKEY_SECTORS=1048576\n")
+        self.assertIn("backotter@192.0.2.54 keypart plan STICK1 bs1-a100", log)
+        self.assertFalse([ln for ln in log if ln.endswith(" keyfile")])
+
+    def test_refused(self):
+        (self.t / "keypart-rc").write_text("4")
+        r, log = self.go("key-part", "make", "--stick-serial", "STICK1")
+        self.assertEqual((r.returncode, [ln for ln in log if ln.endswith(" keyfile")]), (4, []))
+        for serial in (A100, "a b"):
+            self.assertEqual(self.go("key-part", "make", "--stick-serial", serial)[0].returncode, 2)
+        for args in ([], ["make"], ["status", "x"], ["make", "--stick", "S"], ["wipe", "--stick-serial", "S"]):
+            self.assertEqual(self.go("key-part", *args)[0].returncode, 2, args)
+
+    def test_only_from_the_stick(self):
+        for m in (self.t / "m").iterdir():
+            shutil.rmtree(m)
+        self.machine("a100.local", A100)
+        r, log = self.go("key-part", "make", "--stick-serial", "STICK1")
+        self.assertEqual((r.returncode, [ln for ln in log if "keypart" in ln]), (4, []))
+        self.assertIn("to-stick first", r.stderr)
+
+    def test_status(self):
+        r, _ = self.go("key-part", "status")
+        self.assertEqual((r.returncode, r.stdout), (1, "KEYPART=none\n"), r.stderr)
+        DriveLabel.key_part(self)
+        r, log = self.go("key-part", "status")
+        self.assertEqual((r.returncode, r.stdout), (0, "KEYPART=/dev/sda5\nKEY=ok\n"), r.stderr)
+        self.assertFalse(self.locks.exists())
+        DriveLabel.key_part(self, "another")
+        r, _ = self.go("key-part", "status")
+        self.assertEqual((r.returncode, r.stdout), (1, "KEYPART=/dev/sda5\nKEY=differs\n"), r.stderr)
+
+    KEYPART = DriveLabel.KEYPART
 
 
 class LaneSh(unittest.TestCase):
@@ -1792,6 +1968,34 @@ class XCheck(unittest.TestCase):
                     nnp.replace("init_t", "unlabeled_t"),
                     head + '{ read } for  pid=1 comm="x" ' + ctx + " tclass=file permissive=0\n"):
             got = verdict("ultramarine", nnp + con + bad)
+            self.assertEqual(got[0], "FAIL", bad)
+            self.assertTrue(got[1].startswith("1 AVC denials"), got)
+
+    def test_selinux_bazzites_own_denial(self):
+        """tuned's chcon passes on Bazzite alone, and hides no other."""
+        (self.root / "etc/selinux").mkdir(parents=True)
+        (self.root / "etc/selinux/config").write_text("SELINUX=enforcing\n")
+        (self.root / "sys/fs/selinux").mkdir(parents=True)
+        (self.root / "sys/fs/selinux/enforce").write_text("1")
+        self.fake("ausearch", 'cat "$T/audit"\n')
+        own = ('type=AVC msg=audit(1798772918.683:202): avc:  denied  { mac_admin } for  pid=1331 comm="chcon" capability=33  '
+               "scontext=system_u:system_r:tuned_t:s0 tcontext=system_u:system_r:tuned_t:s0 tclass=capability2 permissive=0\n")
+
+        def verdict(os_id, text):
+            (self.root / "etc/os-release").write_text(f'NAME="x"\nID={os_id}\nVERSION_ID=44\n')
+            (self.t / "audit").write_text("----\ntime->Fri Jan  1 03:08:38 2027\n" + text)
+            return self.go("selinux")[1]["selinux"]
+
+        got = verdict("bazzite", own * 2)
+        self.assertEqual(got[0], "PASS", got)
+        self.assertIn("2 of the OS's own", got[1])
+        for other in ("fedora", "ultramarine"):
+            self.assertEqual(verdict(other, own * 2)[0], "FAIL", other)
+        for bad in (own.replace('"chcon"', '"cp"'), own.replace("mac_admin", "mac_override"), own.replace("capability=33", "capability=32"),
+                    own.replace("scontext=system_u:system_r:tuned_t", "scontext=system_u:system_r:init_t"),
+                    own.replace("tcontext=system_u:system_r:tuned_t", "tcontext=system_u:object_r:unlabeled_t"),
+                    own.replace("tclass=capability2", "tclass=file")):
+            got = verdict("bazzite", own * 2 + bad)
             self.assertEqual(got[0], "FAIL", bad)
             self.assertTrue(got[1].startswith("1 AVC denials"), got)
 

@@ -213,6 +213,19 @@ class Known(Case):
         self.reported(rel, row(), row("0o100600", 1000), f"changed: {rel} (mode 0o100644 -> 0o100600, uid 0 -> 1000)")
         self.reported("var/lib/AccountsService/icons/m", row(), row("0o100600"), "changed: ")
 
+    def test_plocates_database(self):
+        # kde-linux-202611270255-20270101-082523: tmpfiles.d's 0750 at each
+        # boot, 0640 from updatedb (Arch's package, group 21).
+        rel, daily, boot = "var/lib/plocate/plocate.db", dict(mode="0o100640", gid=21), dict(mode="0o100750", gid=21)
+        self.passes(rel, row(**daily), row(**boot), "metadata: systemd-tmpfiles made plocate's database 0750 at the boot (1): expected")
+        self.again(rel, boot, daily, "updatedb made plocate's database anew, 0640")
+        for now in ({**boot, "mode": "0o100755"}, {**boot, "mode": "0o100600"}, {**boot, "uid": 1000}, {**boot, "gid": 0}):
+            with self.subTest(now=now):
+                self.reported(rel, row(**daily), row(**now), f"changed: {rel} (")
+        # Another group's: Debian's package has no such line.
+        self.reported(rel, row("0o100640", gid=108), row("0o100750", gid=108), f"changed: {rel} (mode ")
+        self.reported("var/lib/plocate/x.db", row(**daily), row(**boot), "changed: var/lib/plocate/x.db (mode ")
+
     def test_cupsd(self):
         d = lambda mode: row(mode, 0, 9, "-")
         self.passes("var/cache/cups", d("0o40750"), d("0o40770"), "cupsd made its cache directory 0770 (1): expected")
@@ -325,6 +338,26 @@ class Known(Case):
             self.assertEqual(rc, 0, out)
             self.reported(rel, row("0o100664"), row(extra="bb"), f"changed: {rel} (mode ")
         self.reported("boot/vmlinuz-6.18", row("0o100664"), row(extra="bb"), "changed: boot/vmlinuz-6.18 (mode ")
+
+    def test_loads_own_log(self):
+        # aerynos-2026.11-20261118-165316: the source was itself restored, by a
+        # bko-holt whose log was 0755 and 0644.
+        d, f, d0700, f0600 = "var/log/bko-holt", "var/log/bko-holt/load.log", "0o40700", "0o100600"
+        made, replaced = "load's log-copy made its log's directory 0700 (1): expected", "load's log-copy replaced an older bko-holt's log, 0600 (1): expected"
+        rc, out = self.compare({d: row(DIR), f: row()}, {d: row(d0700, mtime=LATER), f: row(f0600, mtime=LATER, extra="bb")})
+        self.assertEqual(rc, 0, out)
+        self.assertIn(made, out)
+        self.assertIn(replaced, out)
+        # Nothing copied, the other way round, another mode or owner, another label.
+        for a, b in ((row(DIR), row(d0700)), (row(d0700), row(DIR, mtime=LATER)), (row(DIR), row("0o40777", mtime=LATER)), (row(DIR), row(d0700, 5, mtime=LATER))):
+            self.reported(d, a, b, f"changed: {d} (")
+        for a, b in ((row(), row(f0600)), (row(f0600), row(extra="bb")), (row(), row("0o100666", extra="bb")), (row(), row(f0600, 5, extra="bb"))):
+            self.reported(f, a, b, f"changed: {f} (")
+        self.reported(f, row(**{LABEL: label("var_log_t")}), row(f0600, extra="bb", **{LABEL: label("unlabeled_t")}), f"xattrs: {f} (")
+        # No other log, nor another file beside it.
+        for rel in ("var/log/x.log", "var/log/bko-holt/x", "var/log/bko-holt/sub/load.log", "home/m/var/log/bko-holt/load.log"):
+            self.reported(rel, row(), row(f0600, extra="bb"), f"changed: {rel} (mode 0o100644 -> 0o100600)")
+        self.reported("var/log/x", row(DIR), row(d0700, mtime=LATER), "changed: var/log/x (mode ")
 
     def test_as_the_running_system_has_it(self):
         # deepin's var is persistent/var: accounts-daemon's file is there.
@@ -470,6 +503,46 @@ class Gone(Case):
         self.lacks(menu, 1, others=slot)
         rc, out = self.compare({menu: row(), **slot}, {})
         self.assertNotIn(menu, [x.removeprefix("missing: ") for x in out.splitlines()])
+
+    def test_a_users_journal_archived(self):
+        """aeon-20261121-20261123-134515 (a100, 2027-01-01): gone only when
+        its archive, the same journal by its CRTIME, is there instead."""
+        d = "var/log/journal/53f215921c464e728effbc5427ffc73b"
+        rel, offline, odd = f"{d}/user-1000.journal", f"{d}/user-1000@{'5c' * 16}-00000000000012ab-000660f152ef46b3.journal", f"{d}/user-1000@000660f152ef46b3-c3c2062008f47781.journal~"
+        was = dict(mode="0o100640", gid=475, size=8388608, **{LABEL: label("var_log_t"), ACL: acl((1, 6), (4, 4, 1000), (4, 5), (16, 4), (32, 0)), M.CRTIME: b"\1" * 8})
+        now = {**was, "extra": "bb", "mtime": LATER}
+        for name in (offline, odd):
+            for b in (now, {**now, M.BTRFS_COMPRESSION: b"zstd"}, {**now, "size": 4194304}):
+                rc, out = self.compare({rel: row(**was)}, {name: row(**b)})
+                self.assertEqual(rc, 0, out)
+                self.assertIn("missing: 1, of which unexpected: 0\n", out)
+                self.assertIn(f"journald: {rel} is gone under that name, archived as {os.path.basename(name)} ", out)
+        lost = {"no archive": {},
+                "another journal's": {offline: row(**{**now, M.CRTIME: b"\2" * 8})},
+                "no creation time": {offline: row(**{k: v for k, v in now.items() if k != M.CRTIME})},
+                "another user's": {offline.replace("user-1000", "user-1001"): row(**now)},
+                "the system's": {offline.replace("user-1000", "system"): row(**now)},
+                "another machine's": {offline.replace("53f2", "53f3"): row(**now)},
+                "another name": {f"{d}/user-1000@x.journal": row(**now)},
+                "empty": {offline: row(**{**now, "size": 0})},
+                "another mode": {offline: row(**{**now, "mode": "0o100600"})},
+                "another owner": {offline: row(**{**now, "uid": 1000})},
+                "another group": {offline: row(**{**now, "gid": 0})},
+                "another label": {offline: row(**{**now, LABEL: label("var_t")})},
+                "no ACL": {offline: row(**{k: v for k, v in now.items() if k != ACL})}}
+        for why, new in lost.items():
+            with self.subTest(why=why):
+                rc, out = self.compare({rel: row(**was)}, new)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"\nmissing: {rel}\n", out)
+        # An archive the baseline had already isn't this one's.
+        rc, out = self.compare({rel: row(**was), offline: row(**now)}, {offline: row(**now)})
+        self.assertEqual(rc, 1, out)
+        # A baseline's journal without a creation time can't be told, and the
+        # system's, which journald always makes again, has no such rule.
+        none = {k: v for k, v in was.items() if k != M.CRTIME}
+        self.assertEqual(self.compare({rel: row(**none)}, {offline: row(**none)})[0], 1)
+        self.assertEqual(self.compare({f"{d}/system.journal": row(**was)}, {offline.replace("user-1000", "system"): row(**now)})[0], 1)
 
     def test_a_steam_client_that_updated_itself(self):
         """What the update removes, and only of a client that did: its

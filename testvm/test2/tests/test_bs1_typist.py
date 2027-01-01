@@ -1,6 +1,6 @@
 """The Pi that types a testbed's disk passphrase (README.md, "The Pi that
 types"): backshot1's typist_look, typist_start and typist_turn, by reboot,
-restart and wait-host, and bs1-all's typed boots with it.
+restart, cycle and wait-host, and bs1-all's boots with it, typed or not.
 
 No Pi, no testbed, no network: ssh is test_bs1_steps.py's fake with a Pi
 beside its machines, ping and ssh-keyscan answer for the names in a file, and
@@ -26,7 +26,8 @@ STICK = "192.0.2.54"
 # The Pi: each call to T/pi.jsonl; exits with the next line of T/pi-rc, else 0;
 # the T/up-after'th try it takes starts the system (T/off/* come back).
 # typist_look's command runs for real, on the machine's own M/usb.  A machine
-# restarted with T/goes-down there is off.  typist_key's runs for real on the
+# restarted with T/goes-down there is off.  T/fstypes and T/zfs-enc: what its
+# lsblk and zfs say (TYPIST_CRYPT).  typist_key's runs for real on the
 # drive T/drive.
 SSH = r"""#!/bin/bash
 for a; do l=$a; case $a in root@*|backotter@*) who=$a ;; esac; done
@@ -47,7 +48,8 @@ case $l in
     PATH=$T/drivebin:$PATH sh -c "$l"; exit ;;
 *SSH_CONNECTION*) echo "$who look" >>"$T/log"
     [ -d "$M" ] && [ ! -e "$T/look-fails" ] || exit 255
-    SSH_CONNECTION="192.0.2.1 50000 192.0.2.77 22" sh -c "${l//\/sys\/bus\/usb\/devices/$M/usb}"; exit ;;
+    PATH=$T/cryptbin:$PATH SSH_CONNECTION="192.0.2.1 50000 192.0.2.77 22" sh -c "${l//\/sys\/bus\/usb\/devices/$M/usb}"; exit ;;
+*crypto_LUKS*) echo "$who crypt" >>"$T/log"; [ -d "$M" ] || exit 255; PATH=$T/cryptbin:$PATH sh -c "$l"; exit ;;
 *'systemctl reboot'*) if [ -e "$T/goes-down" ]; then echo "$who reboot" >>"$T/log"
     echo 2 >"$M/boot_id"; rm -rf "$T/off/a100.local"; mv "$M" "$T/off/a100.local"; exit 255; fi ;;
 esac
@@ -63,6 +65,9 @@ class Case(ST.Case):
         exe(self.t / "bin/ssh", SSH)
         exe(self.t / "bin/ping", ANSWERS % ("ping", "pingable"))
         exe(self.t / "bin/ssh-keyscan", ANSWERS % ("keyscan", "scannable"))
+        (self.t / "cryptbin").mkdir()
+        exe(self.t / "cryptbin/lsblk", '#!/bin/sh\n[ "$*" = "-rno FSTYPE" ] || exit 2\necho ext4; cat "$T/fstypes" 2>/dev/null\ntrue\n')
+        exe(self.t / "cryptbin/zfs", '#!/bin/sh\ncat "$T/zfs-enc" 2>/dev/null\n')
         # The clock: whole seconds slept, from 1800000000.
         (self.t / "clock").write_text("0")
         exe(self.t / "bin/sleep", '#!/bin/sh\necho $(($(cat "$T/clock") + ${1%.*})) >"$T/clock.n"; mv "$T/clock.n" "$T/clock"\n')
@@ -189,7 +194,7 @@ class Types(Case):
         self.system(SERIAL)
         self.run_it("restart", BS1_WAIT_HOST="300", TYPIST_DELAY="0", TYPIST_EVERY="20", TYPIST_TRIES="2")
         self.assertEqual([x["at"] for x in self.pi()], [30, 50])
-        for bad in ({"TYPIST_DELAY": "soon"}, {"TYPIST_EVERY": "08"}, {"TYPIST_TRIES": "0"}, {"key": "../id_ed25519"},
+        for bad in ({"BS1_TYPE_LATE": "maybe"}, {"TYPIST_DELAY": "soon", "key": None}, {"TYPIST_DELAY": "soon"}, {"TYPIST_EVERY": "08"}, {"TYPIST_TRIES": "0"}, {"key": "../id_ed25519"},
                     {"key": "-x"}):
             with self.subTest(bad=bad):
                 r, log = self.run_it("restart", **bad)
@@ -208,8 +213,7 @@ class Types(Case):
                 self.assertEqual(self.pi(), [])
 
 
-class Drive(Case):
-    """BS1_TYPE_KEY=drive: the file here with the bytes of the drive's own key."""
+class DriveCase(Case):
 
     def setUp(self):
         super().setUp()
@@ -235,6 +239,10 @@ class Drive(Case):
             for s in (json.dumps(secret)[1:-1], digest):
                 self.assertNotIn(s, json.dumps([c["argv"], list(c["env"].values())]))
         self.assertEqual(set((self.t / "hashed").read_text().splitlines()), {"sha256sum "})
+
+
+class Drive(DriveCase):
+    """BS1_TYPE_KEY=drive: the file here with the bytes of the drive's own key."""
 
     def test_restart(self):
         self.system(SERIAL)
@@ -330,9 +338,151 @@ class Drive(Case):
                 self.assertNotIn("root@a100.local key", log)
 
 
+class Unasked(DriveCase):
+    """No BS1_TYPE_KEY: the Pi types all the same where a prompt can come, later than a boot that opens by
+    itself takes; never on a system with no encryption."""
+
+    def go_on(self, *args, **env):
+        env.setdefault("key", None)
+        return self.run_it(*args, **env)
+
+    def test_luks_or_zfs(self):
+        self.up_after(1)
+        for f, text in (("fstypes", "crypto_LUKS\n"), ("zfs-enc", "off\n-\naes-256-gcm\n")):
+            with self.subTest(f=f):
+                for x in ("pi.jsonl", "took", "fstypes", "zfs-enc"):
+                    (self.t / x).unlink(missing_ok=True)
+                shutil.rmtree(self.t / "m/a100.local", ignore_errors=True)
+                (self.t / "clock").write_text("0")
+                (self.t / f).write_text(text)
+                self.system(SERIAL)
+                r, log = self.go_on("restart")
+                self.assertEqual((r.returncode, self.typist_lines(r)), (0, ["TYPIST=typed 1"]), self.out)
+                self.assertEqual([x["at"] for x in self.pi()], [240])       # wait-host's 30 s, then 210
+                self.assertLess(log.index("root@a100.local crypt"), log.index("root@a100.local key"))
+                self.nowhere()
+
+    def test_reboot_from_the_stick_then_wait_host(self):
+        (self.t / "fstypes").write_text("crypto_LUKS\n")
+        self.system(SERIAL, name=STICK)
+        self.seen.parent.joinpath("rescue-ip").write_text(STICK + "\n")
+        self.up_after(2)
+        r, _ = self.go_on("reboot")
+        self.assertEqual(self.seen.read_text(), f"1800000000 {KEY} 192.0.2.77 crypt\n", self.out)
+        r, _ = self.go_on("wait-host")      # by default, time for all tries and the boot after
+        self.assertEqual((r.returncode, self.typist_lines(r)), (0, ["TYPIST=typed 1", "TYPIST=typed 2"]), self.out)
+        self.assertEqual([x["at"] for x in self.pi()], [240, 360])
+
+    def test_reboot_of_the_installed_system(self):
+        (self.t / "fstypes").write_text("crypto_LUKS\n")
+        self.system(SERIAL)
+        self.up_after(1)
+        r, _ = self.go_on("reboot")
+        self.assertEqual((r.returncode, self.typist_lines(r)), (0, ["TYPIST=typed 1"]), self.out)
+
+    def test_attended(self):
+        """A prompt is expected: early."""
+        (self.t / "fstypes").write_text("crypto_LUKS\n")
+        (self.seen.parent / "attended").write_text("phase 1 x: UNLOCK=attended\n")
+        self.system(SERIAL)
+        self.up_after(1)
+        r, _ = self.go_on("restart")
+        self.assertEqual((r.returncode, [x["at"] for x in self.pi()]), (0, [90]), self.out)
+
+    def test_late_by_word(self):
+        """BS1_TYPE_LATE with BS1_TYPE_KEY (bs1-all's): encryption isn't asked after."""
+        self.system(SERIAL)
+        self.up_after(1)
+        r, _ = self.go_on("restart", key="drive", BS1_TYPE_LATE="yes")
+        self.assertEqual((r.returncode, [x["at"] for x in self.pi()]), (0, [240]), self.out)
+
+    def test_not_encrypted(self):
+        """The drive isn't even mounted for its key (ZimaOS mustn't)."""
+        self.system(SERIAL)
+        r, log = self.go_on("restart", BS1_WAIT_HOST="900")
+        self.assertEqual((r.returncode, self.typist_lines(r), self.pi()), (1, [], []), self.out)
+        self.assertNotIn("root@a100.local key", log)
+
+    def test_told_no(self):
+        (self.t / "fstypes").write_text("crypto_LUKS\n")
+        self.system(SERIAL)
+        r, log = self.go_on("restart", key="no", BS1_WAIT_HOST="900")
+        self.assertEqual((r.returncode, self.typist_lines(r), self.pi()), (1, [], []), self.out)
+        self.assertNotIn("root@a100.local key", log)
+
+    def test_cant(self):
+        """Nobody is asked for a prompt that may never come: a word on stderr."""
+        (self.t / "fstypes").write_text("crypto_LUKS\n")
+        self.key_on_drive("another one")
+        self.system(SERIAL)
+        r, _ = self.go_on("restart", BS1_WAIT_HOST="900")
+        self.assertEqual((self.typist_lines(r), self.pi()), ([], []), self.out)
+        self.assertIn("should a100 ask for a passphrase, the Pi won't type it: no passphrase file in", r.stderr)
+
+    def test_a_recovery_key(self):
+        """GNOME OS's kept header, its key lent to the drive."""
+        self.key_on_drive("cbde-fghi")
+        (self.t / "keys/a100-gnomeos-recovery-key").write_text("cbde-fghi")
+        (self.t / "fstypes").write_text("crypto_LUKS\n")
+        self.system(SERIAL)
+        self.up_after(1)
+        r, _ = self.go_on("restart")
+        self.assertEqual((r.returncode, [x["stdin"] for x in self.pi()]), (0, ["cbde-fghi"]), self.out)
+
+
+class Cycle(DriveCase):
+    """cycle's wait-host, by the run's own baseline/unlock.txt (T/unlock-says)."""
+
+    def setUp(self):
+        super().setUp()
+        ssh = (self.t / "bin/ssh").read_text()
+        self.assertIn("case $l in\n*'keys/", ssh)
+        exe(self.t / "bin/ssh", ssh.replace("case $l in\n*'keys/", r"""case $l in
+*' -s') in=$(cat); case $in in *baseline/unlock.txt*) echo "unlock $(cat "$T/unlock-says")"; echo "firmware uefi"; exit ;; esac
+    printf '%s\n' "$in" | "$T/bin/ssh-machines" "$@"; exit ;;
+*'keys/""", 1))
+        self.saved_copy()
+        # Each step of a round is logged, with its environment, and not run.
+        real = self.here / "backshot1"
+        text = real.read_text()
+        self.assertEqual(text.count('"$0" "$step" ${args[@]+"${args[@]}"} </dev/null || rc=$?'), 1)
+        real.unlink()
+        exe(real, text.replace('"$0" "$step" ${args[@]+"${args[@]}"} </dev/null || rc=$?', '"$T/step" "$step" || rc=$?'))
+        exe(self.t / "step", '#!/bin/sh\necho "$1 ${BS1_TYPE_KEY-unset} ${BS1_TYPE_LATE-unset}" >>"$T/steps"\n[ "$1" != verify ]\n')
+
+    def cycle(self, unlock, *serials, **env):
+        (self.t / "unlock-says").write_text(unlock + "\n")
+        self.system(*serials)
+        s = self.t / "steps"
+        s.unlink(missing_ok=True)
+        r, _ = self.run_it("cycle", ST.RUN, "1", "--erase-serial", A100, **{"key": None, **env})
+        return r, dict(ln.split(" ", 1) for ln in s.read_text().splitlines()) if s.exists() else {}
+
+    def test_what_wait_host_gets(self):
+        for unlock, env, want in (("drive", {}, "drive yes"), ("own", {}, "drive yes"), ("none", {}, "no unset"),
+                                  ("drive", {"key": "no"}, "no unset"), ("attended", {}, "drive no")):
+            with self.subTest(unlock=unlock, env=env):
+                r, steps = self.cycle(unlock, SERIAL, **env)
+                self.assertEqual(steps.get("wait-host"), want, self.out)
+                shutil.rmtree(self.t / "m/a100.local")
+
+    def test_attended_only_with_a_pi_that_can(self):
+        """Refused before anything changes."""
+        for why, serials, env in (("isn't seen on a100's USB", ("other",), {}), ("BS1_TYPE_KEY=no", (SERIAL,), {"key": "no"}),
+                                  ("has no TYPIST", (SERIAL,), {"conf": self.conf("plain.conf")}),
+                                  ("matches the key on a100's drive", (SERIAL,), {"spoil": True})):
+            with self.subTest(why=why):
+                self.key_on_drive("else" if env.pop("spoil", None) else SECRET)
+                r, steps = self.cycle("attended", *serials, **env)
+                self.assertEqual((r.returncode, steps), (1, {}), self.out)
+                self.assertIn(why, r.stderr)
+                self.assertIn("restore it by hand", r.stderr)
+                shutil.rmtree(self.t / "m/a100.local")
+
+
 class Refuses(Case):
     def test_nobody_asked(self):
-        """No BS1_TYPE_KEY: as before, and the look is used up all the same."""
+        """No BS1_TYPE_KEY and no encryption: nothing, and the look is used up all the same."""
         self.system(SERIAL)
         r, log = self.run_it("restart", key=None, BS1_WAIT_HOST="300")
         self.assertEqual((r.returncode, self.typist_lines(r), self.pi()), (1, [], []))
@@ -382,13 +532,6 @@ class Refuses(Case):
                     (self.t / "keys" / KEY).write_text(text)
                 r, _ = self.run_it("wait-host", BS1_WAIT_HOST="300")
                 self.refused(r, why)
-
-    def test_only_wait_host_and_restart(self):
-        """`reboot` of the installed system waits too, and has nobody type."""
-        self.system(SERIAL)
-        r, log = self.run_it("reboot", BS1_WAIT_HOST="300")
-        self.assertIn("root@a100.local reboot", log)
-        self.assertEqual((self.typist_lines(r), self.pi()), ([], []))
 
     def test_the_conf(self):
         for kv in ({"TYPIST": "-oProxyCommand=x@y", "TYPIST_SERIAL": SERIAL}, {"TYPIST": PI}, {"TYPIST": PI, "TYPIST_SERIAL": "a b"}):
@@ -454,6 +597,50 @@ class Driver(ALL.Base):
     def passed(self):
         """The steps that got BS1_TYPE_KEY, and it."""
         return [tuple(x) for x in map(json.loads, (self.fake / "keys.jsonl").read_text().splitlines()) if x[1]]
+
+    def untyped(self, typist, parked=False, **kw):
+        rows = self.rows([ALL.lib("lib-k", "x13", "k-1", ALL.X13, **kw)], lanes=("x13",))
+        (self.fake / "typist").write_text(typist)
+        self.rules([{"step": s, "sleep": 1.5} for s in ("cycle", "wait-host")])
+        self.start(rows)
+        self.assertIn("parked=1" if parked else "passed=1", self.wait_done())
+        self.assert_no_driver_errors()
+        return [(l[2], l[3], l[4]) for l in self.jlines() if l[3] in ("TYPED", "NEED-PASSPHRASE") or l[2] == "row" and l[3] == "OK"]
+
+    def test_a_boot_that_should_open_by_itself(self):
+        """A cycle row's: the Pi types late if it asks, and the journal says that it shouldn't have."""
+        got = self.untyped("TYPIST=typed 1\n", unlock="mybig512-label")
+        self.assertEqual(self.passed(), [("cycle", "drive")] * 2)
+        late = "by x13keyboard, try 1, at a boot that should have needed no one"
+        self.assertEqual(got, [("A.cycle", "TYPED", late), ("B.cycle", "TYPED", late),
+                               ("row", "OK", "passed A,B; x13keyboard typed at A.cycle, B.cycle, which should have needed no one")])
+
+    def test_it_typed_in_vain(self):
+        got = self.untyped("TYPIST=typed 1\nTYPIST=gave-up after 1 tries; the last: typed\n", unlock="drive")
+        self.assertEqual([x[1] for x in got], ["TYPED", "NEED-PASSPHRASE"] * 2 + ["OK"])
+        self.assertIn("type x13's own keys/disk-passphrase at x13", got[1][2])
+
+    def test_it_typed_in_vain_at_an_old_run(self):
+        """The drive, and so the restored volume, has mybig512's key then."""
+        for unlock in ("mybig512-label", "mybig512-xfs"):
+            with self.subTest(unlock=unlock):
+                got = self.untyped("TYPIST=gave-up after 1 tries; the last: typed\n", unlock=unlock)
+                self.assertIn("type ~/.ssh/backshot1/mybig512-disk-passphrase at x13", got[0][2])
+
+    def test_never_without_encryption(self):
+        self.assertEqual(self.untyped("TYPIST=typed 1\n", unlock="none", mode="steps")[-1][2], "passed A,B")
+        self.assertEqual(self.passed(), [("wait-host", "no")] * 2)
+
+    def test_b_after_an_a_that_was_typed(self):
+        """B's backup then says attended, which cycle refuses: by its steps."""
+        self.rules([])
+        (self.runs / ALL.X13 / "k-1/baseline").mkdir(parents=True)
+        (self.runs / ALL.X13 / "k-1/baseline/unlock.txt").write_text("attended: typed at this boot\n")
+        got = self.untyped("", unlock="mybig512-label")
+        self.assertEqual(got, [("row", "OK", "passed A,B")])
+        steps = [c["step"] for c in self.calls("x13")]
+        self.assertLess(steps.index("wait-host"), steps.index("cycle"))     # A by steps, B (no such baseline) by cycle
+        self.assertTrue([l for l in self.jlines() if l[2] == "A.cycle" and "x13keyboard typing if it asks" in l[4]])
 
     def test_typed(self):
         got = self.typed("backshot1: x\nTYPIST=failed 1 no connection\nTYPIST=typed 2\n")

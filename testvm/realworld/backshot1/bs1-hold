@@ -31,6 +31,14 @@
 #                        an autologin's too (Vanilla OS, x13, 2026-12-31).
 #                        Stopped at work too: Flatpak puts each update in
 #                        place whole.
+#                     5. each unit of FINISH_UNITS that is loaded and not masked:
+#                        waited for, its start too if the boot hasn't got to
+#                        it, then masked --runtime.  A service that changes
+#                        packages once, at a boot, and is active (Type=simple)
+#                        while it does: stopped, it would leave pacman half
+#                        done; masked before it started, it would run at the
+#                        restored system's boot instead.  Up to BS1_HOLD_WAIT
+#                        seconds, and a failure after that, as in 3.
 #   bs1-hold off      undo what the state file says this hold did: unmask,
 #                     start again what it stopped (timers, sockets, snapd and
 #                     packagekit only; D-Bus starts a user's when it is asked
@@ -78,6 +86,11 @@ transactional-update.timer rebootmgr.service pve-daily-update.timer pop-system-u
 mintupdate-automation-upgrade.timer mintupdate-automation-autoremove.timer snapd.service snapd.socket"
 LISTED=$(echo $HOLD_UNITS)
 USER_UNITS="gnome-software.service"
+# pearOS's (package pear-temp-fix): once the network is up it rates the
+# mirrors, then has pacman install the linux-firmware packages anew, a minute
+# or more after SSH answers; done, it says so in /var/lib/pear-temp-fix and
+# later boots do nothing.  On x13 (2027-01-01) it ran under the backup.
+FINISH_UNITS="pear-firmware-realign.service"
 # What off starts again, of what on stopped: these only wait for their time
 # or a request.  A service such as apt-daily.service would run its job now.
 restartable() {
@@ -135,6 +148,21 @@ settle() {
         *) return 0 ;;
         esac
         [ "$waited" -lt "$WAIT" ] || return 1
+        sleep "$POLL"
+        waited=$((waited + POLL))
+    done
+}
+# finish UNIT: wait, up to WAIT seconds, until UNIT neither runs nor has a job
+# of systemd's waiting (its start, later in this boot).  1 if it still does.
+finish() {
+    waited=0
+    while :; do
+        case $(active_state "$1") in
+        active|activating|deactivating|reloading|refreshing) ;;
+        *) [ -n "$(systemctl show -p Job "$1" 2>/dev/null | sed -n 's/^Job=0*//p')" ] || return 0 ;;
+        esac
+        [ "$waited" -lt "$WAIT" ] || return 1
+        [ "$waited" -gt 0 ] || echo "$1 has work to do at this boot: waiting for it to finish (up to ${WAIT}s)"
         sleep "$POLL"
         waited=$((waited + POLL))
     done
@@ -256,6 +284,23 @@ hold_on() {
         fi
         if ! each_user daemon-reload || ! each_user stop "$u"; then
             echo "bs1-hold: couldn't stop a user's $u" >&2
+            rc=1
+        fi
+    done
+    # 5. What changes packages once, at a boot: to its end, never stopped.
+    for u in $FINISH_UNITS; do
+        case $(load_state "$u") in
+        ''|not-found|masked) continue ;;
+        esac
+        if ! finish "$u"; then
+            echo "bs1-hold: $u hasn't finished after ${WAIT}s: masked, left running" >&2
+            rc=1
+        fi
+        if systemctl mask --runtime "$u" >/dev/null 2>&1; then
+            record "masked $u" || rc=1
+            echo "masked $u (--runtime)"
+        else
+            echo "bs1-hold: couldn't mask $u" >&2
             rc=1
         fi
     done

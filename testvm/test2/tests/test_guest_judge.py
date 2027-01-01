@@ -1232,7 +1232,8 @@ class RealLogLines(unittest.TestCase):
                       "fatal: unable to access 'https://github.com/DragonFlyBSD/DragonFlyBSD.git/': Could not resolve host: github.com",
                       "in-guest: the shallow clone of https://github.com/DragonFlyBSD/DragonFlyBSD.git failed: again in 60 s (2 of 5): "
                       "fatal: early EOF"],
-        "portage": ["in-guest: emerge --sync failed: again in 60 s (1 of 4): !!! Manifest mismatch for metadata/Manifest.gz"],
+        "portage": ["in-guest: emerge --sync failed: again in 60 s (1 of 4): !!! Manifest mismatch for metadata/Manifest.gz",
+                    "in-guest: the binhost's index wasn't fetched: again in 60 s (1 of 9): !!! [gentoo] Error fetching binhost package info"],
         "snap": ["in-guest: the snap store didn't answer: snap refresh --list again in 30 s (1 of 10): - Monitoring snaps "
                  "(Post \"https://api.snapcraft.io/v2/snaps/refresh\": net/http: request canceled)"],
         "ips": ["in-guest: pkg update couldn't reach a publisher's repository (try 1 of 10): WARNING: Errors were encountered "
@@ -2797,6 +2798,16 @@ class Flakes(unittest.TestCase):
         for tail in ('error: cannot refresh "hwctl": snap "hwctl" has running apps (hwctl)',
                      'error: cannot install "x": Get "https://example.com/x": EOF'):
             self.assertIsNone(J.match_flake("ubuntu26-zfs", [tail], self.flakes()), tail)
+
+    def test_a_repository_without_its_release_file(self):
+        """apt's other words for a mirror that is down: InRelease and Release both answered 502
+        (neon24, GuestTest2 t2v-20261231T1624-089d attempt 1)."""
+        tail = ["Ign:6 http://archive.neon.kde.org/user noble Release", "Err:6 http://archive.neon.kde.org/user noble Release",
+                "  502  Bad Gateway [IP: 79.127.178.57 80]", "Updating KDE neon pins... Done", "Reading package lists...",
+                "E: The repository 'http://archive.neon.kde.org/user noble Release' no longer has a Release file."]
+        self.assertIsNotNone(J.match_flake("neon24", tail, self.flakes()))
+        # an unsigned repository is no outage
+        self.assertIsNone(J.match_flake("neon24", ["E: The repository 'http://x noble Release' is not signed."], self.flakes()))
 
     def test_only_the_tail(self):
         log = ["E: Failed to fetch http://x"] + ["ok"] * 100 + ["in-guest: dist-upgrade failed"]

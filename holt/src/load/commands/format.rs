@@ -611,14 +611,14 @@ impl Builder<'_> {
                 h(n)
             ));
         }
-        self.xfs_short_group(src, c, logdev);
+        self.xfs_short_group(src, c);
         out.extend([leaf.mkfs(mkfs_xfs(dev, c, logdev)), leaf.read_back()]);
     }
 
     /// A last group under 16 MiB of the XFS C on SRC, which `xfs_growfs` leaves
     /// and mkfs.xfs doesn't make (`xfs_made`): refused where mkfs.xfs would
     /// refuse the one group left (`xfs_one_group_left`), said in a note else.
-    fn xfs_short_group(&mut self, src: &str, c: &Value, logdev: Option<&str>) {
+    fn xfs_short_group(&mut self, src: &str, c: &Value) {
         // autorewritten
         let (Some(made), Some(blocks), Some(block)) =
             (xfs_made(c), num(c, "blocks"), num(c, "block_size"))
@@ -636,7 +636,7 @@ impl Builder<'_> {
             "{src}: its XFS ends in an allocation group of {}, under the 16 MiB mkfs.xfs makes a group of (xfs_growfs leaves one, growing or shrinking a filesystem in place); mkfs.xfs leaves it out",
             size(blocks - made.blocks)
         );
-        if xfs_one_group_left(c, logdev).is_some() {
+        if xfs_one_group_left(c).is_some() {
             self.coded(Problem::new(ProblemCode::Unsupported, format!("{stub}, and refuses the one group of {} left (\"Filesystem must have at least 2 superblocks for redundancy!\") once the disk is wiped: bko-holt load can't make this XFS, so it can't restore this filesystem", size(made.blocks))).with("what", "xfs_short_last_group"));
             return;
         }

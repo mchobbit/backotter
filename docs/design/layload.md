@@ -817,6 +817,12 @@ isn't restored, or isn't known, is a problem of the plan, before anything is
 wiped.  `rtdev=`, and a btrfs's `device=`, are left out.  The restored fstab
 stays the source's.
 
+`ro` is left out too, as the restore writes into every mount, and with it the
+options that leave an old log unread or look for an older tree: `norecovery`,
+`nologreplay`, `noload`, `rescue=`, and btrfs's old `usebackuproot` and
+`recovery`.  The kernel refuses most of them on a mount that isn't read-only, or
+no longer knows them, and a new file system has neither.
+
 It ends by printing the mount tree and the archiver's target directory.  The
 restore's job is to fill exactly that tree.
 

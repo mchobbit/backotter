@@ -2692,15 +2692,13 @@ impl<'a> One<'a> {
                     // that --fit-largest leaves of several would lose the
                     // second superblock the source has, so it is made only
                     // where the variables are there for its size or its log
-                    // alone (under 300 MiB, an internal log under 64 MiB):
-                    // whether they are, for an XFS of BLOCKS.
+                    // alone (under 300 MiB, a log under 64 MiB, internal or
+                    // not): whether they are, for an XFS of BLOCKS.
                     let bytes = |k: &str| u(c, k).map(|n| n * bs);
-                    let internal = c.get("log_internal").and_then(Value::as_bool) != Some(false);
                     let env = |blocks: u64| {
                         blocks * bs < crate::load::commands::XFS_FS_MIN
-                            || (internal
-                                && bytes("log_blocks")
-                                    .is_some_and(|l| l < crate::load::commands::XFS_LOG_MIN))
+                            || bytes("log_blocks")
+                                .is_some_and(|l| l < crate::load::commands::XFS_LOG_MIN)
                     };
                     let source_groups = u(c, "ag_count")
                         .or_else(|| u(c, "blocks").map(|b| b.div_ceil(ag)))
@@ -5942,7 +5940,7 @@ mod tests {
         let ag = 2 * GIB / 4096;
         let root = 8 * G;
         let total = 2048 + root + 34;
-        let src = |log_device: &str, su: u64| {
+        let with_log = |log: u64, log_device: &str, su: u64| {
             let mut v = D::gpt(total)
                 .part(
                     1,
@@ -5952,7 +5950,7 @@ mod tests {
                         r#""log_blocks": 2560"#,
                         &format!(
                             r#""log_blocks": {}, "log_internal": false, "stripe_unit": {su}, "stripe_width": {su}"#,
-                            1536 * MIB / 4096
+                            log / 4096
                         ),
                     ),
                     "",
@@ -5966,6 +5964,7 @@ mod tests {
             s.put("xfs_external_logs", crate::json::parse(&logs).unwrap());
             v
         };
+        let src = |log_device: &str, su: u64| with_log(1536 * MIB, log_device, su);
         let c = |out: &Value, k: &str| {
             at(
                 out,
@@ -5991,6 +5990,11 @@ mod tests {
                 && cmd.contains("logdev=/dev/sdc1"),
             "{cmd}"
         );
+        // A 32 MiB log there is fstests' case, as an internal one is: made as
+        // one group.
+        let small = with_log(32 * MIB, r#""vdb1""#, 0);
+        let (out, _) = fitted(&small, (total - (root - 2 * G)) * 512, 90);
+        assert_eq!((c(&out, "ag_blocks"), c(&out, "ag_count")), (ag, 1));
         // One group and 100 MiB: two of about half.
         let more = (total - (root - 2 * G - 100 * M)) * 512;
         let (out, _) = fitted(&src(r#""vdb1""#, 0), more, 90);

@@ -215,11 +215,12 @@ A new `holt/src/tinyhat.rs` holds it, with `boot.tinyhat` in the report.
   Tiny Hat itself grows p3 at first boot when 64 MiB or more is free
   (`persist` grow): a plan note says so.
 - **Format:** `mkfs_xfs` runs as `env TEST_DIR=1 TEST_DEV=1 QA_CHECK_FS=xfs
-  mkfs.xfs ...` **only** when the source's log is under 64 MiB or the
-  filesystem under 300 MiB, for any source (its size as mkfs.xfs makes it:
-  without a last allocation group under 16 MiB, which mkfs.xfs leaves out
-  before it looks), and for one allocation group. `jsonout::program_of`
-  already reads through `env`. FAT16 and the volume id as they were.
+  mkfs.xfs ...` **only** when the source's log, internal or on a device of its
+  own, is under 64 MiB or the filesystem under 300 MiB, for any source (its
+  size as mkfs.xfs makes it: without a last allocation group under 16 MiB,
+  which mkfs.xfs leaves out before it looks), and for one allocation group.
+  `jsonout::program_of` already reads through `env`. FAT16 and the volume id
+  as they were.
 - **Mount, restore:** the three roots.
 - **Boot stage** (`tinyhat_boot`), regenerating nothing:
   1. Checks `boot/vmlinuz`, `boot/initramfs.img`, `boot/grub/grub.cfg`,

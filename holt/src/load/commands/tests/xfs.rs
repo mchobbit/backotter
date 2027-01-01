@@ -172,8 +172,22 @@ fn a_small_xfs_or_log_is_made_behind_fstests_variables() {
         ("300 MiB with a 64 MiB log", 76_800, LOG, None, false),
         ("a log a block under 64 MiB", 76_800, LOG - 1, None, true),
         ("rocky10's /", 3_407_616, LOG, None, false),
-        // mkfs.xfs is given no -l size= of an internal log then.
-        ("a log elsewhere", 3_407_616, 1024, Some("/dev/y"), false),
+        // mkfs.xfs takes the size of a log elsewhere from its device, and
+        // refuses a small one as it does an internal one (6.13.0).
+        (
+            "a 32 MiB log elsewhere",
+            3_407_616,
+            8192,
+            Some("/dev/y"),
+            true,
+        ),
+        (
+            "a 64 MiB log elsewhere",
+            3_407_616,
+            LOG,
+            Some("/dev/y"),
+            false,
+        ),
     ] {
         println!("{what}");
         let (size, group) = (blocks * 4096, blocks / 4 * 4096);
@@ -389,19 +403,21 @@ fn one_group_left_is_refused_where_nothing_sets_the_variables() {
     let one = xfs(GIB + 2560, GIB, LOG);
     for logdev in [None, Some("/dev/y")] {
         assert_made(&one, logdev, false, &data(GIB + 2560, GIB));
-        assert_eq!(xfs_one_group_left(&one, logdev), made(1, GIB, GIB));
     }
+    assert_eq!(xfs_one_group_left(&one), made(1, GIB, GIB));
     for (what, blocks, ag, log, behind) in [
         ("a small log", GIB + 2560, GIB, 2560, true),
         ("two groups", 2 * GIB + 2560, GIB, LOG, false),
         ("a last group of 16 MiB", GIB + 4096, GIB, LOG, false),
     ] {
         let c = xfs(blocks, ag, log);
-        assert_made(&c, None, behind, &data(blocks, ag));
-        assert_eq!(xfs_one_group_left(&c, None), None, "{what}");
+        for logdev in [None, Some("/dev/y")] {
+            assert_made(&c, logdev, behind, &data(blocks, ag));
+        }
+        assert_eq!(xfs_one_group_left(&c), None, "{what}");
     }
     let past_fs = xfs(GIB, 2 * GIB, LOG);
-    assert_eq!(xfs_one_group_left(&past_fs, None), None);
+    assert_eq!(xfs_one_group_left(&past_fs), None);
 }
 
 /// 300 MiB is mkfs.xfs's least for the size it makes, without the group that
@@ -425,9 +441,9 @@ fn an_xfs_that_falls_under_300_mib_is_made_behind_the_variables() {
         let data = format!("size={},agsize={}", size << 20, group << 20);
         for logdev in [None, Some("/dev/y")] {
             assert_made(&c, logdev, behind, &data);
-            let left = xfs_one_group_left(&c, logdev).is_some();
-            assert_eq!(left, refused, "{size}/{group}");
         }
+        let left = xfs_one_group_left(&c).is_some();
+        assert_eq!(left, refused, "{size}/{group}");
     }
 }
 

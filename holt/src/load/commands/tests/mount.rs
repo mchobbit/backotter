@@ -550,6 +550,17 @@ fn mount_options_are_fstabs_without_ro_and_userspaces_own() {
         ),
         ("ro,noatime", "noatime"),
         ("ro", "defaults"),
+        // What the kernel takes only with ro, or that leaves an old log unread.
+        ("ro,norecovery", "defaults"),
+        ("ro,norecovery,nouuid", "nouuid"),
+        (
+            "ro,nologreplay,subvol=@old,rescue=nologreplay:ignorebadroots",
+            "subvol=@old",
+        ),
+        ("rescue=usebackuproot,noatime", "noatime"),
+        ("usebackuproot,noatime", "noatime"),
+        ("ro,recovery,compress=zstd", "compress=zstd"),
+        ("ro,noload,data=ordered", "data=ordered"),
         ("errors=remount-ro", "errors=remount-ro"),
         (
             "subvol=/@,defaults,relatime,compress=zstd:1,discard=async,X-fstrim.notrim,x-systemd.device-timeout=0",
@@ -729,6 +740,8 @@ fn fstabs_xfs_log_is_the_targets() {
         (true, None, "noatime,logdev=/dev/vda2", "noatime"),
         (true, None, "logdev=/dev/vda2,rtdev=/dev/vda4", "defaults"),
         (true, None, "defaults", "defaults"),
+        // The kernel refuses norecovery without ro.
+        (true, None, "ro,norecovery", "defaults"),
     ] {
         let b = built_from(&boot_on_xfs(internal, log, options), &[]);
         assert_empty!(b.problems, "{options}");

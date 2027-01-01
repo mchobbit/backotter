@@ -3242,11 +3242,9 @@ fn warn_unbuildable(
                 }
                 // One whole allocation group and a last one mkfs.xfs
                 // leaves out, the one left refused by mkfs.xfs (load's
-                // `xfs_short_last_group`); its log external or internal as
-                // the dump says.
+                // `xfs_short_last_group`).
                 let c = x.get("content").unwrap_or(&Value::Null);
-                let external = c.get("log_internal").and_then(Value::as_bool) == Some(false);
-                if let Some(m) = crate::load::commands::xfs_one_group_left(c, external.then_some("")) {
+                if let Some(m) = crate::load::commands::xfs_one_group_left(c) {
                     let all = c.get("blocks").and_then(Value::as_u64).unwrap_or(0);
                     let b = c.get("block_size").and_then(Value::as_u64).unwrap_or(0);
                     let why = format!(
@@ -6918,8 +6916,9 @@ mod tests {
             warned(262_144 + 2560, 16384, true),
             ["sda1 holds an XFS of one allocation group of 1 GiB (262144 blocks) and a last one of 10 MiB (2560 blocks), under the 16 MiB mkfs.xfs makes a group of (xfs_growfs leaves one, growing or shrinking a filesystem in place): mkfs.xfs leaves that group out and refuses the one left, so bko-holt load refuses to restore this filesystem; its files are backed up as usual"]
         );
-        // An external log of any size is no reason for the variables.
-        assert_eq!(warned(262_144 + 2560, 2560, false).len(), 1);
+        // An external log is a reason for the variables as an internal one is.
+        assert_eq!(warned(262_144 + 2560, 16384, false).len(), 1);
+        assert_eq!(warned(262_144 + 2560, 2560, false), Vec::<String>::new());
         for (blocks, log) in [(262_144 + 2560, 2560), (2 * 262_144 + 2560, 16384), (262_144 + 4096, 2560)] {
             assert_eq!(warned(blocks, log, true), Vec::<String>::new(), "{blocks}, log {log}");
         }

@@ -4,7 +4,7 @@ use super::names::{num, s};
 use crate::json::Value;
 
 /// mkfs.xfs's minimums for a new filesystem (xfsprogs 5.19 and newer):
-/// its size, and its internal log's.
+/// its size, and its log's.
 pub const XFS_FS_MIN: u64 = 300 << 20;
 
 pub const XFS_LOG_MIN: u64 = 64 << 20;
@@ -14,23 +14,25 @@ pub const XFS_LOG_MIN: u64 = 64 << 20;
 /// allocation group too.
 pub const XFS_TEST_ENV: [&str; 4] = ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHECK_FS=xfs"];
 
-/// The words before mkfs.xfs for the XFS C (with its log on LOGDEV, or
-/// internal): fstests' variables (`XFS_TEST_ENV`) when it is smaller than
-/// mkfs.xfs makes (300 MiB, without a last group that mkfs.xfs leaves out
-/// before it looks: `xfs_made`), has an internal log under 64 MiB, or is one
+/// The words before mkfs.xfs for the XFS C: fstests' variables
+/// (`XFS_TEST_ENV`) when it is smaller than mkfs.xfs makes (300 MiB, without
+/// a last group that mkfs.xfs leaves out before it looks: `xfs_made`), has a
+/// log under 64 MiB, internal or on a device of its own, or is one
 /// allocation group (`xfs_one_group`), which mkfs.xfs refuses ("Filesystem
 /// must be larger than 300MB.", "Log size must be at least 64MB.",
-/// "Filesystem must have at least 2 superblocks for redundancy!", whatever
-/// its log; 6.13.0) since xfsprogs 5.19: such a
+/// "Filesystem must have at least 2 superblocks for redundancy!", wherever
+/// its log is; 6.13.0) since xfsprogs 5.19: such a
 /// one is made as xfsprogs' own tests and Tiny Hat's persist make theirs
 /// (docs/design/tinyhat.md, "What TH1 found"), with fstests' variables set,
 /// which lift those three refusals and nothing else.  Only then: every
-/// other XFS's command is as before.
-fn xfs_test_env(c: &Value, logdev: Option<&str>) -> Vec<String> {
+/// other XFS's command is as before.  (mkfs.xfs takes the size of a log on
+/// its own device from that device, which may be 64 MiB or more where the
+/// source's log is less: the variables change nothing then.)
+fn xfs_test_env(c: &Value) -> Vec<String> {
     // autorewritten
     let block_size = num(c, "block_size");
     let bytes = |k: &str| num(c, k).zip(block_size).map(|(n, b)| n * b);
-    let is_log_small = logdev.is_none() && bytes("log_blocks").is_some_and(|l| l < XFS_LOG_MIN);
+    let is_log_small = bytes("log_blocks").is_some_and(|l| l < XFS_LOG_MIN);
     let made = xfs_made(c).zip(block_size).map(|(m, b)| m.blocks * b);
     let is_small = |size: Option<u64>| size.is_some_and(|d| d < XFS_FS_MIN);
     if is_log_small || is_small(made.or(bytes("blocks"))) || xfs_one_group(c) {
@@ -137,21 +139,20 @@ pub(crate) fn xfs_made(c: &Value) -> Option<XfsMade> {
 
 /// The XFS C as mkfs.xfs makes it (`xfs_made`), where that is the one
 /// group left of a whole one and a last one it leaves out, and `mkfs_xfs`
-/// sets no fstests' variables for its size or its internal log (with its
-/// log on LOGDEV, or internal; `xfs_test_env`): mkfs.xfs then refuses the
-/// one group ("Filesystem must have at least 2 superblocks for
-/// redundancy!"; 6.13.0 and 6.18.0) once the disk is wiped, and the format
-/// stage refuses the XFS before (`unsupported`, `xfs_short_last_group`),
-/// as the dump warns (report.rs `warn_unbuildable`).  Making it one group
-/// behind the variables, or the source's two (mkfs.xfs of the whole group,
-/// then `xfs_growfs` to the source's size), would change what a restore
-/// writes; neither is done.  With the variables set for its size or log,
-/// mkfs.xfs makes the one group: the format stage says so in a note.
-/// --fit-largest makes its own (fit.rs).
-pub(crate) fn xfs_one_group_left(c: &Value, logdev: Option<&str>) -> Option<XfsMade> {
+/// sets no fstests' variables for its size or its log, internal or not
+/// (`xfs_test_env`): mkfs.xfs then refuses the one group ("Filesystem must
+/// have at least 2 superblocks for redundancy!"; 6.13.0 and 6.18.0) once
+/// the disk is wiped, and the format stage refuses the XFS before
+/// (`unsupported`, `xfs_short_last_group`), as the dump warns (report.rs
+/// `warn_unbuildable`).  Making it one group behind the variables, or the
+/// source's two (mkfs.xfs of the whole group, then `xfs_growfs` to the
+/// source's size), would change what a restore writes; neither is done.
+/// With the variables set for its size or log, mkfs.xfs makes the one
+/// group: the format stage says so in a note.  --fit-largest makes its own
+/// (fit.rs).
+pub(crate) fn xfs_one_group_left(c: &Value) -> Option<XfsMade> {
     let m = xfs_made(c)?;
-    (m.groups == 1 && m.blocks < num(c, "blocks")? && xfs_test_env(c, logdev).is_empty())
-        .then_some(m)
+    (m.groups == 1 && m.blocks < num(c, "blocks")? && xfs_test_env(c).is_empty()).then_some(m)
 }
 
 /// The XFS C's features, as its superblock names them.
@@ -281,7 +282,7 @@ fn data_stripe(c: &Value) -> Option<(u64, u64)> {
 pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
     // autorewritten
     let features = Features::of(c);
-    let mut a = xfs_test_env(c, logdev);
+    let mut a = xfs_test_env(c);
     a.extend(["mkfs.xfs".into(), "-f".into()]);
     let size = |k: &str| num(c, k).map(|n| format!("size={n}"));
     let data = data_options(c);

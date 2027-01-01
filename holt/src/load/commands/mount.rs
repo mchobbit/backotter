@@ -14,19 +14,34 @@ use crate::zfs_be::BootEnv;
 
 /// fstab's options for the mount stage's own mounts: without those that
 /// only matter at the restored system's own boot, and without `ro`, since
-/// the restore writes into every mount (ostree's fstab mounts / ro).
+/// the restore writes into every mount (ostree's fstab mounts / ro).  Nor
+/// those that leave an old log unread, which a new filesystem doesn't have:
+/// the kernel refuses them without `ro` (XFS's and F2FS's `norecovery`,
+/// btrfs's `rescue=`; Linux 7.3) or no longer knows them (btrfs's old
+/// `nologreplay`, `usebackuproot` and `recovery`), and ext4 writes without
+/// its journal.
 pub(crate) fn mount_options(o: &str) -> String {
     // autorewritten
     const AT_BOOT: [&str; 10] = [
         "defaults", "noauto", "auto", "nofail", "_netdev", "user", "users", "owner", "sw", "ro",
     ];
+    const NO_LOG: [&str; 5] = [
+        "norecovery",
+        "nologreplay",
+        "noload",
+        "usebackuproot",
+        "recovery",
+    ];
     // util-linux's ro=vfs (or ro=fs) is read-only too (MicroOS's /).  x-*
     // (kept in utab) and X-* (not even there; Nobara's X-fstrim.notrim) are
     // libmount's userspace-only options, never the kernel's.
-    const DROPPED: [&str; 4] = ["ro=", "x-", "X-", "comment="];
+    const DROPPED: [&str; 5] = ["ro=", "rescue=", "x-", "X-", "comment="];
     let (mut keep, _) = split_options(o);
     keep.retain(|x| {
-        !x.is_empty() && !AT_BOOT.contains(x) && !DROPPED.iter().any(|start| x.starts_with(start))
+        !x.is_empty()
+            && !AT_BOOT.contains(x)
+            && !NO_LOG.contains(x)
+            && !DROPPED.iter().any(|start| x.starts_with(start))
     });
     if keep.is_empty() {
         "defaults".to_string()

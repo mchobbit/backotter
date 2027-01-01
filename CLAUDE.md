@@ -223,6 +223,11 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   Before a second controller's run, the user makes sure the main machine has
   no farm-wide run or scheduled farm task in the window (the second account
   cannot see the main machine's schedule).
+- Nightly and weekly scheduled items run on Bigfoot only (user, 2027-01-01).
+  The Mac has none: the user deleted them, and no session there makes new ones.
+  So a scheduled run on Bigfoot needs no check by the user beforehand; it takes
+  the farm claim if it uses the farm, and waits or skips if the claim is held.
+  A farm-wide run started by hand on the Mac must take the claim, as above.
 - BackShot1's testbeds have a claim each, apart from the farm claim:
   `backshot1`, `bs1-all` and `bs1-d7` take it on Chopin by themselves, right
   after the local lock, and a step is refused while another controller has it

@@ -677,6 +677,64 @@ def bsd_case(shell):
             r, log = lib.run(self.fbsd(lib, asked="") + 'stick_busy_elsewhere() { return 0; }\nlaunch')
             self.assertEqual(log, ["menu busy"], r.stderr)
 
+        def test_freebsds_disks_say_which_one_is_the_stick(self):
+            """FreeBSD's disks with size, USB, model and "(this stick)", from odd facts too; a command that
+            hangs costs DISKS_WAIT and its own facts, and no more; nothing but these commands is run."""
+            lib = self.lib()
+            facts = {
+                "names": "cd0 da10 da1 da0 ada0 mmcsd0 nda0\n",
+                "root": "/dev/ufs/BACKOTTER-1a\t/\tufs\tro\t1 1\ntmpfs\t/tmp\ttmpfs\trw\t0 0\n",
+                "tree": "0 DISK cd0 0 2048 hd 0 sc 0\n0 DISK ada0 500107862016 512 hd 16 sc 63\n"
+                        "1 PART ada0s1 100 512 i 1 o 1 ty freebsd xs MBR xt 165\n2 LABEL ufs/BACKOTTER-99 100 512 i 0 o 0\n"
+                        "0 DISK da0 30752000000 512 hd 255 sc 63\n1 PART da0s2 3000000 512 i 2 o 1 ty freebsd xs MBR xt 165\n"
+                        "2 LABEL ufs/BACKOTTER-1a 3000000 512 i 0 o 0\n0 DISK da1 0 512 hd 0 sc 0\n",
+                "geom": "Geom name: ada0\nProviders:\n1. Name: ada0\n   Mediasize: 500107862016 (466G)\n"
+                        "   descr: Samsung SSD 860 EVO\n   ident: S1\n\nGeom name: da0\nProviders:\n1. Name: da0\n"
+                        "   Mediasize: 30752000000 (29G)\n   descr: SanDisk \033[2J(x) Ultra  \n\nGeom name: da1\n"
+                        "   Mediasize: 0 (0B)\n   descr: Reader\n\nGeom name: nda0\n   Mediasize: 1024209543168 (954G)\n"
+                        "   descr: (null)\n",
+                "cam": "scbus0 on ahcich0 bus 0:\n<Samsung SSD 860 EVO 1>  at scbus0 target 0 lun 0 (pass0,ada0)\n"
+                       "scbus4 on umass-sim0 bus 0:\n<SanDisk (x) 1.00>  at scbus4 target 0 lun 0 (da0,pass2)\n"
+                       "<Reader>  at scbus4 target 0 lun 1 (pass3,da1)\nscbus-1 on xpt0 bus 0:\n"
+                       "<>  at scbus-1 target -1 lun ffffffff (xpt0)\n"}
+            for k, t in facts.items():
+                with open(os.path.join(lib.dir, k), "w") as f:
+                    f.write(t)
+
+            def stubs(hangs="", os_="FreeBSD"):
+                out = f'uname() {{ echo {os_}; }}\nDISKS_WAIT={5 if hangs else 50}\n'
+                out += 'sysctl() { echo "sysctl $*" >>"$LOG"; case $2 in kern.disks) f=names ;; *) f=tree ;; esac; answer; }\n'
+                out += f'answer() {{ case " {hangs} " in *" $f "*) exec sleep 30 ;; esac; cat "{lib.dir}/$f"; }}\n'
+                for c, f in (("mount", "root"), ("geom", "geom"), ("camcontrol", "cam")):
+                    out += f'{c}() {{ echo "{c} $*" >>"$LOG"; f={f}; answer; }}\n'
+                return out
+            names = ["ada0", "da0", "da1", "da10", "mmcsd0", "nda0"]
+            r, log = lib.run(stubs() + "disks")
+            self.assertEqual(r.stdout.splitlines(), [
+                "ada0     466 GiB       Samsung SSD 860 EVO",
+                "da0     28.6 GiB  USB  SanDisk ?[2J(x) Ultra  (this stick)",
+                "da10",
+                "da1    no medium  USB  Reader",
+                "mmcsd0",
+                "nda0     954 GiB"], r.stderr)
+            self.assertEqual(log, ["sysctl -n kern.disks", "mount -p", "sysctl -n kern.geom.conftxt", "geom disk list",
+                                   "camcontrol devlist -v"])
+            self.assertEqual([f for f in os.listdir(os.path.join(lib.dir, "run")) if f.startswith("disks.")], [])
+            for hangs, want in (("cam", "da0     28.6 GiB       SanDisk ?[2J(x) Ultra  (this stick)"), ("geom", "da0  (this stick)"),
+                                ("tree", "da0"), ("root", "da0")):
+                t0 = time.monotonic()
+                r, _ = lib.run(stubs(hangs) + "disks")
+                self.assertLess(time.monotonic() - t0, 10, hangs)
+                self.assertIn(want, r.stdout.splitlines(), hangs)
+                self.assertEqual(sorted(x.split()[0] for x in r.stdout.splitlines()), names, hangs)
+            # Nothing at all: said, not "none found".
+            r, _ = lib.run(stubs("names") + "ifconfig() { :; }\nhostname() { echo h; }\nshow_status")
+            self.assertIn("Disks:\n  not known: the system does not answer\n", r.stdout)
+            # The others' stay as they were: names.
+            r, log = lib.run(stubs(os_="DragonFly") + "disks")
+            self.assertEqual(r.stdout.split(), names)
+            self.assertEqual(log, ["sysctl -n kern.disks"])
+
         def test_each_freebsd_console_has_its_own_folder_for_the_scan(self):
             lib = self.lib()
             for kw, want in (({}, "/var/run/bko-store/ttyv0"), ({"tty": "pts/3"}, "/var/run/bko-store/pts-3"),

@@ -110,6 +110,16 @@ Linux stick's).
   PARTIAL or FAIL: Enter opens the menu, `r` reboots, `p` powers off.
 - **bko-rescue** lists the backups by `bko-holt store scan`: backup-store.md.
 
+### What the console's menu says
+
+- **The disks**: for each its name, size, "USB" and model, and "(this stick)"
+  behind the one that the running system's root is on, so that nobody takes
+  the stick for the PC's disk.  The facts are what the kernel knows already
+  (`kern.disks`, `mount`, `kern.geom.conftxt`, `geom disk list`,
+  `camcontrol devlist -v`): no disk is opened for them.  They get 5 seconds.
+  What isn't known by then is left out, and the menu comes all the same.
+  Only FreeBSD's list has this; the other BSD sticks and illumos' keep names.
+
 ## 2. Partition 4's file system
 
 **Recommendation: UFS2 without soft updates and without a journal, straight

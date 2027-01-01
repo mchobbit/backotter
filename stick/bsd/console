@@ -49,18 +49,90 @@ RUN=/var/run/backotter                   # remote-access's note is here too
 FAILS_MAX=3                              # failures in a row (non-zero ends) before the menu
 VT_FONTS=/usr/share/vt/fonts
 # FreeBSD's:
+DISKS_WAIT=50                            # tenths of a second for what the kernel says of its disks
 BACKUP=/usr/local/bin/bko-stick-backup
 HOLT=/usr/local/bin/bko-holt
 STICK_LOCK=/var/run/bko-holt/stick-backup.lock  # bko-holt's: held while a backup runs
 STORE_ROOT=/var/run/bko-store            # bko-holt store scan's mounts: a folder per console in it
 
 disks() {
+    [ "$(uname -s)" != FreeBSD ] || { freebsd_disks; return; }
     case $(uname -s) in
         SunOS) diskinfo -H | awk '{ print $2 }'; return ;;
-        FreeBSD|DragonFly) sysctl -n kern.disks ;;
+        DragonFly) sysctl -n kern.disks ;;
         *) sysctl -n hw.disknames ;;   # NetBSD, OpenBSD
     esac 2>/dev/null | tr ' ,' '\n\n' | sed -e 's/:.*//' -e '/^$/d' |
         grep -Ev '^(a?cd|md|rd|vnd?|fd|dk)[0-9]' | sort    # CDs (acd: DragonFly's ATAPI), RAM and file-backed disks, NetBSD's wedges
+}
+
+# disk_facts: what FreeBSD's kernel knows of its disks.  No disk is opened for
+# it: kern.disks, the mounted root, GEOM's tree and its disks, and CAM's list,
+# which says what is on USB.
+disk_facts() {
+    echo @names
+    sysctl -n kern.disks
+    echo @root
+    mount -p
+    echo @tree
+    sysctl -n kern.geom.conftxt
+    echo @geom
+    geom disk list
+    echo @cam
+    camcontrol devlist -v
+}
+
+# freebsd_disks: a line for each disk: its name, size, "USB" and model, and
+# which one is this stick (the disk that the root is on).  What isn't known of
+# a disk is left out of its line.  The facts are asked for in the background,
+# for DISKS_WAIT tenths of a second at most: the menu comes all the same when
+# a broken disk keeps the kernel from answering.
+freebsd_disks() {
+    { [ -d $RUN ] || mkdir -m 700 $RUN; } 2>/dev/null
+    f=$(mktemp "$RUN/disks.XXXXXX" 2>/dev/null) || { sysctl -n kern.disks | tr ' ' '\n' | sort; return; }
+    { disk_facts; echo @end; } >"$f" 2>/dev/null </dev/null &
+    n=0
+    while [ $n -lt $DISKS_WAIT ] && ! grep -q '^@end' "$f"; do
+        sleep 0.1
+        n=$((n + 1))
+    done
+    [ $n -lt $DISKS_WAIT ] || kill $! 2>/dev/null
+    LC_ALL=C awk '
+        function human(b,  i) {
+            for (i = 1; b >= 1024 && i < 7; i++) b /= 1024
+            if (i == 1) return b " B"
+            return sprintf(b >= 100 || b == int(b) ? "%.0f %s" : "%.1f %s", b, substr("  KiBMiBGiBTiBPiBEiB", 3 * i - 3, 3))
+        }
+        /^@/ { part = $1; next }
+        part == "@names" { for (i = 1; i <= NF; i++) name[++n] = $i }
+        part == "@root" && $2 == "/" { root = $1; sub("^/dev/", "", root) }
+        part == "@tree" && $1 == "0" { on = $3 }
+        part == "@tree" && root != "" && $3 == root { stick = on }
+        part == "@geom" && /^Geom name: / { on = $3 }
+        part == "@geom" && $1 == "Mediasize:" { size[on] = $2 }
+        part == "@geom" && $1 == "descr:" {
+            sub("^ *descr: *", "")
+            gsub("[^ -~]", "?")
+            sub(" *$", "")
+            if ($0 != "(null)") model[on] = substr($0, 1, 40)
+        }
+        part == "@cam" && /^scbus[0-9]+ on / { on = $3 }
+        part == "@cam" && on ~ /^umass/ && /\([^()]+\)$/ {
+            sub(".*\\(", ""); sub("\\)$", "")
+            k = split($0, at, ",")
+            for (i = 1; i <= k; i++) usb[at[i]] = 1
+        }
+        END {
+            if (!n) print (part == "@end" ? "" : "not known: the system does not answer")
+            for (i = 1; i <= n; i++) {
+                d = name[i]
+                if (d ~ /^(cd|md)[0-9]/) continue
+                b = !(d in size) ? "" : size[d] + 0 ? human(size[d] + 0) : "no medium"
+                l = sprintf("%-6s %9s  %-3s  %s", d, b, (d in usb) ? "USB" : "", model[d])
+                sub(" *$", "", l)
+                print l (d == stick ? "  (this stick)" : "")
+            }
+        }' "$f" | sed '/^$/d' | sort
+    rm -f "$f"
 }
 
 show_status() {

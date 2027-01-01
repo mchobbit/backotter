@@ -79,6 +79,8 @@ anything else it shows:
 - **The menu** gets `5) Back up this PC to this stick`, which runs the same
   thing, and the prompt becomes `Choose [1-5]`.  The other images'
   consoles keep `[1-4]`: bko-stick-backup is Linux-only.
+  Since 2027-01-01 items 3 and 4 ask first while a run goes on elsewhere
+  (rescue-tui.md, "Reboot and Power off ask first").
 
 ### What doesn't change
 

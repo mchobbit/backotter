@@ -68,6 +68,7 @@ FONTS=/usr/share/consolefonts
 FAILS_MAX=3                              # failures in a row (non-zero ends) before the menu
 STORE_ROOT=/run/bko-store                # bko-store scan's mounts: a folder per console in it
 NOTE_S=8                                 # how long the first notes stay up, Enter skips
+UNKNOWN="That isn't on the list."          # after a wrong key
 NO_ADDRESS="  no IPv4 address yet"
 
 # The run the command line asks for at boot, backup, restore (this stick) or
@@ -320,11 +321,12 @@ stick_run_going() {
     grep -q ":$ino " /proc/locks 2>/dev/null
 }
 
-# network_part: "Network:" and this PC's IPv4 addresses, for the status screen
-# and the first notes.
+# network_part: "Network:" and this PC's IPv4 addresses ("  eth0: 192.168.1.20"),
+# for the status screen and the first notes.
 network_part() {
     echo "Network:"
-    ip -brief -4 address show scope global 2>/dev/null | sed 's/^/  /' | grep . ||
+    ip -brief -4 address show scope global 2>/dev/null |
+        awk '{ for (i = 3; i <= NF; i++) if ($i ~ /\//) { sub(/@.*/, "", $1); sub(/\/.*/, "", $i); print "  " $1 ": " $i } }' | grep . ||
         echo "$NO_ADDRESS"
 }
 
@@ -564,6 +566,62 @@ stick_busy_elsewhere() {
     stick_run_going
 }
 
+# tty_of PID: where it runs: its terminal, or the nearest one that a process
+# above it has (none: "another console").
+tty_of() {
+    local p=$1 t i
+    for ((i = 0; i < 20; i++)); do
+        [[ $p =~ ^[1-9][0-9]*$ ]] && read -r t p < <(ps -o tty=,ppid= -p "$p" 2>/dev/null) || break
+        [[ $t == "?" ]] || { echo "$t"; return; }
+    done
+    echo "another console"
+}
+
+# run_elsewhere: what a reboot would cut off, and where: "A backup is running
+# on tty1"; false when nothing runs.  bko-rescue's restore takes no stick
+# lock: it is bko-holt's load --commit, under systemd in a unit whose name has
+# bko-rescue's pid, else a child of bko-rescue.
+run_elsewhere() {
+    local what p
+    if what=$(boot_run_asked) && p=$(primary_console) && [[ $(this_tty) != "$p" ]] && boot_run_going; then
+        echo "A ${what%-any} is running on $p"
+        return 0
+    fi
+    if stick_run_going; then
+        # "bko-stick-backup, pid 123, since 10:20:30 UTC"
+        IFS=', ' read -r what _ p _ 2>/dev/null <"$STICK_LOCK.owner"
+        case $what in
+            bko-stick-backup) what="A backup" ;;
+            bko-stick-restore) what="A restore" ;;
+            *) what="A backup or restore" ;;
+        esac
+    else
+        p=$(ps -e -o pid=,unit=,args= 2>/dev/null | awk '
+            $3 ~ /(^|\/)bko-holt$/ && $4 == "load" && / --commit( |$)/ {
+                print (split($2, u, "-") == 5 && $2 ~ /^bko-rescue-load-/ ? u[4] : $1); exit }')
+        [[ -n $p ]] || return 1
+        what="A restore"
+    fi
+    echo "$what is running on $(tty_of "$p")"
+}
+
+# may_end WHAT: whether to WHAT ("reboot", "power off") now.  While a backup
+# or restore runs elsewhere, only a typed y says so.  After any other letter
+# the menu says, by $note, that it doesn't know that one.
+may_end() {
+    local runs sure
+    runs=$(run_elsewhere) || return 0
+    echo
+    echo "$runs.  Stopping it now leaves it unfinished."
+    read -r -p "y: $1 all the same   Enter: back to the menu " sure || exit 0
+    case $sure in
+        y) return 0 ;;
+        "") ;;
+        *) note=$UNKNOWN ;;
+    esac
+    return 1
+}
+
 # menu [WHY [STATUS]]: the status screen and the menu.  WHY says why it is
 # up, and with it Enter alone returns (to bko-rescue): nested (from
 # bko-rescue's shell, console --menu), left (bko-rescue ended with 0), busy
@@ -573,7 +631,7 @@ stick_busy_elsewhere() {
 # bko-rescue) it never returns.  No terminal to read from: exit, and agetty
 # starts a fresh console.  A dry run's boot: items 5 and 6 refused.
 menu() {
-    local choice back= dry=no
+    local choice back= dry=no note=
     case ${1:-} in
         nested | left) back="  Enter: back to bko-rescue" ;;
         busy) back="  Enter: start bko-rescue, once that run has ended" ;;
@@ -601,6 +659,8 @@ menu() {
         echo "  6) Restore this PC"
         [[ -z $back ]] || echo "$back"
         echo
+        [[ -z $note ]] || echo "$note"
+        note=
         read -r -p "Choose [1-6]: " choice || exit 0
         if [[ $dry == yes && ( $choice == 5 || $choice == 6 ) ]]; then
             read -r -p "Not in a dry run: it writes the stick or erases disks.  Press Enter to continue. " _ || exit 0
@@ -609,11 +669,12 @@ menu() {
         case $choice in
             1) bash --login ;;
             2) /usr/lib/backotter/remote-access; read -r -p "Press Enter to continue. " _ ;;
-            3) systemctl reboot ;;
-            4) systemctl poweroff ;;
+            3) ! may_end reboot || systemctl reboot ;;
+            4) ! may_end "power off" || systemctl poweroff ;;
             5) run_backup ;;
             6) run_restore any ;;
             "") [[ -z $back ]] || return 0 ;;
+            *) note=$UNKNOWN ;;
         esac
     done
 }

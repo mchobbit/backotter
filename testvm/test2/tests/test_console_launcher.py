@@ -327,6 +327,78 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         self.assertEqual(log, ["backup", "restore any"], r.stdout + r.stderr)
         self.assertNotIn("dry run", r.stdout)
 
+    def menus(self, keys, pre="", how="left"):
+        """The real menu with KEYS typed; what it said and did."""
+        with open(LINUX) as f:
+            real = re.search(r"^menu\(\) \{.*?^\}\n", f.read(), re.M | re.S)[0]
+        lib = self.lib()
+        r, log = lib.run(real + 'show_status() { echo STATUS; }\nboot_run_asked() { return 1; }\nthis_tty() { echo ttyS0; }\n'
+                         'STICK_LOCK="$T/stick.lock"; BOOT_MARK="$T/boot-backup"\nps() { :; }\n'
+                         'systemctl() { echo "systemctl $*" >>"$LOG"; }\nbash() { echo SHELL; }\n'
+                         'run_backup() { echo backup >>"$LOG"; }\nrun_restore() { echo "restore $*" >>"$LOG"; }\n'
+                         + pre + f"\nmenu {how}; echo BACK", stdin=keys)
+        return r.stdout + r.stderr, log
+
+    BOOT = 'boot_run_asked() { echo WHAT; }; primary_console() { echo tty1; }; mkdir "$BOOT_MARK"; echo $$ >"$BOOT_MARK/pid"'
+
+    def test_reboot_and_power_off_ask_while_a_run_goes_on_elsewhere(self):
+        for what in ("backup", "restore", "restore-any"):
+            boot = self.BOOT.replace("WHAT", what)
+            for key, words, does in (("3", "reboot", "systemctl reboot"), ("4", "power off", "systemctl poweroff")):
+                for typed, goes in (("y", True), ("", False), ("n", False), ("yes", False), ("Y", False), (key, False)):
+                    out, log = self.menus(f"{key}\n{typed}\n\n", boot)
+                    self.assertIn(f"\nA {what[:7].rstrip('-')} is running on tty1.  Stopping it now leaves it unfinished.\n", out)
+                    self.assertEqual(log, [does] if goes else [], (key, typed, out))
+                    self.assertEqual(out.count("\nThat isn't on the list.\n"), int(not goes and typed != ""), (key, typed, out))
+                    self.assertTrue(out.endswith("BACK\n"), out)
+                # Nothing runs: at once, and with no question.
+                out, log = self.menus(f"{key}\n\n")
+                self.assertEqual((log, "unfinished" in out), ([does], False), out)
+                # The end of what is typed is no y.
+                self.assertEqual(self.menus(f"{key}\n", boot)[1], [])
+        # (read -p shows its question only on a terminal.)
+        with open(LINUX) as f:
+            self.assertIn('read -r -p "y: $1 all the same   Enter: back to the menu " sure', f.read())
+
+    def test_the_question_says_what_runs_and_where(self):
+        held = 'stick_run_going() { return 0; }\necho "%s, pid 77, since 10:20:30 UTC" >"$STICK_LOCK.owner"\n'
+        ttys = ('ps() { case "$*" in *"-p 77") echo "tty3     70" ;; *"-p 88") echo "?        77" ;; *"-p 9") echo "?   1" ;;'
+                ' *"-p 1") echo "?   0" ;; *-e*) echo "$PS" ;; esac; }\n')
+        load = "/usr/bin/bko-holt load /run/x/system.json --json --only restore"
+        for pre, want in (
+                (held % "bko-stick-backup", "A backup is running on tty3"),
+                (held % "bko-stick-restore", "A restore is running on tty3"),
+                (held % "bko-realworld-1a", "A backup or restore is running on tty3"),
+                ("stick_run_going() { return 0; }\n", "A backup or restore is running on another console"),
+                # bko-rescue's: in a unit named after its pid, or a child of it; and not its plan.
+                (f'PS="  900 bko-rescue-load-77-2.service {load} --commit"\n', "A restore is running on tty3"),
+                (f'PS="   88 getty@tty3.service {load} --commit --yes"\n', "A restore is running on tty3"),
+                (f'PS="    9 - {load} --commit"\n', "A restore is running on another console"),
+                (f'PS="   88 - {load}"\n', None),
+                ('PS="   88 - grep bko-holt load --commit"\n', None)):
+            out, log = self.menus("4\n\n\n", ttys + pre)
+            if want:
+                self.assertIn(f"\n{want}.  Stopping it now leaves it unfinished.\n", out)
+            self.assertEqual(log, [] if want else ["systemctl poweroff"], (pre, out))
+
+    def test_a_wrong_key_is_said(self):
+        for keys, n in (("7\n\n", 1), ("x\n1x\n\n", 2), ("\n", 0), ("5\n6\n1\n\n", 0)):
+            out, log = self.menus(keys)
+            self.assertEqual(out.count("  Enter: back to bko-rescue\n\nThat isn't on the list.\n"), n, (keys, out))
+        self.assertEqual(log, ["backup", "restore any"])
+        # Gone again with the next key.
+        out, _ = self.menus("x\n5\n\n")
+        self.assertTrue(out.endswith("  Enter: back to bko-rescue\n\nBACK\n"), out)
+
+    def test_remote_access_says_how_to_be_root(self):
+        here = os.path.dirname(LINUX)
+        with open(os.path.join(here, "remote-access")) as f:
+            line = re.search(r"awk -v u=.*", f.read())[0]
+        r = subprocess.run(["bash", "-c", f"user=backotter; echo '{self.IP}' | {line}"], capture_output=True, text=True)
+        self.assertEqual(r.stdout, "  ssh backotter@192.0.2.7  (sudo gives root)\n", r.stderr)
+        with open(os.path.join(here, "key-access")) as f:
+            self.assertIn('echo "Log in as $user, at the address above; sudo gives root."', f.read())
+
     def test_a_boot_run_whose_console_died_keeps_no_other_console_waiting(self):
         # RT14 review: the boot's run on the primary console ends with "ended" in its mark; one
         # whose script died first (hung up, killed: boot_run_here never starts it again) is over
@@ -384,8 +456,10 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         self.assertEqual(log, ["notes", "run ", "stty sane", "run ", "stty sane", "menu left"], r.stderr)
 
     KEY_NOTE = ("Remote access is ON, for the SSH keys on this stick:\n  256 SHA256:x me@pc (ED25519)\n"
-                "Log in as backotter, at the address above.\n")
-    ADDRESS = "  enp1s0           UP             192.0.2.7/24 "
+                "Log in as backotter, at the address above; sudo gives root.\n")
+    # What ip prints, and the FreeBSD stick's form of it.
+    IP = "enp1s0           UP             192.0.2.7/24 metric 100 "
+    ADDRESS = "  enp1s0: 192.0.2.7"
 
     PROMPT = '\nEnter: start bko-rescue (or wait %d s; "menu" in its shell shows this again) '
 
@@ -396,7 +470,7 @@ class LinuxLoop(LoopCases, unittest.TestCase):
             f.write(note)
         return (f'ram_line() {{ printf "%s" "{ram}"; }}\nfailed_line() {{ :; }}\nhostname() {{ echo pc; }}\n'
                 f'clear() {{ printf "<clear>"; }}\nNOTE_S={note_s}\n'
-                f'ip() {{ echo ip >>"$LOG"; [ ! -e "$T/up" ] || echo "{self.ADDRESS[2:]}"; }}\n'
+                f'ip() {{ echo ip >>"$LOG"; [ ! -e "$T/up" ] || echo "{self.IP}"; }}\n'
                 'eval "$(sed -n "/^first_notes() {/,/^}/p" "$SELF" | sed "s|/run/backotter/remote-access|$T/note|g")"\n'
                 'first_notes; echo end')
 
@@ -465,7 +539,7 @@ class LinuxLoop(LoopCases, unittest.TestCase):
                          r.stderr)
         self.assertEqual(log, [])
         # remote-access's own note (menu item 2) has the address in its ssh lines: not twice.
-        own = "Remote access is ON.  Connect with:\n  ssh backotter@192.0.2.7\nPassword: x\n"
+        own = "Remote access is ON.  Connect with:\n  ssh backotter@192.0.2.7  (sudo gives root)\nPassword: x\n"
         open(os.path.join(lib.dir, "up"), "w").close()
         r, log = lib.run(self.notes(lib, own, 8), stdin="\n")
         self.assertEqual(r.stdout, "<clear>BackOtter rescue stick, on pc\n\n" + own + self.PROMPT % 8 + "\nend\n", r.stderr)

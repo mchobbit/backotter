@@ -247,7 +247,7 @@ systemctl start ssh.service
 {
     echo "Remote access is ON, for the SSH keys on this stick:"
     ssh-keygen -l -f "$keys" | sed 's/^/  /'
-    echo "Log in as $user, at the address above."
+    echo "Log in as $user, at the address above; sudo gives root."
     echo "Host key fingerprints (check them on first connection):"
     for key in /etc/ssh/ssh_host_*_key.pub; do
         echo "  $(ssh-keygen -l -f "$key")"

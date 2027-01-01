@@ -3001,6 +3001,18 @@ The menu comes up, its last line saying where Enter alone goes:
 - after the boot's own run (Linux), as its result screen's "menu" says;
 - for good, as before RT13, on an image without bko-rescue.
 
+**Reboot and Power off ask first** (the Linux stick, 2027-01-01) while a
+backup or restore runs on another console: "A backup is running on tty1.
+Stopping it now leaves it unfinished.", and only a typed `y` goes on.  That
+covers the boot's own run, whatever holds the stick lock, and bko-rescue's
+restore (bko-holt's `load --commit`).  A run's own result screen doesn't
+ask.  A wrong key says "That isn't on the list."
+
+**Item 6 and the boot menu's "Restore this PC" start `bko-stick-restore
+--any-disk`,** not bko-rescue.  They stay so: bko-rescue doesn't restore a
+backup of a degraded array or ZFS pool, and doesn't compare the restored
+files with the backup afterwards.
+
 **The first notes.**  Before a Linux console's first bko-rescue, what the
 menu's status screen says and bko-rescue doesn't, when there is any: the
 RAM line (run from RAM, or "leave it plugged in" after a toram boot short

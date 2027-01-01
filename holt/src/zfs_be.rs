@@ -40,8 +40,9 @@
 //!
 //! Two kinds of inactive BE have no source: dump says so, and load makes
 //! them empty.  A locked one, whose datasets' key isn't loaded at dump
-//! time, can't be read; a busy one (illumos), mounted anywhere else at dump
-//! time, can't be mounted by a backup.
+//! time, can't be read; a busy one, which someone has mounted anywhere else
+//! at dump time, can't be mounted by a backup.  (On Linux one of which only a
+//! descendant is mounted keeps its sources, with a warning.)
 
 use crate::json::Value;
 use crate::load::zfsmount::RO_OPTIONS;
@@ -116,18 +117,21 @@ pub(crate) struct BootEnv {
     pub origin: Option<String>,
     /// The pool's bootfs.
     pub bootfs: bool,
-    /// Mounted, on Linux anywhere (`zfs list`'s column); on illumos: booted
-    /// (mnttab's `/`), whatever else is mounted.
+    /// On Linux: its root is mounted, anywhere (`zfs list`'s column), so this
+    /// doesn't say that it's booted; on illumos: booted (mnttab's `/`),
+    /// whatever else is mounted.
     pub mounted: bool,
     /// The one the mount table has at `/`; `mounted` where there is no table
-    /// (`list`) or it has no ZFS there.
+    /// (`list`) or it has no ZFS there.  (`busy` tells the latter's.)
     pub booted: bool,
     pub rule: Rule,
     /// Its own or a descendant's encryption key wasn't loaded at dump time
     /// (keystatus unavailable): nothing of it can be read.
     pub locked: bool,
-    /// illumos: not booted, and mounted by someone outside the BE directory
-    /// (here: a dataset of it and where), so a backup can't mount it.
+    /// Not booted, by the mount table, and mounted by someone outside the BE
+    /// directory (here: a dataset of it and where), so a backup can't mount
+    /// it.  On Linux also in that directory, if its root is `mounted`: it has
+    /// no source then either.  Where `/` isn't ZFS, every BE can be.
     pub busy: Option<(String, String)>,
     /// Where a backup mounts its root.
     pub path: String,
@@ -136,10 +140,12 @@ pub(crate) struct BootEnv {
 }
 
 impl BootEnv {
-    /// One that a backup mounts itself: not mounted (on Linux not anywhere: a
-    /// second, read-only mount of it can fail), and on `TrueNAS` not the bootfs.
+    /// One that a backup mounts itself: not booted, its root not mounted (on
+    /// Linux not anywhere: a second, read-only mount of it can fail), and on
+    /// `TrueNAS` not the bootfs.  So on Linux one that isn't booted needn't be
+    /// inactive: mounted by hand it has no source, and is `busy`.
     pub(crate) fn inactive(&self) -> bool {
-        !(self.mounted || (self.rule == Rule::TrueNas && self.bootfs))
+        !(self.booted || self.mounted || (self.rule == Rule::TrueNas && self.bootfs))
     }
 
     pub(crate) fn legacy(&self) -> bool {
@@ -258,13 +264,32 @@ pub(crate) fn list(tools: &Value) -> Vec<BootEnv> {
     build(&by_name, &bootfs_list(tools), roots, BE_DIR)
 }
 
-/// `list`, where the mount table has the dataset ROOT at `/` (`mounted_root`):
-/// that one alone is `booted`.
-fn list_booted(tools: &Value, root: Option<&str>) -> Vec<BootEnv> {
+/// `list` with what the mount table of STORAGE says: the one it has at `/`
+/// (`mounted_root`) alone is `booted`, and the others can be `busy`.  Where
+/// `/` is another file system (ext4), `booted` stays as `list` has it, which
+/// `bootfs_not_booted` goes by, but any BE can be `busy`.  Where `/` is an
+/// overlay (a live system: it can be one of a BE) or isn't in the table, as
+/// `list` has them.
+fn list_booted(tools: &Value, storage: &Value) -> Vec<BootEnv> {
     let mut bes = list(tools);
-    if let Some(root) = root {
-        for be in &mut bes {
-            be.booted = be.dataset == root;
+    let root = mounted_root(storage);
+    let at_root = |m: &&Value| m.get_str("target") == Some("/");
+    let fs = storage.arr_at(&["mounts"]).iter().rfind(at_root);
+    let fs = fs.and_then(|m| m.get_str("fstype"));
+    if root.is_none() && matches!(fs, None | Some("zfs" | "overlay")) {
+        return bes;
+    }
+    let mounts = zfs_mounts(storage);
+    for be in &mut bes {
+        if let Some(root) = &root {
+            be.booted = be.dataset == *root;
+        }
+        // (One that the root is a descendant of isn't mounted by hand.)
+        if !root.as_ref().is_some_and(|root| be.holds(root)) {
+            be.busy = mounts
+                .iter()
+                .find(|(ds, at)| be.holds(ds) && (be.mounted || !at_or_under(at, BE_DIR)))
+                .cloned();
         }
     }
     bes
@@ -299,7 +324,7 @@ pub(crate) fn inactive(tools: &Value) -> Vec<BootEnv> {
 /// and load both call it, so they agree.
 pub(crate) fn list_for(fam: Option<Family>, storage: &Value) -> Vec<BootEnv> {
     match (fam, storage.at(&["zfs", "tools"])) {
-        (None, Some(tools)) => list_booted(tools, mounted_root(storage).as_deref()),
+        (None, Some(tools)) => list_booted(tools, storage),
         (Some(Family::Illumos), Some(tools)) => list_beadm(tools, storage),
         _ => Vec::new(),
     }
@@ -517,7 +542,7 @@ pub(crate) fn bootfs_warning(tools: &Value, root: &str, src: &[BackupSource]) ->
     };
     let (pool, bootfs) = bootfs_unbacked(tools, root, &restored)?;
     Some(format!(
-        "ZFS pool {pool}: its bootfs is {bootfs}, but the booted root is {root}, and a backup has no source for {bootfs}: bko-holt load makes {root} the bootfs and {bootfs} comes back empty; boot {bootfs} (or load its key) and dump again to keep it the bootfs"
+        "ZFS pool {pool}: its bootfs is {bootfs}, but the booted root is {root}, and a backup has no source for {bootfs}: bko-holt load makes {root} the bootfs and {bootfs} comes back empty; boot {bootfs} (or load its key, or unmount it if it's mounted by hand) and dump again to keep it the bootfs"
     ))
 }
 
@@ -605,19 +630,34 @@ pub(crate) fn zone_bes(tools: &Value, bes: &[BootEnv]) -> Vec<(String, Option<St
 /// The dump's side, on the system FAM (None: Linux): every BE, the backup
 /// sources of the inactive ones and the warnings.  Nothing elsewhere:
 /// FreeBSD's bectl BEs come back empty, and illumos' have a function of
-/// their own (`dump_sources_illumos`), which needs all the mounts.  ROOT is
-/// the dump's `mounted_root`.
+/// their own (`dump_sources_illumos`).  STORAGE is the dump's, of which this
+/// needs the `mounts` alone.
 pub(crate) fn dump_sources(
     fam: Option<Family>,
     tools: &Value,
-    root: Option<&str>,
+    storage: &Value,
 ) -> (Vec<BootEnv>, Vec<BackupSource>, Vec<String>) {
     // autorewritten
     if fam.is_some() {
         return (Vec::new(), Vec::new(), Vec::new());
     }
-    let bes = list_booted(tools, root);
-    let (src, warnings) = backup_sources(&bes);
+    let bes = list_booted(tools, storage);
+    let (src, mut warnings) = backup_sources(&bes);
+    // A bootfs without a source has a warning of its own: `bootfs_refusals`'
+    // or `bootfs_warning`.
+    let has_source = |ds: &str| src.iter().any(|b| b.source == ds);
+    let refused = bootfs_not_booted(&bes);
+    let unbacked =
+        mounted_root(storage).and_then(|root| bootfs_unbacked(tools, &root, &has_source));
+    let bootfs_said = |be: &BootEnv| {
+        refused.iter().any(|(bootfs, _)| *bootfs == be.dataset)
+            || unbacked.as_ref().is_some_and(|(_, b)| *b == be.dataset)
+    };
+    warnings.extend(
+        bes.iter()
+            .filter(|be| !bootfs_said(be))
+            .filter_map(busy_warning),
+    );
     (bes, src, warnings)
 }
 
@@ -717,10 +757,37 @@ pub(crate) fn shadowed(be: &BootEnv) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The dump's warning of the `busy` BE.
+fn busy_warning(be: &BootEnv) -> Option<String> {
+    let (ds, at) = be.busy.as_ref()?;
+    let name = &be.name;
+    let (dir, unmount) = match be.rule {
+        Rule::Beadm => (ILLUMOS_BE_DIR, format!("beadm unmount {name}")),
+        // (Under `/`, hidden by the booted root: not all that is mounted.)
+        _ if at == "/" => (BE_DIR, "umount /".to_string()),
+        // With what is mounted below it, such as the BE's other datasets.
+        _ => (
+            BE_DIR,
+            format!("umount -R {}", crate::load::shell_quote(at)),
+        ),
+    };
+    if be.rule != Rule::Beadm && be.inactive() {
+        // Only a descendant is mounted, so it has sources, but where it's locked
+        // (which has its own warning).
+        return (!be.locked).then(|| format!(
+            "ZFS boot environment {name} isn't booted, but {ds} of it is mounted at {at}: a backup mounts it read-only under {dir}, which can fail while it's mounted there too; unmount it (`{unmount}`) before the backup"
+        ));
+    }
+    Some(format!(
+        "ZFS boot environment {name} is mounted ({ds} at {at}), so a backup can't mount it under {dir}: it has no source of its own, and load doesn't restore it as a boot environment: its datasets come back empty or only in part (unmount it, `{unmount}`, and dump again to back it up)"
+    ))
+}
+
 /// `storage.backup_sources`' entries for BES's inactive BEs that can be read,
 /// parents first, and a warning for each that can't (its key wasn't
-/// loaded, or on illumos it's mounted elsewhere), and for a `TrueNAS`
-/// bootfs that isn't the booted BE.  No two places nest (`build`).
+/// loaded, or on illumos it's mounted elsewhere; `dump_sources` has Linux's
+/// of that), and for a `TrueNAS` bootfs that isn't the booted BE.  No two
+/// places nest (`build`).
 pub(crate) fn backup_sources(bes: &[BootEnv]) -> (Vec<BackupSource>, Vec<String>) {
     // autorewritten
     let mut src = Vec::new();
@@ -733,10 +800,8 @@ pub(crate) fn backup_sources(bes: &[BootEnv]) -> (Vec<BackupSource>, Vec<String>
             ));
             continue;
         }
-        if let Some((ds, at)) = &be.busy {
-            warnings.push(format!(
-                "ZFS boot environment {name} is mounted ({ds} at {at}), so a backup can't mount it under {ILLUMOS_BE_DIR}: it has no source, and load makes its datasets empty (unmount it, `beadm unmount {name}`, and dump again to back it up)"
-            ));
+        if be.rule == Rule::Beadm && be.busy.is_some() {
+            warnings.extend(busy_warning(be));
             continue;
         }
         let mut add = |path: &str, ds: &str, legacy: bool| {
@@ -1057,7 +1122,8 @@ mod tests {
 
     /// The booted BE is the one that the mount table has at `/`: a bootfs
     /// mounted by hand is refused all the same, by dump and by load.  What
-    /// `mounted` says stays, and no BE mounted by hand gets a source.
+    /// `mounted` says stays, and no BE mounted by hand gets a source.  Each
+    /// has one warning: the refusal or its own (`on_hand`).
     #[test]
     fn a_be_mounted_by_hand_isnt_the_booted_one() {
         let t = tools(
@@ -1068,24 +1134,31 @@ mod tests {
         );
         let (b, c) = ("boot-pool/ROOT/b /mnt zfs", "boot-pool/ROOT/c /c zfs");
         let not_booted = [pair("boot-pool/ROOT/b", "boot-pool/ROOT/a")];
-        for (mounts, booted, refused) in [
+        for (mounts, booted, refused, on_hand) in [
             (
                 format!("boot-pool/ROOT/a / zfs\n{b}\n{c}"),
                 "a",
                 &not_booted[..],
+                "c",
             ),
             (
                 format!("{b}\n{c}\nboot-pool/ROOT/a / zfs"),
                 "a",
                 &not_booted[..],
+                "c",
             ),
             (
                 "boot-pool/ROOT/b / zfs\nboot-pool/ROOT/a /mnt zfs".into(),
                 "b",
                 &[],
+                "a",
             ),
             // No ZFS at `/` in the table: the column, as before.
-            (format!("overlay / overlay\n{b}"), "a b c", &[]),
+            (format!("overlay / overlay\n{b}"), "a b c", &[], ""),
+            (b.into(), "a b c", &[], ""),
+            // Another file system there: no BE is booted, and each that the
+            // table has is mounted by hand.
+            (format!("/dev/vda2 / ext4\n{b}"), "a b c", &[], "b"),
         ] {
             let st = storage(&t, &mounts);
             let bes = list_for(None, &st);
@@ -1097,9 +1170,122 @@ mod tests {
             assert_eq!(names.join(" "), booted, "{mounts}");
             assert_eq!(bootfs_not_booted(&bes), refused, "{mounts}");
             assert!(bes.iter().all(|b| b.mounted && !b.inactive()));
-            let (of_dump, src, warnings) = dump_sources(None, &t, mounted_root(&st).as_deref());
+            let (of_dump, src, warnings) = dump_sources(None, &t, &st);
             assert_eq!((of_dump, src), (bes, vec![]), "{mounts}");
-            assert_eq!(warnings.len(), refused.len(), "{mounts}: {warnings:?}");
+            let own: Vec<&str> = warnings[refused.len()..]
+                .iter()
+                .filter_map(|w| w.strip_prefix("ZFS boot environment ")?.split(' ').next())
+                .collect();
+            assert_eq!(own.join(" "), on_hand, "{mounts}: {warnings:?}");
+        }
+    }
+
+    /// On Linux, a BE that isn't booted and has a dataset mounted: the warning
+    /// says which and where.  With its root mounted it has no source.  With
+    /// only a descendant mounted it keeps its sources, and /run/bko-be is the
+    /// backup's own place.
+    #[test]
+    fn busy_on_linux() {
+        let of = |root: &str, old: &str, key: &str, mounts: &str| {
+            let t = tools(
+                "zroot=-",
+                &format!(
+                    "zroot/ROOT/void    /    noauto yes
+                     zroot/ROOT/old     /    noauto {old} keystatus={key}
+                     zroot/ROOT/old/var /var noauto no"
+                ),
+            );
+            let st = storage(&t, &format!("{root} / zfs\n{mounts}"));
+            let (bes, src, warnings) = dump_sources(None, &t, &st);
+            // (Load works out the same.)
+            assert_eq!(bes, list_for(None, &st));
+            assert!(bes.iter().all(|b| !(b.booted && b.inactive())));
+            (src.len(), warnings)
+        };
+        let (void, old, var) = ("zroot/ROOT/void", "zroot/ROOT/old", "zroot/ROOT/old/var");
+        let whole = |ds: &str, at: &str, word: &str| {
+            format!(
+                "ZFS boot environment old is mounted ({ds} at {at}), so a backup can't mount it under /run/bko-be: it has no source of its own, and load doesn't restore it as a boot environment: its datasets come back empty or only in part (unmount it, `umount {word}`, and dump again to back it up)"
+            )
+        };
+        let part = format!(
+            "ZFS boot environment old isn't booted, but {var} of it is mounted at /x: a backup mounts it read-only under /run/bko-be, which can fail while it's mounted there too; unmount it (`umount -R /x`) before the backup"
+        );
+        for (mounted, mounts, sources, warned) in [
+            ("no", String::new(), 2, None),
+            (
+                "yes",
+                format!("{old} /mnt zfs\n{var} /mnt/var zfs"),
+                0,
+                Some(whole(old, "/mnt", "-R /mnt")),
+            ),
+            (
+                "yes",
+                format!("{old} /m'1 zfs"),
+                0,
+                Some(whole(old, "/m'1", r"-R '/m'\''1'")),
+            ),
+            // Left there by a backup: no source either.
+            (
+                "yes",
+                format!("{old} /run/bko-be/old zfs"),
+                0,
+                Some(whole(old, "/run/bko-be/old", "-R /run/bko-be/old")),
+            ),
+            // Under the booted root: -R would take all the system's mounts.
+            (
+                "yes",
+                format!("{old} / zfs\n{void} / zfs"),
+                0,
+                Some(whole(old, "/", "/")),
+            ),
+            ("no", format!("{var} /x zfs"), 2, Some(part)),
+            ("no", format!("{var} /run/bko-be/old/var zfs"), 2, None),
+            // Another's, and a snapshot of it.
+            (
+                "no",
+                format!("zroot/ROOT/older /x zfs\n{old}@1 /y zfs"),
+                2,
+                None,
+            ),
+        ] {
+            let (n, warnings) = of(void, mounted, "available", &mounts);
+            assert_eq!(
+                (n, warnings),
+                (sources, warned.into_iter().collect()),
+                "{mounts}"
+            );
+        }
+        // Locked: that warning alone.
+        let (n, warnings) = of(void, "no", "unavailable", &format!("{var} /x zfs"));
+        assert_eq!((n, warnings.len()), (0, 1));
+        assert!(warnings[0].contains("its key isn't loaded"), "{warnings:?}");
+        // The root is a descendant of it: not mounted by hand.
+        let (_, warnings) = of(var, "no", "available", "");
+        assert!(
+            !warnings.iter().any(|w| w.contains("boot environment old ")),
+            "{warnings:?}"
+        );
+    }
+
+    /// Where the busy BE is the pool's bootfs, `bootfs_warning` is the one
+    /// that speaks of it; where that doesn't (the root is a legacy one), the
+    /// BE's own warning does.
+    #[test]
+    fn a_busy_bootfs_has_one_warning() {
+        for (root_mp, by_bootfs) in [("/", true), ("legacy", false)] {
+            let t = tools(
+                "zroot=zroot/old",
+                &format!("zroot/void {root_mp} noauto yes active=on\nzroot/old / noauto yes"),
+            );
+            let st = storage(&t, "zroot/void / zfs\nzroot/old /mnt zfs");
+            let (_, src, warnings) = dump_sources(None, &t, &st);
+            let of_bootfs = bootfs_warning(&t, "zroot/void", &src);
+            assert_eq!(
+                (of_bootfs.is_some(), warnings.is_empty()),
+                (by_bootfs, by_bootfs),
+                "{warnings:?}"
+            );
         }
     }
 
@@ -1275,7 +1461,7 @@ mod tests {
              zroot/ROOT/old/box  none   on     no
              zroot/legacy        legacy noauto no active=on",
         );
-        let (bes, src, warnings) = dump_sources(None, &t, None);
+        let (bes, src, warnings) = dump_sources(None, &t, &Value::Null);
         assert_eq!(bes, list(&t));
         assert_eq!(warnings, [""; 0]);
         assert_eq!(
@@ -1294,7 +1480,10 @@ mod tests {
             );
         }
         for fam in [Family::FreeBsd, Family::Illumos] {
-            assert_eq!(dump_sources(Some(fam), &t, None), (vec![], vec![], vec![]));
+            assert_eq!(
+                dump_sources(Some(fam), &t, &Value::Null),
+                (vec![], vec![], vec![])
+            );
         }
     }
 
@@ -1364,7 +1553,7 @@ mod tests {
         let root = "zroot/ROOT/void";
         let warned = |bootfs: &str| {
             Some(format!(
-                "ZFS pool zroot: its bootfs is {bootfs}, but the booted root is {root}, and a backup has no source for {bootfs}: bko-holt load makes {root} the bootfs and {bootfs} comes back empty; boot {bootfs} (or load its key) and dump again to keep it the bootfs"
+                "ZFS pool zroot: its bootfs is {bootfs}, but the booted root is {root}, and a backup has no source for {bootfs}: bko-holt load makes {root} the bootfs and {bootfs} comes back empty; boot {bootfs} (or load its key, or unmount it if it's mounted by hand) and dump again to keep it the bootfs"
             ))
         };
         // (zroot/ROOT/vo: the root's name only starts with it.)
@@ -1491,10 +1680,7 @@ mod tests {
             assert_eq!(beadm(&illumos(&t, mounts)), [], "{mounts}");
         }
         // The same storage on another system: Linux's rules, or none.
-        assert_eq!(
-            list_for(None, &st),
-            list_booted(&t, mounted_root(&st).as_deref())
-        );
+        assert_eq!(list_for(None, &st), list_booted(&t, &st));
         assert_eq!(list_for(Some(Family::FreeBsd), &st), []);
     }
 
@@ -1635,7 +1821,7 @@ mod tests {
             assert_eq!(
                 warnings,
                 [format!(
-                    "ZFS boot environment old is mounted ({ds} at {at}), so a backup can't mount it under /var/run/bko-be: it has no source, and load makes its datasets empty (unmount it, `beadm unmount old`, and dump again to back it up)"
+                    "ZFS boot environment old is mounted ({ds} at {at}), so a backup can't mount it under /var/run/bko-be: it has no source of its own, and load doesn't restore it as a boot environment: its datasets come back empty or only in part (unmount it, `beadm unmount old`, and dump again to back it up)"
                 )]
             );
         }

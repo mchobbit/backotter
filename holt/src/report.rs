@@ -4076,12 +4076,12 @@ pub fn build_with(
     add_zfs_sizes(sys, &mut zfs, with_btrfs);
     let zfs_tools = zfs.get("tools").cloned().unwrap_or(Value::Null);
     // (From the mounts as the dump has them, where load looks for it.)
-    let zfs_root =
-        crate::zfs_be::mounted_root(&Obj::new().set("mounts", mounts_json.clone()).build());
+    let with_mounts = Obj::new().set("mounts", mounts_json.clone()).build();
+    let zfs_root = crate::zfs_be::mounted_root(&with_mounts);
     let (bes, be_sources, be_warnings) = crate::zfs_be::dump_sources(
         crate::other::Family::current(),
         &zfs_tools,
-        zfs_root.as_deref(),
+        &with_mounts,
     );
     for w in crate::zfs_be::bootfs_refusals(&bes) {
         sys.warn_refused(w, None);
@@ -5190,7 +5190,7 @@ mod tests {
             ..Default::default()
         };
         let dump = |tools: Value| {
-            let (_, bs, _) = crate::zfs_be::dump_sources(None, &tools, None);
+            let (_, bs, _) = crate::zfs_be::dump_sources(None, &tools, &Value::Null);
             Obj::new()
                 .set(
                     "storage",

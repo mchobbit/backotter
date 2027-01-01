@@ -700,3 +700,51 @@ fn a_bootfs_the_backup_has_no_source_for_is_warned_of() {
     let (t, r) = zfsbootmenu(false);
     assert!(!said(&run(&t, true, r)));
 }
+
+/// void-zbm with void-6.12 mounted by hand at /mnt: the backup has its files
+/// there only, and load fills none of its datasets from that, so the dump
+/// says it.  Once: where void-6.12 is the pool's bootfs too, the warning of
+/// that (`zfs_be::bootfs_warning`) is the only one.
+#[test]
+fn a_boot_environment_mounted_by_hand_is_warned_of() {
+    const LIST: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies";
+    const GET: &str = "zpool get -H -p -o property,value,source all zroot";
+    let by_hand = |bootfs: &str| {
+        let (t, r) = zfsbootmenu(false);
+        let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        t.file("/proc/self/mountinfo", mounts + "29 26 0:26 / /mnt rw,relatime shared:4 - zfs zroot/ROOT/void-6.12 rw,xattr,posixacl\n");
+        let list = r.answers[LIST].replace(
+            "zroot/ROOT/void-6.12\tfilesystem\t900\t2000\t96\t/\tnoauto\tno\t",
+            "zroot/ROOT/void-6.12\tfilesystem\t900\t2000\t96\t/\tnoauto\tyes\t",
+        );
+        assert_ne!(list, r.answers[LIST]);
+        let get = r.answers[GET].replace(
+            "bootfs\tzroot/ROOT/void\t",
+            &format!("bootfs\tzroot/ROOT/{bootfs}\t"),
+        );
+        let v = run(&t, true, r.with(LIST, &list).with(GET, &get));
+        let paths: Vec<&str> = arr(&v, &["storage", "backup_sources"])
+            .iter()
+            .filter_map(|b| b.get_str("path"))
+            .collect();
+        assert_eq!(paths, ["/", "/boot/efi", "/home", "/mnt"]);
+        let of_it = arr(&v, &["warnings"])
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|w| w.contains("void-6.12"));
+        of_it.map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        by_hand("void"),
+        [
+            "ZFS boot environment void-6.12 is mounted (zroot/ROOT/void-6.12 at /mnt), so a backup can't mount it under /run/bko-be: it has no source of its own, and load doesn't restore it as a boot environment: its datasets come back empty or only in part (unmount it, `umount -R /mnt`, and dump again to back it up)"
+        ]
+    );
+    let of_bootfs = by_hand("void-6.12");
+    assert_eq!(of_bootfs.len(), 1, "{of_bootfs:?}");
+    assert!(
+        of_bootfs[0].starts_with("ZFS pool zroot: its bootfs is zroot/ROOT/void-6.12, but the booted root is zroot/ROOT/void, and a backup has no source")
+            && of_bootfs[0].contains("unmount it"),
+        "{of_bootfs:?}"
+    );
+}

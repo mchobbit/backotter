@@ -704,6 +704,19 @@ its own source stays the bootfs. `TrueNAS`'s pool keeps its refusal, and
 "booted" there means the mount table's `/` too: a bootfs that someone has
 mounted elsewhere (`mount -t zfs boot-pool/ROOT/B /mnt`) is refused as well.
 
+A BE that isn't booted but is mounted by hand (`mount -t zfs -o zfsutil
+zroot/ROOT/void-6.18 /mnt`) has no source of its own: the backup has its
+files at `/mnt` only. Load doesn't restore it as a boot environment: with
+`mountpoint=/` it comes back empty, and with `mountpoint=legacy` (`TrueNAS`)
+only what was mounted comes back. A Linux dump warns of it and says how to
+unmount it (code review of 2026-12-31, issue 38); where the BE is the pool's
+bootfs, the warning above is the only one. If only a descendant of the BE is
+mounted, the BE keeps its sources, and the warning says that a backup's
+read-only mount of it can fail. Which BE is booted comes from the mount
+table. Where that has another file system at `/` (ext4), none is, so each
+mounted one is warned of; where it has an overlay there (a live system) or no
+`/`, there is no such warning.
+
 ## Test2 registration
 
 (2026-11-17, uncommitted.) Both guests are HoltTest2 sources and GuestTest2

@@ -1290,3 +1290,52 @@ fn a_bootfs_mounted_by_hand_is_refused() {
         assert!(b.problems.iter().any(|p| p.starts_with("ZFS: the pool's bootfs is boot-pool/ROOT/25.10.7, but the dump was made on boot environment boot-pool/ROOT/25.10.8")), "{by_hand}: {:?}", b.problems);
     }
 }
+
+/// An older BE's root alone mounted by hand, at /mnt/look: it has no source
+/// under /run/bko-be, and the dump warns of it.  Its mountpoint is legacy, so
+/// load fills the root where the source had it, but not its other datasets.
+#[test]
+fn a_boot_environment_mounted_by_hand_is_warned_of() {
+    let (t, mut runner) = truenas(false);
+    let list = runner.answers.iter_mut().find(|(k, _)| k.starts_with("zfs list -H -p ")).unwrap().1;
+    let row = |mounted: &str| format!("boot-pool/ROOT/25.10.7\tfilesystem\t900\t2000\t96\tlegacy\ton\t{mounted}\t");
+    assert!(list.contains(&row("no")), "{list}");
+    *list = list.replace(&row("no"), &row("yes"));
+    let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap()
+        + "90 26 0:90 / /mnt/look ro,relatime shared:90 - zfs boot-pool/ROOT/25.10.7 ro,xattr,noacl\n";
+    t.file("/proc/self/mountinfo", on_the_nearest(&mounts)).dir("/mnt/look");
+    let v = run(&t, true, runner);
+    let of_it: Vec<&str> = arr(&v, &["warnings"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.contains("ROOT/25.10.7"))
+        .collect();
+    assert_eq!(
+        of_it,
+        ["ZFS boot environment 25.10.7 is mounted (boot-pool/ROOT/25.10.7 at /mnt/look), so a backup can't mount it under /run/bko-be: it has no source of its own, and load doesn't restore it as a boot environment: its datasets come back empty or only in part (unmount it, `umount -R /mnt/look`, and dump again to back it up)"]
+    );
+    let of_it: Vec<&str> = arr(&v, &["storage", "backup_sources"])
+        .iter()
+        .filter(|b| b.get_str("source").is_some_and(|ds| ds.starts_with("boot-pool/ROOT/25.10.7")))
+        .map(|b| s(b, &["path"]))
+        .collect();
+    assert_eq!(of_it, ["/mnt/look"]);
+    let l = crate::load::layout::Layout::from_json(v).unwrap();
+    let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let m = crate::load::target::Mapping {
+        pairs: vec![("vda".into(), "sda".into())],
+        ..Default::default()
+    };
+    let b = crate::load::commands::build(&l, &o, &m);
+    let cmds = b.stage(crate::load::Stage::Mount).iter();
+    let of_it: Vec<String> = cmds
+        .map(crate::load::commands::Cmd::shell)
+        .filter(|c| c.contains("ROOT/25.10.7"))
+        .collect();
+    assert_eq!(
+        of_it,
+        ["# boot-pool/ROOT/25.10.7: mountpoint=legacy, mounted at /mnt/look on the source\nmount -t zfs boot-pool/ROOT/25.10.7 /mnt/bko-target/mnt/look\n"]
+    );
+}

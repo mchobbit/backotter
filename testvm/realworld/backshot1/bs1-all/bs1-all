@@ -72,6 +72,8 @@ REALWORLD = BS1_DIR.parent
 LANES = ("x13", "a100", "g3")
 HALVES_OK = {"library": (["A", "B"], ["A"]), "bootstrap": (["I", "R"], ["I", "R", "B"])}
 UNLOCKS = ("none", "drive", "own", "attended", "mybig512-label")
+# A row's drive_key: a file of ~/.ssh/backshot1, lent to the drive for the row.
+DRIVE_KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]*-(disk-passphrase|recovery-key)\Z")
 XIDS = {"luks-uuid", "zpool", "zfs-keystore", "selinux", "plan-fresh", "plan-rlm", "check-boot",
         "deployments", "pve", "zbm-bes", "snapper", "subvols", "default-subvol",
         "boot-entries-initrd", "ukis", "nixos-gen", "efibootmgr", "recovery", "ro-root",
@@ -392,8 +394,13 @@ def validate(doc):
             typ(r, k, t, where)
         for k, t in (("extra_checks", list), ("known_diffs", dict), ("adopt_before_b", bool),
                      ("prompts", int), ("first_boot_typed", bool), ("table_row", int),
-                     ("waiting", str), ("notes", str)):
+                     ("waiting", str), ("notes", str), ("drive_key", str)):
             typ(r, k, t, where, need=False)
+        if "drive_key" in r:
+            if not DRIVE_KEY_RE.match(str(r["drive_key"])):
+                errs.append(f"{where}: drive_key {r['drive_key']!r} isn't NAME-disk-passphrase or NAME-recovery-key")
+            if r.get("unlock") == "mybig512-label":
+                errs.append(f"{where}: drive_key with unlock mybig512-label (that has mybig512's key)")
         waiting = bool(r.get("waiting"))
         if r.get("lane") not in lanes:
             errs.append(f"{where}: lane {r.get('lane')!r} isn't one of the lanes")
@@ -1296,9 +1303,10 @@ class Lane:
 
     def row_body(self, row, ctx):
         want = "mybig512" if row["unlock"] == "mybig512-label" else "own"
-        r = self.do("drive-label", [want], label="label", conf=self.own_conf)
+        args = [want] + ([row["drive_key"]] if row.get("drive_key") else [])
+        r = self.do("drive-label", args, label="label", conf=self.own_conf)
         if r["rc"] != 0:
-            raise Park("label", r["log"], f"drive-label {want}: exit {r['rc']}: {r['last']}")
+            raise Park("label", r["log"], f"drive-label {' '.join(args)}: exit {r['rc']}: {r['last']}")
         self.update(lambda s: s.__setitem__("label_mode", want))
         self.conf = self.m512_conf if want == "mybig512" else self.own_conf
         try:
@@ -1359,8 +1367,10 @@ class Lane:
     def typed_note(self, row):
         # Of an old mybig512 run too: a restore gives each volume the drive's key, and only
         # a mybig512-label row (row_body), which nobody types at, has mybig512's there.
+        # A row's drive_key is the drive's key while the row runs, so the typist's too.
+        what = f"~/.ssh/backshot1/{row['drive_key']}" if row.get("drive_key") else f"{self.name}'s own keys/disk-passphrase"
         n = row.get("prompts") or 1
-        return f"type {self.name}'s own keys/disk-passphrase at {self.name}: {n} prompt{'s' if n != 1 else ''}"
+        return f"type {what} at {self.name}: {n} prompt{'s' if n != 1 else ''}"
 
     def typed(self, row, half):
         return row["unlock"] == "attended" and not (half == "B" and row.get("adopt_before_b"))
@@ -1861,6 +1871,8 @@ def controller_check(doc, lanes, queues, awake=True):
     old_run = lambda r: r["kind"] == "library" and r.get("import") == "copy"   # noqa: E731
     if any(r.get("unlock") == "mybig512-label" or r.get("attended") and old_run(r) for r in rows):
         want.append(("mybig512-disk-passphrase", "bs1-import-library copies it from mybig512's keys/"))
+    for f in sorted({r["drive_key"] for r in rows if r.get("drive_key")}):
+        want.append((f, "a row's drive_key: the passphrase its backup's kept LUKS2 header has"))
     for f, how in want:
         p = k / f
         try:

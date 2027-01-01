@@ -199,6 +199,14 @@ drive's own label gets it back (`drive-label own`), and each lane ends on its
 own label. Nothing about the restored system changes: no re-adopt (the draft's
 rule), no edit of what load writes.
 
+A backup that kept its LUKS2 header (deepin, GNOME OS: `luks_headers` in its
+layout) opens only with the passphrase it was installed with, and the drive's
+may have changed since (x13's did, with its stick, 2026-12-26). Such a row's
+`drive_key` names that passphrase's file in `~/.ssh/backshot1`; the lane lends
+it to the drive for the row (`drive-label own KEYFILE`), and the next row's
+`drive-label own` takes it back. bs1-restore tries each kept header with the
+drive's key while it plans, before anything is erased.
+
 Per row, rows.json's `unlock` says which way:
 
 - `mybig512-label`: an old run whose `unlock.txt` says `drive` (families B, D,
@@ -270,6 +278,7 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `lane` | `x13` \| `a100` \| `g3` | default: the lane whose serial is `origin_serial`; bootstraps dealt |
 | `attended` | bool | a person types a passphrase at some boot of the row |
 | `unlock` | `none` \| `drive` \| `own` \| `attended` \| `mybig512-label` | above |
+| `drive_key` | string (optional) | the file of `~/.ssh/backshot1` lent to the drive as its key for this row (above) |
 | `prompts` | int | passphrase prompts per typed boot (attended rows) |
 | `first_boot_typed` | bool (bootstrap) | the install's first boot asks before adopt |
 | `mode` | `cycle` \| `steps` | steps: attended, ostree, ABRoot, a baseline that says attended (cycle refuses it) |
@@ -647,6 +656,9 @@ mybig512 conf). New and changed:
     in `bs1.conf`, `keys/label-mode` = `mybig512`. Each piece is skipped if
     done, so it resumes after an interruption.
   - `own`: the reverse, from the `.own` files; `keys/label-mode` removed.
+  - `own KEYFILE`: `own`, then `KEYS/KEYFILE` (`*-disk-passphrase` or
+    `*-recovery-key`) in place of `keys/disk-passphrase`, whose own goes to
+    `.own`; `keys/label-mode` = `own+KEYFILE`. Exit 4 if KEYFILE is missing.
   - `status`: `LABEL=`, `MODE=`. Read-only.
   - Exit 0 done or already so; 1 failed; 4 refused; 2 usage.
 - **`put-run --if-missing NAME`:** as `put-run`, but exit 0 with "on the

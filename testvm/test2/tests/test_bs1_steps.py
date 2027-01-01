@@ -514,6 +514,37 @@ class DriveLabel(Case):
         r, _ = self.go("drive-label", "status")
         self.assertEqual(r.stdout, "LABEL=bs1-a100\nMODE=own\n")
 
+    def test_a_key_lent_and_taken_back(self):
+        """own KEYFILE: a backup's older passphrase for its kept LUKS2 header."""
+        (self.t / "keys/x13-disk-passphrase").write_text("older-pass")
+        for _ in (1, 2):
+            r, log = self.go("drive-label", "own", "x13-disk-passphrase")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((self.drive / "keys/disk-passphrase").read_text(), "older-pass")
+            self.assertEqual(stat.S_IMODE((self.drive / "keys/disk-passphrase").stat().st_mode), 0o600)
+            self.assertEqual((self.drive / "keys/disk-passphrase.own").read_text(), "own-pass")
+            self.assertFalse([ln for ln in log if "older-pass" in ln])
+        self.assertEqual((self.t / "label").read_text(), "bs1-a100\n")
+        r, _ = self.go("drive-label", "status")
+        self.assertEqual(r.stdout, "LABEL=bs1-a100\nMODE=own+x13-disk-passphrase\n")
+        # Straight to mybig512's and back: still the drive's own at the end.
+        for word, key in (("mybig512", "mybig512-pass"), ("own", "own-pass")):
+            r, _ = self.go("drive-label", word)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((self.drive / "keys/disk-passphrase").read_text(), key)
+        self.assertFalse((self.drive / "keys/disk-passphrase.own").exists())
+        self.assertFalse((self.drive / "keys/label-mode").exists())
+
+    def test_a_key_not_lent(self):
+        for name, text, rc in (("x13-disk-passphrase", None, 4), ("x13-disk-passphrase", "pass\n", 4),
+                               ("id_ed25519", "x", 2), ("../x-disk-passphrase", None, 2)):
+            with self.subTest(name=name, text=text):
+                if text is not None:
+                    (self.t / "keys" / name).write_text(text)
+                r, log = self.go("drive-label", "own", name)
+                self.assertEqual((r.returncode, [ln for ln in log if "lanesh" in ln]), (rc, []))
+        self.assertEqual((self.drive / "keys/disk-passphrase").read_text(), "own-pass")
+
     def test_resumes_after_the_relabel(self):
         (self.t / "label").write_text("mybig512\n")     # relabelled, nothing else done
         r, _ = self.go("drive-label", "mybig512")

@@ -102,6 +102,11 @@
 #   backshot1 drive-label mybig512|own|status
 #                                 with the testbed's own conf: relabel its drive
 #                                 mybig512 (and its key mybig512's), or back
+#   backshot1 drive-label own KEYFILE
+#                                 its own label, but the key KEYFILE of
+#                                 ~/.ssh/backshot1 (x13-disk-passphrase) lent
+#                                 to it, for a backup whose kept LUKS2 header
+#                                 has an older passphrase; "own" takes it back
 #   backshot1 put-run --if-missing NAME
 #                                 put-run, unless the drive has the run already
 #   backshot1 bootstrap ROWID SCRIPT --erase-serial SERIAL [--with PATH]...
@@ -2177,6 +2182,7 @@ own)
     [ ! -e "$b/bs1.conf.own" ] || mv -f "$b/bs1.conf.own" "$b/bs1.conf" || exit 1
     rm -f "$k/label-mode" || exit 1
     sync
+    echo "D=$d"
     ;;
 *) say "LANE_SH: no word $word"; exit 2 ;;
 esac
@@ -3071,7 +3077,10 @@ drive-info)
 drive-label)
     # The drive relabelled mybig512 for an old run whose LUKS boot looks for
     # that label (bs1-all.md, "Old runs and their unlock"), and back.
-    [[ $# -eq 2 && ( ${2:-} == mybig512 || ${2:-} == own || ${2:-} == status ) ]] || usage_err "usage: backshot1 drive-label mybig512|own|status"
+    # own KEYFILE: the drive's own label, with KEYFILE's key in place of its own.
+    lent=
+    if [[ $# -eq 3 && $2 == own && $3 =~ ^[a-z0-9][a-z0-9-]*-(disk-passphrase|recovery-key)$ ]]; then lent=$3
+    else [[ $# -eq 2 && ( ${2:-} == mybig512 || ${2:-} == own || ${2:-} == status ) ]] || usage_err "usage: backshot1 drive-label mybig512|own [KEYFILE]|status"; fi
     [[ -z $BSD ]] || die "drive-label is the Linux lanes'"
     [[ $BACKUP_LABEL != mybig512 ]] ||
         usage_err "drive-label runs with the testbed's own conf (--on a100, x13 or g3), never one whose BACKUP_LABEL is mybig512 ($conf)"
@@ -3081,6 +3090,10 @@ drive-label)
         [[ -s $pass ]] || { echo "backshot1: no $pass (mybig512's passphrase; bs1-import-library copies it): nothing changed" >&2; exit 4; }
         printable "$pass" || { echo "backshot1: $pass has a byte that isn't printable ASCII (a final newline?): nothing changed" >&2; exit 4; }
         [[ $BACKUP_FSTYPE == ext4 ]] || { echo "backshot1: $conf's drive is $BACKUP_FSTYPE: only an ext4 drive is relabelled: nothing changed" >&2; exit 4; }
+    elif [[ -n $lent ]]; then
+        pass=$KEYS/$lent
+        [[ -s $pass ]] || { echo "backshot1: no $pass: nothing changed" >&2; exit 4; }
+        printable "$pass" || { echo "backshot1: $pass has a byte that isn't printable ASCII (a final newline?): nothing changed" >&2; exit 4; }
     fi
     at=$(testbed_at) || exit 1
     rc=0
@@ -3089,7 +3102,19 @@ drive-label)
     [[ $rc -eq 0 ]] || die "drive-label $2 failed (above; exit $rc): run it again, each part is skipped once done"
     case $2 in
     status) printf '%s\n' "$out" ;;
-    own) echo "backshot1: the drive is $BACKUP_LABEL again, with its own key and bs1.conf" >&2 ;;
+    own)
+        echo "backshot1: the drive is $BACKUP_LABEL again, with its own key and bs1.conf" >&2
+        if [[ -n $lent ]]; then
+            d=$(sed -n 's/^D=//p' <<<"$out" | tail -n 1)
+            [[ $d =~ ^/[A-Za-z0-9._/+-]*$ ]] || die "the drive's mount point \"$d\" isn't one this writes to"
+            # As mybig512's below; the own key is kept as .own (once), which
+            # the next "own" puts back, however far this got.
+            key="umask 077; k=$d/backshot1/keys; { [ -e \$k/disk-passphrase.own ] || { [ -s \$k/disk-passphrase ] && mv \$k/disk-passphrase \$k/disk-passphrase.own; }; } && cat >\$k/disk-passphrase.tmp && chmod 600 \$k/disk-passphrase.tmp && mv -f \$k/disk-passphrase.tmp \$k/disk-passphrase && echo own+$lent >\$k/label-mode.tmp && mv -f \$k/label-mode.tmp \$k/label-mode && sync"
+            if [[ $at == host ]]; then as_root host "$key" <"$pass"; else again -i cat "$pass" -- as_root rescue "$key"; fi ||
+                die "$lent isn't on the drive (has it a keys/disk-passphrase of its own?): drive-label own $lent again"
+            echo "backshot1: the drive has the key $lent for now (its own kept as keys/disk-passphrase.own; drive-label own puts it back)" >&2
+        fi
+        ;;
     mybig512)
         d=$(sed -n 's/^D=//p' <<<"$out" | tail -n 1)
         [[ $d =~ ^/[A-Za-z0-9._/+-]*$ ]] || die "the drive's mount point \"$d\" isn't one this writes to"

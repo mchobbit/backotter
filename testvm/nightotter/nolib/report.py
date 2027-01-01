@@ -161,7 +161,7 @@ def build(nt):
     hosts = doc.get("hosts") or ops.hosts()
     head = [f"{title}: " + {
         "done": f"done at {end}", "skipped": f"skipped: {cut(why)}", "blocked": cut(why, 250),
-        "refused": f"ended at {end}, but t2 refused tests: {cut(why, 250)}",
+        "refused": f"ended at {end}, but {cut(why, 250)}", "unfinished": f"ended at {end}, unfinished: {cut(why, 250)}",
         "stopped": f"stopped by hand at {end}, for good: {cut(why)}"}.get(outcome, f"cut off at {end}: {cut(why)}")]
     if doc.get("commit"):
         n = behind(ops, doc["commit"])
@@ -207,8 +207,13 @@ def build(nt):
                     for g in merged if g not in yes}
             if nope:
                 body.append(cut(f"Not published: {len(nope)} ({by_reason(nope)})", 300))
+        late = doc.get("late") or {}
+        for v, text in (("yes", "Published, merged on an earlier night"), ("no", "Merged on an earlier night, still not published")):
+            got = {g: w[4:] for g, w in late.items() if w.startswith(v) and (v == "yes" or g not in merged)}
+            if got:
+                body.append(cut(f"{text}: {len(got)} ({names(got, 8) if v == 'yes' else by_reason(got)})", 300))
         if rows is not None:
-            line = standing(rows, store, merged)
+            line = standing(rows, store, {**merged, **{g: 1 for g, w in late.items() if w != "yes"}})
             body += [cut(line, 300)] if line else []
         if rows is not None:
             body.append(cycle(nt, rows))

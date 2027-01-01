@@ -281,6 +281,15 @@ class Told(unittest.TestCase):
         own = [(NOW - 3 * DAY, {"gate:holt": {"PASS"}, "img:linux": {"NOT-RUN"}}), (NOW - 2 * DAY, {"holt:aa+rescue": {"FAIL"}})]
         self.assertEqual(self.world(rows, own).extras_last, {"gate": NOW - 3 * DAY, "rescue": NOW - 2 * DAY})
 
+    def test_extras_that_give_nothing_have_their_turn_after_two_nights(self):
+        for what, v in (("gate:*", "REFUSED"), ("gate:holt", "LOST"), ("gate:holt", "NOT-RUN")):
+            one, two = [(NOW - k * DAY, {what: {v}, "img:linux": {"PASS"}}) for k in (2, 1)]
+            self.assertNotIn("gate", data.own_extras([one]))
+            self.assertEqual(data.own_extras([one, two])["gate"], NOW - DAY)
+            self.assertNotIn("gate", data.own_extras([one, (NOW - DAY, {"stic:aa": {"PASS"}}), (NOW, {what: {v}})]))    # not in a row
+        self.assertEqual(data.own_extras([(1, {"holt:a+rescue": {"LOST"}}), (2, {"holt:b+rescue": {"REFUSED"}})]), {"rescue": 2})
+        self.assertEqual(batches.cells_of(["GateTest2"]) + batches.cells_of(["ImgTest2"]), ["gate:*", "img:*"])
+
     def test_refused_tests_dont_come_first_for_ever(self):
         two = [(NOW - 2 * DAY, {"stic:aa": {"REFUSED"}}), (NOW - DAY, {"stic:aa": {"REFUSED"}})]
         self.assertEqual(self.world(batches=two[:1]).guests["aa"].last["stic:aa"], 0)

@@ -162,6 +162,19 @@ def merges(rows):
     return out
 
 
+def tested(rows, merged):
+    """{guest: what its GuestTest2 of just the generation in MERGED {guest: generation} gave}: the newest
+    result, but a failure stays one: a pass after it may be luck."""
+    from t2lib import report
+    out = {}
+    for r in sorted((r for r in rows if r.get("kind") in KINDS and not is_update(r) and r.get("valid", True)), key=lambda r: str(r.get("t"))):
+        g = guest_of(r["cell"])
+        if r["cell"] == f"guest:{g}" and g in merged and (r.get("extra") or {}).get("generation_before") == merged[g]:
+            if out.get(g) not in mv.FAILED:
+                out[g] = report.shown(r)
+    return out
+
+
 def unpublished(rows, store):
     """{guest: (epoch, generation, where_is)}: the merged guests whose last merge the store doesn't have as
     the latest, and has nothing newer."""
@@ -267,13 +280,19 @@ def own_batches(root=None, since=0, nights=None):
 
 
 def own_extras(batches):
-    """{gate, img, rescue: when a night of NightOtter last got a result of such a test}."""
-    out = {}
+    """{gate, img, rescue: when a night of NightOtter last had its turn of such tests}: it got a result of one, or
+    two nights in a row planned some and got none (refused, lost, left out)."""
+    out, before = {}, set()
     for t, cells in batches:
+        had, none = set(), set()
         for c, vs in cells.items():
             k = "rescue" if c.endswith("+rescue") else c.split(":", 1)[0]
-            if k in pick.GROUPS and any(v not in NO_RESULT for v in vs):
-                out[k] = max(t, out.get(k, 0))
+            if k in pick.GROUPS:
+                (had if any(v not in NO_RESULT for v in vs) else none).add(k)
+        none -= had
+        for k in had | (none & before):
+            out[k] = max(t, out.get(k, 0))
+        before = none
     return out
 
 

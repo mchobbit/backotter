@@ -3,10 +3,11 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 
-from . import CHECKOUT, TEST2, data
+from . import CHECKOUT, HERE, TEST2, data
 from .moved import Git
 
 LABEL = "linux-og"
@@ -18,6 +19,27 @@ GOING_DOWN_S = 75                    # a machine that goes down gives its users'
 
 def state_root():
     return os.environ.get("NIGHTOTTER_ROOT") or os.path.expanduser("~/backotter-work/nightotter")
+
+
+class Living:
+    """A running `t2 batch` of NightOtter's whose night died, as far as night.follow() needs a process."""
+
+    def __init__(self, bid, pid):
+        from t2lib import batch, mac_root
+        self.bid, self.pid, self.lock, self.returncode = bid, pid, batch.DriverLock(mac_root()), None
+
+    def poll(self):
+        h = self.lock.held()
+        if h is None or h.get("batch") != self.bid or h.get("pid") != self.pid:
+            self.returncode = 0
+        return self.returncode
+
+    def terminate(self):
+        if self.poll() is None:          # (the lock is still its own, so the PID is)
+            try:
+                os.kill(self.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
 
 class Ops:
@@ -72,6 +94,32 @@ class Ops:
 
     def stamps(self, hosts):
         return data.stamps(hosts)
+
+    def living(self, mine):
+        """The running batch whose lock names one of MINE (batch ids), or None."""
+        from t2lib import batch, mac_root
+        h = batch.DriverLock(mac_root()).held() or {}
+        return Living(h["batch"], h["pid"]) if h.get("batch") in mine and isinstance(h.get("pid"), int) else None
+
+    def in_unit(self):
+        return os.environ.get("NIGHTOTTER_UNIT") == "1"
+
+    def start_unit(self, unit, args, name, log):
+        """(exit code, text) of systemd-run for `nightotter ARGS` as UNIT, its output in LOG.  The unit has the
+        settings of the night's own service, so that a trial tries the same."""
+        home = os.path.expanduser("~")
+        props = []
+        with open(os.path.join(HERE, "systemd", "nightotter.service")) as f:
+            for ln in f.read().split("[Service]", 1)[1].splitlines():
+                k, eq, v = ln.partition("=")
+                if eq and not ln.startswith("#") and k not in ("ExecStart", "Restart"):
+                    props += ["-p", f"{k}={v.replace('%h', home)}"]
+        env = {k: v for k, v in os.environ.items() if k.startswith("NIGHTOTTER_")}
+        env.update(NIGHTOTTER_UNIT="1", NIGHTOTTER_NAME=name)
+        r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", *props, "-p", f"StandardOutput=append:{log}",
+                            "-p", f"StandardError=append:{log}", *(f"--setenv={k}={v}" for k, v in sorted(env.items())),
+                            os.path.join(HERE, "nightotter"), *args], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        return r.returncode, r.stderr.strip()
 
     def obstacles(self, mine=()):
         """Why no run may start here: another session's batch, t2 lock or unfinished run.  MINE: this

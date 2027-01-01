@@ -4,6 +4,7 @@ claim in a folder here, t2's own files in a test folder."""
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -104,6 +105,40 @@ class Here(unittest.TestCase):
         open(os.path.join(d, "cells-chopin.json"), "w").close()
         self.assertEqual(self.ops.obstacles(), ["run t2h-20270101T2200-beef is unfinished"])
         self.assertEqual(self.ops.obstacles(["t2h-20270101T2200-beef"]), [])
+
+    def test_a_batch_that_outlived_its_night(self):
+        from t2lib import batch
+        root = os.environ["T2_MAC_ROOT"]
+        code = ("import sys,time;sys.path.insert(0,%r)\nfrom t2lib import batch\nlk=batch.DriverLock(%r).acquire('NightOtter-1-test')\n"
+                "print('on',flush=True)\ntime.sleep(60)" % (ops.TEST2, root))
+        self.assertIsNone(self.ops.living({"NightOtter-1-test"}))
+        p = subprocess.Popen([sys.executable, "-B", "-c", code], stdout=subprocess.PIPE)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.kill)
+        p.stdout.readline()
+        self.assertIsNone(self.ops.living({"NightOtter-2-test"}))
+        own = self.ops.living({"NightOtter-1-test"})
+        self.assertEqual((own.bid, own.pid, own.poll()), ("NightOtter-1-test", p.pid, None))
+        own.terminate()
+        p.wait(10)
+        self.assertEqual((own.poll(), batch.DriverLock(root).held()), (0, None))
+        own.terminate()                                                     # nothing is there any more
+
+    def test_a_run_by_hand_has_the_services_settings(self):
+        out, sh = os.path.join(self.d, "out"), os.path.join(self.d, "systemd-run")
+        with open(sh, "w") as f:
+            f.write(f'#!/bin/sh\nprintf "%s\\n" "$@" > {out}\n')
+        os.chmod(sh, 0o755)
+        self.assertFalse(self.ops.in_unit())
+        with mock.patch.dict(os.environ, {"PATH": self.d + ":" + os.environ["PATH"]}):
+            self.assertEqual(self.ops.start_unit("nightotter-x", ["run", "--guests", "4"], "x", "/l/output.log")[0], 0)
+        with open(out) as f:
+            got = f.read().splitlines()
+        for x in ("--user", "--unit=nightotter-x", "KillMode=mixed", "TimeoutStopSec=8min", "StandardOutput=append:/l/output.log",
+                  "--setenv=NIGHTOTTER_UNIT=1", "--setenv=NIGHTOTTER_NAME=x", "SuccessExitStatus=1"):
+            self.assertIn(x, got)
+        self.assertEqual([os.path.basename(got[-4]), *got[-3:]], ["nightotter", "run", "--guests", "4"])
+        self.assertFalse([x for x in got if "%h" in x or x.startswith("ExecStart")])
 
     def test_store(self):
         sh = os.path.join(self.d, "ssh")

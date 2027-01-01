@@ -457,28 +457,30 @@ Commands, setup and the times: `testvm/nightotter/README.md`.
    another session, and fetch the results of an unfinished night of its own. If
    that fails, the night is blocked, and later nights leave that run alone, so that
    t2's 12-hour rule can set it aside.
-2. **Update** the night's guests (`GuestTest2 update GUEST...`, `--allow-update`), but
+2. **Publish** what an earlier night merged and booted too late to publish, for at
+   most 30 minutes, by the rules of step 5.
+3. **Update** the night's guests (`GuestTest2 update GUEST...`, `--allow-update`), but
    only those that can be published afterwards (see "Open").
    The round refuses while another Test2 run is unfinished, so it runs alone.
    It needs a `--try` PASS within 7 days. A guest without one is first tried.
    If that gives no PASS, the guest is not updated but is still tested.
    (A round that names its guests doesn't check the 7 days itself: NightOtter
    asks the plan of the round without names, which does.)
-3. **Boot check** (`GuestTest2 GUEST...`) of the merged guests: a merged guest
+4. **Boot check** (`GuestTest2 GUEST...`) of the merged guests: a merged guest
    has not booted yet. On Chopin only: the other hosts don't have the merged
    version yet.
-4. **Publish** the ones that pass, by name, on Chopin, and relink the caches.
+5. **Publish** the ones that pass, by name, on Chopin, and relink the caches.
    The other hosts take guests from the published store, so without this they
    would test the old version. Never `--changed`: it would also publish guests
    that are on hold. Never a guest on hold, or one the store has not had before.
    When the store has no room (exit 4), publishing stops and the report says so.
    Exit 0 is no proof: the store's list must say that the new version is the latest.
    Publishing ends at 02:15 and relinking at 02:45, so the tests keep their time.
-5. **Test** the night's guests (SticTest2, HoltTest2, and GuestTest2 of those
-   that weren't booted in step 3).
-6. Copy the published versions from Chopin to Bigfoot. This is limited to 00:30 to
+6. **Test** the night's guests (SticTest2, HoltTest2, and GuestTest2 of those
+   that weren't booted in step 4).
+7. Copy the published versions from Chopin to Bigfoot. This is limited to 00:30 to
    07:30.
-7. Release the claim, write the report, send the message.
+8. Release the claim, write the report, send the message.
 
 If the time runs out, the tests come before the updates: an update that could
 not end by 01:00 is not started.
@@ -500,6 +502,17 @@ behaviour:
 - GateTest2, ImgTest2 and the +rescue tests have a week each. Only NightOtter's own
   runs count, because other sessions run them nearly every day.
 - A night stopped by hand is final. Only a restart or a crash lets it go on.
+
+A second check found seven more points. What changed:
+
+- One bad host no longer stops a whole step: t2 batch's refusal names it, and the step
+  runs without it. Updates that were refused make the night not "done" too, and so do a
+  batch that hasn't ended and tests for which there was no time.
+- The outcome and the debt of a report are saved together. A report that is still owed
+  comes with the next start.
+- A batch of NightOtter's that outlives its night keeps the claim, and the next start
+  waits for it. Runs by hand are systemd units too, so this should be rare.
+- Extras that are refused or lost count as a turn after two nights.
 
 ### Corrected while building
 

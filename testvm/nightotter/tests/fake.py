@@ -71,6 +71,8 @@ class FakeOps:
                  version is there afterwards; the latest moves only from a version that vm-update made ("g...")
       held, held_main   the holds of the hosts' commit, and of origin/main
       bad_hosts, refuse what makes t2 refuse an entry: {host: why}, and {(phase, entry id): [why, each time]}
+      bad_whole  {host: why}: what makes t2 batch refuse a whole file that has the host, before there is a batch
+      outliving  a Proc: a t2 batch that runs on although its night died
       stuck      batches that no collect ends; waits: the unfinished runs t2 would wait for"""
     checkout = "/nowhere/wt"
 
@@ -88,12 +90,13 @@ class FakeOps:
         self.versions = {g: [self.version("g0")] for g in ("aa", "bsd1")}
         self.store_ok, self.lands, self.publish_s = True, {}, 60
         self.bad_hosts, self.refuse, self.refusals = {}, {}, {}
+        self.bad_whole, self.outliving, self.unit, self.units = {}, None, True, []
         self.publish_rc, self.states, self.sums, self.verdicts = {}, {}, {}, {}
         self.minutes = {"try": 20, "update": 30, "boot": 10, "test": 60}
         self.batch_rc, self.hook, self.cut = {}, {}, {}
         self.in_main, self.has_nightotter, self.down = True, True, False
         self.free = {"chopin": 400.0, "cinqcent": 400.0}
-        self.procs, self.asked = [], {}
+        self.procs, self.asked, self.now_at = [], {}, {}
 
     # the clock
     def now(self):
@@ -167,6 +170,17 @@ class FakeOps:
     def obstacles(self, mine=()):
         return list(self.blocks)
 
+    def living(self, mine):
+        p = self.outliving
+        return p if p is not None and p.bid in mine and p.poll() is None else None
+
+    def in_unit(self):
+        return self.unit
+
+    def start_unit(self, unit, args, name, log):
+        self.units.append((unit, args, name, log))
+        return 0, ""
+
     def unfinished(self, but=()):
         return [r for r in self.waits if r not in but]
 
@@ -205,6 +219,16 @@ class FakeOps:
         if not resume and self.batch_rc.get(phase) == 2:
             self.procs.append(Proc(self, bid, self.t + 30, lambda: 2))
             return self.procs[-1]
+        if not resume and self.bad_whole:
+            with open(args[0]) as f:
+                hosts = re.search(r"^set hosts (.*)$", f.read(), re.M).group(1).split(",")
+            bad = [h for h in hosts if h in self.bad_whole]
+            if bad:
+                with open(log, "a") as f:
+                    f.write("".join(f"t2 batch: preflight refuses: {h}: {self.bad_whole[h]}\n" for h in bad)
+                            + "t2 batch: preflight refuses: sync first: testvm/sync-hosts.sh x y\n" * 3)
+                self.procs.append(Proc(self, bid, self.t + 30, lambda: 2))
+                return self.procs[-1]
         self.states[bid] = "open"
         if bid in self.stuck:
             self.procs.append(Proc(self, bid, self.t + 1800, lambda: 130))
@@ -235,9 +259,11 @@ class FakeOps:
                 v = self.verdicts.get((phase, c), "PASS")
                 extra = {"mode": "update" if phase == "update" else "try"}
                 if phase == "update":
-                    extra.update(merged=v == "PASS", generation_after="g-" + c[6:])
+                    n = sum(1 for r in self.rows if r["cell"] == c and r["extra"].get("merged"))
+                    self.now_at[c[6:]] = "g-" + c[6:] + (f"-{n}" if n else "")
+                    extra.update(merged=v == "PASS", generation_after=self.now_at[c[6:]])
                 elif c.startswith("guest:"):
-                    extra["generation_before"] = "g-" + c[6:]
+                    extra["generation_before"] = self.now_at.get(c[6:], "g-" + c[6:])
                 shown = "FAIL" if v == "TO-CLASS" else v
                 if v not in ("NOT-RUN",):
                     r = row(c, self.t, shown, f"run-{bid}", extra=extra)

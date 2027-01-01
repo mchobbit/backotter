@@ -17,6 +17,7 @@ TimeoutStopSec=8min
 # Longer than any night: 22:00 to 07:30 and some.
 RuntimeMaxSec=11h
 Restart=no
-# (1: the night was skipped, blocked, stopped or cut off, or t2 refused its tests: its report says why)
+# (1: the night was skipped, blocked, stopped or cut off, unfinished, or t2 refused
+# a part of it: its report says why)
 SuccessExitStatus=1
 Nice=5

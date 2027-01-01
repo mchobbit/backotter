@@ -2,7 +2,9 @@
 """NightOtter: BackOtter's nightly updates and tests, by itself (README.md here).
 
     nightotter plan [--nights N] [--guests N] [--json]   what the night would do; starts nothing
-    nightotter run [--guests N] [--dry-run] [--now]      the night (the timer's own command)
+    nightotter run                                       the night (the timer's own command)
+    nightotter run --now | --guests N [--foreground]     one by hand, now, as a systemd unit
+    nightotter run --dry-run                             its guests and batch files; starts nothing
     nightotter report [DATE]                             the night's report (the last one's)
     nightotter status                                    what it does now, and the switches
     nightotter pause | resume                            no nights from now on | nights again

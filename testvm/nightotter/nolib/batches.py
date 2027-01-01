@@ -3,6 +3,7 @@ testvm/test2/t2lib/batchfile.py).  Each phase is a batch of its own, because the
 what it gave: which guests may be updated, which were merged, which still need their guest test."""
 
 FAMILY = {"SticTest2": "stic", "HoltTest2": "holt", "GuestTest2": "guest"}
+GROUP = {"GateTest2": "gate:*", "ImgTest2": "img:*"}
 
 
 def _head(what, hosts):
@@ -15,7 +16,10 @@ def bare(names):
 
 
 def cells_of(args):
-    """The cells that an entry with ARGS names: `SticTest2 aa bb` is stic:aa and stic:bb."""
+    """The cells that an entry with ARGS names: `SticTest2 aa bb` is stic:aa and stic:bb.  GateTest2 and ImgTest2 name
+    none: gate:* and img:*."""
+    if args and args[0] in GROUP:
+        return [GROUP[args[0]]]
     fam = FAMILY.get(args[0]) if args else None
     return [f"{fam}:{a}" for a in args[1:] if a != "update"] if fam else []
 

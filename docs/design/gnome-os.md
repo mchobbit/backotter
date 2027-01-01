@@ -675,7 +675,9 @@ GN4's re-dumps of `gnomeos51` and `gnomeos51-tpm` (on Cinqcent, through
   ESP DISK`, then `efi-dedupe` and `efibootmgr` for `org.gnome.os`
   (`\EFI\org.gnome.os\shimx64.efi`), then `log-copy` and the atimes back.
   There is no fstab gate, no chroot, no bootctl and no initramfs.
-  `--no-nvram` and `--removable` get a note.
+  `--no-nvram` leaves out `efi-dedupe` and `efibootmgr`, with a note.
+  `--removable` changes no step (the ESP's `EFI/BOOT/BOOTX64.EFI` is
+  GNOME's shim already), and its note says so.
 - **`gnomeos-check`** (hidden helper; it writes nothing, so it is not in
   `WRITING_HELPERS`). It reads the restored GPT off the target disk. Each
   slot's PARTUUIDs, GPT names and types must be the dump's, and their DPS

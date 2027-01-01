@@ -934,7 +934,7 @@ class Heal(unittest.TestCase):
         self.assertEqual(self.esp_entries(dump(), rem)[1:], ([], None, "the system starts from the fallback path, "
                                                              "EFI/BOOT, with no boot entry of its own"))
         for note in ("ELILO: only at the fallback path (EFI/BOOT), so no boot entry is made: the firmware boots it",
-                     "GNOME OS: with --no-nvram or --removable no UEFI entry is made: ...",
+                     "GNOME OS: with --no-nvram no UEFI entry is made: ...",
                      "--no-nvram: no boot entry is made. With the source's: ..."):
             with self.subTest(note=note):
                 self.assertEqual(self.esp_entries(dump(), f"#   - {note}\n")[3],

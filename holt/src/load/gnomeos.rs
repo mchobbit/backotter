@@ -374,8 +374,12 @@ impl Builder<'_> {
             out.push("GNOME OS, Secure Boot: the ESP's loader/keys (GNOME's PK, KEK and db) come back with it. On the same machine nothing changes; on a new machine with Secure Boot on, GNOME's shim boots only once those keys are enrolled: put its firmware in setup mode and systemd-boot enrols loader/keys/auto (or turn Secure Boot off). bko-holt enrols no keys".into());
         }
         out.push("GNOME OS: /usr isn't mounted for the restore: both slots come back as raw partition images (the restore stage writes them, an empty slot zeroed), and the restored system opens the booted one by dm-verity, as before".into());
-        if self.opts.no_nvram || self.opts.removable {
-            out.push("GNOME OS: with --no-nvram or --removable no UEFI entry is made: the restored ESP's EFI/BOOT/BOOTX64.EFI is GNOME's shim, whose fallback makes the org.gnome.os entry at the first boot".into());
+        // (bko-stick-stacks finds "no UEFI entry is made" in the plan.)
+        if self.opts.no_nvram {
+            out.push("GNOME OS: with --no-nvram no UEFI entry is made: the restored ESP's EFI/BOOT/BOOTX64.EFI is GNOME's shim, whose fallback makes the org.gnome.os entry at the first boot".into());
+        }
+        if self.opts.removable {
+            out.push("GNOME OS: --removable changes nothing: the restored ESP's EFI/BOOT/BOOTX64.EFI is GNOME's shim already. Only --no-nvram leaves out the UEFI entries".into());
         }
         out
     }

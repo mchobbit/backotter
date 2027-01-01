@@ -829,3 +829,58 @@ fn reseal_is_51s() {
     assert!(RESEAL.iter().all(|c| !c.contains("policyref")));
     assert!(RESEAL[1].contains("--location=770 --pcr=0+1+2+3+4+5+7+11+14+15"));
 }
+
+/// Only --no-nvram leaves the UEFI entry out, and the notes say so:
+/// --removable alone changes no step.
+#[test]
+fn the_nvram_notes_say_what_boot_does() {
+    use crate::load::{Parsed, Stage, commands, parse_args, target::Mapping};
+    let dump = include_str!("../../../tests/corpus/gnomeos51/src.json");
+    let layout = Layout::from_json(crate::json::parse(dump).unwrap()).unwrap();
+    // The boot stage's commands, and the notes that name either option.
+    let plan = |args: &[&str]| {
+        let args = [&["l.json", "--target", "/mnt/t"], args].concat();
+        let args: Vec<String> = args.into_iter().map(String::from).collect();
+        let Ok(Parsed::Run(opts)) = parse_args(&args) else {
+            panic!("{args:?}");
+        };
+        let mapping = Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        };
+        let b = commands::build(&layout, &opts, &mapping);
+        let steps: Vec<Vec<String>> = b
+            .stage(Stage::Boot)
+            .iter()
+            .map(|c| c.argv.clone())
+            .collect();
+        let named = |n: &String| n.contains("--no-nvram") || n.contains("--removable");
+        let notes: Vec<String> = b.notes.iter().filter(|n| named(n)).cloned().collect();
+        (steps, notes)
+    };
+    let makes_entry = |steps: &[Vec<String>]| {
+        let create = |c: &Vec<String>| c[0] == "efibootmgr" && c.iter().any(|a| a == "--create");
+        steps.iter().filter(|c| !c.is_empty()).any(create)
+    };
+    let no_entry = "GNOME OS: with --no-nvram no UEFI entry is made";
+    let no_change = "GNOME OS: --removable changes nothing";
+
+    let (usual, notes) = plan(&[]);
+    assert!(makes_entry(&usual), "{usual:#?}");
+    assert_eq!(notes, [""; 0]);
+
+    let (steps, notes) = plan(&["--removable"]);
+    assert_eq!(steps, usual);
+    assert_eq!(notes.len(), 1, "{notes:#?}");
+    assert!(notes[0].starts_with(no_change), "{notes:#?}");
+
+    let (without, notes) = plan(&["--no-nvram"]);
+    assert!(!makes_entry(&without), "{without:#?}");
+    assert_eq!(notes.len(), 1, "{notes:#?}");
+    assert!(notes[0].starts_with(no_entry), "{notes:#?}");
+
+    let (steps, notes) = plan(&["--no-nvram", "--removable"]);
+    assert_eq!(steps, without);
+    assert_eq!(notes.len(), 2, "{notes:#?}");
+    assert!(notes[0].starts_with(no_entry) && notes[1].starts_with(no_change));
+}

@@ -269,6 +269,12 @@ need_serial() {
 
 # --- the conf and the lock ---------------------------------------------------
 load_conf() {
+    # Ready by g3.conf of now: CONF is a copy, perhaps from before g3 was taken
+    # out of use.  A lent key may still be taken back.
+    case $WORD in conf|status|restore-label) ;; *)
+        (unset TESTBED_READY; . "$G3_CONF" && [[ ${TESTBED_READY-yes} == yes ]]) ||
+            refuse "testbed g3 isn't ready (TESTBED_READY; the reason is in $G3_CONF)" ;;
+    esac
     [[ -s $CONF ]] || refuse "no $CONF: bs1-d7 conf first"
     local SOURCE_HOST= FORMER_NAMES= INTERNAL_SERIAL= BACKUP_LABEL= BACKUP_FSTYPE= STICK_SERIAL= USB_MACS_NONE= ONBOARD_MACS= out
     # shellcheck disable=SC1090

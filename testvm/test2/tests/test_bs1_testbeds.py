@@ -174,6 +174,11 @@ class Case(unittest.TestCase):
             if f.name not in ("backshot1", "bs1-rustic"):
                 (self.here / f.name).symlink_to(f)
         shutil.copy(BS1 / "backshot1", self.here)
+        # g3 as when it is in use, whether it is out of use today or not.
+        text, n = re.subn(r"(?m)^TESTBED_READY=.*$", "TESTBED_READY=yes", (BS1 / "g3.conf").read_text())
+        self.assertEqual(n, 1, "g3.conf's TESTBED_READY line")
+        (self.here / "g3.conf").unlink()
+        (self.here / "g3.conf").write_text(text)
         exe(self.here / "bs1-rustic", "#!/bin/sh\n")
         # The Linux stick's: what came with it, and whether bs1.conf did.
         (self.here / "bs1-rescue-entry").unlink()
@@ -257,7 +262,8 @@ class Confs(unittest.TestCase):
         self.assertEqual((c["SOURCE_HOST"], c["INTERNAL_SERIAL"], c["BACKUP_LABEL"], c["ONBOARD_MACS"]),
                          ("g3", G3, "bs1-g3", "e0:51:d8:20:b1:d5"))
         self.assertEqual([k["FORMER_NAMES"] for k in (a, x, c)], ["thinkpad", "thinkpad", "choubox"])
-        self.assertEqual([a["TESTBED_READY"], x["TESTBED_READY"], c["TESTBED_READY"]], ["", "", "yes"])
+        self.assertEqual([a["TESTBED_READY"], x["TESTBED_READY"]], ["", ""])
+        self.assertIn(c["TESTBED_READY"], ("yes", "no"))      # said either way: no while g3 is out of use
         for k in (a, x, c):
             self.assertEqual((k["BACKUP_FSTYPE"], k["BACKUP_REPO"]), ("ext4", "rest:http://bs1@192.168.68.197:8432/bs1"))
 
@@ -1093,7 +1099,7 @@ class NotReady(Case):
                 self.assertFalse(self.locks.exists())
 
     def test_no(self):
-        """A made-up testbed: none of the three is unready now."""
+        """A made-up testbed, so that it holds whichever real one is out of use."""
         self.machine("spare.local", "SPARE1")
         self.refused("testbed spare isn't ready (TESTBED_READY=no;", self.spare())
 

@@ -1323,8 +1323,10 @@ class G3(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             conf = dict(l.split("=", 1) for l in (self.setup(d) / "qemu.conf").read_text().splitlines() if not l.startswith("#"))
         g3 = dict(l.split("=", 1) for l in (QEMU.parent / "backshot1" / "g3.conf").read_text().splitlines() if re.match(r"[A-Z_]+=", l))
-        self.assertEqual(set(conf), set(g3) - {"ONBOARD_MACS", "FORMER_NAMES"})
-        for same in ("TESTBED_READY", "BACKUP_FSTYPE", "STICK_SWITCH"):
+        # No Pi types at the VM: TYPIST is the real g3's alone.
+        self.assertEqual(set(conf), set(g3) - {"ONBOARD_MACS", "FORMER_NAMES", "TYPIST", "TYPIST_SERIAL"})
+        self.assertEqual(conf["TESTBED_READY"], "yes")        # the VM is, also while g3 is out of use
+        for same in ("BACKUP_FSTYPE", "STICK_SWITCH"):
             self.assertEqual(conf[same], g3[same])
         for other in ("SOURCE_HOST", "INTERNAL_SERIAL", "BACKUP_LABEL", "BACKUP_REPO", "STICK_SERIAL"):
             self.assertNotEqual(conf[other], g3[other])

@@ -136,6 +136,7 @@ fn lmde7(kind: Kind) -> Tree {
         .file("/sys/block/nvme0n1/device/serial", "S4ELNX0N000000\n")
         .symlink(&format!("/dev/disk/by-partuuid/{ESP_PART}"), "../../nvme0n1p1")
         .disk("dm-0", "253:0", &pv, 512)
+        .file("/sys/block/dm-0/size", super::PV_SECTORS)
         .file("/sys/block/dm-0/dm/name", format!("{CRYPT}\n"))
         .file("/sys/block/dm-0/dm/uuid", format!("CRYPT-LUKS2-{hex}-{CRYPT}\n"))
         .file("/sys/block/dm-0/slaves/nvme0n1p3", "")

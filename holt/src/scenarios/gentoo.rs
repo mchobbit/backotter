@@ -28,7 +28,7 @@ pub(super) fn gentoo_thinkpad() -> Tree {
     const SWAP: &str = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f";
     let t = Tree::new("scn-gentoo");
     let k = GENTOO_KV;
-    let mut img = vec![0u8; 48 * MIB];
+    let mut img = vec![0u8; 100 * MIB];
     write_gpt(
         &mut img,
         512,
@@ -48,7 +48,7 @@ pub(super) fn gentoo_thinkpad() -> Tree {
                     LVM_PV,
                     "4e5f6a7b-1111-4222-8333-944455558888",
                     81920,
-                    90111,
+                    204_766,
                     0,
                     "",
                 ),
@@ -60,7 +60,9 @@ pub(super) fn gentoo_thinkpad() -> Tree {
     let meta = lvm::sample::METADATA
         .replace("swap_1 {", "home {")
         .replace("sw4p00-", "h0me00-")
-        .replace("\"debian\"", "\"thinkpad\"");
+        .replace("\"debian\"", "\"thinkpad\"")
+        // As many extents as nvme0n1p3 holds.
+        .replace("pe_count = 3839", "pe_count = 14");
     put(&mut img, 81920, &lvm::sample::pv_with(512, 1 << 20, &meta));
     let vgid = "Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUv";
     let root_uuid = "10111213-1415-1617-1819-1a1b1c1d1e1f";
@@ -70,7 +72,7 @@ pub(super) fn gentoo_thinkpad() -> Tree {
     t.disk("nvme0n1", "259:0", &img, 512)
         .partition("nvme0n1", "nvme0n1p1", "259:1", 1, 2048, 71680, &img)
         .partition("nvme0n1", "nvme0n1p2", "259:2", 2, 73728, 8192, &img)
-        .partition("nvme0n1", "nvme0n1p3", "259:3", 3, 81920, 8192, &img)
+        .partition("nvme0n1", "nvme0n1p3", "259:3", 3, 81920, 122_847, &img)
         .file("/sys/block/nvme0n1/nvme0n1p3/holders/dm-0", "")
         .file("/sys/block/nvme0n1/nvme0n1p3/holders/dm-1", "")
         .disk("dm-0", "253:0", &ext::sample::image(0x4 | 0x8 | 0x10 | 0x20, 0x2 | 0x40 | 0x80 | 0x200, 0x1 | 0x2 | 0x400, ""), 512)

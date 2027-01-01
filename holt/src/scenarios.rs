@@ -677,6 +677,12 @@ const ELEMENTARY_ESP: &str = "e1e0e1e0-0000-4000-8000-000000000001";
 const ELEMENTARY_ESP_ID: &str = "E1E0-0008";
 /// elementary OS 8.1's /etc/os-release (the elementary8 guest, docs/design/elementary.md).
 const ELEMENTARY_OS_RELEASE: &str = "PRETTY_NAME=\"elementary OS 8\"\nNAME=\"elementary OS\"\nVERSION_ID=\"8\"\nVERSION=\"8.1\"\nVERSION_CODENAME=circe\nID=elementary\nID_LIKE=\"ubuntu debian\"\nUBUNTU_CODENAME=noble\nUBUNTU_VERSION_ID=\"24.04\"\nUBUNTU_CODENAME=noble\n";
+/// The size in sysfs of the dm device that holds `lvm::sample::METADATA`'s
+/// physical volume: 15 GiB, room for its 3839 extents.  The sample device
+/// itself is smaller, and load refuses a physical volume bigger than its
+/// device.
+const PV_SECTORS: &str = "31457280\n";
+
 /// The VG UUID of the `data` group (`lvm::sample::METADATA`'s), as
 /// device-mapper writes it.
 const ELEMENTARY_VG: &str = "Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUv";
@@ -794,6 +800,9 @@ fn elementary_with(luks: bool, luks1: bool) -> Tree {
                 "/dev/vda2"
             },
         );
+    // (As many extents as vda2 holds.)
+    let extents = if luks { "pe_count = 3839" } else { "pe_count = 15" };
+    let metadata = metadata.replace("pe_count = 3839", extents);
     let pv = lvm::sample::pv_with(512, 1 << 20, &metadata);
     let pv_part = if luks { "vda3" } else { "vda2" };
     if !luks {
@@ -847,6 +856,7 @@ fn elementary_with(luks: bool, luks1: bool) -> Tree {
     if luks {
         let hex = luks_uuid.replace('-', "");
         t.disk("dm-0", "253:0", &pv, 512)
+            .file("/sys/block/dm-0/size", PV_SECTORS)
             .file("/sys/block/dm-0/dm/name", "cryptdata\n")
             .file(
                 "/sys/block/dm-0/dm/uuid",

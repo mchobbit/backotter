@@ -19,7 +19,8 @@
 # Then the other partitions of the same disk (Linux): a desktop mounts every
 # partition of a stick (deepin on x13, 2026-12-14: the ESP and BACKOTTER,
 # under /media/bko).  Only mounts under /media, /run/media and /mnt, where
-# desktops and people put a removable drive, and only by plain umount.  Never
+# desktops and people put a removable drive, and the ones an unlock left of a
+# key partition (backshot1 key-part), and only by plain umount.  Never
 # one anywhere else: mybig512 is also a rescue disk, and a system booted from
 # it, not from RAM, has /cdrom there.  Last, it checks that nothing on the
 # disk is mounted or open.
@@ -140,7 +141,13 @@ sys.exit(1)' "$1"
     }
     # removable TARGET: a place for a removable drive, never the running
     # system's own (/cdrom, /, /boot, /run/live/medium).
-    removable() { case $1 in /media/*|/run/media/*|/mnt|/mnt/*) return 0 ;; esac; return 1; }
+    removable() {
+        case $1 in
+        /media/*|/run/media/*|/mnt|/mnt/*) return 0 ;;
+        /run/systemd/cryptsetup/keydev-*|/run/cryptsetup-keydev-*|/run/backshot1-keydev) return 0 ;;
+        esac
+        return 1
+    }
     if [ -z "$devs" ] && [ -z "$(mounts)" ]; then
         say "no file system labelled $L here: nothing to release"
         say "SAFE TO PULL: the drive labelled $L isn't here"

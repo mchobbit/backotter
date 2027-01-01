@@ -859,6 +859,99 @@ class Older(Compare):
                              "bs1-layout's ADDED has no entry for it")
 
 
+class ZfsBootMenu(Compare):
+    """void-20261119-133257 (a100, 2027-01-01): an old run of an encrypted ZFS
+    root with two boot environments, whose passphrase was typed this time."""
+
+    MARK = "BackShot1's own mark of how ZFSBootMenu unlocked: "
+    EMPTY = "a boot environment that the backup has no files of: "
+    QUOTAS = "the dump's warning of quotas it couldn't read"
+
+    def setUp(self):
+        super().setUp()
+        self.manifest("etc", "run", "run/bko-be.txt")
+
+    def manifest(self, *paths):
+        (self.t / "baseline").mkdir(exist_ok=True)
+        (self.t / "baseline/manifest.tsv").write_text("".join(f"{p}\t0o40755\t0\t0\t5\t1\t-\t-\n" for p in paths))
+
+    def other(self, d):
+        """The boot environment that isn't booted."""
+        x, = [b for b in d["boot"]["zfsbootmenu"]["bes"] if not b["mounted"]]
+        return x
+
+    def test_the_mark(self):
+        def marked(*marks):
+            both = pair("void-zbm-enc")
+            for d, m in zip(both, marks):
+                c = d["boot"]["cmdline"]
+                c["raw"] += f" bs1.zbm={m}"
+                c["words"] = [*(w.strip() for w in c["words"]), f"bs1.zbm={m}\n"]
+            return both
+        out = self.same(*marked("zroot:drive", "zroot:typed"), self.MARK)
+        self.assertIn("bs1.zbm=zroot:drive (source); bs1.zbm=zroot:typed (restored)", out)
+        self.same(*marked("zroot:typed", "zroot:typed"))
+        self.differs(*marked("zroot:drive", "tank:typed"), "boot.cmdline.")
+        src, dst = marked("zroot:drive", "zroot:typed")
+        for k, v in (("raw", dst["boot"]["cmdline"]["raw"] + " x"), ("words", [*dst["boot"]["cmdline"]["words"], "x"])):
+            dst["boot"]["cmdline"][k] = v
+        self.differs(src, dst, "boot.cmdline.")
+
+    def emptied(self):
+        src, dst = pair("void-zbm-enc")
+        self.assertTrue(self.other(src)["kernels"])
+        self.other(dst).update(kernels=[], initramfs=[])
+        return src, dst
+
+    def test_a_boot_environment_not_in_the_backup(self):
+        src, dst = self.emptied()
+        name = self.other(src)["name"]
+        self.assertIn(f"zroot/ROOT/{name} (empty on the restored system)", self.same(src, dst, self.EMPTY))
+
+    def test_one_that_is_in_the_backup(self):
+        """A loss, whatever else: a file of it in the manifest, no manifest or a
+        cut one, one of its kernels there, the booted one's gone."""
+        kernels = "boot.zfsbootmenu.bes."
+        src, dst = self.emptied()
+        self.manifest("etc", "run/bko-be/" + self.other(src)["name"] + "/etc")
+        self.differs(src, dst, kernels)
+        self.manifest()
+        self.differs(src, dst, kernels)
+        (self.t / "baseline/manifest.tsv").unlink()
+        self.differs(src, dst, kernels)
+        self.manifest("etc")
+        self.other(dst)["initramfs"] = self.other(src)["initramfs"]
+        self.differs(src, dst, kernels)
+        src, dst = self.emptied()
+        self.other(dst)["read"] = False
+        self.differs(src, dst, kernels)
+        src, dst = pair("void-zbm-enc")
+        for b in dst["boot"]["zfsbootmenu"]["bes"]:
+            if b["mounted"]:
+                b.update(kernels=[], initramfs=[])
+        self.differs(src, dst, kernels)
+
+    def warned(self, names, day="2026-11-19"):
+        """The restored system's dump with the warning, in the words of holt's own."""
+        code = (REPO / "holt/src/report/zfs_rules.rs").read_text()
+        said = re.sub(r"\\\n\s*", "", one(r'(?s)"(ZFS: the dump couldn\'t check these for \{what\}, as \{reason\}: \{\}\. .*?)"', code, "the warning"))
+        why = one(r'^const FAILED: &str = "(.*)";', code, "its reason")
+        src, dst = pair("void-zbm-enc")
+        src["generated"] = f"{day}T13:32:58Z"
+        said = said.replace("{what}", "quotas for users, groups and projects").replace("{reason}", why).replace("{}", names)
+        dst["warnings"] = [*dst["warnings"], said]
+        return src, dst
+
+    def test_quotas_nobody_could_read(self):
+        src, _ = pair("void-zbm-enc")
+        sets = src["storage"]["zfs"]["tools"]["datasets"]
+        off, on = ([x["name"] for x in sets if x["mounted"] == m] for m in ("no", "yes"))
+        self.assertIn(f"{', '.join(off)} (NOTE: ", self.same(*self.warned(", ".join(off)), self.QUOTAS))
+        self.differs(*self.warned(", ".join([*off, on[0]])), "warnings.")       # one that is mounted
+        self.differs(*self.warned(", ".join(off) + " and 2 more"), "warnings.")
+        self.differs(*self.warned(", ".join(off), day="2026-12-29"), "warnings.")   # the source's would have said it
+
+
 class Rest(Compare):
     """What load makes again, the dump's own words, and the options."""
 
@@ -1147,6 +1240,7 @@ class Step(Compare):
         script = "\n".join((
             "set -uo pipefail", f"LAYOUT={switch}", f"HERE={here} RUN={self.t} ATTEMPT={a} LOG={a}/verify.log fails=0",
             one(r"^say\(\) .*$", (BS1 / "bs1-common").read_text(), "say"), re.search(r"(?ms)^check\(\) .*?^\}$", v)[0],
+            "na=0", one(r"^not_applicable\(\) .*$", v, "not_applicable"),
             "fstype_at() { sed -n \"s,^$1=,,p\" $ATTEMPT/reformat; }", opts, '[[ -z $fit ]] || layout_args+=(--fit-pct "$fit")', body,
             'echo "fails: $fails"; echo "last: $layout_out"'))
         r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -1171,6 +1265,19 @@ class Step(Compare):
         self.assertEqual(fails, 0)
         out, fails = self.step(self.drive(), *pair("solus49"))
         self.assertEqual((out.splitlines()[0], fails), (f"  ok    {self.WHAT}no differences", 0))
+
+    def test_what_the_backup_lacks_is_not_checked(self):
+        """A boot environment that came back empty, as the backup has none of it: n/a, in the RESULT's count."""
+        src, dst = pair("void-zbm-enc")
+        for b in dst["boot"]["zfsbootmenu"]["bes"]:
+            if not b["mounted"]:
+                b.update(kernels=[], initramfs=[])
+        (self.t / "baseline").mkdir()
+        (self.t / "baseline/manifest.tsv").write_text("etc\t-\n")
+        out, fails = self.step(self.drive(), src, dst)
+        self.assertRegex(out, r"(?m)^  n/a   the files of every boot environment: the backup has none of zroot/ROOT/\S+ \(empty")
+        self.assertIn(f"  ok    {self.WHAT}no differences", out)
+        self.assertEqual(fails, 0)
 
     def changed(self):
         src, dst = pair("solus49")

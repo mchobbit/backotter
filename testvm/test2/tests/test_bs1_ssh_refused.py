@@ -390,7 +390,7 @@ class AskedAgain(Case):
         self.assertEqual(len(self.lines("sleeps")), 2)
         r, sent = self.label(lost="disk-passphrase.tmp")
         self.assertEqual((r.returncode, len(sent)), (1, 1), r.stderr)
-        self.assertIn("its key isn't mybig512's yet", r.stderr)
+        self.assertIn("the drive's key isn't mybig512's yet", r.stderr)
         self.assertEqual(self.lines("sleeps"), [])
 
     def test_the_installed_system_is_not_asked_again(self):

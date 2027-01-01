@@ -4223,7 +4223,9 @@ and `bs1-all resume` goes on from the state.  A row whose `unlock` is
 `mybig512-label` runs with the lane's drive relabelled `mybig512` (its key
 mybig512's), so the old run unlocks as it did; the next row that wants the
 drive's own label gets it back, and each lane ends on its own label with
-`hold off`.
+`hold off`.  A row whose `unlock` is `mybig512-xfs` needs the stick's key
+partition instead, a small XFS labelled `mybig512` (`backshot1 key-part`):
+docs/design/bs1-all.md, "The key partition", has the steps.
 
 **Installers started by kexec** (AlmaLinux, CentOS: `bootstrap.kexec_result`
 in rows.json).  The script ends by booting the installer in the stick's
@@ -4552,7 +4554,10 @@ if the same entry is there in use too; what a systemd-boot left in the firmware 
 `LoaderConfigTimeout`); a source that ran an older kernel or loader than the
 one it had installed; a ZFS vdev's other name; a swap with a random key;
 VitruvianOS's own GRUB menu, which load makes Debian's (approved for that system:
-docs/design/vitruvian.md).  A
+docs/design/vitruvian.md); BackShot1's own `bs1.zbm=` mark on the command line; a
+boot environment that the backup's manifest has no files of, which `verify` then
+counts as not checked; the dump's warning of ZFS quotas it couldn't read, where
+the source's dump is from before 2026-12-29.  A
 rule has its condition, and the same field in any other state is a difference.
 A new one is a fault until its cause is known; then it gets a rule, with a test
 of what it allows and one of what it doesn't (`test_bs1_layout.py`).  The

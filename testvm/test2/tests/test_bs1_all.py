@@ -784,12 +784,12 @@ class TestRun(Base):
         derived = str(self.rundir / "confs" / "x13-mybig512.conf")
         calls = self.calls("x13")
         labels = [(c["args"][0], c["conf"]) for c in calls if c["step"] == "drive-label"]
-        self.assertEqual(labels, [("own", "x13"), ("mybig512", "x13"), ("own", "x13"), ("own", "x13")])
+        self.assertEqual(labels, [("own", "x13"), ("status", "x13"), ("mybig512", "x13"), ("own", "x13"), ("own", "x13")])
         dl = [n for n, c in enumerate(calls) if c["step"] == "drive-label"]
-        m = calls[dl[1] + 1:dl[2]]          # lib-m's steps, between its label and lib-o's
+        m = calls[dl[2] + 1:dl[3]]          # lib-m's steps, between its label and lib-o's
         self.assertIn("cycle", [c["step"] for c in m])
         self.assertTrue(all(c["conf"] == derived for c in m), [(c["step"], c["conf"]) for c in m])
-        self.assertTrue(all(c["conf"] == "x13" for c in calls[dl[2]:]))
+        self.assertTrue(all(c["conf"] == "x13" for c in calls[dl[3]:]))
         self.assertEqual(self.state("x13")["label_mode"], "own")
         hold = [c["args"] for c in calls if c["step"] == "hold"]
         self.assertEqual(hold[-1], ["off"])
@@ -806,12 +806,31 @@ class TestRun(Base):
     def test_drive_key_checked(self):
         for kw, says in (({"drive_key": "id_ed25519"}, "drive_key 'id_ed25519' isn't"),
                          ({"drive_key": "x13-disk-passphrase", "unlock": "mybig512-label"}, "drive_key with unlock mybig512-label"),
+                         ({"drive_key": "x13-disk-passphrase", "unlock": "mybig512-xfs"}, "drive_key with unlock mybig512-xfs"),
                          ({"drive_key": "x13-disk-passphrase"}, "x13-disk-passphrase (a row's drive_key")):
             with self.subTest(kw=kw):
                 self.rows([lib("lib-d", "x13", "d-1", X13, **kw)], lanes=("x13",))
                 p = self.bs1all("check", "--rows", str(self.tmp / "rows.json"))
                 self.assertNotEqual(p.returncode, 0)
                 self.assertIn(says, p.stdout + p.stderr)
+
+    def test_mybig512_xfs(self):
+        """The lane's own conf throughout: the drive keeps its label."""
+        rows = self.rows([lib("lib-m", "x13", "m-1", X13, unlock="mybig512-xfs")], lanes=("x13",))
+        self.start(rows)
+        self.assertIn("passed=1", self.wait_done())
+        calls = self.calls("x13")
+        self.assertEqual([c["args"][0] for c in calls if c["step"] == "drive-label"], ["own", "mybig512-xfs", "own"])
+        self.assertEqual({c["conf"] for c in calls}, {"x13"})
+
+    def test_mybig512_label_on_a_stick_with_a_key_partition(self):
+        rows = self.rows([lib("lib-m", "x13", "m-1", X13, unlock="mybig512-label")], lanes=("x13",))
+        self.rules([{"step": "drive-label", "skip": 1, "times": 1, "out": "LABEL=bs1-x13\nMODE=own\nKEYPART=/dev/sda5"}])
+        self.start(rows)
+        self.assertIn("passed=1", self.wait_done())
+        calls = self.calls("x13")
+        self.assertEqual([c["args"][0] for c in calls if c["step"] == "drive-label"], ["own", "status", "mybig512-xfs", "own"])
+        self.assertEqual({c["conf"] for c in calls}, {"x13"})
 
     def test_bootstrap_row(self):
         self.no_typist()

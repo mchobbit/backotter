@@ -743,7 +743,7 @@ print(" ".join(v) if isinstance(v, list) else ("" if v is None else v))' "$ROWS_
 RUNNAME= ORIGIN= XCHECKS= KEYNAMES=()
 row_facts() {
     RUNNAME=$(row_field "$ROW" run) ORIGIN=$(row_field "$ROW" origin_serial) XCHECKS=$(row_field "$ROW" extra_checks)
-    [[ $(row_field "$ROW" unlock) == mybig512-label ]] || die "$ROW's unlock isn't mybig512-label: not D7's"
+    [[ $(row_field "$ROW" unlock) == mybig512-@(label|xfs) ]] || die "$ROW's unlock isn't mybig512-label or mybig512-xfs: not D7's"
     [[ $RUNNAME =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && $ORIGIN =~ ^[A-Za-z0-9]+$ ]] || die "$ROW has no run or origin_serial in rows.json"
     local rec=$RUNS_ROOT/$ORIGIN/$RUNNAME
     [[ -s $rec/baseline/unlock.txt ]] || die "no $rec/baseline/unlock.txt: the row's record isn't here"

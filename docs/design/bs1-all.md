@@ -209,8 +209,10 @@ drive's key while it plans, before anything is erased.
 
 Per row, rows.json's `unlock` says which way:
 
-- `mybig512-label`: an old run whose `unlock.txt` says `drive` (families B, D,
-  E, G, N, P, S, Z): relabel, hands-free. If A's first boot
+- `mybig512-xfs`: an old run that needs the stick's key partition (below):
+  hands-free, the drive's label its own.
+- `mybig512-label`: an old run whose `unlock.txt` says `drive` and that reads the
+  key from ext4 too (families G and S): relabel, hands-free. If A's first boot
   asks all the same, the lane's Pi types mybig512's key, which the drive has then
   (below). With no Pi, the row parks (wait-host gives up); the fixer then decides between a fix and
   "typed once" (the row's `unlock` becomes `attended`, by the session's edit of
@@ -229,6 +231,77 @@ Per row, rows.json's `unlock` says which way:
   record (2026-12-23), so its `baseline/unlock.txt` says attended, which
   cycle refuses.
 - `none`: no LUKS.
+
+### The key partition
+
+A drive of ext4 isn't enough for every family (Void, 2027-01-01). mybig512 was
+XFS, and every old run's record says `fstype=xfs`. The old runs' own unlock
+script (`bs1-unlock-key`: families D, E, P and Z) mounts the drive with that
+type, `mount -t xfs`. On the lane's relabelled ext4 drive that fails, and the
+boot asks. Families S and G found the key there (Aeon, Gentoo and Guix, same
+run).
+
+So the stick gets a **key partition**: partition 5, named `bs1-key`, 512 MiB of
+XFS labelled `mybig512`, which holds `backshot1/keys/disk-passphrase`
+(mybig512's) and nothing else. bs1-d7's lent key was the same thing (2026-12-17:
+it unlocked Debian 13, Fedora and Void on g3), but made and zeroed for each
+boot. This one stays. The drive, partition 4, keeps its own label; only its
+`keys/disk-passphrase` is swapped for mybig512's while such a row runs, as
+phase 2 gives the restored volumes that key.
+
+| Rows | Family | Why they need it |
+|---|---|---|
+| Devuan, Kali, elementary, Pop, Mint, MX, Debian 13 | D | the script mounts it as XFS |
+| Artix dinit, Artix OpenRC | E | the same |
+| PikaOS LUKS | P | the same |
+| Void ZBM | Z | the same, in ZFSBootMenu's hook |
+| NixOS LUKS | N | its initrd comes back from the backup as it was, built for XFS (`boot.initrd.supportedFilesystems`; its root is XFS too), so it can't be expected to mount ext4 |
+| AerynOS | B | its initramfs comes prebuilt with the kernel; it mounted XFS, and nobody has seen it mount ext4 |
+
+Void has no B: its backup, from before phase 1 refused that, has no files of its
+second boot environment, which comes back empty.
+
+`backshot1 key-part plan|make --stick-serial SERIAL` makes it, from the stick
+(`bs1-key-part`). It goes in free space only: the end of the last gap after
+partition 3 that holds it. No partition is moved, shrunk, formatted or erased.
+On the sticks' tables of 2026-12-31 that is:
+
+| Stick | Serial | Start sector | Where |
+|---|---|---|---|
+| a100 | 5403235678805189 | 32505856 | just before partition 4, in the 14.8 GiB that the image leaves free |
+| x13 | FC012A3B5455B | 244709376 | after partition 4, in the last 512 MiB (where bs1-d7's lent key was) |
+
+g3 has no row that needs one. A stick has one `LABEL=mybig512`: with a key
+partition, `drive-label mybig512` is refused, and the driver runs a
+`mybig512-label` row as `mybig512-xfs`. `bko-stick-backup` and bs1-d7 refuse a
+stick with a partition after 4. Writing a new image to the stick drops the
+partition; `key-part make` then makes it again.
+
+**To set it up**, for a100 and then x13 (RUN is the run's directory; nobody needs
+to touch the machines, and nothing is plugged in):
+
+1. Let no lane run from the checkout: `bs1-all stop`, and wait until
+   `bs1-all status` says that none is alive. Merge this work only then: a lane
+   runs the checkout's scripts.
+2. `backshot1 --on a100 drive-label own`
+3. `backshot1 --on a100 stage RUN/tools` (`stage --rescue RUN/tools` if `where`
+   says rescue): the drive's scripts have changed.
+4. `backshot1 --on a100 to-stick` (not if it is there already). It restarts the
+   machine.
+5. `backshot1 --on a100 key-part plan --stick-serial 5403235678805189`: writes
+   nothing. Stop unless it says `KEY_START=32505856` (x13: `FC012A3B5455B`,
+   `244709376`) and `KEY_SECTORS=1048576`.
+6. `backshot1 --on a100 key-part make --stick-serial 5403235678805189`.
+   **It overwrites those 512 MiB of free space on the stick** and adds one line
+   to its partition table. The table from before is kept in the testbed's state
+   directory (`stick-table-*.sfdisk`; the command says where).
+7. `backshot1 --on a100 key-part status`: must say `KEY=ok`.
+8. `bs1-all requeue ROW` for each parked row, the last one first (each goes to
+   the front of the queue), then `bs1-all resume`. Each row then **erases the
+   testbed's internal disk**, as every row does.
+
+Not tried on a machine yet: run one row first (Devuan on a100, Debian 13 on x13)
+and look at its unlock before the others.
 
 Family G (Guix) is the one row that reads the key at GRUB as well; if GRUB
 can't read ext4 the prompt shows and the row parks (rows.json's note).
@@ -277,7 +350,7 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `origin_serial` | string or null | the disk the run was taken on (library) |
 | `lane` | `x13` \| `a100` \| `g3` | default: the lane whose serial is `origin_serial`; bootstraps dealt |
 | `attended` | bool | a person types a passphrase at some boot of the row |
-| `unlock` | `none` \| `drive` \| `own` \| `attended` \| `mybig512-label` | above |
+| `unlock` | `none` \| `drive` \| `own` \| `attended` \| `mybig512-label` \| `mybig512-xfs` | above |
 | `drive_key` | string (optional) | the file of `~/.ssh/backshot1` lent to the drive as its key for this row (above) |
 | `prompts` | int | passphrase prompts per typed boot (attended rows) |
 | `first_boot_typed` | bool (bootstrap) | the install's first boot asks before adopt |
@@ -643,7 +716,7 @@ mybig512 conf). New and changed:
   absent), `FREE_MIB=`, `KEY=present|absent` (`keys/disk-passphrase`),
   `BKO_HOLT_SHA256=`, `RUSTIC_SHA256=` (the drive's `bin/`), `STAGED=yes|no`
   (`bs1-hold` and `bs1-xcheck` there). Exit 0, 1 if the drive isn't found.
-- **`drive-label mybig512|own|status`**, run with the testbed's own conf
+- **`drive-label mybig512|mybig512-xfs|own|status`**, run with the testbed's own conf
   (never a derived one): finds the drive's partition by `LABEL=` the conf's
   `BACKUP_LABEL` or `mybig512`, on the testbed's own stick (the disk holding
   its BACKOTTER partitions), ext4 only.
@@ -655,12 +728,20 @@ mybig512 conf). New and changed:
     argument), `bs1.conf` to `bs1.conf.own` (once) and `BACKUP_LABEL=mybig512`
     in `bs1.conf`, `keys/label-mode` = `mybig512`. Each piece is skipped if
     done, so it resumes after an interruption.
+  - `mybig512-xfs`: for a stick with a key partition ("The key partition"):
+    refuses (exit 4) without one, or if the key on it isn't mybig512's. The
+    drive's key is swapped as above; its label and `bs1.conf` are its own.
   - `own`: the reverse, from the `.own` files; `keys/label-mode` removed.
   - `own KEYFILE`: `own`, then `KEYS/KEYFILE` (`*-disk-passphrase` or
     `*-recovery-key`) in place of `keys/disk-passphrase`, whose own goes to
     `.own`; `keys/label-mode` = `own+KEYFILE`. Exit 4 if KEYFILE is missing.
-  - `status`: `LABEL=`, `MODE=`. Read-only.
+  - `status`: `LABEL=`, `MODE=`, and `KEYPART=` if the stick has a key
+    partition (`drive-info` says so too). Read-only.
   - Exit 0 done or already so; 1 failed; 4 refused; 2 usage.
+- **`key-part plan|make --stick-serial SERIAL`**, **`key-part status`**: "The key
+  partition". `plan` and `make` from the stick only. Exit 0 done; 1 failed (run
+  `make` again: it goes on from there); 2 usage; 4 refused, nothing changed.
+  `status`: 0 only when the partition is there with mybig512's key (`KEY=ok`).
 - **`put-run --if-missing NAME`:** as `put-run`, but exit 0 with "on the
   drive already" when the drive has it.
 - **`restart`:** on the installed system: release the drive's mounts, then
@@ -880,7 +961,8 @@ The loop:
    or tried by `save-run RUN` from the drive (import `none`).
 2. **Each row**, its halves in order; every step a `backshot1 --on CONF`
    call, CONF the derived mybig512 conf while the row's `unlock` is
-   `mybig512-label`, else the lane's. First the label: `drive-label mybig512`
+   `mybig512-label`, else the lane's. First the label: `drive-label mybig512`,
+   `mybig512-xfs`
    or `own` as the row wants (with the lane's own conf). Library rows:
    `put-run --if-missing RUN`.
    - Cycle mode, as in Approach. Steps mode: `to-stick` (skipped when

@@ -99,14 +99,25 @@
 #   backshot1 claim release       give the testbed's claim back before it runs
 #                                 out; not while a backup or restore is seen
 #                                 running on it, nor under another driver here
-#   backshot1 drive-label mybig512|own|status
+#   backshot1 drive-label mybig512|mybig512-xfs|own|status
 #                                 with the testbed's own conf: relabel its drive
-#                                 mybig512 (and its key mybig512's), or back
+#                                 mybig512 (and its key mybig512's), or back;
+#                                 mybig512-xfs: the key alone, the drive's label
+#                                 as it is: the old run finds LABEL=mybig512 on
+#                                 the stick's key partition (key-part)
 #   backshot1 drive-label own KEYFILE
 #                                 its own label, but the key KEYFILE of
 #                                 ~/.ssh/backshot1 (x13-disk-passphrase) lent
 #                                 to it, for a backup whose kept LUKS2 header
 #                                 has an older passphrase; "own" takes it back
+#   backshot1 key-part plan|make --stick-serial SERIAL
+#                                 from the stick: make partition 5 on it, in
+#                                 free space: 512 MiB of XFS labelled mybig512
+#                                 that holds mybig512's key alone, for old runs
+#                                 whose unlock mounts the drive as XFS.  No
+#                                 partition is moved, shrunk or erased.  plan:
+#                                 say where, and write nothing
+#   backshot1 key-part status     KEYPART=DEVICE|none, KEY=ok|differs|none|unread
 #   backshot1 put-run --if-missing NAME
 #                                 put-run, unless the drive has the run already
 #   backshot1 bootstrap ROWID SCRIPT --erase-serial SERIAL [--with PATH]...
@@ -2042,6 +2053,32 @@ claim_job() {
 as_root() {
     if [[ $1 == host ]]; then on_host "$2"; else on_rescue "sudo -n sh -c '$2'"; fi
 }
+# own_drive_conf WORD: WORD is for a Linux lane's own ext4 drive, by its own conf.
+own_drive_conf() {
+    [[ -z $BSD ]] || die "$1 is the Linux lanes'"
+    [[ $BACKUP_LABEL != mybig512 ]] ||
+        usage_err "$1 runs with the testbed's own conf (--on a100, x13 or g3), never one whose BACKUP_LABEL is mybig512 ($conf)"
+    [[ $BACKUP_LABEL =~ ^[A-Za-z0-9._-]+$ ]] || die "$conf's BACKUP_LABEL \"$BACKUP_LABEL\" isn't a plain label"
+}
+# mybig512_pass: mybig512's passphrase is here and the drive is ext4, or exit 4.
+mybig512_pass() {
+    local f=$KEYS/mybig512-disk-passphrase
+    [[ -s $f ]] || { echo "backshot1: no $f (mybig512's passphrase; bs1-import-library copies it): nothing changed" >&2; exit 4; }
+    printable "$f" || { echo "backshot1: $f has a byte that isn't printable ASCII (a final newline?): nothing changed" >&2; exit 4; }
+    [[ $BACKUP_FSTYPE == ext4 ]] || { echo "backshot1: $conf's drive is $BACKUP_FSTYPE: only an ext4 drive is relabelled: nothing changed" >&2; exit 4; }
+}
+# key_part_state OUT: "DEVICE|none ok|differs|none|unread", from LANE_SH key-sum's OUT.
+key_part_state() {
+    local part sum
+    part=$(sed -n 's/^KEYPART=//p' <<<"$1") sum=$(sed -n 's/^KEYSUM=//p' <<<"$1")
+    case $sum in
+    ''|none) sum=none ;;
+    unread) ;;
+    "$(sha_in <"$KEYS/mybig512-disk-passphrase")") sum=ok ;;
+    *) sum=differs ;;
+    esac
+    echo "${part:-none} $sum"
+}
 # LANE_SH, by sh -s -- WORD OWN STICK_SERIAL|- (as root, wherever the testbed
 # is): the lane's drive, the one partition labelled OWN (the conf's
 # BACKUP_LABEL) or mybig512 on the testbed's own stick, the disk holding its
@@ -2053,8 +2090,16 @@ as_root() {
 #             and bs1.conf to .own (once each), bs1.conf's BACKUP_LABEL
 #             mybig512; prints D=MOUNTPOINT.  The passphrase and label-mode
 #             come after, from the controller
+#   mybig512-xfs  the drive keeps (or gets back) its own label and bs1.conf;
+#             keys/disk-passphrase to .own (once), as for mybig512; prints
+#             D=MOUNTPOINT.  For a stick with a key partition
+#   key-sum   KEYPART=DEVICE|none KEYSUM=SHA256|none|unread: the key on it
+#             (unread: this system can't mount XFS).  Changes nothing
 #   own       the reverse
-# Exit 4: refused (another device labelled so, not ext4); 1 failed.
+# The key partition (key-part): the stick's XFS labelled mybig512.  It is never
+# the drive, which is ext4; status and info name it in KEYPART=.
+# Exit 4: refused (another device labelled so, not ext4, a key partition where
+# mybig512 would make a second LABEL=mybig512, none for mybig512-xfs); 1 failed.
 read -r -d '' LANE_SH <<'LANE_SH_EOF' || true
 set -u
 word=$1 own=$2 stickser=$3 my=mybig512
@@ -2084,13 +2129,15 @@ for k in $bk; do
     stick=$k n=$((n + 1))
 done
 [ "$n" -eq 1 ] || { say "$n BackOtter sticks here (disks with a BACKOTTER partition${stickser:+, serial $stickser}):${bk:- none}"; exit 1; }
-p= plabel= pfs= others_my= others_own= c=0
+p= plabel= pfs= others_my= others_own= c=0 kp= kc=0
 while IFS= read -r l; do
     [ -n "$l" ] || continue
     NAME= LABEL= FSTYPE= PKNAME= TYPE= SERIAL=
     eval "$l"
     [ "$LABEL" = "$own" ] || [ "$LABEL" = "$my" ] || continue
-    if [ "${PKNAME##*/}" = "$stick" ]; then
+    if [ "${PKNAME##*/}" = "$stick" ] && [ "$LABEL" = "$my" ] && [ "$FSTYPE" = xfs ]; then
+        [ "$NAME" = "$kp" ] || { kp=$NAME kc=$((kc + 1)); }
+    elif [ "${PKNAME##*/}" = "$stick" ]; then
         [ "$NAME" = "$p" ] && continue
         p=$NAME plabel=$LABEL pfs=$FSTYPE c=$((c + 1))
     elif [ "$LABEL" = "$my" ]; then
@@ -2102,6 +2149,7 @@ done <<EOF
 $all
 EOF
 [ "$c" -eq 1 ] || { say "$c partitions labelled $own or $my on the stick /dev/$stick"; exit 1; }
+[ "$kc" -le 1 ] || { say "$kc XFS partitions labelled $my on the stick /dev/$stick"; exit 1; }
 # As DRIVE does: never a key mount systemd-cryptsetup left, read-only.
 m=$(findmnt -nro TARGET -S "$p" 2>/dev/null)
 d=$(printf '%s\n' "$m" | grep -Ev "^/run/(systemd/cryptsetup/|cryptsetup-)keydev-" | head -n 1)
@@ -2135,12 +2183,42 @@ mode() {
     [ ! -s "$d/backshot1/keys/label-mode" ] || m=$(cat "$d/backshot1/keys/label-mode")
     echo "$m"
 }
+# The drive's own passphrase kept beside the one the controller writes next.
+keep_key() {
+    [ ! -e "$k/disk-passphrase.own" ] || return 0
+    [ -s "$k/disk-passphrase" ] || { say "$p has no keys/disk-passphrase of its own to keep"; return 1; }
+    mv "$k/disk-passphrase" "$k/disk-passphrase.own"
+}
+staged() { [ -e "$b/bs1.conf" ] || [ -e "$b/bs1.conf.own" ] || { say "nothing is staged on $p (no backshot1/bs1.conf): stage first"; return 1; }; }
+key_sum() {
+    f=/backshot1/keys/disk-passphrase t= sum=unread
+    at=$(findmnt -nro TARGET -S "$kp" 2>/dev/null | head -n 1)
+    if [ -z "$at" ]; then
+        modprobe -q xfs 2>/dev/null
+        t=$(mktemp -d /run/bs1-keypart.XXXXXX) || return 1
+        if mount -t xfs -o ro,norecovery "$kp" "$t" 2>/dev/null; then at=$t; fi
+    fi
+    if [ -n "$at" ]; then
+        sum=none
+        [ ! -s "$at$f" ] || sum=$(sha256sum <"$at$f" | cut -c1-64)
+    fi
+    if [ -n "$t" ]; then
+        [ "$at" != "$t" ] || umount "$t" || return 1
+        rmdir "$t"
+    fi
+    echo "KEYSUM=$sum"
+}
 b= k=
 case $word in
 status)
     mount_it || exit 1
     echo "LABEL=$(label_now)"
     echo "MODE=$(mode)"
+    [ -z "$kp" ] || echo "KEYPART=$kp"
+    ;;
+key-sum)
+    echo "KEYPART=${kp:-none}"
+    [ -z "$kp" ] || key_sum || exit 1
     ;;
 info)
     mount_it || exit 1
@@ -2155,21 +2233,33 @@ info)
         echo "${x#*:}_SHA256=$s"
     done
     if [ -e "$b/bs1-hold" ] && [ -e "$b/bs1-xcheck" ]; then echo STAGED=yes; else echo STAGED=no; fi
+    [ -z "$kp" ] || echo "KEYPART=$kp"
     ;;
 mybig512)
     [ "$pfs" = ext4 ] || { say "$p is $pfs: only an ext4 drive is relabelled"; exit 4; }
     [ -z "$others_my" ] || { say "another device is labelled $my already:$others_my (unplug it): nothing changed"; exit 4; }
+    [ -z "$kp" ] || { say "the stick's key partition $kp is labelled $my already: drive-label mybig512-xfs: nothing changed"; exit 4; }
     relabel "$my" || exit 1
     mount_it || exit 1
     b=$d/backshot1 k=$d/backshot1/keys
-    [ -e "$b/bs1.conf" ] || [ -e "$b/bs1.conf.own" ] || { say "nothing is staged on $p (no backshot1/bs1.conf): stage first"; exit 1; }
-    if [ ! -e "$k/disk-passphrase.own" ]; then
-        [ -s "$k/disk-passphrase" ] || { say "$p has no keys/disk-passphrase of its own to keep"; exit 1; }
-        mv "$k/disk-passphrase" "$k/disk-passphrase.own" || exit 1
-    fi
+    staged || exit 1
+    keep_key || exit 1
     [ -e "$b/bs1.conf.own" ] || mv "$b/bs1.conf" "$b/bs1.conf.own" || exit 1
     { grep -v '^BACKUP_LABEL=' "$b/bs1.conf.own"; echo "BACKUP_LABEL=$my"; } >"$b/bs1.conf.tmp" &&
         mv -f "$b/bs1.conf.tmp" "$b/bs1.conf" || exit 1
+    sync
+    echo "D=$d"
+    ;;
+mybig512-xfs)
+    [ -n "$kp" ] || { say "the stick has no key partition (XFS labelled $my): backshot1 key-part make first: nothing changed"; exit 4; }
+    [ -z "$others_my" ] || { say "another device is labelled $my already:$others_my (unplug it): nothing changed"; exit 4; }
+    [ -z "$others_own" ] || { say "another device is labelled $own already:$others_own (unplug it): nothing changed"; exit 4; }
+    relabel "$own" || exit 1
+    mount_it || exit 1
+    b=$d/backshot1 k=$d/backshot1/keys
+    staged || exit 1
+    keep_key || exit 1
+    [ ! -e "$b/bs1.conf.own" ] || mv -f "$b/bs1.conf.own" "$b/bs1.conf" || exit 1
     sync
     echo "D=$d"
     ;;
@@ -2375,16 +2465,16 @@ esac
 
 # What each step needs first.  find-rescue, wait-host, where and find-host
 # only look, so a testbed that isn't ready has them; list, plan, preflight,
-# unlock, entries, drive-info, xcheck and the status words of hold and
-# drive-label read the drive or the system, but change nothing a second driver
+# unlock, entries, drive-info, xcheck and the status words of hold, drive-label
+# and key-part read the drive or the system, but change nothing a second driver
 # would mind.  reboot and bootstrap are the stick's alone, wait-install looks
 # for both by itself, and find-rescue wants the installed system only for a
 # network nobody saved: no tries as root there (stick_wait says why), nor a
 # sweep for the installed system.
 case ${1:-} in
-stage|adopt|tools|format-lane|phase1|save-run|put-run|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other|restart|bootstrap|wait-install|hold|drive-label|\
+stage|adopt|tools|format-lane|phase1|save-run|put-run|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other|restart|bootstrap|wait-install|hold|drive-label|key-part|\
 drive-guard|phase1-offline|verify-disk|boot-check|cycle-offline)
-    if [[ ( $1 == hold || $1 == drive-label ) && ${2:-} == status ]]; then
+    if [[ ( $1 == hold || $1 == drive-label || $1 == key-part ) && ${2:-} == status ]]; then
         ready_check
         find_host
     else
@@ -3077,25 +3167,34 @@ drive-info)
 drive-label)
     # The drive relabelled mybig512 for an old run whose LUKS boot looks for
     # that label (bs1-all.md, "Old runs and their unlock"), and back.
+    # mybig512-xfs: the label is the stick's key partition's (key-part).
     # own KEYFILE: the drive's own label, with KEYFILE's key in place of its own.
     lent=
     if [[ $# -eq 3 && $2 == own && $3 =~ ^[a-z0-9][a-z0-9-]*-(disk-passphrase|recovery-key)$ ]]; then lent=$3
-    else [[ $# -eq 2 && ( ${2:-} == mybig512 || ${2:-} == own || ${2:-} == status ) ]] || usage_err "usage: backshot1 drive-label mybig512|own [KEYFILE]|status"; fi
-    [[ -z $BSD ]] || die "drive-label is the Linux lanes'"
-    [[ $BACKUP_LABEL != mybig512 ]] ||
-        usage_err "drive-label runs with the testbed's own conf (--on a100, x13 or g3), never one whose BACKUP_LABEL is mybig512 ($conf)"
-    [[ $BACKUP_LABEL =~ ^[A-Za-z0-9._-]+$ ]] || die "$conf's BACKUP_LABEL \"$BACKUP_LABEL\" isn't a plain label"
+    else
+        [[ $# -eq 2 && ( ${2:-} == mybig512 || ${2:-} == mybig512-xfs || ${2:-} == own || ${2:-} == status ) ]] ||
+            usage_err "usage: backshot1 drive-label mybig512|mybig512-xfs|own [KEYFILE]|status"
+    fi
+    own_drive_conf drive-label
     pass=$KEYS/mybig512-disk-passphrase
-    if [[ $2 == mybig512 ]]; then
-        [[ -s $pass ]] || { echo "backshot1: no $pass (mybig512's passphrase; bs1-import-library copies it): nothing changed" >&2; exit 4; }
-        printable "$pass" || { echo "backshot1: $pass has a byte that isn't printable ASCII (a final newline?): nothing changed" >&2; exit 4; }
-        [[ $BACKUP_FSTYPE == ext4 ]] || { echo "backshot1: $conf's drive is $BACKUP_FSTYPE: only an ext4 drive is relabelled: nothing changed" >&2; exit 4; }
-    elif [[ -n $lent ]]; then
+    [[ $2 != mybig512* ]] || mybig512_pass
+    if [[ -n $lent ]]; then
         pass=$KEYS/$lent
         [[ -s $pass ]] || { echo "backshot1: no $pass: nothing changed" >&2; exit 4; }
         printable "$pass" || { echo "backshot1: $pass has a byte that isn't printable ASCII (a final newline?): nothing changed" >&2; exit 4; }
     fi
     at=$(testbed_at) || exit 1
+    if [[ $2 == mybig512-xfs ]]; then
+        # Before anything changes: a key partition without mybig512's key
+        # would leave the restored system at its prompt.
+        out=$(as_root_sh "$at" key-sum "$BACKUP_LABEL" "${STICK_SERIAL:--}" <<<"$LANE_SH") || die "can't look for the stick's key partition (above): nothing changed"
+        case $(key_part_state "$out") in
+        "none "*) echo "backshot1: the stick has no key partition (XFS labelled mybig512): key-part make first: nothing changed" >&2; exit 4 ;;
+        *" ok") ;;
+        *" unread") echo "backshot1: this system can't mount the key partition, so its key isn't checked here (key-part status, from the stick, does)" >&2 ;;
+        *) echo "backshot1: the stick's key partition doesn't hold mybig512's key: key-part make again: nothing changed" >&2; exit 4 ;;
+        esac
+    fi
     rc=0
     out=$(as_root_sh "$at" "$2" "$BACKUP_LABEL" "${STICK_SERIAL:--}" <<<"$LANE_SH") || rc=$?
     [[ $rc -ne 4 ]] || exit 4
@@ -3115,18 +3214,69 @@ drive-label)
             echo "backshot1: the drive has the key $lent for now (its own kept as keys/disk-passphrase.own; drive-label own puts it back)" >&2
         fi
         ;;
-    mybig512)
+    mybig512*)
         d=$(sed -n 's/^D=//p' <<<"$out" | tail -n 1)
         [[ $d =~ ^/[A-Za-z0-9._/+-]*$ ]] || die "the drive's mount point \"$d\" isn't one this writes to"
         # mybig512's passphrase in place of the drive's own (kept as .own):
         # made 600 before a byte is in it, over SSH's stdin, never an
         # argument; label-mode last, once all of it is done.
-        key="umask 077; k=$d/backshot1/keys; cat >\$k/disk-passphrase.tmp && chmod 600 \$k/disk-passphrase.tmp && mv -f \$k/disk-passphrase.tmp \$k/disk-passphrase && echo mybig512 >\$k/label-mode.tmp && mv -f \$k/label-mode.tmp \$k/label-mode && sync"
+        key="umask 077; k=$d/backshot1/keys; cat >\$k/disk-passphrase.tmp && chmod 600 \$k/disk-passphrase.tmp && mv -f \$k/disk-passphrase.tmp \$k/disk-passphrase && echo $2 >\$k/label-mode.tmp && mv -f \$k/label-mode.tmp \$k/label-mode && sync"
         if [[ $at == host ]]; then as_root host "$key" <"$pass"; else again -i cat "$pass" -- as_root rescue "$key"; fi ||
-            die "the drive is labelled mybig512, but its key isn't mybig512's yet: drive-label mybig512 again"
-        echo "backshot1: the drive is mybig512 now, with mybig512's key (its own kept as keys/disk-passphrase.own) and BACKUP_LABEL=mybig512 in bs1.conf" >&2
+            die "the drive's key isn't mybig512's yet: drive-label $2 again"
+        if [[ $2 == mybig512 ]]; then
+            echo "backshot1: the drive is mybig512 now, with mybig512's key (its own kept as keys/disk-passphrase.own) and BACKUP_LABEL=mybig512 in bs1.conf" >&2
+        else
+            echo "backshot1: the drive is $BACKUP_LABEL, with mybig512's key (its own kept as keys/disk-passphrase.own); the stick's key partition is LABEL=mybig512" >&2
+        fi
         ;;
     esac
+    ;;
+key-part)
+    # The stick's key partition, for old runs whose unlock mounts mybig512 as
+    # the XFS it was (bs1-all.md, "The key partition"): bs1-key-part, sent to
+    # the stick's own system, makes it; then mybig512's passphrase on it, over
+    # SSH's stdin, read back by its hash.  make again only writes the key.
+    usage="usage: backshot1 key-part plan|make --stick-serial SERIAL, or key-part status"
+    case $#:${2:-}:${3:-} in
+    2:status:) ;;
+    4:plan:--stick-serial|4:make:--stick-serial) ;;
+    *) usage_err "$usage" ;;
+    esac
+    own_drive_conf key-part
+    mybig512_pass
+    pass=$KEYS/mybig512-disk-passphrase
+    if [[ $2 == status ]]; then
+        at=$(testbed_at) || exit 1
+        out=$(as_root_sh "$at" key-sum "$BACKUP_LABEL" "${STICK_SERIAL:--}" <<<"$LANE_SH") || exit 1
+        read -r part state <<<"$(key_part_state "$out")"
+        echo "KEYPART=$part"
+        [[ $part == none ]] || echo "KEY=$state"
+        [[ $state == ok ]] || exit 1
+        exit 0
+    fi
+    serial=$4
+    [[ $serial =~ ^[A-Za-z0-9._-]+$ && $serial != "$INTERNAL_SERIAL" ]] || usage_err "--stick-serial is the stick's, not \"$serial\""
+    [[ -z ${STICK_SERIAL:-} || $serial == "$STICK_SERIAL" ]] || { echo "backshot1: $conf's stick is $STICK_SERIAL, not $serial: nothing done" >&2; exit 4; }
+    at=$(testbed_at) || exit 1
+    [[ $at == rescue ]] || { echo "backshot1: $SOURCE_HOST is on its installed system: to-stick first: nothing done" >&2; exit 4; }
+    rc=0
+    out=$(as_root_sh rescue "$2" "$serial" "$BACKUP_LABEL" <"$here/bs1-key-part") || rc=$?
+    table=$(sed -n 's/^T //p' <<<"$out")
+    if [[ -n $table ]]; then
+        t=$STATE/stick-table-$(date -u +%Y%m%dT%H%M%SZ).sfdisk
+        printf '%s\n' "$table" >"$t"
+        echo "backshot1: the stick's partition table from before: $t" >&2
+    fi
+    grep -v '^T ' <<<"$out" || true
+    [[ $rc -ne 4 ]] || exit 4
+    [[ $rc -eq 0 ]] || die "key-part $2 failed (above; exit $rc)"
+    [[ $2 == make ]] || exit 0
+    p=$(sed -n 's/^KEY_PART=//p' <<<"$out" | tail -n 1)
+    [[ $p =~ ^/dev/[a-z0-9]+$ ]] || die "the key partition \"$p\" isn't one this writes to"
+    key="umask 077; m=/run/bs1-keypart; f=\$m/backshot1/keys/disk-passphrase; mkdir -p \$m && mount -t xfs $p \$m || exit 1; rc=1; mkdir -p \$m/backshot1/keys && cat >\$f.tmp && chmod 600 \$f.tmp && mv -f \$f.tmp \$f && sync && sha256sum <\$f && rc=0; umount \$m && rmdir \$m || rc=1; exit \$rc"
+    sum=$(again -i cat "$pass" -- as_root rescue "$key") || die "the key isn't on $p (above): key-part make again"
+    [[ ${sum%% *} == "$(sha_in <"$pass")" ]] || die "the key on $p doesn't read back as mybig512's: key-part make again"
+    echo "backshot1: $p of the stick $serial is LABEL=mybig512 (XFS) with mybig512's key: old runs find it there (drive-label mybig512-xfs)" >&2
     ;;
 restart)
     # The installed system restarted: the drive let go first, as before any

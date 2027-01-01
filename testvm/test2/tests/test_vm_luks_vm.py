@@ -363,7 +363,7 @@ class Blocks(unittest.TestCase):
         self.assertNotIn("ro-boot", self.GLOBS)
         mageia = {"only:testvm/holttest1d/ht1.sh#mdmonitor"}
         each = {"openkylin": want, "kinoite45": {"only:testvm/holttest1d/ht1.sh#ro-boot"}, "mageia10": mageia, "mageia10-luks": mageia,
-                "haiku6": {"only:testvm/holttest1d/ht1-bsd.sh#haiku-sshd"}}
+                "haiku6": {"only:testvm/holttest1d/ht1-bsd.sh#haiku-sshd"}, "dragonfly6-uefi": {"only:testvm/holttest1d/ht1-bsd.sh#dfly-esp"}}
         for guest, e in specs["entries"].items():
             own = {x for x in e.get("harness") or () if x.startswith("only:") or "vm-luks" in x}
             self.assertEqual(own, each.get(guest, set()), guest)

@@ -454,7 +454,7 @@ EVENTS = {
                   "pid": INT, "commit": BOOL, "dry_run": BOOL, "stages": List(STR), "stage_commands": Obj(values=INT),
                   "plan_sha256": Or(SHA, NULL), "log": S_, "layout": Or(NULL, Obj({"hostname": S_, "generated": S_}))}),
     "problems": Obj({"problems": List(CODED), "exit": Const(4)}),
-    "stage": Obj({"stage": STR, "commands": INT}),
+    "stage": Obj({"stage": STR, "commands": INT, "unseen": Opt(STR)}),
     "skip": Obj({"stage": STR, "state": Enum("done", "nothing"), "why": STR}),
     "cmd": Obj({"stage": STR, "n": INT, "of": INT, "kind": Enum(*KINDS), "argv": List(STR), "env": List(List(STR)),
                 "why": S_, "path": S_, "dev": S_, "stdin_bytes": I_, "private": BOOL,

@@ -1429,7 +1429,14 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   those already done.  `--only STAGE` runs just that stage; `open` runs
   only that way.
 - `--commit` lets the writing stages write.  Without it they print their
-  commands.
+  commands.  The plan of a whole restore (`--through close` or `--through
+  boot` without `--commit`) ends with exit 0 if nothing is wrong with it, with
+  `--json` and without.  At `boot` it says what it can't know yet: the
+  system's files aren't back, so what the commands will find in them isn't
+  known, and the real run stops there if they are missing.  Until 2027-01-01
+  text mode ended there with exit 1.  Two things are as before: a plan that is
+  refused ends with exit 4, and `--only boot` in text mode needs the files,
+  also without `--commit`, as nothing in that run restores them.
 - `--map SRC=DST` maps a source disk (its kernel name in the JSON, e.g. `vda`)
   to a target disk (`/dev/nvme0n1`, or a `/dev/disk/by-id` link).  A path
   that leads to no device is no disk, even if its last part is a disk's

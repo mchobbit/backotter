@@ -213,6 +213,9 @@ Read from the code, so the protocol is built on what's there.
   test), so `load --through close` without `--commit` on a fresh machine
   ends at `boot` with exit 1.  A dry run can't tick through `boot` and
   `close` as `rescue-tui.md`'s "Dry run" says (J11).
+  Under `--json` that was changed at once.  In text mode it stayed so until
+  2027-01-01: since then a run without `--commit` that includes `restore`
+  goes on to its end there too, and ends 0 (layload.md, "Command line").
 - **Found:** without `--erase`, a target that isn't blank is a problem
   (exit 4), and load without `--commit` stops at the problems before
   printing a command.  So a dry run on a machine's used disk, with
@@ -431,7 +434,8 @@ keeps today's behaviour.
    the run in both).  A partition stage that runs removes both marks in
    either mode, and under `--json` `boot.done` as well (J10).
 6. **A dry run's `boot` and `close`** print their commands instead of
-   refusing `boot` for want of a restored tree (J11).
+   refusing `boot` for want of a restored tree (J11).  `boot`'s `stage` event
+   then says what the plan can't know yet (`unseen`).
 7. **The log** leaves out the archiver's progress lines (the last one
    kept), so the restored `/var/log/bko-holt` matches a text run's; a
    `private` write's text is logged as its size and SHA-256 only.
@@ -1285,7 +1289,7 @@ Every event has `event`.  The rest:
 |---|---|---|
 | `start` | `format`, `schema`, `version`, `generated`, `pid`, `commit`, `dry_run`, `stages` (names, strings, as the demo reads them), `stage_commands` (name to count), `plan_sha256` (this run's, J20), `log` (path, or null without `--commit`), `layout` (`hostname`, `generated`) | Always first.  `pid` is load's own, for a restarted bko-rescue to find it alive; the stop request takes the pid from the lock (J8).  In a dry run bko-rescue stops at once unless `dry_run` is true and `commit` false. |
 | `problems` | `problems` (as the plan's), `exit` 4 | Only when the checks found problems: nothing ran, or, after a `stage`, that stage ran nothing (layload.md, "The marks").  Then `end`. |
-| `stage` | `stage`, `commands` | A stage begins. |
+| `stage` | `stage`, `commands`, `unseen` | A stage begins.  `unseen` (since 2027-01-01; only at `boot`, without `--commit`, where the target has no restored system yet): a sentence for people, that the plan can't say what the commands will find in the files, and that the real run stops there if they aren't back.  Text mode prints the same. |
 | `skip` | `stage`, `state` (`done`, `nothing`), `why` | `--through` skipped it as text mode does ("done already"), by status's rows as `--json` reads them (restore needs its mark, J10). |
 | `cmd` | `stage`, `n`, `of` (within the stage), `kind`, `argv`, `env` (pairs, `LC_ALL=C` first), `why`, `path` (write), `dev` (check), `stdin_bytes`, `private`, `archiver` (`part`, `parts`, on a command tagged as running the archiver), `runs_dry` (the dry run's archiver only) | Without `--commit`, the same with `would: true` (false with it), and no `cmd_done`.  In a dry run under `BKO_HOLT_NO_COMMIT`, the restore's archiver command also has `runs_dry: true`: it runs read-only as `restore --dry-run` ("The dry run, end to end", step 6), its `progress` and `warning` events follow it, and it still has no `cmd_done`; `argv` is the plan's, without what load adds to run it dry.  Long argv elements as in "Common rules". |
 | `progress` | `stage`, `n`, `part`, `parts`, `bytes`, `total_bytes` (null until known), `secs`, `errors` | From the archiver's `status` lines on its stdout (through an `sh -c` too), at most once a second for the first hour of the command, counted from the command's own start, then at most once every 5 s (open question 7); the last one always.  `errors` counts the `warning` events of this command so far (rustic's own `error_count` is 0 in a restore). |

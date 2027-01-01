@@ -2067,10 +2067,15 @@ fn run_core(
             }
         }
         let marker = crate::other::restored_marker(&layout.v);
-        // A dry run under --json goes through boot and close as it does the
-        // other stages, printing what they would run (J11).
-        let dry_json = opts.json && !opts.commit;
-        if s == Stage::Boot && !dry_json && !sys.exists(&format!("{}/{marker}", opts.target)) {
+        let no_tree = s == Stage::Boot && !sys.exists(&format!("{}/{marker}", opts.target));
+        // A run without --commit that restores the files before this stage is
+        // the plan of a whole restore: it goes through boot and close as it
+        // does the other stages, and says what it can't see.  Under --json so
+        // does `--only boot`, which a front end's dry run asks for (J11); in
+        // text mode that one needs the files, as it does with --commit.
+        let planned = !opts.commit && (opts.json || stages.contains(&Stage::Restore));
+        let unseen = (no_tree && planned).then(|| tree_unseen_text(&opts.target, marker));
+        if no_tree && !planned {
             let text = format!(
                 "{}/{marker} isn't there; restore the system into {} first",
                 opts.target, opts.target
@@ -2092,10 +2097,14 @@ fn run_core(
         wiped |= s == Stage::Partition && !opts.erase.is_empty();
         let cmds = p.built.stage(s);
         out += &format!("# ---- {} ----\n", s.name());
+        if let Some(text) = &unseen {
+            out += &format!("# {text}\n");
+        }
         ev.emit(
             jsonout::event("stage")
                 .set("stage", s.name())
                 .set("commands", cmds.len())
+                .set_some("unseen", unseen)
                 .build(),
         );
         hook::note(|h| {
@@ -3394,6 +3403,14 @@ fn restored_nothing(
         paths.join(", "),
         erase.join(" ")
     ))
+}
+
+/// What the plan of a whole restore says at its boot stage, before the files
+/// are in TARGET: MARKER is the one that the real run looks for there.
+fn tree_unseen_text(target: &str, marker: &str) -> String {
+    format!(
+        "The system's files aren't in {target} yet, so this plan can't say what these commands will find in them.  The real run restores the files first, and stops here if {target}/{marker} isn't there then."
+    )
 }
 
 /// How a dry run's stage ended (`dry_stage`): done; stopped on request;
@@ -7670,9 +7687,10 @@ mod tests {
         assert!(calls.contains("--key-file=/mnt/bko-target/root/k ") && calls.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptroot ") && calls.trim_end().ends_with(" /mnt/bko-target/root/k"), "{calls}");
     }
 
-    /// Without --commit, under --json: every stage the run asks for, boot
-    /// and close too (J11), its commands as `would`, no `cmd_done`, each stage
-    /// done unchecked; nothing run; end 0.  Text mode, as ever, stops at boot.
+    /// Without --commit: every stage the run asks for, boot and close too
+    /// (J11), nothing run, end 0, and at boot what can't be seen before the
+    /// files are back.  Under --json its commands as `would`, no `cmd_done`,
+    /// each stage done unchecked.
     #[test]
     fn a_dry_run_ticks_through_every_stage() {
         let t = rescue("load-exec-ev-dry", &[]);
@@ -7782,12 +7800,104 @@ mod tests {
             (end.get_u64("exit"), end.get_bool("stopped")),
             (Some(0), Some(false))
         );
-        // Text mode, the same arguments but --json: stops at boot, as ever.
-        let (code, _, err) = run(&lay, &opts_of(&a[..a.len() - 1]), &s, &Stage::WRITING);
+        let unseen = "The system's files aren't in /mnt/bko-target yet, so this plan can't say what these commands will find in them.  The real run restores the files first, and stops here if /mnt/bko-target/etc/fstab isn't there then.";
+        for e in of_kind(&evs, "stage") {
+            let at_boot = e.get_str("stage") == Some("boot");
+            assert_eq!(e.get_str("unseen"), at_boot.then_some(unseen), "{e:?}");
+        }
+        // Text mode, the same arguments but --json: the same stages to the end.
+        let text = |args: &[&str]| {
+            let o = opts_of(args);
+            run(&lay, &o, &s, &o.stages())
+        };
+        let text_args = &a[..a.len() - 1];
+        let (code, out, err) = text(text_args);
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""), "{out}");
+        assert!(
+            out.contains(&format!("# ---- boot ----\n# {unseen}\n")),
+            "{out}"
+        );
+        assert!(out.contains("# ---- close ----\n"), "{out}");
+        assert!(
+            out.ends_with("# Nothing was written: add --commit to run these.\n"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("aren't in /mnt/bko-target yet").count(),
+            1,
+            "{out}"
+        );
+        // As far as boot: the same.
+        let with = |n: usize, last: &[&'static str]| [&text_args[..n], last].concat();
+        let (code, out, err) = text(&with(6, &["--through", "boot"]));
+        assert_eq!((code, err.as_str()), (EXIT_OK, ""), "{out}");
+        assert!(out.contains(unseen), "{out}");
+        // Boot alone needs the files: nothing in this run restores them.
+        let missing = "bko-holt load: boot: /mnt/bko-target/etc/fstab isn't there; restore the system into /mnt/bko-target first\n";
+        let (code, out, err) = text(&with(2, &["--only", "boot"]));
+        assert_eq!((code, err.as_str()), (EXIT_FAILED, missing), "{out}");
+        // A plan that is refused keeps its own exit status.
+        let (code, out, err) = text(&with(
+            0,
+            &["--map", "vda=vdz", "--repo", "/srv/r", "--through", "close"],
+        ));
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        // With the files there, as an earlier `--only mount` and copy left
+        // them, there's nothing to say.
+        t.file("/mnt/bko-target/etc/fstab", "");
+        let (code, out, err) = text(text_args);
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert!(
+            out.contains("# ---- boot ----\n") && !out.contains(unseen),
+            "{out}"
+        );
+    }
+
+    /// A real whole restore whose archiver ended well but left no system in the
+    /// target still fails at boot: only its plan goes on.
+    #[test]
+    fn a_real_run_without_the_files_stops_at_boot() {
+        let (t, s, l) = restored("load-exec-no-files", "/usr/sbin/rustic-bko");
+        let lay = layout_of(&l);
+        for f in ["etc/fstab", "etc/os-release"] {
+            let _ = std::fs::remove_file(t.p(&format!("/mnt/bko-target/{f}")));
+        }
+        let missing = "boot: /mnt/bko-target/etc/fstab isn't there; restore the system into /mnt/bko-target first";
+        for json in [false, true] {
+            let mut a = vec!["--map", "vda=vdb", "--only", "boot", "--commit"];
+            a.extend(json.then_some("--json"));
+            let ran = |c: &Cmd,
+                       _: &mut Option<std::fs::File>,
+                       _: &Sys|
+             -> Result<Vec<String>, String> { panic!("it ran {c:?}") };
+            let (code, _, err) = run_with(&lay, &opts_of(&a), &s, &[Stage::Boot], &ran);
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            assert!(err.contains(missing), "{err}");
+        }
+        // The stages of a whole restore, those before boot as if they had run.
+        t.file("/usr/sbin/rustic-bko", "");
+        let a = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "boot",
+            "--commit",
+        ];
+        let none = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let (code, _, err) = run_with(
+            &lay,
+            &opts_of(&a),
+            &s,
+            &[Stage::Restore, Stage::Boot],
+            &none,
+        );
         assert_eq!(code, EXIT_FAILED, "{err}");
         assert!(
-            err.contains("bko-holt load: boot: /mnt/bko-target/etc/os-release isn't there")
-                || err.contains("isn't there; restore the system into"),
+            err.contains("restore ran, but the disks don't show it done"),
             "{err}"
         );
     }

@@ -572,7 +572,7 @@ def bsd_case(shell):
         # ---- FreeBSD's backup to the stick (docs/design/freebsd-stick-backup.md, step 6) ----
 
         def fbsd(self, lib, os_="FreeBSD", asked="1", tty="ttyv0", console="ttyv0,ttyu0,/ttyv0,ttyu0,", held=False,
-                 backup=0, release=0):
+                 backup=0, release=0, boot="BIOS"):
             """Stubs of a FreeBSD console: what kenv, sysctl and the lock say, bko-stick-backup's
             and bko-holt's exit statuses."""
             b, h, lock = (os.path.join(lib.dir, n) for n in ("bko-stick-backup", "bko-holt", "stick.lock"))
@@ -582,7 +582,9 @@ def bsd_case(shell):
                 os.chmod(path, 0o755)
             open(lock, "w").close()
             return (f'uname() {{ echo {os_}; }}\nkenv() {{ [ "$*" = "-q bko.stick-backup" ] && echo "{asked}"; }}\n'
-                    f'sysctl() {{ echo "{console}"; }}\nthis_tty() {{ echo {tty}; }}\n'
+                    f'sysctl() {{ case $2 in machdep.bootmethod) echo "{boot}" ;; *) echo "{console}" ;; esac; }}\n'
+                    f'kldload() {{ echo "kldload $*" >>"$LOG"; }}\nclear() {{ echo clear >>"$LOG"; }}\n'
+                    f'this_tty() {{ echo {tty}; }}\n'
                     f'lockf() {{ return {75 if held else 0}; }}\nshutdown() {{ echo "shutdown $*" >>"$LOG"; }}\n'
                     f'BACKUP="{b}"; HOLT="{h}"; STICK_LOCK="{lock}"\n')
 
@@ -596,10 +598,10 @@ def bsd_case(shell):
             pre = self.fbsd(lib)
             r, log = lib.run(pre + 'main', codes=(0,), stdin="\n")
             self.assertEqual([x for x in log if not x.startswith("stty")],
-                             ["holt store release --all", "backup ", "shutdown -p now", "menu boot", "run ", "menu left"],
+                             ["kldload -n zfs", "clear", "holt store release --all", "backup ", "shutdown -p now", "menu boot",
+                              "run ", "menu left"],
                              r.stderr)
             self.assertIn("Enter: power off   r: reboot   m: menu", r.stdout)
-            self.assertIn("just press Enter there", r.stdout)
             # getty starts the script again: no second run.
             r, log = lib.run(pre + 'main', codes=(0,), stdin="\n")
             self.assertEqual([x for x in log if not x.startswith("stty")], ["run ", "menu left"], r.stderr)
@@ -622,10 +624,17 @@ def bsd_case(shell):
                 self.assertEqual([x for x in log if x.startswith("shutdown")], want, (code, keys, r.stderr))
                 self.assertIn("BACK", r.stdout, (code, keys))
 
+        def test_the_note_on_the_loaders_question_is_for_bios_pcs(self):
+            for boot, said in (("BIOS", True), ("UEFI", False), ("", False)):
+                lib = self.lib()
+                r, _ = lib.run(self.fbsd(lib, boot=boot) + "run_backup", stdin="\n")
+                self.assertEqual("asked for a disk's passphrase" in r.stdout and "just press Enter there" in r.stdout, said, boot)
+                self.assertIn("BackOtter: backing this PC up to this stick.\n\n", r.stdout)
+
         def test_no_backup_starts_while_a_restore_reads_the_stick(self):
             lib = self.lib()
             r, log = lib.run(self.fbsd(lib, release=1) + 'run_backup', stdin="\n")
-            self.assertEqual([x for x in log if not x.startswith("stty")], ["holt store release --all"])
+            self.assertEqual([x for x in log if not x.startswith("stty")], ["kldload -n zfs", "clear", "holt store release --all"])
             self.assertIn("The backup wasn't started.  Nothing was written.", r.stdout)
             self.assertIn("Enter: menu   r: reboot   p: power off", r.stdout)
 
@@ -685,7 +694,7 @@ def bsd_case(shell):
             r, log = lib.run(self.fbsd(lib, **kw) + "menu() { :; }\n" + real + "show_status() { echo STATUS; }\n"
                              + 'reboot() { echo "reboot" >>"$LOG"; }\npoweroff() { echo "poweroff" >>"$LOG"; }\n'
                              + 'ps() { cat "$T/ps" 2>/dev/null; }\n' + pre + f"menu {how}; echo BACK", stdin=keys)
-            return r.stdout, [x for x in log if not x.startswith("stty")]
+            return r.stdout, [x for x in log if x != "clear" and not x.startswith("stty")]
 
         def test_reboot_and_power_off_ask_while_a_backup_runs_elsewhere(self):
             say = "A backup is running on ttyv0.  Stopping it now leaves it unfinished.\n"

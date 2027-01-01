@@ -294,13 +294,19 @@ may_end() {
 # asks for the password and YES), then its result screen.  "boot": the boot's
 # run, whose end the other consoles are told.  The mounts that looks for
 # backups left go first: partition 4 can't be written while it is mounted.
+# ZFS is loaded before the screen is cleared: the backup's look at the disks
+# loads it anyway, and the kernel then says so in the middle of the screen.
+# Only a BIOS PC's loader asks for the passphrase of the PC's own disk.
 run_backup() {
+    kldload -n zfs >/dev/null 2>&1
     clear 2>/dev/null
     echo "BackOtter: backing this PC up to this stick."
     echo
-    echo "If you were asked for a disk's passphrase before the stick's first menu came"
-    echo "up: it isn't needed.  Next time just press Enter there."
-    echo
+    if [ "$(sysctl -n machdep.bootmethod 2>/dev/null)" = BIOS ]; then
+        echo "If you were asked for a disk's passphrase before the stick's first menu came"
+        echo "up: it isn't needed.  Next time just press Enter there."
+        echo
+    fi
     trap ':' INT
     if "$HOLT" store release --all >/dev/null; then
         "$BACKUP"

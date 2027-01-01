@@ -67,7 +67,8 @@ It has the name that the Linux stick's item 6 has.
 - On a BIOS PC whose own disk is encrypted for booting (GELIBOOT), the
   stick's loader first asks for that disk's passphrase, before our menu.
   Pressing Enter on an empty answer goes on **[lab]**.  The README and the
-  backup's first screen say so.  A UEFI boot didn't stop there **[lab]**.
+  backup's first screen say so.  A UEFI boot didn't stop there **[lab]**, so
+  the screen says it only where `machdep.bootmethod` is BIOS.
 
 ### How the menu entry works
 

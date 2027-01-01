@@ -428,12 +428,45 @@ local function kinds_case(name, f)
 		case(name .. ", " .. kind, function() f(env, kind) end)
 	end
 end
+kinds_case("B does nothing, and no damaged arrow key starts anything", function(env)
+	local P = 400000		-- microseconds: longer than the menu waits after ESC
+	for _, parts in ipairs({ { "b" }, { "B" }, { "\027[\027[B" }, { "OB" }, { "\027[", "B" }, { "\027O", "B" }, { "\027", "OB" }, { "\0271;5B" },
+	    { "\027[", "2~" }, { "\027[1;", "2B" }, { "\027O", "2B" }, { "[", "2~" }, { "\027\027OB" }, { "\027[[", "B" }, { "\027", "[B" } }) do
+		for _, first in ipairs({ "", "o" }) do		-- on the first screen, and on Other Options
+			local keys = { { 1, " " .. first } }
+			for i, bytes in ipairs(parts) do
+				keys[#keys + 1] = { 2 + i * P / 1000000, bytes }
+			end
+			local s = run(env, keys)
+			local what = first .. " " .. table.concat(parts, " pause "):gsub("\027", "ESC ")
+			assert(#s.starts == 0 and not s.booted and not s.freebsd and not s.reboot, what .. " started " .. table.concat(s.starts, " "))
+			if parts[1] == "b" or parts[1] == "B" then
+				assert(s.how == "waits" and not s.left)
+				-- And nothing is chosen by it: Enter does what it did before.
+				s = run(env, { { 1, " b" }, { 2, "\r" } })
+				assert(s.starts[1] == "rescue")
+			end
+		end
+	end
+	-- A slow arrow key, and one that comes after half another, still move: to Other Options and Safe mode.
+	local s = run(env, { { 1, " \027[" }, { 2, "B\027[\027[B" }, { 3, "\r" }, { 4, "\027O" }, { 5, "B" }, { 6, "\r" }, { 7, "r" } })
+	assert(s.safe and s.starts[1] == "rescue")
+	s = run(env, { { 1, " o" }, { 2, "\027[\027OB" }, { 3, "\r" }, { 4, "r" } })
+	assert(s.safe and not s.verbose, "the ESC inside a sequence didn't begin a new one")
+end)
 kinds_case("the backup's row: its letter, its digit, and Enter on it start a backup, not single user", function(env, kind)
-	for _, keys in ipairs({ { { 2, "b" } }, { { 1, " " }, { 2, "2" } }, { { 1, kind == "bios" and "\0" or DOWN }, { 2, "\r" } },
-	    { { 1, "o" }, { 2, "b" } } }) do
-		local s = run(env, keys)
-		assert(s.how == "boot" and s.booted == 2 and not s.single and not s.freebsd and #s.starts == 1 and s.starts[1] == "backup",
-		    table.concat(s.starts, " "))
+	for _, keys in ipairs({ { { 2, "u" } }, { { 1, " " }, { 2, "2" } }, { { 1, kind == "bios" and "\0" or DOWN }, { 2, "\r" } },
+	    { { 1, "o" }, { 2, "u" } } }) do
+		-- Also where a start before it left the single user's variable set.
+		for _, single in ipairs({ false, "YES" }) do
+			local e = { boot_single = single }
+			for k, v in pairs(env) do
+				e[k] = v
+			end
+			local s = run(e, keys)
+			assert(s.how == "boot" and s.booted == 2 and not s.single and not s.freebsd and #s.starts == 1 and
+			    s.starts[1] == "backup", table.concat(s.starts, " ") .. (s.single and ", single user" or ""))
+		end
 	end
 end)
 kinds_case("everything else starts the rescue and no backup, even with bko.stick-backup set at the prompt", function(env)
@@ -450,20 +483,21 @@ end)
 kinds_case("a backup that can't start: the prompt, and no backup after it", function(env)
 	for _, broken in ipairs({ "kernel", "no kernel" }) do
 		-- The prompt's "boot" starts what the variables say.
-		local s = run(env, { { 2, "b" } }, broken)
+		local s = run(env, { { 2, "u" } }, broken)
 		assert(s.left and not s.freebsd and s.booted == 2 and s.env.autoboot_delay == "NO" and s.text:find("could not start", 1, true))
 		assert(s.starts[1] == "backup" and not s.env["bko.stick-backup"] and not s.env.boot_single)
-		for key, what in pairs({ ["r"] = "rescue", ["\r"] = "rescue", ["s"] = "shell", ["b"] = "backup" }) do
-			s = run(env, { { 2, "b" }, { 3, key } }, broken)
+		for key, what in pairs({ ["r"] = "rescue", ["\r"] = "rescue", ["s"] = "shell", ["u"] = "backup" }) do
+			s = run(env, { { 2, "u" }, { 3, key } }, broken)
 			assert(s.left and #s.starts == 2 and s.starts[1] == "backup" and s.starts[2] == what, table.concat(s.starts, " "))
 			assert(not s.env["bko.stick-backup"] and not s.env.boot_single)
 		end
 	end
 	-- After the maintenance shell, too, a backup isn't single user.
-	assert(run(env, { { 2, "s" }, { 3, "b" } }, "kernel").starts[2] == "backup")
+	local s = run(env, { { 2, "s" }, { 3, "u" } }, "kernel")
+	assert(s.starts[2] == "backup" and not s.single)
 end)
 kinds_case("an error while a backup starts: FreeBSD's menu, and no backup by itself", function(env)
-	local s = run(env, { { 2, "b" } }, "boot")
+	local s = run(env, { { 2, "u" } }, "boot")
 	assert(s.freebsd and s.starts[1] == "backup" and not s.env["bko.stick-backup"])
 end)
 kinds_case("Esc on the second screen goes back to Other Options", function(env)
@@ -472,7 +506,7 @@ kinds_case("Esc on the second screen goes back to Other Options", function(env)
 	assert(s.how == "boot" and s.booted == 7 and s.verbose and s.starts[1] == "rescue")
 end)
 case("the text says where the backup goes", function()
-	assert(run({ console = "comconsole" }).text:find("[B] Back up this PC to this stick", 1, true))
+	assert(run({ console = "comconsole" }).text:find("[U] Back up this PC to this stick", 1, true))
 end)
 case("the backup's row in FreeBSD's menu leaves BackOtter's boot screen as it is", function()
 	for broken, entry in pairs({ ["none"] = "1", ["other menu"] = false }) do

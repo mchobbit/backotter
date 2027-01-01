@@ -35,7 +35,7 @@ of `menu.run`.
 First screen, with the Linux stick's rows, words and icons:
 
 - **Restore this PC** (`r`) starts BackOtter: bko-rescue comes. Enter and the countdown's end do the same.
-- **Back up this PC** (`b`) starts it with `bko.stick-backup=1`, so that the backup to the stick begins by itself. Nothing
+- **Back up this PC** (`u`) starts it with `bko.stick-backup=1`, so that the backup to the stick begins by itself. Nothing
   is written before its password and `YES`. The text versions have no second line for a row, so they say "Back up this PC
   to this stick", as the console's item 5.
 - **Other Options...** (`o`).
@@ -45,7 +45,9 @@ FreeBSD loader prompt (`p`), Plain text screen (`t`; only where there are pictur
 works on both screens, the digits choose a row, Esc on the first screen goes to the loader's prompt, and any key but Enter
 stops the countdown.
 
-FreeBSD's own menu, when it comes, keeps its letters: there `b` and `r` are FreeBSD's, and the backup's entry has `U`.
+The backup's letter is `u`, not `b`: the arrow keys, Home and End are sequences that end in A, B, C, D, H and F, and a
+damaged Down must not start a backup. `b` does nothing. FreeBSD's own menu, when it comes, keeps its letters: there `b`
+and `r` are FreeBSD's, and the backup's entry has `U` too.
 
 "Plain text screen" is our own text version in the loader's graphical terminal. It helps when the pictures are
 slow or garbled: `t` works blind.
@@ -98,8 +100,9 @@ From its sources and from boots in QEMU (2026-12-28).
   firmware also names the two spare bits of each pixel counts as 32. There `t` (Plain text screen) works blind.
 - **A damaged kernel is reported as "can't find 'kernel'"**: the loader tries several places, and each message replaces the one
   before. So the menu looks for the file itself.
-- **Keys on a serial line:** a lost `ESC` must not make Down (`ESC [ B`) the letter B, which starts a backup; so `[` alone counts as
-  `ESC [`. `CR LF` and `CR NUL` are one Enter. A byte 0 is an arrow key only where there is a BIOS screen.
+- **Keys on a serial line:** a damaged or slow arrow key must not count as letters or digits. So `[` alone counts as `ESC [`; once
+  `[` (or `ESC O`) has come, the menu waits for the sequence's end however late it is; and an `ESC` inside one begins a new
+  one. What no reading can save is a sequence that lost its beginning (`O B`, `ESC 1;5B`): hence the letter `u`. `CR LF` and `CR NUL` are one Enter. A byte 0 is an arrow key only where there is a BIOS screen.
 - The loader has some 64 MB of memory for all this; one picture across a 3840x2160 screen would take 33. So big ones are cut into pieces.
 - QEMU's own fault, not the menu's: on a screen of 1366x768 everything is skewed, since QEMU draws 1360 columns.
 - Its Lua has whole numbers alone, and no `table`, `math` or `os`.

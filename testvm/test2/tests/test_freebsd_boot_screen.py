@@ -121,7 +121,9 @@ class Menu(unittest.TestCase):
     def test_every_row_has_its_own_letter_and_an_action(self):
         letters = [k for k, _ in rows("first") + rows("options")]
         self.assertEqual(len(letters), len(set(letters)))
-        self.assertEqual(sorted(letters), sorted("rbovmscpteq"))
+        self.assertEqual(sorted(letters), sorted("ruovmscpteq"))
+        # Cursor keys end in these, so a damaged one could count as such a letter.
+        self.assertEqual(set(letters) & set("abdfh"), set())
         actions = re.findall(r"^\t(.) = function\(\)", MENU[MENU.index("local ACTIONS = {"):], re.M)
         self.assertEqual(sorted(letters), sorted(actions))
 
@@ -227,7 +229,7 @@ class Image(unittest.TestCase):
 
 class BootTest(unittest.TestCase):
     TOP = b"Consoles: serial port\r\nLoading /boot/loader.conf\r\n\x1b[H\x1b[J"
-    ROWS = (b"\x1b[12;2H\x1b[0;30;43m > [R] Restore this PC  \x1b[14;2H\x1b[0;37m   [B] Back up this PC to this stick"
+    ROWS = (b"\x1b[12;2H\x1b[0;30;43m > [R] Restore this PC  \x1b[14;2H\x1b[0;37m   [U] Back up this PC to this stick"
             b"\x1b[16;2H   [O] Other Options...")
 
     def verdict(self, log, test_copy=False):
@@ -237,8 +239,8 @@ class BootTest(unittest.TestCase):
 
     def test_loader_menu(self):
         self.assertTrue(self.verdict(self.TOP + self.ROWS)[0])
-        ok, detail = self.verdict(self.TOP + self.ROWS.replace(b"[B] Back up this PC to this stick", b""))
-        self.assertEqual((ok, detail), (False, "not on the serial line: [B] Back up this PC to this stick"))
+        ok, detail = self.verdict(self.TOP + self.ROWS.replace(b"[U] Back up this PC to this stick", b""))
+        self.assertEqual((ok, detail), (False, "not on the serial line: [U] Back up this PC to this stick"))
         self.assertFalse(self.verdict(self.TOP + b"  Welcome to FreeBSD  ")[0])
         self.assertFalse(self.verdict(self.TOP + self.ROWS + b"BackOtter's boot screen stopped: x")[0])
         ok, detail = self.verdict(b"---<<BOOT>>---\r\nCopyright (c)")

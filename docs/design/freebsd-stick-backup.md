@@ -35,7 +35,7 @@ How sure each statement is:
 ### Backing up
 
 1. Boot the PC from the stick, and pick **Back up this PC** in the first menu
-   (freebsd-boot-screen.md; key `B`), as on Linux.
+   (freebsd-boot-screen.md; key `U`), as on Linux.
    Or, once BackOtter runs, pick `5) Back up this PC to this stick`
    in the console's menu: Tab and then `s` on bko-rescue's first screen opens
    a shell, and `menu` there opens that menu.  (A new stick's first screen
@@ -88,7 +88,7 @@ Linux stick's).
   The image's `/boot/lua/loader.lua` loads `/boot/lua/local.lua` by itself, after
   `loader.conf` and before the menu, and that puts the boot screen in the menu's
   place first and then adds this entry to FreeBSD's menu.  It is the second
-  line there, key `U` (`B` and `R` are FreeBSD's).  The first line is called
+  line there, key `U` (`B` and `R` are FreeBSD's), as on the boot screen.  The first line is called
   "Boot BackOtter rescue".  If adding it fails, FreeBSD's menu comes up
   without the entry.
 - **The console** (`stick/bsd/console`) reads the variable with `kenv` and
@@ -986,7 +986,7 @@ an image with the boot screen's own row (all but `full:freebsd15:uefi` and
 | Case | What it shows | Result |
 |---|---|---|
 | `menu:bios`, `menu:uefi` | On the serial console: the default starts the rescue and no backup; `P` (since 2027-01-01 `U`) starts the backup, once per boot, on the first console; nothing written before `YES`; keys typed while a stand-in for a backup runs don't answer the result screen | PASS |
-| `row:bios`, `row:uefi` | The stick as users have it: `B` on BackOtter's boot screen starts the backup, once per boot, on the first console, up to its password question; nothing written | PASS |
+| `row:bios`, `row:uefi` | The stick as users have it: `U` on BackOtter's boot screen starts the backup, once per boot, on the first console, up to its password question; nothing written | PASS |
 | `item5:bios`, `item5:uefi` | The same stick: the countdown's end starts the rescue and no backup; Tab, `s`, `menu` and item 5 on a new stick start the backup, up to its password question; nothing written | PASS |
 | `screen:bios`, `screen:uefi` | The same as `menu` with the release image's settings, on the screen | PASS, screenshots looked at |
 | `full:freebsd15-ufs:bios` | A backup from the loader's entry and one from item 5, both listed by bko-rescue; the newest restored through its own screens to a blank disk, which boots; 0 writes to the PC's disk by the backups | PASS |

@@ -15,12 +15,13 @@ local backup = require("backotter-backup")
 local M = {}
 local CSI = "\027["
 
--- What a row does is in ACTIONS, by its first letter.  Every row has one, and test_freebsd_boot_screen.py
+-- What a row does is in ACTIONS, by its letter.  Every row has one, and test_freebsd_boot_screen.py
 -- checks that the pictures show the same.  The first screen's rows are the Linux stick's.  TEXT is the title in the
--- text versions, which have no second line for a row.
+-- text versions, which have no second line for a row.  The backup's letter is U, as in FreeBSD's own menu: an arrow
+-- key ends in A, B, C or D, and Home and End in H and F, so a damaged one could count as such a letter.
 M.first = {
 	{ key = "r", title = "Restore this PC" },
-	{ key = "b", title = "Back up this PC", text = "Back up this PC to this stick" },
+	{ key = "u", title = "Back up this PC", text = "Back up this PC to this stick" },
 	{ key = "o", title = "Other Options..." },
 }
 M.options = {
@@ -429,36 +430,35 @@ local function waiting(ms)
 end
 
 -- One key: "up", "down", "enter", "esc", "back", "next", "space", a letter or a digit; "" for others.
--- An arrow key is ESC [ A; ESC with nothing after it is the Esc key.  A "[" alone is an arrow key whose ESC got
--- lost: its last byte must not count as the letter B, which starts a backup.
+-- An arrow key is ESC [ A or ESC O A; ESC with nothing after it is the Esc key.  A "[" alone is an arrow key whose
+-- ESC got lost.  Once one has begun, all of it belongs to it, however late it comes: its last byte must not count as
+-- a letter, nor a number in it (ESC [ 2 ~ is Insert) as the digit of a row.  An ESC on the way begins a new one.
 local function read_key()
 	local c = next_byte()
 	if c == 27 or c == 91 then		-- ESC, "["
-		if c == 27 then
-			if not waiting(150) then
-				return "esc"
+		repeat
+			if c == 27 then
+				if not waiting(150) then
+					return "esc"
+				end
+				c = next_byte()
 			end
-			c = next_byte()
-			if c ~= 91 and c ~= 79 then	-- "[", "O"
-				return ""
+			if c ~= 27 then
+				if c ~= 91 and c ~= 79 then	-- "[", "O"
+					return ""
+				end
+				c = next_byte()
+				if c == 91 then			-- ESC [ [ A: F1 on a Linux console
+					c = next_byte()
+					if c ~= 27 then
+						return ""
+					end
+				end
+				while c ~= 27 and (c < 64 or c > 126) do
+					c = next_byte()
+				end
 			end
-		end
-		if not waiting(150) then
-			return ""
-		end
-		c = next_byte()
-		if c == 91 then			-- ESC [ [ A: F1 on a Linux console
-			if waiting(150) then
-				next_byte()
-			end
-			return ""
-		end
-		while c < 64 or c > 126 do
-			if not waiting(150) then
-				return ""
-			end
-			c = next_byte()
-		end
+		until c ~= 27
 		return ({ [65] = "up", [66] = "down" })[c] or ""
 	elseif c == 13 or c == 10 then
 		-- Some terminals send CR LF or CR NUL for Enter.
@@ -547,7 +547,7 @@ local ACTIONS = {
 		core.setSingleUser(false)
 		return boot()
 	end,
-	b = function()
+	u = function()
 		start()
 		backup.boot()			-- comes back only if it failed
 		return failed()

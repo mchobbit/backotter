@@ -238,7 +238,7 @@ def case_row(b: Bench, mode: str) -> None:
     pc, st = b.pc("freebsd15-ufs", f"row-{mode}"), b.stick(f"row-{mode}", b.make_whole())
     with b.vm(st, [pc], mode) as v:
         print(plain(row_screen(v))[-1500:], flush=True)
-        v.con.send("b")
+        v.con.send("u")
         t = once(v)
         check("Starting BackOtter" in plain(t), f"not by BackOtter's boot screen: {plain(t)[:1500]}")
     untouched(st)

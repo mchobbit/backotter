@@ -379,6 +379,7 @@ fn a_vg_and_lv_named_as_numbers_are_dumped_and_made() {
         text.find("\n}\n\n}\n# Generated").unwrap(),
     );
     text.replace_range(from..to, "");
+    let text = lvm::sample::fitted(&text, 30687);
     let v = vg_on_sdb1(&text, "2024-100");
     let vg = v.at(&["storage", "lvm", "volume_groups", "0"]).unwrap();
     assert_eq!(s(vg, &["name"]), "2024");

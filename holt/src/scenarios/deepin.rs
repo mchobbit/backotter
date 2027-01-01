@@ -234,7 +234,6 @@ pub(super) fn deepin_tree(enc: bool) -> Tree {
         t.partition("nvme0n1", "nvme0n1p3", "259:3", 3, 67584, 137_183, &img)
             .file("/sys/block/nvme0n1/nvme0n1p3/holders/dm-0", "")
             .disk("dm-0", "254:0", &pv, 512)
-            .file("/sys/block/dm-0/size", "200000\n")
             .file("/sys/block/dm-0/dm/name", "luks_crypt0\n")
             .file(
                 "/sys/block/dm-0/dm/uuid",

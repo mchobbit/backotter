@@ -314,6 +314,14 @@ pub mod sample {
         pv_with(text_at, area_size, METADATA)
     }
 
+    /// METADATA, of one physical volume, with as many of its 4 MiB extents as
+    /// a partition of SECTORS has room for.
+    pub fn fitted(metadata: &str, sectors: u64) -> String {
+        let (head, tail) = metadata.split_once("pe_count = ").unwrap();
+        let rest = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+        format!("{head}pe_count = {}{rest}", (sectors - 2048) / 8192)
+    }
+
     /// As `pv`, with `metadata` in place of METADATA.
     pub fn pv_with(text_at: u64, area_size: u64, metadata: &str) -> Vec<u8> {
         // autoreviewed: original kept

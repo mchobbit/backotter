@@ -212,11 +212,15 @@ impl Tree {
         .file("/etc/debian_version", "13.1\n")
     }
 
-    /// A whole disk in /sys/block and /dev, `image` its contents.
+    /// A whole disk in /sys/block and /dev, `image` its contents.  An LVM
+    /// physical volume's device is as big as its metadata says, however small
+    /// the image: load refuses a physical volume bigger than its device.
     pub fn disk(&self, name: &str, devno: &str, image: &[u8], sector: u32) -> &Self {
         let b = format!("/sys/block/{name}");
+        let held = pv_sectors(image).unwrap_or(0);
+        let sectors = held.max(image.len() as u64 / 512);
         self.file(&format!("{b}/dev"), format!("{devno}\n"))
-            .file(&format!("{b}/size"), format!("{}\n", image.len() / 512))
+            .file(&format!("{b}/size"), format!("{sectors}\n"))
             .file(
                 &format!("{b}/queue/logical_block_size"),
                 format!("{sector}\n"),
@@ -257,6 +261,20 @@ impl Tree {
             .dir(&format!("{b}/holders"))
             .file(&format!("/dev/{name}"), slice)
     }
+}
+
+/// The sectors that the physical volume IMAGE takes by the first one of
+/// its metadata; None: it is none, or has no metadata.
+fn pv_sectors(image: &[u8]) -> Option<u64> {
+    if image.get(512..520) != Some(b"LABELONE") {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&image[..image.len().min(2 << 20)]);
+    let of = |key: &str| -> Option<u64> {
+        let value = text.split(key).nth(1)?;
+        value.split_whitespace().next()?.parse().ok()
+    };
+    Some(of("pe_start = ")? + of("pe_count = ")? * of("extent_size = ")?)
 }
 
 impl Drop for Tree {

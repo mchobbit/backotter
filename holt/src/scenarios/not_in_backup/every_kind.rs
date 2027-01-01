@@ -173,7 +173,11 @@ fn each_type_of_content_has_a_row() {
         ("geli", geli::sample::guest(64 * MIB), Stopped(Code::Other)),
         (
             "LVM2_member",
-            lvm::sample::pv(512, 64 << 20),
+            lvm::sample::pv_with(
+                512,
+                64 << 20,
+                &lvm::sample::fitted(lvm::sample::METADATA, 131_072),
+            ),
             Stopped(Code::LvUnread),
         ),
         ("zfs_member", pool, Stopped(Code::ZfsNotImported)),

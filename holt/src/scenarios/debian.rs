@@ -308,7 +308,7 @@ fn luks_lvm() {
     let topo = v.get("storage").unwrap().get("topology").unwrap().compact();
     assert!(topo.contains("sda3 (partition"), "{topo}");
     assert!(
-        topo.contains("dm-0 (dm, 4 MiB, sda3_crypt) LVM2_member"),
+        topo.contains("dm-0 (dm, 15 GiB, sda3_crypt) LVM2_member"),
         "{topo}"
     );
     assert!(

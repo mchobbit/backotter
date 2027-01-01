@@ -1273,9 +1273,9 @@ pub(super) const ROOT: &str =
 
 /// A PV of vg0 with label ID, whose metadata has PV0 and, if TWO, PV1.
 pub(super) fn pv(id: &str, two: bool) -> Vec<u8> {
-    use crate::probe::lvm::sample::{METADATA, pv_with};
+    use crate::probe::lvm::sample::{METADATA, fitted, pv_with};
     let one = "pv0 {\nid = \"Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff\"";
-    let mut text = METADATA.replace("dev_size = 31455232", "dev_size = 16384");
+    let mut text = fitted(METADATA, 16384).replace("dev_size = 31455232", "dev_size = 16384");
     assert!(text.contains(one));
     // (Not swap_1: these machines have no device for it.)
     let from = text.find("swap_1 {").unwrap();

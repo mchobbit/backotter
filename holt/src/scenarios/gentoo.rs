@@ -60,9 +60,8 @@ pub(super) fn gentoo_thinkpad() -> Tree {
     let meta = lvm::sample::METADATA
         .replace("swap_1 {", "home {")
         .replace("sw4p00-", "h0me00-")
-        .replace("\"debian\"", "\"thinkpad\"")
-        // As many extents as nvme0n1p3 holds.
-        .replace("pe_count = 3839", "pe_count = 14");
+        .replace("\"debian\"", "\"thinkpad\"");
+    let meta = lvm::sample::fitted(&meta, 122_847);
     put(&mut img, 81920, &lvm::sample::pv_with(512, 1 << 20, &meta));
     let vgid = "Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUv";
     let root_uuid = "10111213-1415-1617-1819-1a1b1c1d1e1f";

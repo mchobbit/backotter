@@ -73,7 +73,7 @@ pub(super) fn thin_lvm_tree() -> Tree {
     put(
         &mut img,
         90112,
-        &lvm::sample::pv_with(512, 1 << 20, lvm::sample::THIN),
+        &lvm::sample::pv_with(512, 1 << 20, &lvm::sample::fitted(lvm::sample::THIN, 40960)),
     );
     let mut init = ext::sample::image(
         0x4 | 0x8 | 0x10 | 0x20,
@@ -728,9 +728,10 @@ fn vanilla_tree_b(b_used: bool, b_xfs: bool) -> Tree {
     put(
         &mut img,
         90112,
-        &lvm::sample::pv_with(512, 1 << 20, lvm::sample::THIN),
+        &lvm::sample::pv_with(512, 1 << 20, &lvm::sample::fitted(lvm::sample::THIN, 40960)),
     );
-    let mut var_pv = lvm::sample::pv_with(512, 1 << 20, VOS_VAR_VG);
+    let var_vg = lvm::sample::fitted(VOS_VAR_VG, 32735);
+    let mut var_pv = lvm::sample::pv_with(512, 1 << 20, &var_vg);
     var_pv[544..576].copy_from_slice(b"VaRpv0aaaabbbbccccddddeeeeffffff");
     put(&mut img, 131_072, &var_pv);
     let mut init = ext::sample::image(

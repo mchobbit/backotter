@@ -391,8 +391,8 @@ fn the_stage_on_two_real_btrfs() {
 }
 
 /// One of the first btrfs's would fill it: the archiver is stopped while some is free for
-/// the system, the snapshot is deleted, and the next isn't begun.  The other btrfs's are
-/// made.
+/// the system, the snapshot is deleted, and the next is made.  The other btrfs's are
+/// made too.
 #[test]
 #[ignore = "root only: loop devices, btrfs"]
 fn some_space_stays_free_on_a_real_btrfs() {
@@ -406,14 +406,10 @@ fn some_space_stays_free_on_a_real_btrfs() {
     let before = free(&m);
     let (code, _, err) = m.r.load(&["--through", "close"]);
     assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
-    for said in [
-        "@s/2: failed: no room, but for what stays free for the system",
-        "@s/3: skipped, no room",
-    ] {
-        assert!(err.contains(said), "{err}");
-    }
-    assert!([0, 3, 4].iter().all(|i| m.is_exact(LATE[*i])));
-    let there = "256 @rootfs\n257 @home\n258 @home/s/1\n";
+    let said = "@s/2: failed: no room, but for what stays free for the system";
+    assert!(err.contains(said), "{err}");
+    assert!([0, 2, 3, 4].iter().all(|i| m.is_exact(LATE[*i])));
+    let there = "256 @rootfs\n257 @home\n258 @home/s/1\n260 @s/3\n";
     assert_eq!(m.ids(FIRST), there);
     assert!(before - free(&m) < 3, "its room is there again");
 

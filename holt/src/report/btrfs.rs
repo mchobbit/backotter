@@ -882,6 +882,8 @@ impl<'a> Restore<'a> {
             needs_id: &|_| None,
             line_ids: &BTreeSet::new(),
             is_live: &|path, readonly| shared::is_live(&started, path, readonly),
+            // (Load finds that out from these figures.)
+            is_short: false,
         };
         let after = shared::plan_mounted(all, &mounts, &others, &facts);
         Self {

@@ -2812,8 +2812,7 @@ fn run_core(
                 n: i + 1,
                 part: part_of(c),
             };
-            let with_state;
-            let c = if let Some(l) = &c.late {
+            if let Some(l) = &c.late {
                 let turn = late.turn(l);
                 if turn != Turn::Run {
                     let line = c.shell().trim_end().replace('\n', " / ");
@@ -2831,11 +2830,7 @@ fn run_core(
                         continue;
                     }
                 }
-                with_state = late::in_state(c, late.state(l));
-                &with_state
-            } else {
-                c
-            };
+            }
             // The plan may only have `latest` for the backup.
             let with_backup;
             let is_named = ["list-begin", "list-booted"].iter().any(|verb| is_list(c, verb));

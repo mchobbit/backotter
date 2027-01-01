@@ -202,8 +202,8 @@ fn a_step_is_sure_of_its_place() {
     assert!(b.id(PART).is_some());
 }
 
-/// Without room no IDs are taken up for an empty subvolume, unless something goes by
-/// its own.
+/// Where there was no room for a snapshot, no IDs are taken up for an empty subvolume,
+/// unless something goes by its own.
 #[test]
 fn without_room_no_ids_are_taken_up() {
     let b = Bench::new("no-ids");
@@ -273,6 +273,17 @@ pub(crate) fn two_snapshots() -> Value {
             ("/mnt/b", "nofail,subvol=@b"),
         ],
     )
+}
+
+/// `chain` in an older dump, without figures, of a btrfs that had more in use than fits
+/// here beside what stays free.
+pub(crate) fn short_chain() -> Value {
+    let mut v = chain();
+    let at = ["storage", "disks", "0", "partitions", "2", "content"];
+    let c = v.at_mut(&at).unwrap();
+    // (Its partition has 14.2 GB, and a tenth stays free.)
+    c.put("bytes_used", 14_000_000_000u64);
+    v
 }
 
 /// Three read-only snapshots of @home, each of the one before it, seen only
@@ -980,6 +991,12 @@ fn in_which_order_they_are_made() {
     // round.)
     at(&b, &made("@s/3", "@home"));
     at(&b, &made("@s/2", "@s/3"));
+    // Where not all may fit, the newest first.
+    let b = repo_plan(&short_chain());
+    assert_eq!(order(&b), ["@s/3", "@s/2", "@s/1"]);
+    for (sub, base) in [("@s/3", "@home"), ("@s/2", "@s/3"), ("@s/1", "@s/2")] {
+        at(&b, &made(sub, base));
+    }
     // A live copy of one that keeps its place is made before that is filled.
     let v = layout(
         &[
@@ -1937,11 +1954,7 @@ fn it_is_made_and_put_in_its_place() {
     let said = "there from an earlier restore, so made exact in its place";
     assert!(code == Some(0) && out.contains(said), "{out}");
     assert!(b.id(TS) == Some(258) && !b.top(PART).exists() && kept());
-    // Without room a new one isn't begun; one that is whole stays.
-    let (code, out) = b.run(&with(make, late::NO_ROOM));
-    assert_eq!(code, Some(late::EXIT_NO_ROOM), "{out}");
     assert_eq!((b.run(fills).0, b.run(place).0), (Some(0), Some(0)));
-    assert_eq!(b.run(&with(make, late::NO_ROOM)).0, Some(0));
     assert!(b.id(TS) == Some(258) && b.from(TS) == "latest:/mnt/old" && kept());
     // An empty one is in its place.
     let delete = ["btrfs", "subvolume", "delete", &format!("{TOP}/{TS}")];

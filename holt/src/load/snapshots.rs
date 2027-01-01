@@ -48,9 +48,7 @@
 //! there for fstab's line, and gives way to the snapshot.
 
 use super::RUN_DIR;
-use super::late::{
-    DROP, EXIT_LOW, EXIT_NO_ROOM, EXIT_NOT_THERE, NO_ROOM, NOT_THERE, STATE, no_space,
-};
+use super::late::{DROP, EXIT_LOW, EXIT_NOT_THERE, NOT_THERE, STATE, no_space};
 use super::settle::Flush;
 use super::shared::beside;
 use super::snapid;
@@ -669,19 +667,9 @@ impl Snap<'_> {
         }
     }
 
-    fn no_room(&self) -> u8 {
-        self.host
-            .warn(&format!("{}: no room is left for it", self.path));
-        u8::try_from(EXIT_NO_ROOM).unwrap_or(1)
-    }
-
     /// Whether the btrfs has less room than KEEP.
     fn is_low(&self, keep: u64) -> bool {
         self.host.room(&self.top).is_some_and(|r| r.is_low(keep))
-    }
-
-    fn is_full(&self) -> bool {
-        self.host.state().as_deref() == Some(NO_ROOM)
     }
 
     /// The first step: NEW_ID is its ID in the plan; something goes `BY_ID`.
@@ -692,13 +680,6 @@ impl Snap<'_> {
             return Ok(0);
         }
         let there = self.host.is_sub(&place);
-        if self.is_full() {
-            // (Now is when it can have its ID.)
-            if by_id && !there && !self.host.is_sub(&temp) {
-                self.create(self.path, &temp, (new_id, true), &[])?;
-            }
-            return Ok(self.no_room());
-        }
         if self.has_files(&place) {
             self.host.say(&format!(
                 "{}: there from an earlier restore, so made exact in its place",
@@ -817,9 +798,6 @@ impl Snap<'_> {
         if self.is_whole(&d)? {
             self.host.say(&format!("{}: whole already", self.path));
             return Ok(0);
-        }
-        if self.is_full() {
-            return Ok(self.no_room());
         }
         if d == place {
             if is_empty(&d) {

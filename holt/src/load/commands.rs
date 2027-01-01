@@ -298,6 +298,24 @@ impl Built {
 /// adds its problems and notes to the lists, and uses what those before it
 /// found out.
 pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
+    // Which btrfs's are too small for all their snapshots is known only at the end.  For
+    // those it is all done again: another order gives other IDs, which `format` needs.
+    let (built, mut short) = build_for(layout, opts, mapping, BTreeSet::new());
+    short.retain(|uuid| built.late.iter().any(|l| l.fs == *uuid));
+    if short.is_empty() {
+        return built;
+    }
+    build_for(layout, opts, mapping, short).0
+}
+
+/// `build`, where the btrfs's SHORT, by their UUIDs, are to have the newest snapshots
+/// first; with those that should, by the figures.
+fn build_for(
+    layout: &Layout,
+    opts: &Options,
+    mapping: &Mapping,
+    short: BTreeSet<String>,
+) -> (Built, BTreeSet<String>) {
     // autorewritten
     // A filesystem that was hidden where fstab has it, but read at another
     // place, comes back there (load/elsewhere.rs).
@@ -307,6 +325,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         dumped: layout,
         hidden,
         moved: moved.unwrap_or_default(),
+        short,
         ..Builder::new(settled.as_ref().unwrap_or(layout), opts, mapping)
     };
     b.dump_problems();
@@ -355,7 +374,8 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         (Stage::Close, close),
     ];
     stages.retain(|(s, cmds)| *s != Stage::Snapshots || !cmds.is_empty());
-    Built {
+    let short = std::mem::take(&mut b.short);
+    let built = Built {
         stages,
         late,
         own_files,
@@ -363,7 +383,8 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         nowhere,
         space,
         ..b.into_built()
-    }
+    };
+    (built, short)
 }
 
 pub(crate) struct Builder<'a> {
@@ -398,6 +419,9 @@ pub(crate) struct Builder<'a> {
     pub(crate) fam: Option<crate::other::Family>,
     /// Each btrfs's shared snapshots and aliases, by UUID (shared.rs).
     pub(crate) btrfs: BTreeMap<String, super::shared::Plan>,
+    /// The btrfs's (UUIDs) that not all their snapshots may fit: the newest come first
+    /// there.  `space` adds those that it finds, for the next `build_for`.
+    pub(crate) short: BTreeSet<String>,
     /// Each btrfs's subvolumes that a snapshot tool keeps outside the backup
     /// (Timeshift's, nobara-updater's), by UUID: their paths and kinds.  Not
     /// in the backup, so not made (`NotMade`).
@@ -516,6 +540,7 @@ impl<'a> Builder<'a> {
             mounted_later: vec![],
             fam: crate::other::Family::of_layout(&layout.v),
             btrfs: BTreeMap::new(),
+            short: BTreeSet::new(),
             not_made: BTreeMap::new(),
             readonly_later: vec![],
             rules_later: vec![],

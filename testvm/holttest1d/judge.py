@@ -2978,8 +2978,9 @@ def shared_snapshot_ids(src, dst):
     filesystem: each moved subvolume is a snapshot on both sides; every
     other subvolume's ID is past none of theirs here (and is compared as
     usual); each moved one had a subvolume after it on the source; and the
-    moved ones keep their source order.  Otherwise nothing changes, and the
-    IDs are DIFFs.  Snapper's slots are btrfs_by_path's.  The (path, source
+    moved ones keep their source order, or have exactly the reverse of it
+    (load makes the newest first where not all may fit).  Otherwise nothing
+    changes, and the IDs are DIFFs.  Snapper's slots are btrfs_by_path's.  The (path, source
     ID, ID here) of each moved."""
     out = []
     pairs = zip((src.get("storage") or {}).get("btrfs") or [], (dst.get("storage") or {}).get("btrfs") or [])
@@ -2994,7 +2995,8 @@ def shared_snapshot_ids(src, dst):
         rest_b = [v["id"] for p, v in sb.items() if p not in moved]
         if any(sb[p]["id"] <= max(rest_b, default=0) or sa[p]["id"] >= max(rest_a, default=0) for p in moved):
             continue
-        if sorted(moved, key=lambda p: sa[p]["id"]) != sorted(moved, key=lambda p: sb[p]["id"]):
+        order = sorted(moved, key=lambda p: sa[p]["id"])
+        if sorted(moved, key=lambda p: sb[p]["id"]) not in (order, order[::-1]):
             continue
         m = {sa[p]["id"]: sb[p]["id"] for p in moved}
         out += [(p, sa[p]["id"], sb[p]["id"]) for p in sorted(moved, key=lambda p: sb[p]["id"])]

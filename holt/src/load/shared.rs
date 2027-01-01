@@ -95,6 +95,8 @@ pub struct Facts<'a> {
     /// The IDs that a line of fstab goes by.
     pub line_ids: &'a BTreeSet<u64>,
     pub is_live: LiveRule<'a>,
+    /// Not all may fit: of those that the system starts without, the newest come first.
+    pub is_short: bool,
 }
 
 /// Whether the snapshot with this path, read-only or not, is a part of the live
@@ -143,12 +145,13 @@ pub struct Plan {
     /// In the order they are made: the live system's first, then the others.  Of
     /// each group, each family's in its contents' (`gen`), which is the source's ID
     /// order but after a rollback, the families interleaved by source ID, each after
-    /// its base.
+    /// its base.  Where not all may fit, the others in the reverse of that order
+    /// (`newest_first`).
     pub shared: Vec<Shared>,
     /// The mounted snapshots that, made again as snapshots, would lose an ID
     /// something goes by: made by format and mounted by the mount stage, as
     /// any subvolume, and filled after the main restore before `shared`,
-    /// cloning what the live subvolume has.
+    /// cloning what the live subvolume has.  In ID order, or the reverse, as `shared`.
     pub filled: Vec<Own>,
     /// Where the backup has the files beside a snapshot (by its path) that go
     /// with it when it fails (`commands::beside`): not beside its mount point.
@@ -669,22 +672,22 @@ pub(crate) fn slot_child(path: &str) -> Option<(&str, &str)> {
 /// and the IDs everything gets, with no other mount point (tests).
 #[cfg(test)]
 pub fn plan(subs: &[Sub], mounts: &[Mount]) -> Plan {
-    plan_among(subs, mounts, &[], &BTreeSet::new(), &|_, _| false)
+    plan_among(subs, mounts, &[], &BTreeSet::new(), (&|_, _| false, false))
 }
 
 /// The shared snapshots of a filesystem with these subvolumes and mounts,
 /// among every mount point the backup read (OTHERS, `backup_mount_points`:
 /// a path another filesystem covers holds its files, not a subvolume's),
 /// and the IDs everything gets.  One of LINE_IDS, which a line of fstab goes by, no
-/// other gets.
+/// other gets.  The last are `Facts::is_live` and `Facts::is_short`.
 pub fn plan_among(
     subs: &[Sub],
     mounts: &[Mount],
     others: &[String],
     line_ids: &BTreeSet<u64>,
-    is_live: LiveRule<'_>,
+    order: (LiveRule<'_>, bool),
 ) -> Plan {
-    plan_making(subs, mounts, others, (&[], &[]), line_ids, is_live)
+    plan_making(subs, mounts, others, (&[], &[]), line_ids, order)
 }
 
 /// `plan_among`, with the mounted snapshots OWN made after the main restore
@@ -695,7 +698,7 @@ fn plan_making(
     others: &[String],
     (own, filled): (&[Own], &[Own]),
     line_ids: &BTreeSet<u64>,
-    is_live: LiveRule<'_>,
+    (is_live, is_short): (LiveRule<'_>, bool),
 ) -> Plan {
     let mount_points: BTreeSet<String> = mounts
         .iter()
@@ -878,17 +881,14 @@ fn plan_making(
         let s = subs.iter().find(|s| s.path == p)?;
         Some(by_uuid.get(s.parent_uuid.as_deref()?)?.path.as_str())
     };
-    let mut free = next;
-    let mut in_order = Vec::new();
-    let groups = live_first(accepted, filled, is_live, origin);
-    let bases = groups.iter().flatten();
-    let bases = bases.map(|(_, a)| (a.path.clone(), a.base.clone()));
-    let bases: BTreeMap<String, String> = bases.collect();
-    for mut group in groups {
-        for (_, a) in &mut group {
-            // A child is a snapshot of the subvolume at the same place in the first
-            // of the bases (`Plan::bases`) that has one made before it (mounted, so
-            // made by format, or a child of an earlier shared one).
+    // A child is a snapshot of the subvolume at the same place in the first of the
+    // bases (`Plan::bases`) that has one made before it (mounted, so made by format, or
+    // a child of an earlier shared one).
+    let give_bases = |groups: &mut [Vec<(String, Shared)>; 2]| {
+        let all = groups.iter().flatten();
+        let bases = all.map(|(_, a)| (a.path.clone(), a.base.clone()));
+        let bases: BTreeMap<String, String> = bases.collect();
+        for (_, a) in groups.iter_mut().flatten() {
             for c in &mut a.children {
                 let mut its = std::iter::successors(Some(&a.base), |b| bases.get(*b));
                 c.base = its.find_map(|b| {
@@ -900,9 +900,16 @@ fn plan_making(
                 });
             }
         }
-        let group = interleave(group, free, &ids);
-        free = group.iter().fold(free, |n, (_, a)| step(a, n, &ids).0);
-        in_order.extend(group);
+    };
+    let mut groups = live_first(accepted, filled, is_live, origin);
+    give_bases(&mut groups);
+    let [live, late] = groups;
+    let live = interleave(live, next, &ids);
+    let free = live.iter().fold(next, |n, (_, a)| step(a, n, &ids).0);
+    let mut groups = [live, interleave(late, free, &ids)];
+    if is_short {
+        newest_first(&mut groups, origin);
+        give_bases(&mut groups);
     }
     let mut assign = |path: &str, id: Option<u64>, notes: &mut Vec<String>| -> u64 {
         let keeps_its = id.filter(|id| keeps(*id, next, &ids));
@@ -927,7 +934,7 @@ fn plan_making(
         next = new + 1;
         new
     };
-    for (_, mut a) in in_order {
+    for (_, mut a) in groups.into_iter().flatten() {
         a.new_id = assign(&a.path, a.id, &mut plan.notes);
         for c in &mut a.children {
             c.new_id = assign(&c.path, c.id, &mut plan.notes);
@@ -974,6 +981,42 @@ fn live_first<'a>(
     [live, late]
 }
 
+/// The others, of the two groups, in the reverse of their order.  Each is made from the
+/// nearest one that is there by then.  That is, along the line of what it would be made
+/// from in the source's order: the first of those that is there, or that something there
+/// is a copy of (ORIGIN), or would be made from.
+fn newest_first<'a>(
+    [live, late]: &mut [Vec<(String, Shared)>; 2],
+    origin: impl Fn(&str) -> Option<&'a str>,
+) {
+    // DECISION(newest-snapshots-first): where not all btrfs snapshots fit, by the backup's
+    // figures, load makes the newest first, and the IDs of the others change. Alternative: the
+    // source's order, in which the newest would be the ones left out. User, 2026-12-25.
+    late.reverse();
+    // Each, what it is made from in the source's order, and what it is a copy of.
+    let all = live.iter().chain(&*late);
+    let all = all.map(|(_, a)| (a.path.clone(), a.source_base.clone(), origin(&a.path)));
+    let all: Vec<(String, String, Option<&str>)> = all.collect();
+    for (i, (_, a)) in late.iter_mut().enumerate() {
+        let (there, to_come) = all.split_at(live.len() + i);
+        let of = |p: &str| {
+            let copy = there.iter().rev().find(|x| x.2 == Some(p));
+            copy.or_else(|| there.iter().rev().find(|x| x.1 == p))
+        };
+        let mut at = a.path.as_str();
+        let base = loop {
+            if let Some((path, ..)) = of(at) {
+                break path.as_str();
+            }
+            match to_come.iter().find(|x| x.0 == at) {
+                Some((_, old, _)) => at = old,
+                None => break at,
+            }
+        };
+        a.base = base.to_string();
+    }
+}
+
 /// The mounted snapshot O as one made after the main restore, from its live
 /// subvolume.
 fn of_own(o: &Own) -> Shared {
@@ -1009,7 +1052,7 @@ pub fn plan_mounted(subs: &[Sub], mounts: &[Mount], others: &[String], f: &Facts
             others,
             (&make, &filled),
             f.line_ids,
-            f.is_live,
+            (f.is_live, f.is_short),
         );
         // One filled in place is made by format, which can cost another its
         // ID: all over again.
@@ -1043,6 +1086,9 @@ pub fn plan_mounted(subs: &[Sub], mounts: &[Mount], others: &[String], f: &Facts
             o.path, o.at, o.live.1, o.live.1
         ));
         plan.filled.push(o);
+    }
+    if f.is_short {
+        plan.filled.reverse();
     }
     plan
 }
@@ -1438,7 +1484,7 @@ mod tests {
         ];
         let ids = |subs: &[Sub]| {
             let ms = [m("/", "@"), m("/home", "@home"), m("/mnt/top", "")];
-            let p = plan_among(subs, &ms, &[], &BTreeSet::new(), &|_, ro| !ro);
+            let p = plan_among(subs, &ms, &[], &BTreeSet::new(), (&|_, ro| !ro, false));
             let its: Vec<_> = p
                 .shared
                 .iter()
@@ -1545,6 +1591,112 @@ mod tests {
         assert!(p.notes.is_empty(), "{:?}", p.notes);
     }
 
+    /// Each shared one's path, base and ID, where the writable ones are live and the
+    /// others are made the newest first.  As in the source's order, each comes after its
+    /// base, and its subvolumes after theirs, and the IDs go up.
+    fn newest(subs: &[Sub], ms: &[Mount]) -> Vec<(String, String, u64)> {
+        let of = |is_short| {
+            let live: LiveRule<'_> = &|_, ro| !ro;
+            plan_among(subs, ms, &[], &BTreeSet::new(), (live, is_short))
+        };
+        let (old, new) = (of(false), of(true));
+        for p in [&old, &new] {
+            let mut there: Vec<&str> = ms.iter().map(|m| &*m.subvol).collect();
+            let mut last = 0;
+            for x in &p.shared {
+                let kids = x.children.iter();
+                let kids = kids.map(|c| (&c.path, c.base.as_ref(), c.new_id));
+                for (path, base, id) in
+                    std::iter::once((&x.path, Some(&x.base), x.new_id)).chain(kids)
+                {
+                    let is_there = base.is_none_or(|b| {
+                        there.contains(&&**b) || !p.shared.iter().any(|x| b.starts_with(&x.path))
+                    });
+                    assert!(is_there && id > last, "{path} of {base:?}: {p:?}");
+                    there.push(path);
+                    last = id;
+                }
+            }
+        }
+        let paths =
+            |p: &Plan| -> BTreeSet<String> { p.shared.iter().map(|x| x.path.clone()).collect() };
+        assert_eq!(paths(&old), paths(&new));
+        let its = new.shared.iter();
+        its.map(|x| (x.path.clone(), x.base.clone(), x.new_id))
+            .collect()
+    }
+
+    fn made(l: &[(&str, &str, u64)]) -> Vec<(String, String, u64)> {
+        let its = l.iter();
+        its.map(|(a, b, id)| ((*a).into(), (*b).into(), *id))
+            .collect()
+    }
+
+    /// Where not all may fit: each is made from the next newer one of its family.
+    #[test]
+    fn the_newest_come_first() {
+        let slot = |n: u32| format!("@/.snapshots/{n}/snapshot");
+        let [s1, s2, s3, s4, s5] = [1, 2, 3, 4, 5].map(slot);
+        let of = |n: &str, id, parent, ro| sub(n, id, &format!("u{id}"), Some(parent), ro);
+        let chain = suse(&[
+            of(&s2, 265, "u264", true),
+            of(&s3, 266, "u264", true),
+            of(&s5, 270, "u264", true),
+        ]);
+        assert_eq!(
+            newest(&chain, &suse_mounts(&s1)),
+            made(&[(&s5, &s1, 270), (&s3, &s5, 271), (&s2, &s3, 272)])
+        );
+        // (`after_a_rollback`, whose 1 is live.)
+        let mut back = suse(&[
+            of(&s2, 265, "u264", true),
+            of(&s3, 266, "u264", true),
+            of(&s4, 267, "u265", false),
+        ]);
+        back[4].generation = Some(266);
+        back[4].readonly = true;
+        assert_eq!(
+            newest(&back, &suse_mounts(&s4)),
+            made(&[(&s3, &s4, 268), (&s1, &s3, 269), (&s2, &s1, 270)])
+        );
+        let two = [
+            sub("@", 256, "r", None, false),
+            sub("@home", 257, "h", None, false),
+            sub("@s/r1", 260, "r1", Some("r"), true),
+            sub("@s/h1", 261, "h1", Some("h"), true),
+            sub("@s/r2", 262, "r2", Some("r"), true),
+            sub("@s/h2", 263, "h2", Some("h"), true),
+        ];
+        let ms = [m("/", "@"), m("/home", "@home"), m("/mnt/top", "")];
+        assert_eq!(
+            newest(&two, &ms),
+            made(&[
+                ("@s/h2", "@home", 263),
+                ("@s/r2", "@", 264),
+                ("@s/h1", "@s/h2", 265),
+                ("@s/r1", "@s/r2", 266),
+            ])
+        );
+        // The live copies first, and each old one from its copy.
+        let copies = [
+            sub("@", 256, "r", None, false),
+            sub("@home", 257, "h", None, false),
+            sub("@s/1", 258, "s1", Some("h"), true),
+            sub("@s/2", 259, "s2", Some("h"), true),
+            sub("@w/1", 260, "w1", Some("s1"), false),
+            sub("@w/2", 261, "w2", Some("s2"), false),
+        ];
+        assert_eq!(
+            newest(&copies, &ms),
+            made(&[
+                ("@w/1", "@home", 260),
+                ("@w/2", "@home", 261),
+                ("@s/2", "@w/2", 262),
+                ("@s/1", "@w/1", 263),
+            ])
+        );
+    }
+
     /// One that can't have its own ID doesn't get one that a line of fstab goes by.
     #[test]
     fn an_id_of_fstabs_is_no_others() {
@@ -1562,9 +1714,8 @@ mod tests {
             subvol: s.into(),
         });
         let ids = |of: &[u64]| -> Vec<u64> {
-            let p = plan_among(&subs, &ms, &[], &of.iter().copied().collect(), &|_, _| {
-                false
-            });
+            let of = of.iter().copied().collect();
+            let p = plan_among(&subs, &ms, &[], &of, (&|_, _| false, false));
             p.shared.iter().map(|x| x.new_id).collect()
         };
         assert_eq!(ids(&[]), [300, 301, 302]);
@@ -2232,6 +2383,21 @@ mod tests {
                 ),
             ]
         );
+        // The newest first: 1's /etc is made from 3's.
+        let ms = microos_mounts("@/.snapshots/2/snapshot");
+        let [s1, s2, s3] = [1, 2, 3].map(|n| format!("@/.snapshots/{n}/snapshot"));
+        assert_eq!(
+            newest(&microos(&three), &ms),
+            made(&[(&s3, &s2, 275), (&s1, &s3, 277)])
+        );
+        let order: (LiveRule<'_>, bool) = (&|_, _| false, true);
+        let p = plan_among(&microos(&three), &ms, &[], &BTreeSet::new(), order);
+        let etc = p.shared.iter().map(|x| &x.children[0]);
+        let etc: Vec<_> = etc.map(|c| (c.base.clone().unwrap(), c.new_id)).collect();
+        assert_eq!(
+            etc,
+            [(format!("{s2}/etc"), 276), (format!("{s3}/etc"), 278)]
+        );
         // 3's /etc mounted somewhere: 3 is restored in full.
         let mut ms = microos_mounts("@/.snapshots/2/snapshot");
         ms.push(m("/mnt/etc3", "@/.snapshots/3/snapshot/etc"));
@@ -2250,7 +2416,13 @@ mod tests {
         let subs = microos(&[sub("@test", 280, "t", Some("u258"), false)]);
         let mut ms = microos_mounts("@/.snapshots/2/snapshot");
         ms.push(m("/mnt/top", ""));
-        let p = plan_among(&subs, &ms, &[], &BTreeSet::new(), &|p, _| p == "@test");
+        let p = plan_among(
+            &subs,
+            &ms,
+            &[],
+            &BTreeSet::new(),
+            (&|p, _| p == "@test", false),
+        );
         let s = p.get("@/.snapshots/1/snapshot").unwrap();
         let etc = s.children[0].base.as_deref();
         assert_eq!(
@@ -2356,13 +2528,13 @@ mod tests {
         let ms = [m("/", ""), m("/mnt/oldhome", "home")];
         let others = |o: &[&str]| -> Vec<String> { o.iter().map(|x| x.to_string()).collect() };
         // Nothing else: /home is the alias.
-        let p = plan_among(&subs, &ms, &[], &BTreeSet::new(), &|_, _| false);
+        let p = plan_among(&subs, &ms, &[], &BTreeSet::new(), (&|_, _| false, false));
         assert_eq!(p.aliases, ["/home"]);
         assert_eq!(p.globs(), ["!/home/**"]);
         assert!(!p.lets_through());
         // An ext4 at /home: no alias, nothing left out.
         for o in [others(&["/", "/home", "/mnt/oldhome"]), others(&["/home"])] {
-            let p = plan_among(&subs, &ms, &o, &BTreeSet::new(), &|_, _| false);
+            let p = plan_among(&subs, &ms, &o, &BTreeSet::new(), (&|_, _| false, false));
             assert!(p.aliases.is_empty(), "{o:?}: {:?}", p.aliases);
             assert!(p.globs().is_empty(), "{o:?}");
         }
@@ -2375,14 +2547,14 @@ mod tests {
             &ms,
             &others(&["/home/data"]),
             &BTreeSet::new(),
-            &|_, _| false,
+            (&|_, _| false, false),
         );
         assert_eq!(p.aliases, ["/home"]);
         assert_eq!(p.globs(), ["!/home/**", "/home/data/**", "/home/data"]);
         assert!(p.lets_through());
         // A subvolume of this filesystem mounted below the alias: the same.
         let ms2 = [m("/", ""), m("/mnt/oldhome", "home"), m("/home/data", "data")];
-        let p = plan_among(&subs, &ms2, &[], &BTreeSet::new(), &|_, _| false);
+        let p = plan_among(&subs, &ms2, &[], &BTreeSet::new(), (&|_, _| false, false));
         assert_eq!(p.aliases, ["/data", "/home"]);
         assert_eq!(
             p.globs(),

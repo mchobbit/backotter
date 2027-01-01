@@ -5808,19 +5808,32 @@ class SharedSnapshotIds(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("DIFF storage.btrfs.0.subvolumes.2.parent: 268 -> 256", out)
 
+    # Two more, which were made before it on the source.
+    MORE = [("@system/.etc.1795820165", 261, "@system/etc"), ("@system/.etc.1795820166", 260, "@system/etc")]
+
+    def more(self, *here):
+        return self.SUBS + [(p, a, b, o) for (p, a, o), b in zip(self.MORE, here)]
+
+    def test_the_newest_first(self):
+        """Where not all may fit, load makes the newest first."""
+        subs = self.more(269, 270)
+        rc, out = self.judge(self.kde(False, subs), self.kde(True, subs))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("@system/.etc.1795820166 260 -> 270", out)
+
     def test_differences_that_still_count(self):
         """Not a snapshot; nothing after it on the source; another
-        subvolume past it here; or two moved out of their order."""
+        subvolume past it here; or three moved in neither order."""
         plain = [(p, a, b, None if p.startswith("@system/.etc") else o) for p, a, b, o in self.SUBS]
         last = [s for s in self.SUBS if s[1] < 262 or s[0].startswith("@system/.etc")]
         past = [(p, a, 269 if a == 263 else b, o) for p, a, b, o in self.SUBS]
-        two = self.SUBS + [("@system/.etc.1795820165", 261, 269, "@system/etc")]
+        mixed = self.more(270, 269)
         for name, subs in (("plain", plain), ("last", last), ("past", past)):
             rc, out = self.judge(self.kde(False, subs), self.kde(True, subs))
             self.assertEqual(rc, 1, f"{name}: {out}")
             self.assertIn("DIFF storage.btrfs.0.subvolumes", out, name)
             self.assertNotIn("compared with their IDs here", out, name)
-        rc, out = self.judge(self.kde(False, two), self.kde(True, two))
+        rc, out = self.judge(self.kde(False, mixed), self.kde(True, mixed))
         self.assertEqual(rc, 1, out)
         self.assertNotIn("compared with their IDs here", out)
 

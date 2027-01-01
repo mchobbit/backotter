@@ -480,7 +480,8 @@ too: somebody works in it.
   3. The read-only property and the default subvolume, as for unmounted ones.
   4. Each is mounted where the source had it.  `boot` and `close` find it
      there.
-- `snapshots` makes the others, in the same order.  It doesn't mount them in the restored
+- `snapshots` makes the others, in the same order; or the newest first, where by the
+  dump's figures not all may fit (live-first.md, 3.9).  It doesn't mount them in the restored
   tree, as `close` comes next: fstab does that at the first start.
 - The plan says if the ID changes, and gives the old and the new one.
 
@@ -511,7 +512,8 @@ The live system must be complete.  A snapshot that isn't a part of it, and fails
 must not cost it.
 
 **The live ones are made first**, in `restore`, then the others, after `boot`, each group
-in the source's order (user, 2026-12-31).  So an old snapshot never takes room that the
+in the source's order (user, 2026-12-31).  Where not all may fit, the others are made
+the newest first (user, 2026-12-25).  So an old snapshot never takes room that the
 live system or its boot stage needs.  A run that stops while it makes the others leaves a
 system that starts.
 
@@ -634,9 +636,9 @@ how load watches it: live-first.md, 3.9.
   snapshot for a broken one and delete all of it, the good subvolume too, the
   next time it makes one (its source: `SnapshotRepo.remove_invalid`,
   `restore_execute_btrfs`).
-- *A full disk ends the snapshots of that file system.*  "No space left" and a
-  full quota count, and that only the space is left that stays free for the system.  Those not begun are skipped, and named.  Snapshots of
-  another btrfs go on.
+- *One that finds no room is deleted, and the next is tried*, which may be smaller.  "No
+  space left" and a full quota count, and that only the space is left that stays free for
+  the system.
 - *It is named* as it fails and again at the end of the run, with the cause and
   the temporary name.  The names and causes are kept in `RUN_DIR/snapshots.failed` until
   the stage runs again, or a restore, format or partition stage does, and in memory, in
@@ -725,7 +727,6 @@ rewrite that.  So, for both ("line" below):
 - One that failed, or found no room, keeps its ID: what has it stays in its place,
   empty.  The next run restores the files into that subvolume.  That is so also
   where nothing mounts it at the restore (`nofail`, not mounted at the dump).
-- If the disk is full before its turn, an empty subvolume takes the ID in its turn.
 - The plan gives such an ID to no other subvolume.  If a snapshot can't have its own
   (one with a higher ID was made before it), a note says so and what to write there:
   the line finds nothing to mount.  A mounted snapshot is filled in place then, and

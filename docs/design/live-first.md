@@ -214,16 +214,23 @@ The user's decision stands: go on, keep some space free, skip what would use it,
 - The plan chooses the order once. If the figures say that all fit beside the reserve: today's order. Else newest first, by today's order reversed (not by Snapper's number, D 286: after a rollback its number 1 is the newest state).
 - "Fits": the sum of `adds_most_bytes`. Without figures: the source's `bytes_used` and the reserve.
 - **The reserve is watched while an archiver writes** (D 301): `Host::run` (snapshots.rs:155-162), which waits for it anyway, looks at the free space ten times a second and stops it below the reserve. **Built in slice 9**, as the next part says.
-- One that reaches the reserve, or finds no room, is deleted, and **the next is tried**. Today all later ones are skipped (late.rs:327-334). Slice 10.
+- One that reaches the reserve, or finds no room, is deleted, and **the next is tried**.
 - Every one is tried. (The design leaves out one whose `adds_bytes` are over the room already. Those are the source's figures, so that could leave out one that fits here. It costs time only.)
 - Newest first, a late one is made from the nearest one of its family already made.
 - **What can't be kept as decided.** If the figures were wrong in today's order, the newest may still be the one missing. The design's switch in mid-run would repair that; I propose not to build it. **Choice 2.**
-- The order fixes IDs, and `format` needs those, so the size must be worked out before `format` (commands.rs:338, 579). `space.rs`'s note and `missing()` follow the same rule.
-- Until slice 10 is built, the newest may be the missing ones, as today.
+- The order fixes IDs, and `format` needs those. So where not all fit, load works out the whole plan twice, as "How the order is chosen" says.
+
+**How the order is chosen** (slice 10; `build` in load/commands.rs, `newest_first` in load/shared.rs).
+- `build` makes the plan in the source's order. Its space check, which comes last, notes each btrfs that may not hold all. If there is one with snapshots made after boot, `build` makes the plan again, with the newest first on those btrfs's. Otherwise the first plan stands, so nothing changes where all fit.
+- *Not all fit* if: the live system may not fit beside the reserve; or the sum of `adds_most_bytes` is over what is left. If figures are missing: if the source's `bytes_used` and the reserve are over the size.
+- *What each is made from.* The next newer one of its family; the newest from the live subvolume, or its nearest live relative. One that has a live copy is made from that copy. So two that were next to each other on the source still share.
+- *The IDs.* The newest keeps its ID if it can. The older ones get the IDs after it, as an ID can't be lower than one given before. The plan has a note for each.
+- *The names before the erase* are an estimate. The dump measured what each adds after the older ones; newest first, the sum is about the same, but not each one's part. The warning says so. Without figures it says that it isn't known which will be missing.
+- *Those filled in place* still come before the others, as others may be made from them; the newest of them first.
 
 **How the reserve is watched** (slice 9; `Room` and `watched` in load/snapshots.rs). The plan has the figure: `fill` of a late snapshot has `--keep-free BYTES`. A live one has none, as it must be made.
 - *Too little is left* if `statvfs` has less than the reserve; or if it has less than half of it once what is written but not on the disk yet is taken off (`bytes_may_use` and `bytes_reserved` of the data, in /sys/fs/btrfs/UUID/allocation).
-- Then the archiver is killed, the step ends with 29, the snapshot is deleted, and no other is begun on that btrfs (until slice 10).
+- Then the archiver is killed, the step ends with 29, the snapshot is deleted, and the next is tried.
 - When the archiver has ended well, load syncs and looks once more: with less than the reserve free, the snapshot doesn't count as whole.
 - Where /sys has no such counters (a btrfs that keeps data and metadata together), `statvfs` alone counts.
 
@@ -323,9 +330,9 @@ Different from the plan, or added to it:
 Left: the guest tests of section 6, and the comparison.
 **Changes restore output: second comparison, and the guest tests of section 6.**
 
-**Slice 9.** *Built:* 3.9, "How the reserve is watched". The test on a real btrfs (`some_space_stays_free_on_a_real_btrfs`) has a stand-in for the archiver. The built steps were also run by hand with the real one (Cinqcent, 2027-01-01; a btrfs of 4 GiB in RAM, a snapshot of 2.9 GiB that doesn't compress). To keep 1500 MiB free, rustic-bko was stopped with 733 MiB left, as what isn't written counts by half, and the step ended with 29. Once it was deleted, the same with 200 MiB to keep ended well with 564 MiB left. The plan was: `space.rs` `reserve` for exec, `Host::run` with the watch, `Run::state`. After a stop at the reserve all later ones are still skipped, until slice 10. Tests: with a small reserve on a loop device the archiver is stopped, the snapshot deleted, exit 7; no reserve known: no watch.
+**Slice 9.** *Built:* 3.9, "How the reserve is watched". The test on a real btrfs (`some_space_stays_free_on_a_real_btrfs`) has a stand-in for the archiver. The built steps were also run by hand with the real one (Cinqcent, 2027-01-01; a btrfs of 4 GiB in RAM, a snapshot of 2.9 GiB that doesn't compress). To keep 1500 MiB free, rustic-bko was stopped with 733 MiB left, as what isn't written counts by half, and the step ended with 29. Once it was deleted, the same with 200 MiB to keep ended well with 564 MiB left. The plan was: `space.rs` `reserve` for exec, `Host::run` with the watch, `Run::state`. Tests: with a small reserve on a loop device the archiver is stopped, the snapshot deleted, exit 7; no reserve known: no watch.
 
-**Slice 10.** `space.rs` (early figures, `missing`), `shared.rs` (reversed order, its bases), `late.rs` (the next one is tried). Tests: both orders against every subset of a small set; one big one in the middle; no figures; the note's names are the ones skipped; `a_full_disk_ends_the_snapshots` changes. `testvm/holttest1d/judge.py:2967` must accept reversed IDs [M].
+**Slice 10.** *Built:* 3.9, "How the order is chosen". The figures aren't worked out early, as planned: the plan is made twice. The plan was: `space.rs` (early figures, `missing`), `shared.rs` (reversed order, its bases), `late.rs` (the next one is tried). Tests: both orders against every subset of a small set; one big one in the middle; no figures; the note's names are the ones skipped; `a_full_disk_ends_the_snapshots` changes. `testvm/holttest1d/judge.py:2967` must accept reversed IDs [M].
 
 **Slice 11.** Built: `late_list`, `late_compare` and `late_snapshots`, the same text in `bko-stick-lib` and `bs1-restore`.
 - *Before load's boot stage*, while the password is there: the backup's list of each late snapshot goes to a private directory, packed (about 10 bytes an entry). It isn't made with under 1 GiB of memory free.

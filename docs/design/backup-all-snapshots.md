@@ -244,7 +244,9 @@ archivers apart is for the session that prepares the patches to propose.
 order, newest first, but in the order in which load makes the snapshots now
 ("Why in the order of making").  So stage 1b can't use `adds_bytes` and
 `adds_most_bytes` for mode 2 as they are: it needs figures measured newest
-first, or another way to foresee what fits.
+first, or another way to foresee what fits.  (Since 2027-01-01 load makes the newest
+first where not all may fit, and its warning says that the figures are an estimate for
+that: live-first.md, 3.9.)
 
 Per btrfs.  In both modes the unreached subvolumes that aren't snapshots come
 first (stage 3).
@@ -605,8 +607,8 @@ this differs from the plan below:
 - No tag `bko-whole`: load asks the backup's own listing instead, before it
   refuses.
 - A ZFS pool can be refused too, by the same two checks.
-- The snapshots are named in the order in which load makes them, not newest
-  first.
+- The snapshots are named in the order in which load makes them: the newest first,
+  since 2027-01-01.
 - The refusal's text is the user's of 2026-12-26, not the one below.
 
 Per target btrfs, before anything is written, in a plan and a real run alike.
@@ -674,17 +676,18 @@ have it; what is built now is under "By itself"):
 **By itself**: this stage brings load's `--fs-snapshots none` for the
 snapshots saved today, so that the option exists.  The order and the reserve
 are stage 1's; alone, stage 1 has no figures and goes by "Without figures".
-Until then load makes the live ones first, then the others in the source's order
-(btrfs-snapshots.md), and the warning says so:
+Where not all may fit, load makes the live ones first, then the others, the newest first
+(live-first.md, 3.9), and the warning says so:
 
 > btrfs UUID: WARNING: not all 14 snapshots may fit: the file system made here can
 > hold 119 GiB; the live system takes about 61.2 GiB, and 11.9 GiB stay
 > free.  That leaves 45.9 GiB, and the snapshots need 81.4 GiB to 96.0 GiB.  Load
-> restores the live system first, then the snapshots in the order in which the
-> source made them, till there is no more room.  By the estimate these will or may be
-> missing: .snapshots/9/snapshot (won't be there: 4 GiB to 5 GiB), ...  The restore
-> goes on without them, names them at its end and ends with exit status 7; they
-> stay in the backup.  Restore to a bigger disk to have them all
+> restores the live system first, then the snapshots, the newest first; one that finds
+> no room is left out, and the next older one is tried.  By the estimate these will or
+> may be missing: .snapshots/9/snapshot (won't be there: 4 GiB to 5 GiB), ...  It goes
+> by what each added on the source, where the oldest was made first, so it may be others
+> too.  The restore goes on without those, names them at its end and ends with exit
+> status 7; they stay in the backup.  Restore to a bigger disk to have them all
 
 ## Leaving snapshots out
 
@@ -805,8 +808,7 @@ instead of ending the stage; the other live steps, boot and close follow.
 - **In it**: the live rule (a live one's failure still stops); the temporary
   name and `mv -T`; delete or keep; the reserve and the watch, since boot needs
   room; the end text, the events and exit 7; boot's transactional checks
-  lenient for a slot that failed.  The first one that reaches the reserve ends
-  the snapshots, so until 1b the newest may be the ones missing.
+  lenient for a slot that failed.
 - **It keeps the promise** for a damaged backup, a refused attribute, a lost
   connection and a full disk.  **It doesn't** for a power cut, a stop by the
   user or an archiver that hangs during the snapshots: as today, the machine

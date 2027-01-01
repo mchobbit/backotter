@@ -541,6 +541,7 @@ impl Builder<'_> {
         }
         let started = self.started(fs.entry, needed);
         let is_live = |path: &str, readonly| shared::is_live(&started, path, readonly);
+        let is_short = self.short.contains(fs.uuid);
         // Where the tree isn't fstab's, the mounts here aren't the system's.
         let mut plan = if self.fstab_tree() {
             let facts = shared::Facts {
@@ -551,10 +552,11 @@ impl Builder<'_> {
                 needs_id: &|x| self.needs_id(fs, x),
                 line_ids: &line_ids,
                 is_live: &is_live,
+                is_short,
             };
             shared::plan_mounted(subs, mounts, fs.others, &facts)
         } else {
-            shared::plan_among(subs, mounts, fs.others, &line_ids, &is_live)
+            shared::plan_among(subs, mounts, fs.others, &line_ids, (&is_live, is_short))
         };
         for x in plan.shared.iter().filter(|x| x.id != Some(x.new_id)) {
             let (Some(id), Some((what, stops))) = (x.id, by_id.get(&x.path)) else {

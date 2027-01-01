@@ -5,7 +5,9 @@
 use super::tests::{assert_order, events_with, mkfs_leaves, names, of_kind, opts_of, restored};
 use super::*;
 use crate::load::late::Late;
-use crate::load::shared::mounted_tests::{Bench, TOP, TS, chain, layout, two_snapshots};
+use crate::load::shared::mounted_tests::{
+    Bench, TOP, TS, chain, layout, short_chain, two_snapshots,
+};
 use crate::sys::FakeRunner;
 use crate::testutil::Tree;
 use std::cell::RefCell;
@@ -289,14 +291,14 @@ fn closed_or_let_go_out_of_turn() {
     assert!(r.status_text().contains("next: mount"));
 }
 
-/// On a full disk the one that found it full is deleted, and no other is begun;
-/// what is whole stays.  The space is the reason, not the archiver's words
+/// On a full disk the one that found it full is deleted, and the next is tried, which
+/// may be smaller; what is whole stays.  The space is the reason, not the archiver's words
 /// before it.  The same where only what stays free for the system is left.
 ///
-/// The live system's files are new all the same, though the archiver doesn't run for
-/// the last snapshot: what an earlier boot stage kept of the old ones is gone.
+/// The live system's files are new all the same: what an earlier boot stage kept of the
+/// old ones is gone.
 #[test]
-fn a_full_disk_ends_the_snapshots() {
+fn a_full_disk_ends_one_snapshot() {
     for is_low in [false, true] {
         a_full_disk(is_low);
     }
@@ -308,8 +310,10 @@ fn a_full_disk(is_low: bool) {
     r.t.file(&kept, "");
     let mut but = "";
     if is_low {
-        // (Four looks at the first, which is read back, and one at the second.)
-        r.b.write("free", &("9999999999\n".repeat(4) + "1000\n"));
+        // (Four looks at the first, which is read back, one at the second, and then there is
+        // room again.)
+        let lots = "9999999999\n".repeat(4);
+        r.b.write("free", &format!("{lots}1000\n{lots}"));
         but = ", but for what stays free for the system";
     } else {
         r.b.write("bad", "1a2b3c4d:/mnt/top/@s/2\n");
@@ -318,15 +322,35 @@ fn a_full_disk(is_low: bool) {
     let (code, _, err) = r.load(&["--through", "snapshots"]);
     assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
     assert_eq!(r.b.names(), ["@home", "@s"], "{err}");
-    assert!(r.b.id("@s/1") == Some(258) && r.b.id("@s/3").is_none());
-    let restored = r.restored();
-    assert!(!restored.iter().any(|x| x.ends_with("@s/3")), "{restored:?}");
-    let end = err.rfind("the system is restored and complete, but 2 of 3").unwrap();
+    let ids = ["@s/1", "@s/2", "@s/3"].map(|p| r.b.id(p));
+    assert_eq!(ids, [Some(258), None, Some(260)], "{err}");
+    let end = err.rfind("the system is restored and complete, but 1 of 3").unwrap();
     let end = &err[end..];
-    assert!(end.contains(&format!("  @s/2: failed: no room{but}\n")) && end.contains("  @s/3: skipped, no room\n"), "{end}");
+    assert!(end.contains(&format!("  @s/2: failed: no room{but}\n")) && !end.contains("@s/3"), "{end}");
     assert!(r.t.p(&status::restore_done_marker()).exists());
     let whose = r.s.read(&kept::marker()).unwrap_or_default();
     assert!(!r.t.p(&kept).exists() && whose.starts_with("layout "), "{whose}");
+}
+
+/// Where not all may fit, the newest is made first, and one that is too big costs no
+/// older one its place.
+#[test]
+fn the_newest_are_there_where_not_all_fit() {
+    let r = Restore::new("late-newest", short_chain());
+    r.b.write("bad", "1a2b3c4d:/mnt/top/@s/2\n");
+    r.b.write("why", "error: writing /x: No space left on device (os error 28)");
+    let (code, _, err) = r.load(&["--through", "snapshots"]);
+    assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+    let ids = ["@s/3", "@s/2", "@s/1"].map(|p| r.b.id(p));
+    assert_eq!(ids, [Some(260), None, Some(262)], "{err}");
+    let restored = r.restored();
+    let at = |p: &str| restored.iter().position(|x| x.ends_with(p));
+    assert!(at("@s/3").is_some() && at("@s/3") < at("@s/1"), "{restored:?}");
+    // Run again, once it fits.
+    r.b.write("bad", "");
+    let (code, _, err) = r.load(&["--through", "snapshots"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(r.b.id("@s/2").is_some() && r.b.id("@s/3") == Some(260), "{err}");
 }
 
 /// A backup made without @s/2 (an exclude): the snapshot isn't made, and that is
@@ -1142,10 +1166,10 @@ fn an_old_one_takes_no_room_of_a_live_one() {
         r.b.write("why", "error: No space left on device");
         let (code, _, err) = r.load(&["--through", "snapshots"]);
         assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
-        assert_eq!(r.restored(), ["@work", "@s/1", "@s/2"].map(at), "{err}");
+        assert_eq!(r.restored(), ["@work", "@s/1", "@s/2", "@s/3"].map(at), "{err}");
         let ids = || ["@work", "@s/1", "@s/2", "@s/3"].map(|p| r.b.id(p));
-        assert_eq!(ids(), [Some(261), Some(262), None, None], "{err}");
-        assert!(err.contains("2 of 3 btrfs snapshots weren't"), "{err}");
+        assert_eq!(ids(), [Some(261), Some(262), None, Some(264)], "{err}");
+        assert!(err.contains("1 of 3 btrfs snapshots wasn't"), "{err}");
         // As after a restart, which loses the list of the whole ones.
         r.b.write(WHOLE, "");
         let (code, _, err) = r.load(&["--only", "restore"]);

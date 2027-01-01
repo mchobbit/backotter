@@ -10,9 +10,10 @@
 //! if that fails does the stage end).  Nor where its ID isn't the one that a line of
 //! fstab goes by (`Kind::Id`).
 //!
-//! Without room for one, no other is made on that btrfs: the system needs
-//! some, and what is there of a snapshot that lacks files is of no use.  The live
-//! system's are made before all others, so none of those takes their room.
+//! One that finds no room is deleted at once: the system needs some, and what is there of
+//! a snapshot that lacks files is of no use.  Then the next is tried, which may be
+//! smaller.  The live system's are made before all others, so none of those takes their
+//! room.
 //!
 //! Until all are made, nothing else that takes an ID is: no copy of what failed,
 //! no empty subvolume in its place (`Run::owed`).  It would take the ID of the next
@@ -93,8 +94,7 @@ impl Late {
     /// Whether the step, which ended with the exit status STATUS and said WHY, found
     /// no room for its snapshot.
     pub fn is_full(&self, why: &str, status: Option<i32>) -> bool {
-        let is_said = [EXIT_NO_ROOM, EXIT_LOW].map(Some).contains(&status);
-        self.kind == Kind::Makes && (is_said || no_space(why).is_some())
+        self.kind == Kind::Makes && (status == Some(EXIT_LOW) || no_space(why).is_some())
     }
 
     /// What the live system lacks where the step's failure ends the stage; None: the
@@ -120,19 +120,17 @@ impl Late {
     }
 }
 
-/// The variable that tells a snapshot's steps and the undoing how things stand: one
-/// of the four values below.
+/// The variable that tells the undoing how things stand: one of the values below.
 pub const STATE: &str = "BKO_HOLT_SNAPSHOT";
-/// For a step that makes its snapshot, and for the undoing: there is no room.
+/// There is no room.
 pub const NO_ROOM: &str = "no-room";
-/// For the undoing: the backup hasn't got the snapshot.
+/// The backup hasn't got the snapshot.
 pub const NOT_THERE: &str = "not-there";
-/// For the undoing: only the snapshot's room is wanted now, if it isn't whole.
+/// Only the snapshot's room is wanted now, if it isn't whole.
 pub const DROP: &str = "drop";
 
-/// The exit status of a step that `NO_ROOM` kept from making its snapshot.
-pub const EXIT_NO_ROOM: i32 = 28;
-/// Of one that was stopped while it made it: only what stays free for the system is left.
+/// The exit status of a step that was stopped while it filled its snapshot: only what
+/// stays free for the system is left.
 pub const EXIT_LOW: i32 = 29;
 /// Of a step that found that the backup hasn't got the snapshot.
 pub const EXIT_NOT_THERE: i32 = 44;
@@ -146,7 +144,7 @@ pub struct Failed {
     state: Option<&'static str>,
     /// The undoing is still to come.
     is_owed: bool,
-    /// Not begun, for want of room or of the btrfs's top level.
+    /// Not begun, for want of the btrfs's top level.
     pub skipped: bool,
     /// The backup hasn't got it: no failure, if what was made of it is gone.
     pub is_absent: bool,
@@ -258,8 +256,6 @@ impl Failed {
 #[derive(Debug, Default)]
 pub struct Run {
     pub failed: Vec<Failed>,
-    /// The btrfs's where one found no room.
-    full: BTreeSet<String>,
     /// The btrfs's whose snapshots can't be made, "" for all of them, and why.
     shut: BTreeMap<String, String>,
 }
@@ -294,14 +290,6 @@ impl Run {
         }
     }
 
-    /// The value of `STATE` for the step L that makes its snapshot, where the btrfs has
-    /// no room for another: what is whole already stays, and the rest ends with
-    /// `EXIT_NO_ROOM`.
-    pub fn state(&self, l: &Late) -> Option<&'static str> {
-        let is_full = l.kind == Kind::Makes && self.full.contains(&l.fs);
-        (is_full && !l.is_live).then_some(NO_ROOM)
-    }
-
     /// The step L failed with the text WHY and the exit status STATUS.
     pub fn fail(&mut self, l: &Late, why: &str, status: Option<i32>) {
         // autorewritten
@@ -315,11 +303,7 @@ impl Run {
         }
         let is_absent = l.kind == Kind::Makes && status == Some(EXIT_NOT_THERE);
         let is_full = l.is_full(why, status);
-        if is_full {
-            self.full.insert(l.fs.clone());
-        }
         let is_shut = [&l.fs, ""].iter().any(|fs| self.shut.contains_key(*fs));
-        let skipped = is_shut || is_full && status == Some(EXIT_NO_ROOM);
         self.failed.push(Failed {
             late: l.clone(),
             state: if is_absent {
@@ -328,7 +312,7 @@ impl Run {
                 is_full.then_some(NO_ROOM)
             },
             is_owed: l.undo.is_some() && !is_shut,
-            skipped,
+            skipped: is_shut,
             is_absent,
             cause: if is_full && status == Some(EXIT_LOW) {
                 "no room, but for what stays free for the system".into()
@@ -777,32 +761,31 @@ mod tests {
         assert!(r.owed().is_empty(), "{r:?}");
     }
 
-    /// Whether there is no room, it is skipped, and the backup hasn't got it; and the
-    /// `STATE` for its undoing.
+    /// Whether there is no room, and the backup hasn't got it; and the `STATE` for its
+    /// undoing.  The next one is tried all the same.
     #[test]
     fn what_a_failure_means() {
         // autorewritten
         let (no, yes) = (false, true);
         let (full, quota) = ("x: No space left on device (28)", "Disk quota exceeded");
         for (kind, why, status, is, state) in [
-            (Makes, "a quota", 1, [no, no, no], None),
-            (Makes, full, 1, [yes, no, no], Some("no-room")),
-            (Makes, quota, 1, [yes, no, no], Some("no-room")),
-            (Makes, "x", 28, [yes, yes, no], Some("no-room")),
-            (Makes, "x", 29, [yes, no, no], Some("no-room")),
-            (Makes, "x", 44, [no, no, yes], Some("not-there")),
-            (Quota, full, 28, [no, no, no], None),
-            (ReadOnly, "x", 44, [no, no, no], None),
+            (Makes, "a quota", 1, [no, no], None),
+            (Makes, full, 1, [yes, no], Some("no-room")),
+            (Makes, quota, 1, [yes, no], Some("no-room")),
+            (Makes, "x", 29, [yes, no], Some("no-room")),
+            (Makes, "x", 44, [no, yes], Some("not-there")),
+            (Quota, full, 29, [no, no], None),
+            (ReadOnly, "x", 44, [no, no], None),
         ] {
             let case = format!("{kind:?}, {why}, {status}");
             let (l, status) = (with(makes("a", (1, 1)), |l| l.kind = kind), Some(status));
             let mut r = Run::default();
             r.fail(&l, why, status);
             let f = &r.failed[0];
-            let was = [l.is_full(why, status), f.skipped, f.is_absent];
-            assert_eq!(was, is, "{case}");
+            assert_eq!([l.is_full(why, status), f.is_absent], is, "{case}");
+            assert!(!f.skipped, "{case}");
             let cause = match status {
-                Some(29) => "no room, but for what stays free for the system",
+                Some(29) if is[0] => "no room, but for what stays free for the system",
                 _ if is[0] => "no room",
                 _ => why,
             };
@@ -810,12 +793,8 @@ mod tests {
             let is_missing = r.turn(&of("a", Mounts)) == Turn::Skip;
             assert_eq!(is_missing, kind == Makes, "{case}");
             assert!(l.may_fail(status), "{case}");
-            assert_eq!(live(l).may_fail(status), is[2], "a live one: {case}");
-            let next = of("b", Makes);
-            let next = [of("b", Quota), live(next.clone()), on_v(next.clone()), next];
-            let states = next.map(|l| r.state(&l));
-            let last = is[0].then_some("no-room");
-            assert_eq!(states, [None, None, None, last], "{case}");
+            assert_eq!(live(l).may_fail(status), is[1], "a live one: {case}");
+            assert_eq!(r.turn(&of("b", Makes)), Turn::Run, "{case}");
             let mut env = vec![("A".to_string(), "b".to_string())];
             env.extend(state.map(|s| ("BKO_HOLT_SNAPSHOT".into(), s.into())));
             assert_eq!(r.owed()[0].1.env, env, "{case}");
@@ -842,9 +821,9 @@ mod tests {
         let rest = steps([&rest[..], &[on_v(of("d", Makes))]].concat());
         let advice = |l: &Late, status| Run::advice(l, "x", Some(status), &rest);
         let text = "it doesn't fit: use a bigger disk; or, if an earlier run made any of the other snapshots (a, b), delete some of those by hand, and run the restore stage again";
-        assert_eq!(advice(&l, 28), text);
+        assert_eq!(advice(&l, 29), text);
         let other = with(l.clone(), |l| l.fs = "w".into());
-        assert_eq!(advice(&other, 28), "it doesn't fit: use a bigger disk");
+        assert_eq!(advice(&other, 29), "it doesn't fit: use a bigger disk");
         assert_eq!(advice(&l, 1), AGAIN);
     }
 

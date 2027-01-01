@@ -92,6 +92,20 @@ fn snapshots(v: &mut Value, l: &[(&str, u64, u64)]) {
     }
 }
 
+/// The snapshots that B fills after the boot stage, in order.
+fn order(b: &Built) -> Vec<&str> {
+    let all = b.stage(crate::load::Stage::Snapshots).iter();
+    let all = all.filter(|c| c.argv.get(2).is_some_and(|v| v == "fill"));
+    all.map(|c| &*c.argv[4]).collect()
+}
+
+/// Those that the note N names in its field.
+fn named(n: &Note) -> Vec<&str> {
+    let (_, f) = n.fields.iter().find(|(k, _)| *k == "snapshots").unwrap();
+    let all = f.as_array().unwrap().iter();
+    all.filter_map(Value::as_str).collect()
+}
+
 fn opts(args: &[&str]) -> Options {
     let mut a: Vec<String> = vec!["l.json".into()];
     a.extend(args.iter().map(ToString::to_string));
@@ -413,7 +427,7 @@ fn a_tenth_stays_free_but_never_more_than_half_of_what_was() {
 }
 
 #[test]
-fn snapshots_that_dont_fit_are_named_in_the_sources_order() {
+fn snapshots_that_dont_fit_are_named() {
     let mut v = fedora();
     let size = size(&v);
     let meta = 200 * MIB;
@@ -428,37 +442,41 @@ fn snapshots_that_dont_fit_are_named_in_the_sources_order() {
     );
     let b = built(&v, &REPO);
     assert!(b.space.is_empty(), "{:?}", b.space);
+    assert_eq!(order(&b), ["root/new", "root/big", "root/old"]);
     let n = notes(&b, NoteCode::SnapshotsMayNotFit);
     assert_eq!(n.len(), 1, "{:?}", b.coded_notes());
     let t = &n[0].text;
-    // Once big finds no room, no newer one is made either.
+    // The newest first; once big finds no room, old is tried.
     assert!(
         t.contains(&format!(
-            "root/big (won't be there: {}), root/new (won't be there: {} to {})",
+            "root/big (won't be there: {}), root/old (may be missing: {} to {})",
             human(9 * GIB),
-            human(2 * GIB),
-            human(3 * GIB)
+            human(GIB / 2),
+            human(GIB)
         )),
         "{t}"
     );
-    assert!(!t.contains("root/old"), "{t}");
+    assert!(!t.contains("root/new"), "{t}");
     assert!(t.contains("ends with exit status 7"), "{t}");
     assert!(!t.contains("before the system can start"), "{t}");
-    let paths: Vec<&str> = {
-        let f = n[0].fields.iter().find(|(k, _)| *k == "snapshots").unwrap();
-        f.1.as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect()
-    };
-    assert_eq!(paths, ["root/big", "root/new"]);
+    assert_eq!(named(&n[0]), ["root/big", "root/old"]);
+    // Old surely fits beside new.
+    let mut v = fedora();
+    live(&mut v, size / 10 * 9 - meta - 3 * GIB, 0, 0);
+    let big = ("big", 9 * GIB, 9 * GIB);
+    snapshots(&mut v, &[("old", GIB / 2, GIB), big, ("new", GIB, 2 * GIB)]);
+    let n = notes(&built(&v, &REPO), NoteCode::SnapshotsMayNotFit);
+    assert_eq!(named(&n[0]), ["root/big"]);
 
     // They fit: no warning.
     let mut v = fedora();
     live(&mut v, GIB, GIB, 0);
+    snapshots(&mut v, &[("older", MIB, MIB), ("old", MIB, MIB)]);
+    let b = built(&v, &REPO);
+    assert!(notes(&b, NoteCode::SnapshotsMayNotFit).is_empty());
+    assert_eq!(order(&b), ["root/older", "root/old"]);
+    let mut v = fedora();
     snapshots(&mut v, &[("old", MIB, MIB)]);
-    assert!(notes(&built(&v, &[]), NoteCode::SnapshotsMayNotFit).is_empty());
     // As copies each takes all that it holds, and the live system with them.
     live(&mut v, size / 10 * 9 - meta - 7 * GIB, 0, 0);
     assert!(notes(&built(&v, &[]), NoteCode::SnapshotsMayNotFit).is_empty());
@@ -605,7 +623,8 @@ fn an_old_snapshot_takes_no_live_ones_room() {
     let n = said(&v(5 * GIB / 2, 2 * GIB));
     let t = &n[0].text;
     let is_named = ["@s/1", "@s/2", "@work"].map(|s| t.contains(&format!("{s} (")));
-    assert_eq!(is_named, [true, true, false], "{t}");
+    // (The newest old one is small, and is there.)
+    assert_eq!(is_named, [true, false, false], "{t}");
     // The live one alone is too much: no other can help.
     let b = built(&v(0, 4 * GIB), &REPO);
     assert_eq!(notes(&b, NoteCode::LiveMayNotFit).len(), 1);
@@ -1404,6 +1423,36 @@ fn the_plan_has_the_refusal() {
         .filter(|p| p.code == ProblemCode::LiveWontFit)
         .count();
     assert_eq!((mine, asked), (1, 1), "{problems:?}");
+}
+
+/// Without figures the newest come first where the source had more in use than fits, and
+/// the warning says that which will be missing isn't known.
+#[test]
+fn without_figures_the_newest_come_first_where_it_may_not_fit() {
+    let size = size(&fedora());
+    let of = |total: u64, used: u64| {
+        let mut v = fedora();
+        snapshots(&mut v, &[("old", 0, 0), ("new", 0, 0)]);
+        crate::load::layout::for_each_device_mut(&mut v, |d| {
+            if d.get_str("name") == Some("vda3") {
+                let c = d.get_mut("content").unwrap();
+                set_at(c, &["device", "total_bytes"], Value::from(total));
+                c.put("bytes_used", Value::from(used));
+            }
+        });
+        built(&v, &REPO)
+    };
+    let b = of(2 * size, size + GIB);
+    assert_eq!(order(&b), ["root/new", "root/old"]);
+    let n = notes(&b, NoteCode::SnapshotsMayNotFit);
+    assert!(n.len() == 1 && named(&n[0]).is_empty(), "{n:?}");
+    let said = "Which will be missing isn't known (the dump is older";
+    assert!(n[0].text.contains(said), "{}", n[0].text);
+    for (total, used) in [(2 * size, size / 2), (size, size - GIB)] {
+        let b = of(total, used);
+        assert_eq!(order(&b), ["root/old", "root/new"]);
+        assert!(notes(&b, NoteCode::SnapshotsMayNotFit).is_empty());
+    }
 }
 
 #[test]

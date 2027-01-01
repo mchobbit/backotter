@@ -106,6 +106,9 @@ local function run(env, keys, broken)
 			error("bytes that aren't ASCII on " .. c)
 		end
 		s.text = s.text .. t
+		for colour in t:gmatch("38;5;(%d+)") do
+			s.colour = colour
+		end
 		t = t:gsub("[\226][\128-\191][\128-\191]", "#")
 		while t ~= "" do
 			local a, b, last = t:find("^\027%[([%d;?]*)", 1)
@@ -138,6 +141,15 @@ local function run(env, keys, broken)
 		fb_drawrect = function(x, y, x2, y2)
 			in_picture()
 			assert(x >= 0 and y >= 0 and x2 <= W and y2 <= H)
+			local function over(p)
+				return p and x < p[3] and x2 > p[1] and y < p[4] and y2 > p[2]
+			end
+			if s.colour == "231" then		-- white, as the wall: where the countdown was, and the very top
+				assert(not over(s.card), ("white over the menu, from %d,%d to %d,%d"):format(x, y, x2, y2))
+				s.wiped = s.wiped or over(s.hello)
+			else					-- another screen: text, the evening
+				s.card, s.hello = nil, nil
+			end
 		end,
 		fb_putimage = function(path, x, y, x2, y2, flags)
 			s.tried = s.tried + 1
@@ -165,8 +177,10 @@ local function run(env, keys, broken)
 			-- The wall comes first; what is drawn again later, where the countdown was, must leave the menu alone.
 			if path:find("card") then
 				s.card = { x, y, x2, y2 }
+			elseif path:find("hello") then
+				s.hello, s.wiped = { x, y, x2, y2 }, false
 			elseif path:find("wall") and x == 0 then
-				s.card = nil
+				s.card, s.hello = nil, nil
 			elseif path:find("wall") and s.card then
 				assert(x >= s.card[3] or x2 <= s.card[1] or y >= s.card[4] or y2 <= s.card[2], path .. " over the menu")
 			end
@@ -245,6 +259,7 @@ local function run(env, keys, broken)
 	local ok, how = coroutine.resume(co)
 	_G.io = real_io
 	assert(ok, how)
+	assert(not s.wiped, "the greeting stays wiped")
 	s.how, s.seen = how, seen
 	return s
 end
@@ -303,6 +318,12 @@ case("any size: pictures that all fit, or text from the start", function()
 	end
 	assert(n > 2000, "too few sizes with pictures: " .. n)
 	assert(run(screen(2304, 1728, 16, 32)).tried == 0)
+end)
+case("hardly upright: the countdown goes, and the menu and the greeting stay", function()
+	for _, z in ipairs({ { 640, 650, 8, 16 }, { 641, 670, 8, 32 }, { 660, 700, 8, 16 }, { 800, 1280, 8, 16 }, { 1080, 1920, 12, 24 } }) do
+		local s = run(screen(table.unpack(z)), { { 2, " " } })
+		assert(s.how == "waits" and s.card and s.hello and s.pictures > 20, z[1] .. "x" .. z[2] .. ": " .. s.pictures)
+	end
 end)
 case("10 bits a colour: text", function()
 	local s = run(screen(1920, 1080, 16, 32, { ["screen.depth"] = "30" }))

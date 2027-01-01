@@ -189,6 +189,9 @@ function M.count(n)
 			-- The wall's first picture reaches down behind the menu there.  Up here it is still all white.
 			printc(CSI .. "38;5;231m")
 			gfx.fb_drawrect(x, top, W, y + at.count_height, 1)
+			if y + at.count_height > y0 and x < left + at.width then
+				put("hello" .. at.scale, left + at.text, y0)	-- on a screen that is hardly upright
+			end
 		else
 			gfx.fb_putimage(DIR .. "wall-1.png", x, top, W, px(places.bands[2]) + 1, NOSCROLL)
 		end

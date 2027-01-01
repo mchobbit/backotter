@@ -211,7 +211,7 @@ class LoopCases:
                 self.assertIn("bko-rescue ended (status 3) 3 times in a row: this menu instead.", r.stdout)
                 self.assertIn("  Enter: start bko-rescue again", r.stdout)
             elif why == "busy":
-                self.assertRegex(r.stdout, "  Enter: start bko-rescue, once that (run )?has ended\n")
+                self.assertIn("  Enter: start bko-rescue, once that run has ended\n", r.stdout)
             elif why == "boot":
                 self.assertIn("  Enter: start bko-rescue\n", r.stdout)
             elif why:
@@ -672,10 +672,18 @@ def bsd_case(shell):
                 self.assertIn(says, r.stdout)
             # A look for backups holds the same lock, so neither is named alone.
             r, _ = lib.run(self.fbsd(lib, asked="", held=True) + 'backup_status')
-            self.assertIn("A backup, or another look for backups, is running on another console", r.stdout)
+            self.assertIn("A backup, or a look for backups, is running on another console: don't reboot\nor power off now.\n", r.stdout)
             # The loop shows the menu instead.
             r, log = lib.run(self.fbsd(lib, asked="") + 'stick_busy_elsewhere() { return 0; }\nlaunch')
             self.assertEqual(log, ["menu busy"], r.stderr)
+
+        def test_the_shells_hint_names_what_the_menu_has(self):
+            for os_, does in (("FreeBSD", "remote access, back up or restore with the stick, reboot, power off"),
+                              ("NetBSD", "remote access, reboot, power off"), ("SunOS", "remote access, reboot, power off")):
+                lib = self.lib()
+                lib.run(self.fbsd(lib, os_=os_) + "shell_env")
+                with open(os.path.join(lib.dir, "run", "shell-env")) as f:
+                    self.assertIn(f"echo \"menu: BackOtter's menu ({does}).\"\n", f.read(), os_)
 
         def test_freebsds_disks_say_which_one_is_the_stick(self):
             """FreeBSD's disks with size, USB, model and "(this stick)", from odd facts too; a command that

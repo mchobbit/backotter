@@ -238,8 +238,8 @@ backup_status() {
     fi
     if [ $said = no ] && stick_run_going; then
         echo
-        echo "A backup, or another look for backups, is running on another console: don't"
-        echo "reboot or power off now."
+        echo "A backup, or a look for backups, is running on another console: don't reboot"
+        echo "or power off now."
     fi
 }
 
@@ -390,10 +390,12 @@ set_font() {
 shell_env() {
     BKO_MENU="/bin/sh $here/console --menu"
     export BKO_MENU
+    does="remote access, reboot, power off"
+    ! has_backup || does="remote access, back up or restore with the stick, reboot, power off"
     if [ ! -s $RUN/shell-env ]; then
         { [ -d $RUN ] || mkdir -m 700 $RUN; } 2>/dev/null
         printf '%s\n' 'case $- in *i*)' "alias menu='$BKO_MENU'" \
-            "echo \"menu: BackOtter's menu (remote access, reboot, power off).\"" ';; esac' \
+            "echo \"menu: BackOtter's menu ($does).\"" ';; esac' \
             >$RUN/shell-env.$$ 2>/dev/null && mv -f $RUN/shell-env.$$ $RUN/shell-env 2>/dev/null
     fi
     ENV=$RUN/shell-env
@@ -421,7 +423,7 @@ console_setup() {
 menu() {
     case ${1:-} in
         nested | left) back="  Enter: back to bko-rescue" ;;
-        busy) back="  Enter: start bko-rescue, once that has ended" ;;
+        busy) back="  Enter: start bko-rescue, once that run has ended" ;;
         boot) back="  Enter: start bko-rescue" ;;
         failed) back="  Enter: start bko-rescue again" ;;
         *) back= ;;

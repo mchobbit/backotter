@@ -204,11 +204,11 @@ esac
 
     def test_no_system_and_two_stop_as_before(self):
         self.disks(lambda p: put(p, {"f": ""}))
-        self.assertIn("REASON=no installed system on the internal disks", self.fork()[1])
+        self.assertIn("REASON=no installed Linux was found on this PC's internal disks", self.fork()[1])
 
     def test_two_plain_systems(self):
         self.disks(plain, plain)
-        self.assertIn("REASON=more than one installed system (/dev/vda1 /dev/vda2)", self.fork()[1])
+        self.assertIn("REASON=more than one installed system was found on this PC's internal disks (/dev/vda1 /dev/vda2)", self.fork()[1])
 
     def test_deepin_beside_another_system_is_source_opens_to_refuse(self):
         self.disks(plain, deepin)

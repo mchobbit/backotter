@@ -93,7 +93,7 @@ class Dirty(stacks.LibBase):
         for state in ("not clean", "clean with errors"):
             with self.subTest(state):
                 self.assertRefused(self.dirty("ext2", ext2.replace("state:         clean", f"state:         {state}")),
-                                   f'no journal) is in state "{state}"')
+                                   f'it has no journal, and is in state "{state}"')
                 self.assertRefused(self.dirty("ext4", ext2.replace("state:         clean", f"state:         {state}")),
                                    "not clean")
         # A journaled ext4's own state isn't what tells it (its journal does).
@@ -561,9 +561,8 @@ echo "${{m:-$2}}"
         # Audit 2026-12-23 review: the console's backup (menu item 5, the boot
         # entry's run) takes no options; --leave-empty is typed in its Shell.
         text = stacks.SCRIPT.read_text()
-        self.assertIn('LEAVE_EMPTY_HINT="if it holds nothing to keep (never formatted, a leftover), this backs up the '
-                      'rest when typed in the stick\'s Shell (menu item 1), and a restore makes the partition again '
-                      'with nothing in it: bko-stick-backup --leave-empty"', text)
+        self.assertIn('LEAVE_EMPTY_HINT="If it holds nothing you need, type this in the stick\'s Shell (menu item 1), '
+                      'and a restore then makes it again, empty: bko-stick-backup --leave-empty"', text)
         console = (stacks.BIN.parent.parent / "lib" / "backotter" / "console").read_text()
         self.assertIn('echo "  1) Shell"', console)
         self.assertIn("1) bash --login ;;", console)
@@ -577,7 +576,7 @@ echo "${{m:-$2}}"
         out = self.refuse(parts, [self.src("/dev/vda2")], more=hint + "LEAVE_EMPTY=(/dev/vda3)\n")
         self.assertIn("/dev/vda3: NOT BACKED UP, as asked (--leave-empty)", out)
         self.assertIn("REASON=/dev/vda4 holds no filesystem", out)
-        self.assertIn("; WHY; if so, --leave-empty: /dev/vda4", out)
+        self.assertIn("; WHY.  if so, --leave-empty: /dev/vda4", out)
         out = self.refuse(parts, [self.src("/dev/vda2")], more="LEAVE_EMPTY=(/dev/vda3 /dev/vda4)\n")
         self.assertIn("WENT ON", out)
         self.assertIn("LEFT_EMPTY=/dev/vda3 /dev/vda4", out)
@@ -599,7 +598,7 @@ class ChosenOut(stacks.LibBase):
         last = text[text.index("STEP=done RESULT=PASS REASON=\n"):]
         fns = "".join(stacks.function(text, n) for n in (
             "left_text", "vol_size", "gaps_words", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
-            "restore_whys", "excl_text", "finish"))
+            "restore_whys", "excl_text", "result_lines", "finish"))
         exe(self.t / "bin" / "lsblk", '#!/bin/bash\necho 4294967296\n')
         (self.t / "work" / "warnings.txt").write_text("")
         r = self.run_bash("""OWN_MNT=no S0_PENDING=no ON_STICK=yes HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=yes EXCL=() DEGRADED=() LEFT_EMPTY=()

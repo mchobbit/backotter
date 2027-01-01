@@ -254,7 +254,7 @@ class BkoHoltDir(unittest.TestCase):
         text = SCRIPT.read_text()
         m = re.search(r"^# /\.bko-holt is the backup tool's own name\..*?(?=^# The snapshot's paths are /)", text, re.M | re.S)
         self.assertTrue(m, "bko-stick-backup's /.bko-holt block moved")
-        sh = ("set -u\nsay() { echo \"SAY $*\"; }\ndie() { echo \"DIE $*\"; exit 1; }\n"
+        sh = ("set -u\nsay() { echo \"SAY $*\"; }\ntell() { say \"$@\"; }\ndie() { echo \"DIE $*\"; exit 1; }\n"
               "SRC=$1 WORK=$2 STOREPY=$3 STACKED=$4 LOG=/dev/null\nopts=()\n" + m.group(0)
               + "\nprintf 'OPT %s\\n' \"${opts[@]}\"\n")
         r = subprocess.run(["bash", "-c", sh, "bash", str(src), str(t), str(STOREPY), stacked],

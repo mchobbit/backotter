@@ -55,7 +55,7 @@ class Q38RootRunAfterE2Test(unittest.TestCase):
         if kw.get("prep"):
             kw["prep"]({0: "d0"})
         if label == "ubuntu26-raid-onrun":
-            return {"absent": False}, "Also backed up, since the machine boots from it: /dev/nvme1n1p1 at /run/bko-esp/x (..)\n"
+            return {"absent": False}, "  /dev/nvme1n1p1 at /run/bko-esp/x"
         return {}, ""
 
     def prep_boot(self, a, res, case, who, base, script, ok, cut, keys_from=None, landed=None):

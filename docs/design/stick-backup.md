@@ -102,15 +102,18 @@ machine leaves the stick and the disks byte-for-byte as they were.
    this path; LUKS, LVM, md, btrfs and ZFS go through `bko-holt source
    open` ("Stacked disks" below), and anything else stops it, naming the
    partition.  Exactly one installed system.  An ext3/4 journal that needs
-   replaying stops it ("boot it and shut it down properly first"); every
+   replaying stops it ("Start this PC normally, shut it down properly, and
+   try again"); every
    ext3/4 is checked (`dumpe2fs -h`, `needs_recovery`) just before it is
    mounted, the root and each fstab filesystem alike, since a read-only
    ext4 mount replays the journal in memory and backs up a state the disk
    doesn't hold.  A
    filesystem on the internal disks that the installed system's fstab
    doesn't mount stops it, since it wouldn't be in the backup.
-3. **Check the stick's room**: the free space after the last partition
-   must be at least the installed system's used bytes plus 10% and 4 GiB,
+3. **Check the stick's room**: under 4 GiB after the image's partitions, the
+   stick is refused before anything else is asked ("this stick is too small
+   for backups ... Use a 16 GB stick or larger").  The free space after the
+   last partition must be at least the installed system's used bytes plus 10% and 4 GiB,
    on the first run.  Later runs need only what is new, since rustic
    dedups against the repository: 4 GiB + max(0, used now - the latest
    snapshot's total size) + 5% of used now, against the btrfs's free
@@ -121,7 +124,9 @@ machine leaves the stick and the disks byte-for-byte as they were.
    refused unless `--try-anyway`.
    **The password** comes next, still before any write: on a later run it
    must open the repository (`rustic-bko snapshots`, partition 4 mounted
-   `ro,rescue=nologreplay`), so a wrong one stops the run here.
+   `ro,rescue=nologreplay`), so a wrong one stops the run here.  Typed, it
+   gets three tries: a new one that isn't typed twice the same, and a known
+   one that doesn't open the repository.  One from `--password-file` gets one.
 4. **Dump the layout** to RAM (`bko-holt dump` in the chroot, into
    `/run/backotter/stick-backup/<stamp>/`), so a dump that fails stops the
    run before any write; it is copied to partition 4 later.  The dump gets
@@ -130,10 +135,11 @@ machine leaves the stick and the disks byte-for-byte as they were.
    from another disk ("--only-disk leaves out D, which the system being
    dumped needs (why): name it too"); the run stops with that message, not
    just "bko-holt dump failed" (bko-realworld-1a likewise).
-5. **Confirm**: one screen naming the installed system, its disks (model,
-   serial, size), the stick, and what happens to partition 4: created,
-   created over old backups (`--wipe-old-backups`), "finish the partition
-   a stopped run left", or already there; and what is left out, whether an
+5. **Confirm**: one screen ("What the screen says") naming the installed
+   system, its disks (model, serial, size), the stick, and what happens to
+   partition 4: added, added where old backups are, which are then LOST
+   (`--wipe-old-backups`), finished after a run that was stopped, or kept with
+   its backups; and what is left out, whether an
    option, an answer or the last backup's list says so.  Type `YES`: always,
    on every path, and nothing on the stick is written before it (until
    2027-01 an answer about room or last time's folders took its place).
@@ -144,7 +150,44 @@ machine leaves the stick and the disks byte-for-byte as they were.
    `rustic-bko backup --set-atime yes` with `RUSTIC_STRICT_EXIT=true`,
    then `rustic-bko check --read-data`.
 8. **Finish**: unmount everything, `btrfs filesystem sync`, `sync`,
-   `blockdev --flushbufs` on the stick, and only then print the last line.
+   `blockdev --flushbufs` on the stick, and only then print the result and the
+   last line.  A partition 4 that can't be unmounted makes it a FAIL.
+
+## What the screen says
+
+Since 2027-01 (the user: both sticks should look and work the same) the screen
+has the FreeBSD stick's words, in the same order, with Linux's own facts
+added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
+
+- **One plain line a step** ("Looking at the stick", "Saving this PC's
+  files"...).  The commands, their output, exit statuses and the times (UTC)
+  go to `run.log` alone, with every line of the screen too.  So does the room
+  estimate with its parts.
+- **Always on the screen:** every question, every warning, and everything that
+  went wrong.  `bko-stick-lib` has the split: `PLAIN=yes` sends `say`, `step`
+  and `run` to the log alone; `tell` and `warn` write to both.
+  `bko-stick-restore` and `bko-realworld-1a` leave `PLAIN` at `no`: their
+  screens are as they were.
+- **The confirm screen** (`confirm_screen`): this PC; its disks, a line each
+  with model, size and serial; the disks left alone; the stick, and what
+  happens to its partition 4; how much there is and how much room; what is
+  NOT saved, which makes the backup PARTIAL; what is never saved (swap, and
+  what `source open` lists as unmounted); what a restore will refuse or ask;
+  the dump's other warnings, at most eight (the log has all).
+  Only Linux has the lines about LUKS2 headers, raw volumes, ESPs that the
+  system doesn't mount, and a folder in the old layout.
+  Swap is named whether or not the PC has any.
+- **A run that wrote nothing** ends `STOPPED: why.` and "Nothing was written",
+  not `RESULT: FAIL`; its exit status is still 1.
+- **`RESULT: FAIL.`** is kept for a run that wrote to the stick, and says
+  whether something of it may be used again.  If it fails after the
+  read-back passed and the backup was marked checked, it says "but the backup
+  itself is good", and what failed.
+- **A command that fails** is named with its exit status and its own reason
+  (rustic-bko's message and its cause, else its last line); the log has the
+  command whole.
+- After a run the whole log is also in RAM, in
+  `/run/backotter/stick-backup/<stamp>/run.log`.
 
 ## Growing the stick
 
@@ -160,8 +203,8 @@ backup header sits at the end of the image, not of the stick.
   exactly where this run would put it (the first 1 MiB boundary after
   partition 3), and either holds no filesystem signature at all, or is a
   btrfs labelled `BKOBACKUP` with no marker and no files or subvolumes.
-  The confirm screen says "this will finish the partition a stopped run
-  left".  Anything else stays refused.  The marker is written before the
+  The confirm screen says "was left unfinished by a run that was stopped.  It
+  holds nothing".  Anything else stays refused.  The marker is written before the
   `backups` subvolume, so a run stopped later than that is a normal
   later run.
 - **Old backups under a rewritten image**: with no partition 4 in the GPT,
@@ -564,7 +607,7 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   pool's key comes from it.  `--key-file NAME=FILE`
   (FILE in RAM) gives them for test benches.  `$WORK/keys` is removed on
   every exit.
-- **Refusals** in v1's words (`source_refusal`): a journal or log that
+- **Refusals** in the plain path's words (`source_refusal`): a journal or log that
   needs replaying (D3: ext3/4, XFS, btrfs), a volume only a TPM2, FIDO2,
   PKCS#11 or clevis key opens (D5), an array that won't start without
   `--force`, a filesystem nothing mounts, two installed systems or none,
@@ -622,8 +665,9 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   needs a decision: it asks about `--leave-out-disk`, and stops, naming the
   option, without `--accept-empty` or `--accept-luks-defaults`),
   `warning`, `kept` (advice to keep the LUKS2 header files, which the backup
-  does: log only).  The confirm screen shows the first ten, `--dry-run`'s
-  too; the log has all.  With a `refused` or an `ask` the backup still runs,
+  does: log only).  The confirm screen shows what a restore will
+  refuse and ask about, and the first eight of the rest, `--dry-run`'s too;
+  the log has all.  With a `refused` or an `ask` the backup still runs,
   since its files are worth having, and ends `RESULT: PARTIAL`, exit 3, its
   snapshot checked and tagged `restore-refused` or `restore-asks`, which
   RESULT, README.txt and restorable.json (`restore`: `refused` or `asks`)
@@ -741,7 +785,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q3 | Second run | same repository, second snapshot, check exit 0 |
 | Q4 | Restore from partition 4 with `bko-holt load --erase`, boot the guest | guest boots, compare finds 0 unexpected differences |
 | Q5 | The LUKS guest (`ubuntu26-luks`, LVM on LUKS), its passphrase typed at the prompt (stdin piped from its file in the stick's RAM) | PASS; every disk hashes the same in the stick before and after, its overlay empty; nothing left open, the disks read-write again; no passphrase in the output, the stick's logs or RAM files; the LUKS2 header in the snapshot, the disk's byte for byte (since 2026-12-09: stacked disks are backed up, stick-stacks.md; until then Q5 was a refusal) |
-| Q6 | Image on a 4 GiB stick | refused for room, nothing written |
+| Q6 | Image on a 4 GiB stick | "this stick is too small for backups", nothing written |
 | Q7 | Foreign partition 4 already on the stick | refused, nothing written |
 | Q8 | Wrong password on a later run | refused before any backup |
 | Q9 | Stick pulled mid-backup, rerun | repository checks clean, the rerun completes |
@@ -757,7 +801,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q20 | A used stick with the image written over it again, its tail over the old partition 4's first superblock (zeros added up to it if the image's tail stops short) | refused, nothing written, naming the superblock's mirror; the printed copy-off command copies the repository to another disk, where `check --read-data` passes; with `--wipe-old-backups` PASS |
 | Q21 | The GRUB entry "Back up this PC to this stick (serial console)" (picked through stick-backup-boot.md's `bko_entry` hook), a first run, everything typed on the serial console | the console starts the run at boot; password twice, `YES`, PASS, and Enter on the result screen powers the VM off; Q1's checks; exactly one run (one log dir in RAM, one on partition 4) though tty1 ran the console too, which says "The backup is running on ttyS0."; a restore from a rescue-entry boot, compared and booted |
 | Q22 | Q21's stick from the rescue entry (serial console), menu item 5 | no run at boot, the menu `[1-6]` (the stick holds Q21's backup: item 6 too); item 5's run PASSes and adds a snapshot; `m` returns to the menu; a `--dry-run` with tty3 as its terminal shows the keyboard note right before the password prompt (read from `/dev/vcs3`), and no run on ttyS0 shows it (Q21, Q22, Q24) |
-| Q23 | Q6's 4 GiB stick from the backup entry | "It may not fit" at boot, and the list of what to leave out, before the password; the test picks Stop ("you chose to stop"); the failure's result screen, Enter shows the menu; nothing written (overlays) |
+| Q23 | An 8 GiB stick from the backup entry | "It may not fit" at boot, and the list of what to leave out, before the password; the test picks Stop ("you chose to stop"); the failure's result screen, Enter shows the menu; nothing written (overlays) |
 | Q24 | `no` at the confirm screen of the run at boot | "YES wasn't typed", Enter shows the menu (`[1-5]`, no item 6: no backup on the stick); `^D` there ends the console and systemd restarts its getty: the menu again, no second run (one log dir); nothing written |
 | Q32 | The restore offered only with a backup (stick-restore-boot.md): GRUB's menu read off the serial console under OVMF and SeaBIOS (`graphics=off`), and the console's menu; a 32 GiB stick fresh, after a first run's PASS, after a first run killed in its backup step, and with restorable.json and README.txt's checked snapshot deleted | fresh: no restore entry, no item 6, `[1-5]` (both firmwares); after the PASS: both entries, item 6, `[1-6]` (both firmwares); half-made: none, and `bko-stick-restore` refuses ("This stick holds no backups"); deleted: item 6 but no entries, and a dry run says the newest backup's check can't be confirmed |
 | Q25 | The GRUB entry "Restore this PC from this stick (serial console)" onto a blank disk with the guest's serial, typed on the serial console | started at boot, the backup named, found by serial without a list; password, `ERASE`, PASS; D8's compare and Q4's (taken while the restore is stopped at its D8 step) find 0 unexpected differences; partition 4's sha256 unchanged, the stick's overlay empty; one run though tty1 ran the console ("The restore is running on ttyS0."); the stick unplugged (QMP `device_del`), Enter reboots by sysrq, and the same VM boots the restored guest |

@@ -141,8 +141,8 @@ class Words(LibBase):
         return r.stdout.split("REASON=")[0].strip()
 
     def test_v1_words(self):
-        self.assertIn("/dev/vda2 wasn't shut down cleanly", self.say("log_replay", "/dev/vda2", "x"))
-        self.assertIn("boot the installed system and shut it down properly first", self.say("log_replay", "/dev/vda2", "x"))
+        self.assertIn("the file system on /dev/vda2 wasn't shut down properly", self.say("log_replay", "/dev/vda2", "x"))
+        self.assertIn("Start this PC normally, shut it down properly, and try again", self.say("log_replay", "/dev/vda2", "x"))
         self.assertIn("isn't mounted by the installed system, so it wouldn't be backed up; bko-stick-backup backs up only what the installed system mounts",
                       self.say("uncovered", "/dev/vdb1", "x"))
         self.assertIn("more than one installed system", self.say("two_roots", "-", "a b"))
@@ -162,8 +162,8 @@ class Words(LibBase):
                                                    "backed up (--allow-uncovered lists it instead)"),
                          "the installed system doesn't mount /dev/vdb1, so it wouldn't be backed up; "
                          "bko-stick-backup backs up only what the installed system mounts")
-        self.assertEqual(self.say("no_root", "", "none here"), "no installed system on the internal disks (none here)")
-        self.assertIn("the internal disks wasn't shut down cleanly", self.say("log_replay", "-", "x"))
+        self.assertEqual(self.say("no_root", "", "none here"), "no installed Linux was found on this PC's internal disks (none here)")
+        self.assertIn("the file system on the internal disks wasn't shut down properly", self.say("log_replay", "-", "x"))
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -392,18 +392,9 @@ class Unreadable(LibBase):
     def warned(self, lines, snippet):
         (self.t / "work" / "warnings.txt").write_text("".join("\t".join(x) + "\n" for x in lines))
         t = SCRIPT.read_text()
-        fns = "".join(function(t, n) for n in ("partial_words", "partial_list", "partial_rest", "lacks", "result_partial", "restore_whys", "show_warnings", "finish"))
+        fns = "".join(function(t, n) for n in ("partial_words", "partial_list", "partial_rest", "lacks", "result_partial", "restore_whys", "result_lines", "finish"))
         r = self.run_bash(snippet, extra=fns)
         return r.returncode, r.stdout.split("REASON=")[0]
-
-    def test_warnings_on_the_confirm_screen(self):
-        self.assertEqual(self.warned([("kept", "keep it")], "show_warnings"), (0, ""))
-        rc, out = self.warned([("refused", "no pools"), ("ask", "empty LV")] + [("warning", f"n{i}") for i in range(10)],
-                              "show_warnings")
-        lines = out.splitlines()
-        self.assertEqual(lines[:4], ["", "WARNING: a restore will REFUSE this backup as it is: no pools",
-                                     "WARNING: a restore will need a decision about this: empty LV", "Note: n0"])
-        self.assertEqual((len(lines), lines[-1]), (12, "... and 2 more: the whole list is in the log."))
 
     FINISH = """OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=()
 SNAP_ID=abc SNAP_CHECKED=yes LEFT_OUT=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESULT=PARTIAL
@@ -436,7 +427,7 @@ sync() { :; }
         t = SCRIPT.read_text()
         read = re.search(r'^"\$STOREPY" warnings "\$WORK/layout.json".*?^fi\n', t, re.M | re.S).group(0)
         ends = re.search(r"^\[\[ -z \$\(lacks\) \]\] \|\| RESULT=PARTIAL$", t, re.M).group(0)
-        fns = "".join(function(t, n) for n in ("lacks", "result_partial", "restore_whys", "excl_text", "finish"))
+        fns = "".join(function(t, n) for n in ("lacks", "result_partial", "restore_whys", "excl_text", "result_lines", "finish"))
         fakes = 'die() { echo "DIED: $*"; exit 1; }\nsystemctl() { echo "systemctl $*"; }\n'
         run = fakes + self.FINISH.replace("POWEROFF=no", "POWEROFF=yes").replace("RESULT=PARTIAL", "RESULT=PASS") + (
             f"STACKED=no NO_IGNORE=0 LEFT_EMPTY=() NAME=BKOBACKUP STAMP=s MDIR= WROTE=yes ON_STICK=yes PARTIAL=0 RESTORE= STOREPY={BIN}/bko-store\n"
@@ -474,7 +465,7 @@ sync() { :; }
 
     def test_warnings_come_before_the_first_write(self):
         t = SCRIPT.read_text()
-        read, shown = t.index('"$STOREPY" warnings "$WORK/layout.json"'), t.index("    show_warnings\n} | tee")
+        read, shown = t.index('"$STOREPY" warnings "$WORK/layout.json"'), t.index("confirm_screen | tee")
         self.assertLess(read, shown)
         self.assertLess(shown, t.index("STEP=done RESULT=DRY"))
         self.assertIn('for tg in "${DEGRADED[@]}" ${RESTORE:+"restore-$RESTORE"}; do opts+=(--tag "$tg")', t)
@@ -879,7 +870,7 @@ class Open(LibBase):
             self.assertNotIn(PASS_RIGHT, text)
             self.assertNotIn(PASS_WRONG, text)
         self.assertIn("--disk /dev/vda --disk /dev/vdb", calls)
-        self.assertIn("that passphrase doesn't open /dev/vda3 (try 2 of 3 next)", log)
+        self.assertIn("That passphrase doesn't open /dev/vda3 (try 2 of 3 next).", log)
 
     def test_one_passphrase_for_two_volumes(self):
         self.scenario(need={"/dev/vda3": PASS_RIGHT, "/dev/vdb1": PASS_RIGHT})
@@ -910,8 +901,8 @@ class Open(LibBase):
     def test_refusal_in_v1_words(self):
         self.scenario(refuse={"code": "log_replay", "dev": "/dev/vda2", "text": "an XFS log that isn't clean"})
         r = self.open_it("")
-        self.assertIn("REASON=/dev/vda2 wasn't shut down cleanly (its journal or log needs replaying); "
-                      "boot the installed system and shut it down properly first", r.stdout)
+        self.assertIn("REASON=the file system on /dev/vda2 wasn't shut down properly (its journal or log needs replaying).  "
+                      "Start this PC normally, shut it down properly, and try again", r.stdout)
 
     def test_words_cut_short(self):
         self.scenario(cut=True)
@@ -921,8 +912,8 @@ class Open(LibBase):
     def test_refusal_without_a_dev(self):
         self.scenario(refuse={"code": "two_roots", "dev": None, "text": "want one installed system, found 2: a, b"})
         r = self.open_it("")
-        self.assertIn("REASON=more than one installed system (want one installed system, found 2: a, b); "
-                      "bko-stick-backup handles one", r.stdout)
+        self.assertIn("REASON=more than one installed system was found on this PC's internal disks (want one installed system, "
+                      "found 2: a, b): this backs up a PC with one", r.stdout)
 
     def test_close_after_open(self):
         self.scenario(need={})

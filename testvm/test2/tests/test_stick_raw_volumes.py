@@ -311,7 +311,7 @@ class Shell(Base):
     def sh(self, snippet, stdin="", tty=False, **env):
         t, x = self.t, self.TEXT
         funcs = between(x, "# vol_size BYTES", "# partial_words: what a PARTIAL")
-        funcs += "".join(function(x, n) for n in ("estimate", "raw_room", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial", "restore_whys", "excl_bytes", "excl_text"))
+        funcs += "".join(function(x, n) for n in ("estimate", "raw_room", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial", "restore_whys", "excl_bytes", "excl_text", "result_lines"))
         funcs += between(x, "FITS=()\n", "# A new repository's estimate needs no password")
         if tty:
             funcs = funcs.replace("[[ -t 0 ]]", "true").replace("! -t 0 ]]", "1 == 2 ]]")

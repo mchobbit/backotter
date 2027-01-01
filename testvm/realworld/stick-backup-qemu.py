@@ -18,7 +18,7 @@ stick's root is in RAM; not in Q25 and Q26, whose restore the image's console
 started), and every run is driven over SSH with --password-file in the
 stick's RAM, or typed on the serial console (Q21-Q26).
 
-  Q6  a 4 GiB stick: refused for room, nothing written
+  Q6  a 4 GiB stick: refused as too small, nothing written
   Q7  a foreign partition 4 on the stick: refused, nothing written
   Q5  the LUKS guest (LUKS_GUEST_DIR, its disks as stacks-spike.py attaches them): its
       passphrase typed at the prompt (stdin piped from its file in the stick's RAM),
@@ -61,7 +61,7 @@ stick's RAM, or typed on the serial console (Q21-Q26).
       (Q21's stick): a snapshot added; "m" on the result screen returns to the
       menu; then a --dry-run on tty3 (a VT): the keyboard note is the line
       right before its password prompt (on ttyS0, in Q21, Q22 and Q24, none)
-  Q23 Q6's 4 GiB stick booted from the backup entry: "It may not fit", Stop on
+  Q23 an 8 GiB stick booted from the backup entry: "It may not fit", Stop on
       its list, before any password; the result screen, Enter shows the menu;
       nothing written
   Q24 "no" at the confirm screen of the run at boot: "YES wasn't typed",
@@ -319,6 +319,12 @@ ALL = ["Q6", "Q23", "Q7", "Q5", "Q21", "Q22", "Q24", "Q32", "Q25", "Q26", "Q27",
        "Q14", "Q9", "Q4", "Q11", "Q12", "Q20", "Q15", "Q10"]
 # bko-stick-backup's last line, after a PASS and a PARTIAL.
 DONE = "You can turn this PC off now, and then take the stick out."
+# After a bko-stick-backup over SSH: its exit status, then its log (the copy in RAM), which has
+# all that the screen doesn't: each command with its output, the steps' names, the estimate.
+RC_LOG = ("rc=$?; echo; echo '### the log'; cat \"$(ls -1td /run/backotter/stick-backup/*/run.log 2>/dev/null | head -n 1)\" "
+          "2>/dev/null; echo; echo rc=$rc")
+# bko-stick-backup's prompt for a password it knows (bko-stick-restore's: "The backup's password: ").
+OLD_PW = r"The password of this PC's backups on the stick: "
 # The console's screens (stick/layer/usr/lib/backotter/console, docs/design/stick-backup-boot.md).
 # [1-6]: item 6, "Restore this PC", is always shown since docs/design/boot-menu.md (OQ3; [1-5]
 # on a stick from before, when it held no backup); group 1 is the last item.  Since RT13 the
@@ -773,7 +779,7 @@ class VM:
             self.ssh(f"sudo sh -c 'umask 077; cat >{f}'", 30, check=True, input=pw)
 
     def tool(self, case: str, args: str, answer: str = "YES", timeout: int = 3600, env: str = "") -> tuple[int, str]:
-        r = self.root(f"printf '%s\\n' {sh_quote(answer)} | {env} bko-stick-backup {args}; echo rc=$?", timeout)
+        r = self.root(f"printf '%s\\n' {sh_quote(answer)} | {env} bko-stick-backup {args}; {RC_LOG}", timeout)
         out = r.stdout + r.stderr
         with open(f"{self.a.work}/{case}.out", "a") as f:
             f.write(f"### bko-stick-backup {args} (answer {answer})\n{out}\n")
@@ -1225,7 +1231,7 @@ def main() -> int:
     # Each case's files go as it ends (jan.done), each base after its last case.
     if case("Q6"):
         refused_case(a, res, "Q6", overlay(f"{w}/q6-stick.qcow2", f"{w}/small-base.qcow2"),
-                     overlay(f"{w}/q6-internal.qcow2", guest), r"it may not fit: ")
+                     overlay(f"{w}/q6-internal.qcow2", guest), r"this stick is too small for backups: it is 4\.0 GiB")
         jan.done(("Q6",), "q6-*.qcow2")
     if case("Q23"):
         q23(a, res, guest)
@@ -1293,7 +1299,7 @@ def main() -> int:
             vm.inject()
             before = vm.root(FINGERPRINT).stdout
             rc, out = vm.tool("Q1", "--dry-run --password-file /run/sbk-pw")
-            res.check("Q1", rc == 0 and "Dry run: nothing was written." in out and "will be CREATED" in out,
+            res.check("Q1", rc == 0 and "DRY RUN: every check is made." in out and "Partition 4 will be added to the stick" in out,
                       f"--dry-run says what it would do, exit {rc}")
             rc, out = vm.tool("Q1", "--password-file /run/sbk-pw", answer="no")
             res.check("Q1", rc == 1 and "YES wasn't typed" in out, f"answering no stops, exit {rc}")
@@ -1332,7 +1338,7 @@ def main() -> int:
             if "Q3" in cases:
                 rc, out = vm.tool("Q3", "--password-file /run/sbk-pw")
                 res.check("Q3", rc == 0 and "RESULT: PASS" in out and DONE in out, f"second run PASS, exit {rc}")
-                res.check("Q3", "Partition 4 is there already" in out and re.search(r"rustic-bko .* init$", out, re.M) is None,
+                res.check("Q3", "is this stick's.  The backups on it are kept." in out and re.search(r"rustic-bko .* init$", out, re.M) is None,
                           "reuses partition 4 and the repository (no init)")
                 n1 = snapshots(vm)
                 res.check("Q3", n1 == n0 + 1, f"snapshots {n0} -> {n1}")
@@ -1353,7 +1359,7 @@ def main() -> int:
             vm.root("printf 'YES\\n' | setsid nohup bko-stick-backup --password-file /run/sbk-pw >/run/q9.out 2>&1 &", 30)
             end = time.monotonic() + 900
             while time.monotonic() < end:
-                if "==== backing up" in vm.root("cat /run/q9.out", 30).stdout:
+                if "Saving this PC's files" in vm.root("cat /run/q9.out", 30).stdout:
                     time.sleep(8)
                     out = vm.root("cat /run/q9.out", 30).stdout
                     killed = "RESULT" not in out
@@ -1559,7 +1565,7 @@ def q11(a: argparse.Namespace, res: Results, guest: str) -> None:
         res.check("Q11", sec0 in r.stdout, "sector 0 is the image's after the stop")
         res.check("Q11", "sector0" in r.stdout and "gpt-before.sgdisk" in r.stdout, "the old GPT and sector 0 saved on BACKOTTER")
         out = first_run(vm, res, "Q11", "the rerun")
-        res.check("Q11", "finish the partition a stopped run left" in out, "the confirm screen names the unfinished partition")
+        res.check("Q11", "was left unfinished by a run that was stopped." in out, "the confirm screen names the unfinished partition")
     finally:
         vm.stop()
     vm = VM(a, "Q11-bios", [usb("stick", stick)], uefi=False)
@@ -1605,7 +1611,7 @@ def q12(a: argparse.Namespace, res: Results, guest: str) -> None:
         vm.wait_ssh()
         vm.inject()
         out = first_run(vm, res, "Q12", "--wipe-old-backups", "--wipe-old-backups")
-        res.check("Q12", "formatted OVER the OLD BACKUPS" in out, "the confirm screen names the wipe")
+        res.check("Q12", "the stick holds OLD BACKUPS where partition 4 goes.  It will be LOST." in out, "the confirm screen names the wipe")
     finally:
         vm.stop()
 
@@ -1680,7 +1686,7 @@ def q20(a: argparse.Namespace, res: Results, guest: str) -> None:
         vm.wait_ssh()
         vm.inject()
         out = first_run(vm, res, "Q20", "--wipe-old-backups", "--wipe-old-backups")
-        res.check("Q20", "formatted OVER the OLD BACKUPS" in out, "the confirm screen names the wipe")
+        res.check("Q20", "the stick holds OLD BACKUPS where partition 4 goes.  It will be LOST." in out, "the confirm screen names the wipe")
     finally:
         vm.stop()
 
@@ -1746,7 +1752,7 @@ def q13(a: argparse.Namespace, res: Results, guest: str) -> None:
                   "the boot replayed no journal (no \"recovery required\" in dmesg or on the console)")
         before = r.stdout.split()[-2] if r.stdout.split() else ""
         rc, out = vm.tool("Q13", "--password-file /run/sbk-pw")
-        res.check("Q13", rc == 1 and re.search(r"nvme\dn1p1 wasn't shut down cleanly", out) is not None,
+        res.check("Q13", rc == 1 and re.search(r"the file system on /dev/nvme\dn1p1 wasn't shut down properly", out) is not None,
                   f"refused, naming the data partition, exit {rc}")
         res.check("Q13", "Nothing was written" in out, "says nothing was written")
         after = vm.root(f"sha256sum {part}", 60).stdout.split()
@@ -1918,18 +1924,20 @@ def q19(a: argparse.Namespace, res: Results, guest: str) -> None:
 
 
 def serial_vm(a: argparse.Namespace, case: str, name: str, base: str, stick_base: str, entry: str,
-              internal: str) -> tuple[VM, str]:
+              internal: str, size: str = "") -> tuple[VM, str]:
     """BASE, an overlay of STICK_BASE whose GRUB entry is ENTRY, and the stick, an overlay of
     BASE, booted with INTERNAL, the serial console watched and typed on.  Returns the VM and
-    the stick."""
+    the stick.  SIZE: the stick's, when larger than STICK_BASE."""
     set_entry(a, overlay(base, stick_base), entry)
+    if size:
+        qimg("resize", "-q", base, size)
     stick = overlay(base.replace("-base.qcow2", "-stick.qcow2"), base)
     return VM(a, name, [usb("stick", stick), nvme(internal)], serial=True), stick
 
 
 def type_password(vm: VM, twice: bool) -> None:
     """The password at bko-stick-backup's prompts, over the serial console."""
-    vm.expect(r"New password: " if twice else r"The backup's password: ", timeout=600)
+    vm.expect(r"New password: " if twice else OLD_PW, timeout=600)
     vm.type(PW + "\n")
     if twice:
         vm.expect(r"The same again: ", timeout=60)
@@ -2014,7 +2022,7 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
     set_entry(a, q22stick, ENTRY_RESCUE_SERIAL)
     vm = VM(a, "Q22", [usb("stick", q22stick), nvme(internal)], serial=True)
     try:
-        i, m = vm.expect(MENU, r"New password: |The backup's password: ", timeout=900)
+        i, m = vm.expect(MENU, r"New password: |" + OLD_PW, timeout=900)
         if not res.check("Q22", i == 0, "the rescue entry shows the menu and starts no run"):
             return
         res.check("Q22", "5) Back up this PC to this stick" in vm.since(0), "item 5 is on the menu")
@@ -2031,7 +2039,7 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
         out = vm.since(mark)
         save_out(a, "Q22", "the serial console, item 5 to the result screen", out)
         res.check("Q22", i == 0 and "RESULT: PASS" in out and DONE in out, "item 5's run PASSes, then the result screen")
-        res.check("Q22", "Partition 4 is there already" in out, "it adds a snapshot to partition 4")
+        res.check("Q22", "is this stick's.  The backups on it are kept." in out, "it adds a snapshot to partition 4")
         res.check("Q22", KEYBOARD not in out, "no keyboard note on ttyS0")
         n1 = snapshots(vm)
         res.check("Q22", n0 >= 1 and n1 == n0 + 1, f"snapshots {n0} -> {n1}")
@@ -2041,10 +2049,10 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
         # On a VT the note comes right before the prompt: a --dry-run with tty3 as its
         # terminal (no one logs in there), its screen read from /dev/vcs3, then stopped.
         r = vm.root("setsid bash -c 'exec </dev/tty3 >/dev/tty3 2>&1; exec bko-stick-backup --dry-run' & p=$!; "
-                    "for i in $(seq 120); do grep -aqF \"The backup's password:\" /dev/vcs3 2>/dev/null && break; "
+                    "for i in $(seq 120); do grep -aqF \"The password of this PC's backups\" /dev/vcs3 2>/dev/null && break; "
                     "sleep 1; done; tr -s ' ' </dev/vcs3; echo; kill $p; wait $p; echo stopped=$?", 300)
         screen = r.stdout
-        k, pw = screen.find(KEYBOARD), screen.find("The backup's password:")
+        k, pw = screen.find(KEYBOARD), screen.find("The password of this PC's backups")
         res.check("Q22", 0 <= k < pw and not screen[k + len(KEYBOARD):pw].strip(),
                   "on tty3 (a VT) the keyboard note is the line right before the password prompt")
     finally:
@@ -2052,11 +2060,12 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
 
 
 def q23(a: argparse.Namespace, res: Results, guest: str) -> None:
-    """Q6's 4 GiB stick from the backup entry: the room refusal, at a terminal (where
+    """An 8 GiB stick from the backup entry: the room refusal, at a terminal (where
     bko-stick-backup asks what to leave out: Stop), then the menu; nothing written."""
     w = a.work
     internal = overlay(f"{w}/q23-internal.qcow2", guest)
-    vm, stick = serial_vm(a, "Q23", "Q23", f"{w}/q23-base.qcow2", f"{w}/small-base.qcow2", ENTRY_BACKUP_SERIAL, internal)
+    vm, stick = serial_vm(a, "Q23", "Q23", f"{w}/q23-base.qcow2", f"{w}/small-base.qcow2", ENTRY_BACKUP_SERIAL, internal,
+                          size="8G")
     try:
         i, _ = vm.expect(r"It may not fit: ", MENU, FAIL_SCREEN, timeout=900)
         if not res.check("Q23", i == 0, "started at boot, it finds the stick hasn't room, and asks before anything else"):
@@ -2069,7 +2078,7 @@ def q23(a: argparse.Namespace, res: Results, guest: str) -> None:
         out = vm.since(0)
         save_out(a, "Q23", "the serial console, boot to the result screen", out)
         res.check("Q23", i == 0 and "STOPPED: you chose to stop" in out
-                  and "Nothing was written: the stick and the internal disks are as they were." in out,
+                  and "Nothing was written: the stick and this PC's disks are as they were." in out,
                   "the reason, \"nothing was written\", then \"Enter: menu   r: reboot   p: power off\"")
         vm.type("\n")
         i, _ = vm.expect(MENU, r"New password: ", timeout=60)
@@ -2297,7 +2306,7 @@ def q32(a: argparse.Namespace, res: Results) -> None:
         vm.root("printf 'YES\\n' | setsid nohup bko-stick-backup --password-file /run/sbk-pw >/run/q32.out 2>&1 &", 30)
         end = time.monotonic() + 900
         while time.monotonic() < end:
-            if "==== backing up" in vm.root("cat /run/q32.out", 30).stdout:
+            if "Saving this PC's files" in vm.root("cat /run/q32.out", 30).stdout:
                 time.sleep(5)
                 out = vm.root("cat /run/q32.out", 30).stdout
                 killed = "RESULT" not in out
@@ -2786,7 +2795,7 @@ def q33(a: argparse.Namespace, res: Results) -> None:
     internal = overlay(f"{w}/q33-internal.qcow2", a.guest)
     freeze = r"""
 for i in $(seq 9000); do
-    grep -q '==== checking the backup' /run/q33.out 2>/dev/null && break
+    grep -q 'Checking the backup' /run/q33.out 2>/dev/null && break
     sleep 0.1
 done
 kill -STOP $(ps -eo pid=,args= | awk '$3 == "/usr/local/bin/bko-stick-backup" || $2 ~ /rustic-bko$/ { print $1 }')
@@ -2842,7 +2851,7 @@ def q14(a: argparse.Namespace, res: Results, stick: str, internal: str) -> None:
         vm.inject()
         vm.root("printf 'YES\\n' | setsid nohup bko-stick-backup --password-file /run/sbk-pw >/run/q14.out 2>&1 &", 30)
         end = time.monotonic() + 900
-        while time.monotonic() < end and "==== backing up" not in vm.root("cat /run/q14.out", 30).stdout:
+        while time.monotonic() < end and "Saving this PC's files" not in vm.root("cat /run/q14.out", 30).stdout:
             time.sleep(2)
         rc, out = vm.tool("Q14", "--dry-run --password-file /run/sbk-pw")
         res.check("Q14", rc == 2 and "another run of bko-stick-backup, bko-stick-restore or bko-realworld-1a is going" in out,
@@ -2985,7 +2994,7 @@ def restore_key_args(gdir: str) -> str:
 def feed_tool(vm: VM, case: str, who: str, args: str, feed: str, timeout: int = 7200) -> tuple[int, str]:
     """FEED (a shell command: its output is bko-stick-backup's stdin; file paths only, never
     a passphrase) | bko-stick-backup ARGS, as root over SSH; its exit status and output."""
-    r = vm.root(f"{feed} | bko-stick-backup {args}; echo rc=$?", timeout)
+    r = vm.root(f"{feed} | bko-stick-backup {args}; {RC_LOG}", timeout)
     out = r.stdout + r.stderr
     with open(f"{vm.a.work}/{case}.out", "a") as f:
         f.write(f"### {who}: {feed} | bko-stick-backup {args}\n{out}\n")
@@ -3603,10 +3612,10 @@ def q38(a: argparse.Namespace, res: Results) -> None:
     luks = os.path.abspath(a.luks_dir)
     lg = os.path.basename(luks.rstrip("/"))
     stack_run(a, res, case, "rocky10-lvm", label="rocky10-lvm-dirtylog", expect="REFUSED",
-              refusal=r"wasn't shut down cleanly \(its journal or log needs replaying\)",
+              refusal=r"wasn't shut down properly \(its journal or log needs replaying\)",
               prep=lambda b: prep_boot(a, res, case, "rocky10-lvm-dirtylog", b, DIRTY_XFS, "dirty", cut=True))
     stack_run(a, res, case, "fedora44", label="fedora44-logtree", expect="REFUSED",
-              refusal=r"wasn't shut down cleanly \(its journal or log needs replaying\)",
+              refusal=r"wasn't shut down properly \(its journal or log needs replaying\)",
               prep=lambda b: prep_boot(a, res, case, "fedora44-logtree", b, BTRFS_LOGTREE, "logtree", cut=True,
                                        landed=logtree_landed))
     stack_run(a, res, case, lg, gdir=luks, label=f"{lg}-tpmonly", expect="REFUSED",
@@ -3647,7 +3656,7 @@ def q38(a: argparse.Namespace, res: Results) -> None:
                                                     ROOT_RUN_FILE.replace("$MORE", ""), "onrun", cut=False))
     if out:
         res.check(case, facts.get("absent") is False, "ubuntu26-raid-onrun: the root's /run/bko-q38-onrun is in the snapshot")
-        res.check(case, re.search(r"^Also backed up, since the machine boots from it: /dev/\S+ at /run/bko-esp/", out, re.M)
+        res.check(case, re.search(r"^  /dev/\S+ at /run/bko-esp/", out, re.M)
                   is not None, "ubuntu26-raid-onrun: the ESP copies backed up at /run/bko-esp")
 
 
@@ -3669,7 +3678,7 @@ def q39(a: argparse.Namespace, res: Results) -> None:
     stick = overlay(f"{w}/q39-stick.qcow2", base)
     vm = VM(a, case, [usb("stick", stick)] + [bkos(i, p) for i, p in run.items()], serial=True)
     try:
-        i, _ = vm.expect(MENU, r"New password: |The backup's password: |Passphrase for ", timeout=900)
+        i, _ = vm.expect(MENU, r"New password: |" + OLD_PW + r"|Passphrase for ", timeout=900)
         if not res.check(case, i == 0, "the rescue entry shows the menu and starts no run"):
             return
         if not res.check(case, vm.wait_ssh(), "the stick answers over SSH"):
@@ -4750,7 +4759,7 @@ def q44(a: argparse.Namespace, res: Results, restore: bool = False) -> None:
                            more=" --leave-out rawvg/snap", stick_base=base)
     if facts:
         res.check(case, "excluded:rawvg/snap" in (facts.get("tags") or []), f"{g}: tagged excluded:rawvg/snap")
-        res.check(case, re.search(r"rawvg/snap .*is NOT in the backup: a restore gives it back EMPTY", out) is not None,
+        res.check(case, re.search(r"the volume rawvg/snap .*: you left it out, and a restore gives it back EMPTY", out) is not None,
                   f"{g}: the last line names it")
     if not restore:
         return

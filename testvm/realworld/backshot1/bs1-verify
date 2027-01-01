@@ -718,11 +718,20 @@ fit=$(sed -n 's/^# .*: fitted with --fit-largest \([0-9]*\)%: .*/\1/p' "$ATTEMPT
 # label (mybig512, another testbed's) looks for that one, so its passphrase
 # is typed here until bs1-adopt runs from this drive: no fault of the restore,
 # and no pass.  By its own record; with no label to read there, as ever.
+# Where the stick has a key partition with that label (backshot1 key-part),
+# the system finds its key there: then it must have.
+# key_part_here LABEL: the drive's own disk has an XFS so labelled.
+key_part_here() {
+    local stick
+    [[ -z $FREEBSD ]] && stick=$(backup_disk "$disk") &&
+        lsblk -nrpo LABEL,FSTYPE "/dev/$stick" 2>/dev/null | grep -qxF "$1 xfs"
+}
 if [[ $(head -n 1 "$RUN/baseline/unlock.txt" 2>/dev/null) == drive:* ]]; then
     unlock_now=$(unlock_mode "$disk")
     printf '%s\n' "$unlock_now" >"$ATTEMPT/unlock-after.txt"
     other=$(luks_rec label) || other=
     [[ $other != "$BACKUP_LABEL" ]] || other=
+    [[ -z $other ]] || ! key_part_here "$other" || other=
     # FreeBSD family F (D7): the loader's local.lua says in kenv bs1.unlock
     # that it found the drive's key.
     vol=LUKS

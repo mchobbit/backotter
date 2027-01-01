@@ -71,7 +71,11 @@ REALWORLD = BS1_DIR.parent
 
 LANES = ("x13", "a100", "g3")
 HALVES_OK = {"library": (["A", "B"], ["A"]), "bootstrap": (["I", "R"], ["I", "R", "B"])}
-UNLOCKS = ("none", "drive", "own", "attended", "mybig512-label")
+UNLOCKS = ("none", "drive", "own", "attended", "mybig512-label", "mybig512-xfs")
+# What drive-label makes of the lane's drive for a row; "own" for every other unlock.
+# mybig512-label takes the drive as it is, ext4, or the stick's key partition where there is one (then
+# mybig512-xfs, as a stick has one LABEL=mybig512); mybig512-xfs is a row that needs the key partition.
+LABELS = {"mybig512-label": "mybig512", "mybig512-xfs": "mybig512-xfs"}
 XIDS = {"luks-uuid", "zpool", "zfs-keystore", "selinux", "plan-fresh", "plan-rlm", "check-boot",
         "deployments", "pve", "zbm-bes", "snapper", "subvols", "default-subvol",
         "boot-entries-initrd", "ukis", "nixos-gen", "efibootmgr", "recovery", "ro-root",
@@ -90,7 +94,7 @@ MUTATING = {"bootstrap", "phase1", "to-stick", "phase2", "reboot", "restart", "a
 # a wait for an installer may run again, but not on another controller's testbed.
 CLAIMED = MUTATING | {"tools", "format-lane", "release-drive", "verify", "check-boot", "reboot-other",
                       "wait-install", "hold", "drive-guard", "phase1-offline", "verify-disk", "boot-check",
-                      "cycle-offline"}
+                      "cycle-offline", "key-part"}
 # The steps after whose failure (or whose interruption) a backup, a restore or
 # an installer may still run on the testbed, with nobody waiting for it.
 MAY_RUN_ON = {"bootstrap", "wait-install", "phase1", "phase2", "cycle"}
@@ -1244,7 +1248,11 @@ class Lane:
         self.row = None
 
     def row_body(self, row, ctx):
-        want = "mybig512" if row["unlock"] == "mybig512-label" else "own"
+        want = LABELS.get(row["unlock"], "own")
+        if want == "mybig512":
+            r = self.do("drive-label", ["status"], label="label", conf=self.own_conf)
+            if r["rc"] == 0 and r["kv"].get("KEYPART"):
+                want = "mybig512-xfs"
         r = self.do("drive-label", [want], label="label", conf=self.own_conf)
         if r["rc"] != 0:
             raise Park("label", r["log"], f"drive-label {want}: exit {r['rc']}: {r['last']}")
@@ -1639,7 +1647,7 @@ class Lane:
         self.stage("host", label="I.stage")
         self.must("adopt")
         self.restart(row, typed=row["unlock"] == "attended")
-        self.unlock_is({"mybig512-label": "drive"}.get(row["unlock"], row["unlock"]))
+        self.unlock_is("drive" if row["unlock"] in LABELS else row["unlock"])
         return None
 
 
@@ -1781,7 +1789,7 @@ def controller_check(doc, lanes, queues, awake=True):
     if repo:
         want.append(("rest-password", "the REST login's password, printf '%s', no newline (README, \"Network repository\")"))
     old_run = lambda r: r["kind"] == "library" and r.get("import") == "copy"   # noqa: E731
-    if any(r.get("unlock") == "mybig512-label" or r.get("attended") and old_run(r) for r in rows):
+    if any(r.get("unlock") in LABELS or r.get("attended") and old_run(r) for r in rows):
         want.append(("mybig512-disk-passphrase", "bs1-import-library copies it from mybig512's keys/"))
     for f, how in want:
         p = k / f

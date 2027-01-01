@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-27",
+ "updated": "2027-01-01",
  "about": "BackShot1All's queue (docs/design/bs1-all.md, 'rows.json'). Order within a lane is run order. Rows with 'waiting' are skipped.",
  "lanes": {
   "x13": {
@@ -200,19 +200,18 @@
    "run": "void-20261119-133257",
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
-   "attended": true,
-   "unlock": "attended",
+   "attended": false,
+   "unlock": "mybig512-xfs",
    "extra_checks": [
     "zpool",
     "zbm-bes"
    ],
    "est_min": 25,
-   "notes": "Typed once, at A's restored boot: the run's ZFSBootMenu hook mounts the drive as xfs (mybig512 was xfs), and the lane's drive is ext4 (2027-01-01). Needs the a100's own key to be mybig512's, as it is: phase2 refuses another than the backup's /etc/zfs/zroot.key. A only: the backup, from before phase 1 refused it, has no files of the other BE, void-6.18, which comes back empty; and phase 1 would refuse B for that BE. The older BE isn't booted (Decision 4).",
-   "mode": "steps",
+   "notes": "The run's own unlock mounts LABEL=mybig512 as XFS, as mybig512 was: it needs the stick's key partition (backshot1 key-part; 2027-01-01). A only: the backup, from before phase 1 refused it, has no files of the other BE, void-6.18, which comes back empty; and phase 1 would refuse B for that BE. The older BE isn't booted (Decision 4).",
+   "mode": "cycle",
    "halves": [
     "A"
    ],
-   "prompts": 1,
    "table_row": 14,
    "import": "copy"
   },
@@ -247,12 +246,12 @@
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
    "attended": false,
-   "unlock": "mybig512-label",
+   "unlock": "mybig512-xfs",
    "extra_checks": [
     "luks-uuid"
    ],
    "est_min": 30,
-   "notes": "Not in the old table (A100 pass 2026-11-27); the pika bootstrap's library row. est. default. The run is 070909, the newest whose restore passed (2026-11-27, RESULT: PASS at 07:20 and 07:27); 064355 is not on mybig512 (dry-run 2026-12-14).",
+   "notes": "Not in the old table (A100 pass 2026-11-27); the pika bootstrap's library row. est. default. The run is 070909, the newest whose restore passed (2026-11-27, RESULT: PASS at 07:20 and 07:27); 064355 is not on mybig512 (dry-run 2026-12-14). The run's own unlock mounts LABEL=mybig512 as XFS, as mybig512 was: it needs the stick's key partition (backshot1 key-part; 2027-01-01).",
    "mode": "cycle",
    "halves": [
     "A",
@@ -269,13 +268,13 @@
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
    "attended": false,
-   "unlock": "mybig512-label",
+   "unlock": "mybig512-xfs",
    "extra_checks": [
     "luks-uuid",
     "plan-fresh"
    ],
    "est_min": 20,
-   "notes": "",
+   "notes": "The run's own unlock mounts LABEL=mybig512 as XFS, as mybig512 was: it needs the stick's key partition (backshot1 key-part; 2027-01-01).",
    "mode": "cycle",
    "halves": [
     "A",
@@ -293,12 +292,12 @@
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
    "attended": false,
-   "unlock": "mybig512-label",
+   "unlock": "mybig512-xfs",
    "extra_checks": [
     "luks-uuid"
    ],
    "est_min": 45,
-   "notes": "489k files.",
+   "notes": "489k files. The run's own unlock mounts LABEL=mybig512 as XFS, as mybig512 was: it needs the stick's key partition (backshot1 key-part; 2027-01-01).",
    "mode": "cycle",
    "halves": [
     "A",
@@ -341,10 +340,10 @@
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
    "attended": false,
-   "unlock": "mybig512-label",
+   "unlock": "mybig512-xfs",
    "extra_checks": [],
    "est_min": 40,
-   "notes": "",
+   "notes": "Unlocked from mybig512 as XFS; whether the kernel's prebuilt initramfs has ext4 isn't known (root is XFS): the stick's key partition (backshot1 key-part; 2027-01-01) is what the run had.",
    "mode": "cycle",
    "halves": [
     "A",
@@ -431,12 +430,12 @@
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
    "attended": false,
-   "unlock": "mybig512-label",
+   "unlock": "mybig512-xfs",
    "extra_checks": [
     "luks-uuid"
    ],
    "est_min": 25,
-   "notes": "",
+   "notes": "The run's own unlock mounts LABEL=mybig512 as XFS, as mybig512 was: it needs the stick's key partition (backshot1 key-part; 2027-01-01).",
    "mode": "cycle",
    "halves": [
     "A",
@@ -454,12 +453,12 @@
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
    "attended": false,
-   "unlock": "mybig512-label",
+   "unlock": "mybig512-xfs",
    "extra_checks": [
     "recovery"
    ],
    "est_min": 25,
-   "notes": "L's RESULT said FAIL: 1 checks (depmod/kernelstub mtimes), expected since db0873c.",
+   "notes": "L's RESULT said FAIL: 1 checks (depmod/kernelstub mtimes), expected since db0873c. The run's own unlock mounts LABEL=mybig512 as XFS, as mybig512 was: it needs the stick's key partition (backshot1 key-part; 2027-01-01).",
    "mode": "cycle",
    "halves": [
     "A",
@@ -477,12 +476,12 @@
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
    "attended": false,
-   "unlock": "mybig512-label",
+   "unlock": "mybig512-xfs",
    "extra_checks": [
     "luks-uuid"
    ],
    "est_min": 30,
-   "notes": "",
+   "notes": "The run's own unlock mounts LABEL=mybig512 as XFS, as mybig512 was: it needs the stick's key partition (backshot1 key-part; 2027-01-01).",
    "mode": "cycle",
    "halves": [
     "A",
@@ -500,10 +499,10 @@
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
    "attended": false,
-   "unlock": "mybig512-label",
+   "unlock": "mybig512-xfs",
    "extra_checks": [],
    "est_min": 20,
-   "notes": "",
+   "notes": "The run's own unlock mounts LABEL=mybig512 as XFS, as mybig512 was: it needs the stick's key partition (backshot1 key-part; 2027-01-01).",
    "mode": "cycle",
    "halves": [
     "A",
@@ -521,12 +520,12 @@
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
    "attended": false,
-   "unlock": "mybig512-label",
+   "unlock": "mybig512-xfs",
    "extra_checks": [
     "subvols"
    ],
    "est_min": 20,
-   "notes": "",
+   "notes": "The run's own unlock mounts LABEL=mybig512 as XFS, as mybig512 was: it needs the stick's key partition (backshot1 key-part; 2027-01-01).",
    "mode": "cycle",
    "halves": [
     "A",
@@ -544,10 +543,10 @@
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
    "attended": false,
-   "unlock": "mybig512-label",
+   "unlock": "mybig512-xfs",
    "extra_checks": [],
    "est_min": 20,
-   "notes": "",
+   "notes": "The run's own unlock mounts LABEL=mybig512 as XFS, as mybig512 was: it needs the stick's key partition (backshot1 key-part; 2027-01-01).",
    "mode": "cycle",
    "halves": [
     "A",
@@ -1073,13 +1072,13 @@
    "origin_serial": "214532A60C34",
    "lane": "x13",
    "attended": false,
-   "unlock": "mybig512-label",
+   "unlock": "mybig512-xfs",
    "extra_checks": [
     "nixos-gen",
     "luks-uuid"
    ],
    "est_min": 36,
-   "notes": "Full A+B (Decision 1); older generations not booted (Decision 4).",
+   "notes": "Full A+B (Decision 1); older generations not booted (Decision 4). The backup's initrd, which the restore puts back as it is, was built with XFS for the key drive (boot.initrd.supportedFilesystems, root is XFS too), not ext4: it needs the stick's key partition (backshot1 key-part; 2027-01-01).",
    "mode": "cycle",
    "halves": [
     "A",
@@ -1097,13 +1096,13 @@
    "origin_serial": "214532A60C34",
    "lane": "x13",
    "attended": false,
-   "unlock": "mybig512-label",
+   "unlock": "mybig512-xfs",
    "extra_checks": [
     "luks-uuid",
     "plan-fresh"
    ],
    "est_min": 30,
-   "notes": "",
+   "notes": "The run's own unlock mounts LABEL=mybig512 as XFS, as mybig512 was: it needs the stick's key partition (backshot1 key-part; 2027-01-01).",
    "mode": "cycle",
    "halves": [
     "A",

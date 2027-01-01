@@ -118,6 +118,11 @@ default.  g3 is the former farm host choubox, out of the farm since
 2026-12-13, its data saved on Bigfoot.  "Cleared for wiping" isn't a request:
 no testbed is run on until the user asks for a run there.
 
+g3 is for hands-free runs only (user, 2026-12-31): its external screen can't be
+relied on, so no run that needs a passphrase typed, and no system's first
+restore (bs1-all.md, "g3 is hands-free only").  Asked for one, say so and ask
+which other testbed.
+
 It may name an OS and layout: "Run BackShot1 on x13 for Debian 13 with LUKS
 and XFS root".  The session checks holt/README.md's list of supported systems,
 then takes the first of:
@@ -4098,7 +4103,7 @@ says how many.
   its stick in one of its own ports (never a hub), no other USB stick,
   nobody else's session on them; the controller on power (Bigfoot's UPS).  Then they type a
   passphrase when a push asks (an old library run's is mybig512's, a
-  bootstrap's the testbed's own; about 7 on a100, 8 on x13 and 7 on g3), and
+  bootstrap's the testbed's own; about 7 on a100, 8 on x13, none on g3), and
   boot a stick (F12; g3: Esc as the stick leaves) when a lane shows no
   system.
 
@@ -4447,7 +4452,8 @@ nothing.
 `judge.py` knows what two boots of one virtual machine may differ in.  A real
 machine changes more that isn't the layout's, and `bs1-layout` takes that out
 of both dumps first, by a rule each (`RULES`), saying which it used
-(`allowed: ...`): mounts of other drives; a disk with another kernel name; the
+(`allowed: ...`): mounts of other drives, and the dump's warning that they
+aren't in the backup; a disk with another kernel name; the
 other testbed's names; the firmware's own `UEFI OS` entry, and on FreeBSD the
 stick's; what a systemd-boot left in the firmware (`LoaderSystemToken`,
 `LoaderConfigTimeout`); a source that ran an older kernel or loader than the

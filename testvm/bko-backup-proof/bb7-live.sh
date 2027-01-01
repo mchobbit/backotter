@@ -167,7 +167,7 @@ phase_live() {
     else
         bad "setup: what it left isn't as a finished setup leaves it (logs/bb7-after-setup.txt): words '$(sv words)' sums '$(sv sums)' same '$(sv same-as-source)' link '$(sv link)' keys '$(sv keys)' snaps '$(sv snaps)' made '$(sv made)' cron '$(sv cron)'"
     fi
-    if [[ $(sv timer-enabled) == enabled && $(sv timer-active) == active && $(sv timer-listed) == 1 && $(sv unit) == *"ExecStart=/usr/local/lib/backotter/bko-backup run"* && $(sv timer) == *"Persistent=true"* ]]; then
+    if [[ $(sv timer-enabled) == enabled && $(sv timer-active) == active && $(sv timer-listed) == 1 && $(sv unit) == *"ExecStart=/usr/bin/env /usr/local/lib/backotter/bko-backup run"* && $(sv timer) == *"Persistent=true"* ]]; then
         ok "timer: bko-backup.timer enabled, active and listed (next $(sv timer-next)); $(sv unit); $(sv timer)"
     else
         bad "timer: enabled '$(sv timer-enabled)', active '$(sv timer-active)', listed '$(sv timer-listed)', unit '$(sv unit)', timer '$(sv timer)'"

@@ -1,6 +1,7 @@
-//! BIP39's English word list, for the recovery key screen's completion
-//! (rescue-screens.md, "Recovery key"): a word filled in after four
-//! letters, and a word that can't be on the list named as it is typed.
+//! BIP39's English word list, for the recovery key screen
+//! (rescue-screens.md, "Recovery key"): there a word is completed from its
+//! first four letters, and one that can't be on the list is named as it is
+//! typed.
 //!
 //! The list isn't secret and is fixed by BIP39.  holt-json.md's open
 //! question 9 (where bko-rescue gets it) is unanswered; this takes the
@@ -31,10 +32,10 @@ pub fn list() -> &'static [&'static str] {
 
 /// The words starting with `prefix` (lower case a-z).
 pub fn starting(prefix: &str) -> &'static [&'static str] {
-    let l = list();
-    let from = l.partition_point(|w| *w < prefix);
-    let to = from + l[from..].iter().take_while(|w| w.starts_with(prefix)).count();
-    &l[from..to]
+    // In alphabetical order they are neighbours, from where `prefix` itself would be.
+    let words = list();
+    let rest = &words[words.partition_point(|w| *w < prefix)..];
+    &rest[..rest.partition_point(|w| w.starts_with(prefix))]
 }
 
 /// What the letters typed so far say.
@@ -52,21 +53,20 @@ pub enum Typed {
     Partial,
 }
 
+/// What `letters` say.  They must be lower case, as the list is: `ACT` is
+/// `Unknown`.
 pub fn typed(letters: &str) -> Typed {
+    // autorewritten
     if letters.is_empty() {
         return Typed::Empty;
     }
-    let ws = starting(letters);
-    if ws.is_empty() {
-        return Typed::Unknown;
+    match starting(letters) {
+        [] => Typed::Unknown,
+        // A word comes before the longer ones it starts (`act`, `action`).
+        [first, ..] if *first == letters => Typed::Whole(first),
+        [only] if letters.len() >= UNIQUE => Typed::Completes(only),
+        _ => Typed::Partial,
     }
-    if let Some(w) = ws.iter().find(|w| **w == letters) {
-        return Typed::Whole(w);
-    }
-    if letters.len() >= UNIQUE && ws.len() == 1 {
-        return Typed::Completes(ws[0]);
-    }
-    Typed::Partial
 }
 
 /// The word a typed word stands for, as bko-holt reads it: the word
@@ -83,37 +83,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_list_is_bip39s_and_holts() {
-        let l = list();
-        assert_eq!(l.len(), 2048);
-        assert!(l.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
-        assert!(l.iter().all(|w| (3..=WORD_MAX).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_lowercase())));
-        // Unique in their first four letters.
-        let mut fours: Vec<&str> = l.iter().map(|w| &w[..w.len().min(UNIQUE)]).collect();
-        fours.dedup();
-        assert_eq!(fours.len(), 2048);
-        assert_eq!((l[0], l[2047]), ("abandon", "zoo"));
-        // The copy is holt's own (D2: shared, never edited apart).
+    fn the_copy_is_holts() {
+        // D2: shared, never edited apart.
+        let copy = include_str!("bip39-english.txt");
         let holt = concat!(env!("CARGO_MANIFEST_DIR"), "/../holt/src/bip39-english.txt");
         match std::fs::read_to_string(holt) {
-            Ok(h) => assert_eq!(h, LIST_TEXT, "src/bip39-english.txt isn't holt's: copy holt/src/bip39-english.txt"),
-            Err(e) => eprintln!("{holt}: {e}: the copy isn't compared (build from a repo-shaped tree with holt/src to)"),
+            Ok(h) => assert!(h == copy, "the list isn't holt's: copy holt/src/bip39-english.txt over it"),
+            Err(e) => eprintln!("{holt}: {e}: the copy isn't compared (it needs a repo-shaped tree)"),
         }
     }
 
     #[test]
-    fn completion_and_unknown_words() {
-        assert_eq!(typed(""), Typed::Empty);
-        assert_eq!(typed("ribb"), Typed::Completes("ribbon"));
-        assert_eq!(typed("ri"), Typed::Partial);
-        assert_eq!(typed("rib"), Typed::Whole("rib"), "a word, and the start of ribbon");
-        assert_eq!(typed("act"), Typed::Whole("act"), "a whole word that starts longer ones");
-        assert_eq!(typed("zoo"), Typed::Whole("zoo"));
-        assert_eq!(typed("harvest"), Typed::Whole("harvest"));
-        assert_eq!(typed("quax"), Typed::Unknown);
-        assert_eq!(typed("ribbx"), Typed::Unknown);
-        assert_eq!(complete("harv"), Some("harvest"));
-        assert_eq!(complete("tha"), None, "thank, that: not a word yet");
-        assert_eq!(starting("tha"), &["thank", "that"]);
+    fn the_list_and_the_keys_length_are_bip39s() {
+        let l = list();
+        assert_eq!((l.len(), l[0], l[2047]), (2048, "abandon", "zoo"), "how many, first, last");
+        for pair in l.windows(2) {
+            assert!(pair[0] < pair[1], "{pair:?}: sorted, no duplicates");
+        }
+        for w in l {
+            assert!(w.len() >= 3 && w.bytes().all(|b| b.is_ascii_lowercase()), "{w:?}: 3 or more of a-z");
+        }
+        assert_eq!(l.iter().map(|w| w.len()).max(), Some(WORD_MAX), "the longest word");
+        assert_eq!(COUNT, 12, "128 bits and 4 of checksum, 11 bits a word");
+    }
+
+    #[test]
+    fn every_word_can_be_typed_whole_or_by_its_first_four_letters() {
+        for w in list() {
+            assert_eq!(typed(w), Typed::Whole(w), "{w}");
+            assert_eq!(complete(w), Some(*w), "{w}");
+            let four = &w[..w.len().min(UNIQUE)];
+            assert_eq!(complete(four), Some(*w), "{four}");
+        }
+    }
+
+    #[test]
+    fn what_the_letters_say() {
+        for (letters, want) in [
+            ("", Typed::Empty),
+            ("ri", Typed::Partial),
+            ("rib", Typed::Whole("rib")), // and the start of ribbon
+            ("ribb", Typed::Completes("ribbon")),
+            ("ribbo", Typed::Completes("ribbon")),
+            ("ribbx", Typed::Unknown),
+            ("ribbons", Typed::Unknown),
+            ("act", Typed::Whole("act")), // and the start of action, actor, actress, actual
+            ("rhy", Typed::Partial),      // rhythm alone, but three letters
+            ("zx", Typed::Unknown),
+            ("aaaa", Typed::Unknown), // before the first word
+            ("zzzz", Typed::Unknown), // after the last
+            ("ACT", Typed::Unknown),
+            (" ", Typed::Unknown),
+            ("act ", Typed::Unknown),
+            ("\u{e9}tat", Typed::Unknown),
+        ] {
+            assert_eq!(typed(letters), want, "{letters:?}");
+        }
+        for no_word_yet in ["", "ri", "rhy", "quax"] {
+            assert_eq!(complete(no_word_yet), None, "{no_word_yet:?}");
+        }
+    }
+
+    #[test]
+    fn words_starting_with() {
+        for (prefix, want) in [
+            ("", list()),
+            ("x", &[]),
+            ("z", &["zebra", "zero", "zone", "zoo"]),
+            ("zoo", &["zoo"]),
+            ("tha", &["thank", "that"]),
+            ("act", &["act", "action", "actor", "actress", "actual"]),
+        ] {
+            assert_eq!(starting(prefix), want, "{prefix:?}");
+        }
     }
 }

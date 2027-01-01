@@ -1487,7 +1487,7 @@ fn luks_key_file_behind_a_link() {
     // warning once --key-file's key opens the container (as the note for
     // a link the dump found), else fails the step, nothing changed
     // (keylink's `scripts_under_sh`; the plan's own step under sh, with
-    // crypttab's key-slot= too: load's `a_key_file_key_step_under_sh`).
+    // crypttab's key-slot= too: commands/tests/keys.rs's `a_key_step_...`).
     let (_, problems, _, _, bt) = plan(
         "/etc/keys/root.key",
         "luks",

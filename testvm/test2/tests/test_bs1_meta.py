@@ -274,6 +274,25 @@ class Known(Case):
         for rel in (f"{d}/x.journal", f"{d}/system@1.journal", "var/log/system.journal", "var/lib/x/system.journal"):
             self.reported(rel, row(**was), row(**{**anew, "extra": "bb"}), f"xattrs: {rel} ({M.CRTIME}: ")
 
+    def test_a_containers_journald(self):
+        # vanilla-3.0-20261117-132713 (x13, 2026-12-31): Vanilla OS's VSO.
+        d = f"home/m/.local/share/containers/storage/overlay/{'18ac' * 16}/diff/var/log/journal/5c08b5d81f3249c3b700848de83d3054"
+        was, now = {M.CRTIME: b"\1" * 8}, {M.CRTIME: b"\2" * 8}
+        for rel in (f"{d}/system.journal", f"{d}/user-1000.journal", f"{d}/system.journal".replace("/diff/", "/diff1/")):
+            self.again(rel, was, now, "journald in a user's container made its journal anew")
+        for rel in (f"{d}/x.journal", f"{d}/system.journal".replace("/diff/", "/work/"), f"srv/{d}/system.journal"):
+            self.reported(rel, row(**was), row(**{**now, "extra": "bb"}), f"xattrs: {rel} ({M.CRTIME}: ")
+        self.reported(f"{d}/system.journal", row(**was), row(**{**now, "uid": 1000, "extra": "bb"}), "changed: ")
+
+    def test_gnome_softwares_icons(self):
+        # The same run.
+        d = "home/m/.cache/gnome-software/icons"
+        rel, was, now = f"{d}/2f0a0258-org.gnome.Connections.png", {M.ETAG: b'"6aed9737-3cc0"'}, {M.ETAG: b'"6af4bc32-3cc0"'}
+        self.again(rel, was, now, "GNOME Software fetched its icons again")
+        for a, b in ((was, {}), ({}, now), (was, {**now, "user.x": b"1"})):
+            self.reported(rel, row(**a), row(**{**b, "extra": "bb"}), f"xattrs: {rel} (")
+        self.reported("home/m/x.png", row(**was), row(**{**now, "extra": "bb"}), "xattrs: home/m/x.png (")
+
     def test_dnf5s_log(self):
         # fedora-45-20261120-053419.
         was, now = {LABEL: label("var_log_t")}, {LABEL: label("rpm_log_t")}

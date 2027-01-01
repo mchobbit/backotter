@@ -237,7 +237,7 @@ class Mutants(og2test.Og2Case):
                           "2", "--jobs", "2", "--output", "/o", "--shard", "2/5", "--re", "check_bytes", "--", "--lib",
                           "luksfetch::"])
         self.assertEqual(MU.argv("cargo", "/t", sl, list_=True)[-1], "--list")
-        self.assertEqual(MU.env_for()["RUSTUP_TOOLCHAIN"], "1.94.1")
+        self.assertEqual(MU.env_for()["RUSTUP_TOOLCHAIN"], "1.95.0")
 
     def test_count_shards_and_descriptions(self):
         self.assertEqual(MU.count_listing(fixture("mutants-list.txt")), 10)
@@ -346,7 +346,7 @@ class CheckWeak(og2test.Og2Case):
         res = CW.check_diff(diff, REPO)                  # forward: the checkout without it
         self.assertEqual(res["applied"], "forward")
         self.assertFalse(res["ok"])
-        self.assertEqual({(r["side"], r["line"]) for r in res["refused"]}, {("-", 165), ("+", 165), ("+", 166)})
+        self.assertEqual({(r["side"], r["line"]) for r in res["refused"]}, {("-", 166), ("+", 166), ("+", 167)})
         copy = os.path.join(self.tmp, "copy")
         os.makedirs(os.path.join(copy, "holt", "src"))
         shutil.copy2(os.path.join(REPO, "holt", "src", "luksfetch.rs"), os.path.join(copy, "holt", "src"))

@@ -24,27 +24,16 @@ pub(crate) mod twice;
 pub mod accept;
 pub mod assemble;
 pub mod boot;
-#[cfg(test)]
-mod breaks;
 pub mod btrfs;
-#[cfg(test)]
-mod chance;
 pub mod disks;
 pub mod file;
 pub mod flow;
 pub mod fs;
 pub mod grade;
 pub mod homes;
-#[cfg(test)]
-pub(crate) mod judge;
 pub mod left;
-#[cfg(test)]
-mod levels;
 pub mod make;
 pub mod mkfs;
-#[cfg(test)]
-#[path = "../../tests/model.rs"]
-mod model;
 pub mod nolog;
 pub mod refs;
 pub mod refuse;
@@ -52,14 +41,27 @@ pub mod room;
 pub mod run;
 pub mod show;
 pub mod signs;
-#[cfg(test)]
-mod silent;
 pub mod system;
-#[cfg(test)]
-pub(crate) mod testing;
 pub mod unknown;
 pub mod verify;
 pub mod volumes;
+
+// For the tests alone: what they share, and those that need more than one module.
+#[cfg(test)]
+mod breaks;
+#[cfg(test)]
+mod chance;
+#[cfg(test)]
+pub(crate) mod judge;
+#[cfg(test)]
+mod levels;
+#[cfg(test)]
+#[path = "../../tests/model.rs"]
+mod model;
+#[cfg(test)]
+mod silent;
+#[cfg(test)]
+pub(crate) mod testing;
 #[cfg(test)]
 mod whole;
 
@@ -142,7 +144,7 @@ pub struct Note {
     pub text: String,
 }
 
-/// Where a value of the layout is from, most trusted first.
+/// Where a value of the layout is from, the most trusted first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Whence {
     Record,
@@ -153,6 +155,7 @@ pub enum Whence {
     User,
 }
 
+/// Where the value at `path` is from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
     /// A JSON pointer, as every `path` here.
@@ -162,6 +165,7 @@ pub struct Origin {
     pub checked_by: Vec<&'static str>,
 }
 
+/// Why a point is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenKind {
     Guess,
@@ -174,7 +178,7 @@ pub enum OpenKind {
     Possible,
 }
 
-/// What a wrong guess leads to, the worst first.
+/// What a wrong guess leads to, the worst first: `Ord` goes by this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     /// The restore can stop, with the disks already erased.
@@ -187,9 +191,10 @@ pub enum Level {
 }
 
 impl Level {
+    /// The worst first, as the page has them.
     pub const ALL: [Self; 4] = [Self::Stop, Self::Start, Self::Loss, Self::Differs];
 
-    /// As the layout has it.
+    /// The layout's word for it.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Stop => "stop",
@@ -199,8 +204,9 @@ impl Level {
         }
     }
 
-    /// Above its open points on the page.
+    /// The line above its open points on the page.
     pub const fn heading(self) -> &'static str {
+        // autorewritten
         match self {
             Self::Stop => {
                 "If one of these is wrong, the restore can stop halfway, with the disks already \
@@ -233,27 +239,13 @@ pub struct Open {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answers(pub BTreeMap<String, String>);
 
-/// A value only the user can give.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Need {
-    /// For `--set`.
-    pub name: String,
-    pub why: String,
-    pub offer: Option<String>,
-}
-
-/// What is wrong with a layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fault {
-    pub path: String,
-    pub text: String,
-}
-
 /// A value that isn't as the backup gives it.  `None`: not there.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Edit {
     pub path: String,
+    /// In the layout made from the backup.
     pub made: Option<Value>,
+    /// In the user's file.
     pub file: Option<Value>,
 }
 
@@ -275,6 +267,22 @@ impl From<Refusal> for Stop {
             faults: Vec::new(),
         }
     }
+}
+
+/// A value only the user can give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    /// For `--set`.
+    pub name: String,
+    pub why: String,
+    pub offer: Option<String>,
+}
+
+/// What is wrong with a layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    pub path: String,
+    pub text: String,
 }
 
 impl From<NotUnderstood> for Refusal {
@@ -302,26 +310,113 @@ impl From<Bad> for Refusal {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Bad, Found, Level, NotUnderstood, Stop};
+    use crate::report::Refusal;
+
+    fn not_understood(line: u32, text: &str) -> Bad {
+        Bad::NotUnderstood(NotUnderstood {
+            what: "/etc/fstab".into(),
+            line,
+            text: text.into(),
+        })
+    }
+
+    fn unreadable() -> Bad {
+        Bad::Unreadable {
+            what: "/etc/crypttab".into(),
+            why: "set 3 is damaged".into(),
+        }
+    }
 
     #[test]
     fn a_bad_source_is_never_taken_for_one_that_is_not_there() {
-        let bad = Bad::NotUnderstood(NotUnderstood {
-            what: "/etc/fstab".into(),
-            line: 3,
-            text: "a\x1b[2Jb".into(),
-        });
-        let of = |f: Found<u8>| f.needed().map(Option::<&u8>::copied);
-        assert_eq!(of(Found::Here(1)), Ok(Some(1)));
-        assert_eq!(of(Found::default()), Ok(None));
-        let why = of(Found::Bad(bad)).unwrap_err();
-        assert_eq!(why.code, "not_understood");
-        assert!(why.text.starts_with("/etc/fstab, line 3 "), "{}", why.text);
-        assert!(!why.text.contains('\x1b'));
-        let gone = Bad::Unreadable {
-            what: "/etc/crypttab".into(),
-            why: "set 3 is damaged".into(),
+        // autorewritten
+        let here = Found::Here(1);
+        assert_eq!(here.here(), Some(&1));
+        assert_eq!(here.needed(), Ok(Some(&1)));
+
+        let absent = Found::<u8>::default();
+        assert_eq!(absent, Found::Absent);
+        assert_eq!(absent.here(), None);
+        assert_eq!(absent.needed(), Ok(None));
+
+        for bad in [not_understood(3, "x"), unreadable()] {
+            let found = Found::<u8>::Bad(bad.clone());
+            assert_eq!(found.here(), None);
+            assert_eq!(found.needed(), Err(bad.into()));
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_source_and_what_is_wrong_with_it() {
+        // autorewritten
+        let is = |bad: Bad, code: &'static str, text: &str| {
+            assert_eq!(Refusal::from(bad), Refusal::new(code, text));
         };
-        assert_eq!(of(Found::Bad(gone)).unwrap_err().code, "unreadable");
+        is(
+            not_understood(3, "a b"),
+            "not_understood",
+            "/etc/fstab, line 3 isn't understood: a b",
+        );
+        // Line 0 is the whole source.
+        is(
+            not_understood(0, "a b"),
+            "not_understood",
+            "/etc/fstab isn't understood: a b",
+        );
+        // The backup's text can't reach the terminal as an escape sequence.
+        is(
+            not_understood(1, "a\x1b[2J\\b"),
+            "not_understood",
+            r"/etc/fstab, line 1 isn't understood: a\033[2J\\b",
+        );
+        is(
+            unreadable(),
+            "unreadable",
+            "/etc/crypttab is in the backup but can't be read: set 3 is damaged",
+        );
+    }
+
+    #[test]
+    fn the_levels_go_from_the_worst_to_the_least() {
+        // autorewritten
+        assert!(Level::ALL.is_sorted_by(|a, b| a < b));
+        assert_eq!(
+            Level::ALL.map(|l| (l, l.name(), l.heading())),
+            [
+                (
+                    Level::Stop,
+                    "stop",
+                    "If one of these is wrong, the restore can stop halfway, with the disks \
+                     already erased:",
+                ),
+                (
+                    Level::Start,
+                    "start",
+                    "If one of these is wrong, the restored system may not start:",
+                ),
+                (
+                    Level::Loss,
+                    "loss",
+                    "These will be gone or unprotected after the restore:",
+                ),
+                (
+                    Level::Differs,
+                    "differs",
+                    "These may differ from the old machine:",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refusal_alone_stops_with_no_needs_and_no_faults() {
+        let why = Refusal::new("arch", "the system isn't x86-64");
+        let stop = Stop {
+            why: why.clone(),
+            needs: vec![],
+            faults: vec![],
+        };
+        assert_eq!(Stop::from(why), stop);
     }
 }

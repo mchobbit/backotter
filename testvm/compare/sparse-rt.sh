@@ -949,8 +949,26 @@ fail() { failed="$failed; $1"; }
 evict_src() {
     $syncmd; for f in $files; do $H evict "$SRC/$f"; done
     if [ "$FS" = zfs ]; then
-        zpool export "$POOL" && zpool import -o cachefile=none -d "$W" "$POOL" || { echo "can't export and import $POOL"; fail "ZFS eviction"; }
+        export_pool && zpool import -o cachefile=none -d "$W" "$POOL" || {
+            echo "can't export and import $POOL"; fail "ZFS eviction"
+            # An export that fails has unmounted the source already: back it
+            # comes, or every check below fails for want of it.
+            zfs mount "$POOL" 2>/dev/null
+        }
     fi
+}
+# The pool exported.  ZFS may hold it for a moment after the unmount that an
+# export starts with ("pool is busy", GateTest2 2026-12-31, cinqcent; it was
+# exported a second later): up to 5 tries, a second apart, as bko-holt's
+# close (holt/src/source/close.rs).  Any other failure stands at once.
+export_pool() {
+    xn=1
+    while ! xe=$(zpool export "$POOL" 2>&1); do
+        case $xe in *"pool is busy"*) ;; *) xn=5 ;; esac
+        [ $xn -lt 5 ] || { echo "$xe"; return 1; }
+        xn=$((xn + 1)); sleep 1
+    done
+    [ $xn -eq 1 ] || echo "   (the pool was busy: exported at try $xn)"
 }
 # BIN REPO: init REPO.
 init() {

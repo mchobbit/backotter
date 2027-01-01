@@ -6,7 +6,8 @@ marker with why, and the line of an ignored one has its reason.  holt_outcome() 
 the layer for a test that checked nothing where none should ("skips"), for an ignored one that
 hides something ("pinned": it pins no open bug docs/audit-ledger.md knows, or the bug is fixed)
 and for a bug open there that none pins, writes both to the row (extra.skipped, extra.ignored)
-and says in the note what is new since the layer's last PASS.
+and says in the note what is new since the layer's last PASS.  It also judges "haiku": holt still
+builds with Haiku's own Rust, which is older than its rust-version.
 
 A file of its own, as gate_judge_rescue.py is: gate_judge.py, whose rules it starts from, is a
 judge input of every gate layer, and a change here makes only gate:holt due.
@@ -17,7 +18,7 @@ import collections
 import re
 
 from . import AUDIT_LEDGER, gate_judge
-from .gate_judge import cut, verdict_of
+from .gate_judge import cut, parse_cargo, verdict_of
 
 # holt/tests/common/skip.rs's line, wherever in a line of output it starts: with one test thread
 # it comes after "test NAME ... ".
@@ -119,9 +120,20 @@ def pinned(step, logs, dirty=False):
     return (bad, lost) if dirty else (bad + lost, [])
 
 
+def haiku_failure(step, text, info):
+    """Why the haiku step failed, or None.  STEP: its line of steps.tsv, TEXT its log."""
+    if step is None or step["rc"] == "skip":
+        return "didn't run"
+    if step["rc"] == 0:
+        return None
+    errors = parse_cargo(text or "")["errors"]
+    return (f"holt no longer builds with Haiku's own Rust ({(info or {}).get('haiku_rustc') or '?'}): "
+            + (errors[0] if errors else f"exit {step['rc']}"))
+
+
 def holt_outcome(steps, logs, diff, raw_tsv=None, info=None, last=None, dirty=False):
-    """gate:holt's outcome: gate_judge.holt_outcome's; "skips": every test that checked nothing
-    is one of SKIPS_OK's for its step; and "pinned" (pinned(); DIRTY: holt/ has uncommitted
+    """gate:holt's outcome: gate_judge.holt_outcome's; "haiku" (haiku_failure());
+    "skips": every test that checked nothing is one of SKIPS_OK's for its step; and "pinned" (pinned(); DIRTY: holt/ has uncommitted
     files).  LAST: the layer's newest valid PASS row, whose
     ignored and skipped tests this run's are compared with, in the note and in short in .say
     (gate.run_one: the cell's reasons).  The lists of a cargo test
@@ -130,6 +142,10 @@ def holt_outcome(steps, logs, diff, raw_tsv=None, info=None, last=None, dirty=Fa
     protocol, so the row can't stand for the commit that has them."""
     o = gate_judge.holt_outcome(steps, logs, diff, raw_tsv, info)
     found, wrong = {}, []
+    old = haiku_failure(steps.get("haiku"), logs.get("haiku.log"), info)
+    o.needs["haiku"] = "FAIL" if old else "PASS"
+    if old:
+        o.fails.append(cut(f"haiku: {old}"))
     for log, ok in SKIPS_OK.items():
         for test, why in sorted(skipped(logs.get(log)).items()):
             found.setdefault(test, why)

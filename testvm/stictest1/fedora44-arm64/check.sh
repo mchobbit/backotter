@@ -16,7 +16,9 @@
 #   BIN_DIR: restic-bko and rustic-bko for Linux arm64 (roundN/bin/linux-arm64)
 # Prints "PASS|FAIL|LIMIT need: detail", writes results.json beside the
 # logs (~/backotter-work/stictest1/fedora44-arm64/logs/PREFIX-*), exits 0 if
-# nothing FAILs.  Takes a guest slot and a cmp-run.sh reservation itself.
+# nothing FAILs.  NEED_FILTER keeps the lines that match it, and every "FAIL
+# harness" line: a need that wasn't judged can't pass.  Takes a guest slot and
+# a cmp-run.sh reservation itself.
 # Runs only on an aarch64 host (Bigfoot): the guest and the binaries are arm64.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -60,11 +62,18 @@ if [[ $rc -eq 124 ]]; then
     echo "FAIL harness: inner.sh didn't finish within 780 s (partial logs in $LOGS)" >>"$LOGS/check.out"
     T=240 vm_ssh 'pkill -f "bash /root/bk/[i]nner.sh"; pkill -f "[r]estic-bko|[r]ustic-bko|[n]onroot-inner.sh"; sleep 2
         for FS in btrfs xfs vfat; do
-            grep -q "^done 0" /mnt/bkw/logs/$FS/status 2>/dev/null && timeout 60 python3 /root/bk/judge.py /mnt/bkw/logs $FS
+            grep -q "^done 0" /mnt/bkw/logs/$FS/status 2>/dev/null || continue
+            timeout 60 python3 /root/bk/judge.py /mnt/bkw/logs $FS || echo "FAIL harness: [$FS] judge.py exited $?"
         done
         python3 -c "import tarfile; t = tarfile.open(\"/root/bk/logs.tar\", \"w\"); t.add(\"/mnt/bkw/logs\", arcname=\".\"); t.close()"' >>"$LOGS/check.out" 2>&1
 fi
 T=300 vm_ssh "cat /root/bk/logs.tar" 2>"$LOGS/tar.err" | tar xf - -C "$LOGS" 2>>"$LOGS/tar.err"
+# A file system that no line speaks of wasn't judged (inner.sh's own words for a judge that
+# crashed count): a FAIL.  Before the non-root run's line, which says [btrfs] too.
+for FS in btrfs xfs vfat; do
+    grep -qE "^((PASS|FAIL|LIMIT) |FAIL harness: )\[$FS\] " "$LOGS/check.out" ||
+        echo "FAIL harness: [$FS] no result from its judge (inner exit $rc)" >>"$LOGS/check.out"
+done
 # The non-root run, judged as run-all.sh judges nonroot-rt.sh's log.
 nr=$(python3 "${BKO_TESTVM:-$WORK/testvm}/compare/verdict.py" judge nonroot "$LOGS/nonroot.log" --full "$LOGS/nonroot.log" 2>&1)
 echo "$nr" >"$LOGS/nonroot.verdict"
@@ -81,7 +90,7 @@ elif bad: print("FAIL [btrfs] non-root backup and restore (uid 4321): " + json.d
 else: print(f"PASS [btrfs] non-root backup and restore (uid 4321): {len(rows)} rows pass (verdict.py judge nonroot)")
 PY
 grep -qx aarch64 "$LOGS/guest-machine.txt" 2>/dev/null || echo "FAIL guest machine: the guest didn't say aarch64 ($(head -c 200 "$LOGS/guest-machine.txt" 2>/dev/null))" >>"$LOGS/check.out"
-grep -E '^(PASS|FAIL|LIMIT) ' "$LOGS/check.out" | { [[ -n $FILTER ]] && grep -E -- "$FILTER" || cat; } | tee "$LOGS/lines.txt"
+grep -E '^(PASS|FAIL|LIMIT) ' "$LOGS/check.out" | { [[ -n $FILTER ]] && grep -E -e "$FILTER" -e '^FAIL harness: ' || cat; } | tee "$LOGS/lines.txt"
 python3 - "$LOGS" >"$LOGS/results.json" <<'PY'
 import json, sys, os, re
 L = sys.argv[1]

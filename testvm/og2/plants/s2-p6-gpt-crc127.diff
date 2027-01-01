@@ -1,11 +1,11 @@
 --- a/holt/src/load/writetable.rs
 +++ b/holt/src/load/writetable.rs
-@@ -211,7 +211,7 @@
-                     e[56 + 2 * i..58 + 2 * i].copy_from_slice(&c.to_le_bytes());
-                 }
-             }
--            let ecrc = crc32(&entries);
-+            let ecrc = crc32(&entries[..entries.len().min(127 * esz)]); // OG2-PLANT: the entry CRC over 127 entries
-             let header = |my: u64, alt: u64, elba: u64| {
-                 let mut h = vec![0u8; ss as usize];
-                 h[0..8].copy_from_slice(b"EFI PART");
+@@ -543,7 +543,7 @@
+     let ss = job.ss;
+     let gpt = Gpt::new(job)?;
+     let mut entries = gpt.entries(job.parts)?;
+-    let crc = crc32(&entries);
++    let crc = crc32(&entries[..entries.len().min(127 * gpt.entry_size as usize)]); // OG2-PLANT: the entry CRC over 127 entries
+     // illumos' EFI label has 9 entries, 1152 bytes: not whole sectors.
+     pad(&mut entries, ss);
+     let backup = job.total - 1;

@@ -82,6 +82,12 @@ use std::sync::atomic::AtomicBool;
 
 /// rustic-bko's cache (Targets): its contents left out of the backup.
 pub const CACHE: &str = "/var/cache/backotter/rustic";
+/// The rescue images that backotter-get keeps, and its work folder
+/// (docs/design/distribution.md, "The cache"): their contents too.
+// DECISION(images-left-out): a backup holds the folder of downloaded rescue images, but not what
+// is in it: a restored computer downloads them again. Alternative: back them up, over 1 GB each.
+// User, 2026-12-28.
+pub const IMAGES: &str = "/var/cache/backotter/images";
 /// The post hooks a killed run left (Hooks; build step BB9).
 pub const HOOKS_PENDING: &str = crate::hook::PENDING;
 /// Where each snapshot holds its own system.json.
@@ -1926,11 +1932,12 @@ pub fn host_of(layout: &Value, id: &InstallId) -> String {
 }
 
 /// Run step 9's excludes and tags: setup's folders (their contents, each
-/// tagged `excluded:PATH`), the cache's contents, `/.bko-backup-snap` and
-/// the one in each btrfs top level the tree has at TOPS (its snapshot,
-/// made after the run's folder, holds the folder), and an existing
-/// `/.bko-holt` whole (the B6 rule: the layout has no raw volumes, which
-/// special.rs refuses; its own files go in by `--add-file`).
+/// tagged `excluded:PATH`), the contents of the cache and of `IMAGES` (no
+/// tag: the user didn't choose them), `/.bko-backup-snap` and the one in
+/// each btrfs top level the tree has at TOPS (its snapshot, made after the
+/// run's folder, holds the folder), and an existing `/.bko-holt` whole (the
+/// B6 rule: the layout has no raw volumes, which special.rs refuses; its own
+/// files go in by `--add-file`).
 pub fn excludes(
     cfg_excludes: &[String],
     cache: &Path,
@@ -1946,6 +1953,7 @@ pub fn excludes(
     if let Some(c) = cache.to_str() {
         globs.push(Glob::Contents(c.to_string()));
     }
+    globs.push(Glob::Contents(IMAGES.into()));
     globs.push(Glob::Whole(BTRFS_SNAP.into()));
     for t in tops {
         let g = format!("{}{BTRFS_SNAP}", t.trim_end_matches('/'));
@@ -2698,5 +2706,27 @@ pub fn prune_this_machine(dry: bool, rep: &mut Report) -> Result<(), Stop> {
             "not_linux",
             "prunes a running Linux system's repository only",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_left_out() {
+        let contents = |p: &str| Glob::Contents(p.into());
+        let none = Path::new("/nonexistent");
+        let (globs, tags) = excludes(&["/srv/skip".into()], Path::new(CACHE), none, &[]);
+        // Both folders of BackOtter's cache, but not what else is in it; no
+        // tag, as the user didn't choose them.
+        let ours = [
+            contents("/var/cache/backotter/rustic"),
+            contents("/var/cache/backotter/images"),
+        ];
+        assert_eq!(globs[0], contents("/srv/skip"));
+        assert_eq!(globs[1..3], ours);
+        assert_eq!(globs[3..], [Glob::Whole(BTRFS_SNAP.into())]);
+        assert_eq!(tags, ["excluded:/srv/skip"]);
     }
 }

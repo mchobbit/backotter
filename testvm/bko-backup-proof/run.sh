@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # One of bko-backup's QEMU proofs on this host, on one guest (README.md):
 #
-#   run.sh bb5|bb6|bb7 GUEST RUN [FAULT...]
+#   run.sh bb5|bb6|bb7|di1 GUEST RUN [FAULT...]
 #
-# The copy's ht1.sh, patched by bb5-patch.sh, with bbN-live.sh's phases
+# The copy's ht1.sh, patched by bb5-patch.sh, with STEP-live.sh's phases
 # (PHASES, default "source live rebuild verify faults"), in RAM under
 # cmp-run.sh --reserve: ram-size.sh's D for the guest plus EXTRA_GIB
 # (default 8), the room for the target disk and the repository's copy.
 # FAULTs: bb5's F7 F15 F16 SW, bb6's F2 F3 F4 F8 F10 F14 F18 (none by
-# default); bb7 takes none, its faults phase runs those the guest can have.
+# default); bb7 and di1 take none, their faults phases run what the guest can
+# have.
 # PORT: the guests' ssh port on this host.
 set -uo pipefail
 die() { echo "run.sh: $*" >&2; exit 2; }
-[[ $# -ge 3 ]] || die "usage: run.sh bb5|bb6|bb7 GUEST RUN [FAULT...]"
+[[ $# -ge 3 ]] || die "usage: run.sh bb5|bb6|bb7|di1 GUEST RUN [FAULT...]"
 STEP=$1 G=$2 RUN=$3; shift 3
 HERE=$(realpath "$(dirname "${BASH_SOURCE[0]}")")
 SRC=$(realpath "$HERE/../..") W=$HOME/backotter-work
@@ -24,7 +25,8 @@ case $STEP in
     bb5) PORT=${PORT:-2696} ;;
     bb6) PORT=${PORT:-2697} ;;
     bb7) PORT=${PORT:-2698}; [[ $# == 0 ]] || die "bb7 takes no FAULT" ;;
-    *) die "no proof $STEP (bb5 bb6 bb7)" ;;
+    di1) PORT=${PORT:-2699}; [[ $# == 0 ]] || die "di1 takes no FAULT" ;;
+    *) die "no proof $STEP (bb5 bb6 bb7 di1)" ;;
 esac
 PHASES=${PHASES:-source live rebuild verify faults}
 "$HERE/bb5-patch.sh" "$HT/ht1.sh" >/dev/null || die "bb5-patch.sh doesn't fit $HT/ht1.sh"

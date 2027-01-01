@@ -123,7 +123,10 @@ system had.  An unattended restore goes on only after `--check` ended with 0.
 
 ## Building and testing
 
-No dependencies: `cargo build --release --offline`.  For the rescue image:
+No dependencies:
+`RUSTFLAGS='-C llvm-args=-unroll-runtime=false' cargo build --release --offline`
+(the flag is against a fault in Rust before 1.100.0, issue 164297:
+`docs/rust-fault-164297.md`).  For the rescue image:
 `HOLT_CRATE=mondo testvm/holttest1d/build-holt.sh linux` (a static program).
 
 `cargo test` makes its own root and mounts with `unshare`, and says so where

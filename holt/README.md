@@ -86,8 +86,12 @@ Haiku; Redox and Sculpt OS from Linux):
   `/dev/disk/by-partuuid/PARTUUID` to `DIR/PARTUUID.img`, checked against
   the dump's size and SHA-256, a line "PARTUUID BYTES SHA256" each; the
   caller bind-mounts DIR at `TREE/.bko-holt/rawpart` while it backs up
-  TREE.  load writes the images back (`raw-write --size --sha256`), zeros
-  an empty slot, and leaves `/.bko-holt/rawpart` out of the tree.
+  TREE.  DIR is to be its own: one with any other `.img` file is refused
+  before anything is touched, and an earlier layout's images are removed
+  once the new ones are all staged (it needs room for both until then).
+  load writes the images back
+  (`raw-write --size --sha256`), zeros an empty slot, and leaves
+  `/.bko-holt/rawpart` out of the tree.
 - `bko-holt source open --disk DISK... [--key-file NAME=FILE]...
   [--altroot DIR] [--allow-uncovered] [--json]` opens a machine's internal
   disks offline and read-only, layer by layer (md RAID, LUKS, LVM with thin
@@ -167,6 +171,12 @@ bko-holt load layout.json --map vda=/dev/sdb --erase /dev/sdb \
 bko-holt load layout.json --map vda=/dev/sdb --fit-largest 5   # onto a smaller disk
 bko-holt load layout.json --map vda=/dev/sdb --fit vda=fill  # grow / to fill a bigger disk
 ```
+
+`dump` takes every disk it finds, a backup drive or rescue stick that is
+plugged in too, and `load` then wants a disk for each: it refuses before it
+writes anything.  Name the system's own disks with `--only-disk` (or the others
+with `--exclude-disk`) when you make the dump; once the PC is dead it is too
+late for that.
 
 `dump` refuses to run (exit 3) on a system it doesn't support, and `load`
 refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
@@ -297,12 +307,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   kernel had such a name mounted, that `nda0p2` is on its disks and that
   `nvd0p2` isn't; else the line stays without a device, as before.  Such a
   dump doesn't say whether a UFS had a `.snap`, and the plan notes it.  (Also
-  `sdda0` and `mmcsd0`; MidnightBSD's kernel calls the disk itself `nvd0`.  A UFS's
-  soft-updates journal (`.sujournal`, FreeBSD's default) is made anew by
-  `newfs`, with `newfs`'s own size, and the backup's copy isn't restored: put
-  over the new one while the kernel writes to it, it can spoil other files.
-  When you restore a UFS by hand, leave it out too (restic: `--exclude
-  /.sujournal`; rustic: `--glob '!/.sujournal'`));
+  `sdda0` and `mmcsd0`; MidnightBSD's kernel calls the disk itself `nvd0`.)
 - Redox and Sculpt OS (`offline.rs`), which can't run it: `dump --disk DEV`
   reads them off their disks from Linux, and `load` rebuilds them from Linux.
   Their images boot with BIOS and with UEFI (Secure Boot off): the dump lists
@@ -310,28 +315,28 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   boot areas.
 
 HoltTest1All round-trips each whole machine (`testvm/holttest1d/README.md`
-has which pass; Bazzite's is `kinoite44`, its Kinoite base, and BackShot1
+has which pass; Bazzite's are `kinoite44` and `kinoite45`, its Kinoite base, and BackShot1
 is its test on real hardware; Chimera's are `chimera`, `chimera-uefi` and
 `chimera-zfs` in HoltTest1Obscure, and BackShot1 ran it on the Thinkpad with
 root on ZFS; Gentoo's are `gentoo`, the first Thinkpad's OpenRC install in small,
-and `gentoo-systemd`, LVM on LUKS, in HoltTest1G (passed 2026-11-12, before
-docs/design/gentoo-finish.md's GF1 and not rerun since), and BackShot1
+and `gentoo-systemd`, LVM on LUKS, in HoltTest1G (passed 2026-11-12, and
+2026-12-26 with docs/design/gentoo-finish.md's GF1), and BackShot1
 passed on the first Thinkpad (OpenRC, LVM) and twice on the A100 (systemd
 with LVM on LUKS2, `gentoo-2.18-20261127-203852`; OpenRC on btrfs,
-`gentoo-2.18-20261201-140722`).  Since GF1-GF8 (code only, not yet run on
-the farm) `load` also puts dracut's image's mode and owner back
-(`DRACUT_ONE_IMAGE_KEEP_MODE`), remakes the initramfs on the ESP for
+`gentoo-2.18-20261201-140722`).  Since GF1-GF8 (HoltTest1 passed on their
+guests, 2026-12-26 and 27) `load` also puts dracut's image's mode and owner
+back (`DRACUT_ONE_IMAGE_KEEP_MODE`), remakes the initramfs on the ESP for
 installkernel's `bls` layout under systemd-boot (only this machine's
 entry token's entries; a reinstalled ESP is refused), keeps the prebuilt
 `generic-uki` of the `uki` layout as restored, remakes ugrd's images in
-the chroot (untested in a rescue chroot until `gentoo-ugrd` runs), and
+the chroot (tried on `gentoo-ugrd`, not yet on a real machine), and
 reads, checks and re-keys OpenRC's `/etc/conf.d/dmcrypt` volumes
 (`storage.dmcrypt`); it refuses on Gentoo a ZFS root, split-usr, Secure
 Boot with the owner's own keys and no shim, a missing ESP that fstab
 names, genkernel, an unknown generator, and dracut- or ukify-made UKIs,
 and notes a musl CHOST as untested.  Their guests, `gentoo-btrfs`,
 `gentoo-sdboot`, `gentoo-uki`, `gentoo-luks` and `gentoo-ugrd`, are in
-HoltTest1G but held: not built yet (docs/design/gentoo.md, "Status");
+HoltTest1G but held: built, not published (docs/design/gentoo.md, "Status");
 Solus's is `solus49` in HoltTest1Obscure, ext4 under Secure Boot with its ESP at /boot and out of fstab: `dump` refuses until the ESP is mounted (`clr-boot-manager mount-boot`), `load` keeps clr-boot-manager's shim, systemd-boot, kernels and entries from the restored ESP and makes only the NVRAM entry; Slackware's are `slackware15`, LILO in the MBR with the huge kernel and no initrd, and `slackware15-uefi`, ELILO in `EFI/Slackware` with mkinitrd's initrd on XFS, in HoltTest1Obscure (not run yet; golden plans from live dumps): `load` reruns `lilo` on a copy of lilo.conf with root= by name, or remakes the initrd and copies it to the ESP, and restores onto disks that keep the source's device names (Slackware -current too, by its VERSION_CODENAME, with geninitrd's `/boot/initrd-VERSION.img`: the Thinkpad's pinned snapshot, `bs1-slackware-current` in the corpus); AnduinOS's is `anduinos2` in HoltTest1U, Btrfs
 under Secure Boot, whose MOK-signed GRUB `load` keeps from the restored ESP;
 KDE neon's is `neon24` in HoltTest1U, ext4 under Secure Boot through shim in
@@ -370,10 +375,11 @@ native encryption with its key file in each initramfs, in HoltTest1V:
 (the clone as a full copy), takes the passphrase by `--key-file`, rebuilds
 the default one's initramfs, installs no loader and makes both NVRAM
 entries; docs/design/zfsbootmenu.md).  Build it static
-(`RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target
-x86_64-unknown-linux-gnu`) to run it on musl systems such as Alpine and Void
+(`RUSTFLAGS="-C target-feature=+crt-static -C llvm-args=-unroll-runtime=false"
+cargo build --release --target x86_64-unknown-linux-gnu`; "Building" says why
+the second flag) to run it on musl systems such as Alpine and Void
 too; on the other systems, build it there
-(`testvm/holttest1d/build-holt.sh PLATFORM`: it needs nothing but Rust 1.85).
+(`testvm/holttest1d/build-holt.sh PLATFORM`: it needs nothing but Rust 1.95).
 Run both as root: partition tables, superblocks and LVM/ZFS labels are read
 from the devices themselves.  As another user `dump` falls back to udev's
 database and says so under `warnings`; `load` won't plan from such a dump.
@@ -396,6 +402,108 @@ what they printed (disklabel -R, disklabel64 -R -B, newfs, newfs_hammer2,
 mkfs -t bfs, zpool create), installs boot blocks from the rescue system's own
 (installboot, makebootable), and restores with rustic-bko built for that
 system.
+
+On FreeBSD and MidnightBSD `load` makes no UEFI boot entry in the PC's
+firmware, as it does on Linux.  A PC without an entry for the restored EFI
+partition starts its `EFI/BOOT/BOOTX64.EFI`, which their installers write; if
+the backup has none, the boot stage warns and gives the `efibootmgr` command.
+If the EFI partition came back without any loader, it says that instead.
+`load` there writes zeros over the start and the end of each new partition,
+and with `--erase` over the end of the disk too: ZFS, GELI and GEOM keep
+labels in those places, and an old pool or an old request for a passphrase
+would come back with the new system.
+
+FreeBSD, HardenedBSD, GhostBSD and MidnightBSD, for UFS and for what GEOM makes
+of the disks (`src/other/geom.rs`, `src/load/ufsid.rs`; for ZFS see `load`'s part
+below):
+
+- A UFS comes back on a partition of a GPT, on a slice of an MBR, or on a whole
+  disk without a table, with the settings that `dumpfs -m` and `tunefs -p`
+  print, its label, and its ID, so an fstab line may name it in any of GEOM's
+  ways: the partition itself, gpt/, gptid/, ufs/ (UFS1 and UFS2), ufsid/,
+  label/, msdosfs/, ext2fs/ or diskid/.  newfs draws a new ID, and no tool of
+  FreeBSD's sets one: `bko-holt ufs-id` writes it into the superblock and its
+  copies.  Where that fails, the restore stops only if fstab names the ID;
+  otherwise it warns.  A restore onto a second disk with the old disk still in
+  the PC gives both the same ID (and the same labels), so FreeBSD may mount the
+  old one: take the old disk out before the first start.
+- A UFS's soft-updates journal (`.sujournal`, FreeBSD's default) is made anew by
+  `newfs`, with `newfs`'s own size, and the backup's copy isn't restored: put
+  over the new one while the kernel writes to it, it can spoil other files.
+  When you restore a UFS by hand, leave it out too (restic: `--exclude
+  /.sujournal`; rustic: `--glob '!/.sujournal'`).
+- GELI, glabel and UFS may be on a partition or on a whole disk (`geli init
+  /dev/da1`, then `newfs /dev/da1.eli`), and fstab may name what is inside by
+  its label.  The key files are those that loader.conf and rc.conf name for a
+  provider in `geli_devices` or in fstab.
+- A UFS or a FAT that was mounted when the dump was made, though fstab has no
+  line for it, is mounted at that place for the restore too, with a note.
+- A file system that a later mount covers isn't in a backup: `dump` warns.  Nor
+  are files in a directory that another file system is mounted on, and `dump`
+  doesn't see those: look for them with that file system unmounted.
+- A path may have up to 1,023 bytes on FreeBSD, UFS or ZFS.  One longer than
+  about 1,000 fits the running system, but not below another directory.  A
+  backup that reads the files below one names such a file as one it couldn't
+  read, and doesn't have it; a restore stops at it below `/mnt/bko-target`
+  (`load --target /t` leaves it more room).
+- Snapshots of a UFS (`mksnap_ffs`, `dump -L`) aren't made again.  A backup
+  that has them holds each as an ordinary file with all that the UFS held when
+  it was made, and it comes back as that: `dump` and `plan` warn of them, for
+  the room they take.
+- A line by diskid/ holds the old disk's serial number, which a new disk
+  hasn't: `dump` and `plan` warn that the restored system may stop in
+  single-user mode until that line is changed.
+- fstab, rc.conf and loader.conf come back as they were.  A line that names a
+  partition by its disk (`/dev/ada0p2`, as FreeBSD's installer writes for UFS)
+  finds nothing when the new disk is of another kind (SATA's ada, NVMe's nda,
+  USB's and SCSI's da, virtio's vtbd): `plan` warns, and the lines have to be
+  changed before the first start.  It warns of settings in rc.conf and
+  loader.conf that name a disk too (`geli_devices="ada1"`).  GPT labels
+  (`/dev/gpt/...`) hold on any disk.
+- A line of fstab that wasn't mounted when the dump was made (`noauto`, say)
+  isn't mounted for the restore either: what the backup has at that place
+  belongs to the file system below it.  Its own files aren't in the backup.
+  Where another disk was mounted by hand at that line's place, that disk gets
+  its files back there, though the line's own disk was missing.
+- A UFS or FAT that nothing had mounted (another FreeBSD's on the same disk, a
+  data disk), or a GELI provider that wasn't attached, is in no backup of files
+  and is made anew, empty.  `dump` and `plan` both warn of each by name.
+- What another system has on the disk (Linux's ext4, btrfs, XFS, LUKS and LVM,
+  Windows' NTFS) comes back as an empty partition of the same place, size and
+  type: a backup made on FreeBSD hasn't its files, and FreeBSD can't make it.
+  `dump` and `plan` warn of each by name: back it up from its own system.  With
+  something mounted by FUSE (as ntfs-3g does for NTFS), the dump can't say from
+  which device: the warnings, and `load`'s refusal below, then say that such a
+  partition may be the only copy, not that the backup lacks it.  One
+  that FreeBSD had mounted (ext4 by `ext2fs`) is refused, unless
+  `--accept-empty NAME` leaves it out.
+- Onto the source's own disk, `load` refuses to erase the only copy of any of
+  those (what another system has, a UFS or FAT that nothing had mounted, a GELI
+  provider that wasn't attached) before it writes anything, unless
+  `--accept-empty NAME` says that it may go.  A UFS, FAT or GELI provider that an
+  earlier restore made there is asked about too, since it looks the same.
+- A partition in which `dump` recognises nothing, and that nothing had mounted,
+  comes back empty too.  Where it isn't blank, `dump` and `plan` warn of it, by
+  name where its first bytes say what it is (Windows' BitLocker and ReFS,
+  Apple's APFS and HFS+).  Onto the source's own disk, `load` refuses to erase
+  it, unless `--accept-empty NAME` says that it may go or its place is blank.
+  A partition whose type holds no files (boot code, swap, the reserved ones of
+  Microsoft and of ZFS) is neither warned of nor refused.
+- What has no UUID (a GELI provider, a partition in which `dump` recognised
+  nothing) is looked for only on its own disk.  Where `--map` swaps two disks,
+  `load` knows that disk by its serial number or WWID.  Where the dump or the
+  disk has neither (some virtual disks and USB adapters), only the disk that
+  `--map` gives to the source disk of that name is searched, so the only copy
+  on the other one is erased with the plan's warning alone.
+- What GEOM stacks on the disks isn't made again, GELI and glabel apart: a
+  volume of gmirror, gstripe, gconcat, graid, gjournal and the like, and the
+  partitions of a BSD disklabel, in an MBR slice (`ada0s1a`) or on a bare disk.
+  With `/` on one, `dump` warns and `load` refuses the layout before it writes
+  anything.  With another mount that fstab makes at each start on one, `load`
+  refuses too, unless `--accept-empty NAME` (mirror/data, ada1s1a) names it:
+  its files then go into the file system above, and its line in fstab has to be
+  changed before the restored system starts.  With one mounted by hand or by a
+  `noauto` line, both warn.
 
 bko-holt never copies file data itself.  `load`'s `restore` stage runs
 rustic-bko with `RUSTIC_STRICT_EXIT=true` (its `--strict-exit`, from
@@ -455,6 +563,18 @@ hand, then `--only boot`.
   of, and a former cache or spare device's doesn't say whose it was.  A pool
   with an imported one's name is said with the same care, to be imported
   under another.
+  On FreeBSD and MidnightBSD each dataset also has its `quotas` for users,
+  groups and projects and its `allow` (what `zfs allow` lets others do),
+  which `zfs get all` doesn't list, by number, and one that isn't mounted
+  its `objects`, how many files and directories it holds
+  (`src/report/zfs_rules.rs`).  `dump` warns and names the datasets it couldn't
+  ask: one whose key isn't loaded, and one on which `zfs` failed.  On Linux and illumos the quotas and `allow`
+  aren't recorded and don't come back: set them by hand after a restore.  On
+  Linux `dump` warns where there are any, and names what it couldn't check: a
+  dataset whose key isn't loaded, one on which `zfs` failed, and what isn't
+  answered after 20 seconds in all.  On illumos nothing says so.
+  A pool's own dataset has `usedbysnapshots`, what its snapshots hold, where
+  that is anything.
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
   subvolume, and quotas with their qgroups.  A top level that is mounted,
@@ -670,10 +790,28 @@ hand, then `--only boot`.
   null), which a blank partition hasn't.  (A partition of swap's or a reserved
   type has it only where udev names what is there; closed LUKS on one is
   refused too, unless crypttab opens it for swap.)  Beside SteamOS's `load`
-  only warns of one, and refuses a type that it can't make (`src/load/apart.rs`).  On any system a whole disk without
-  a partition table has `unrecognised` too, where udev names what is on it:
-  `dump` warns that no backup has that, and a restore needs no target for the
-  disk, so it doesn't erase it.
+  only warns of one, and refuses a type that it can't make (`src/load/apart.rs`).  On any system but
+  SteamOS a partition, an md array, an open LUKS container and a whole disk
+  without a partition table have `unrecognised` too, where udev names what is
+  on it (BitLocker, ReiserFS) and nothing had it in use: `dump` warns that no
+  backup has that, and `load` refuses to erase it on the source's own disk
+  until `--accept-empty` names it.  A whole disk needs no target, so only a
+  restore of another disk onto it is refused.  An NTFS or exFAT (Windows'
+  partition) that nothing had mounted is warned of and refused in the same way:
+  `load` doesn't make those, and leaves their place empty.
+- What no backup of files has of an imported ZFS pool: its volumes (a Proxmox
+  virtual machine's disk) and the datasets that nothing had mounted, or that
+  another mount hid.  A restore destroys the pool and makes it anew, so onto
+  the pool's own disks `load` refuses (exit 4), and names each, until
+  `--accept-empty POOL` (or a device of the pool) gives up all of it, or
+  `--accept-empty POOL/DATASET` that one and what is below it.  A restore of
+  a Proxmox server in place, from a script too, needs that.  Copy the volumes
+  off first (`zfs send`; vzdump).  Not refused: a blank or other disk, a
+  dataset of 256 KiB or less, a clone with next to nothing of its own (a note
+  names those), a dataset that FreeBSD's or MidnightBSD's dump knows to be empty
+  (no files, 1 MiB at most; if its snapshots hold more than that, a note says
+  about how much, though not of a pool's own dataset in an older dump),
+  and swap (`src/load/zfslost.rs`).
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,
@@ -736,8 +874,10 @@ hand, then `--only boot`.
 - `boot.gentoo`, on Gentoo only: `chost` (the CHOST most packages were
   built for) and `split_usr` (/bin not a link into /usr); with
   installkernel's `bls` layout, `bls` (the ESP the entries were read on,
-  `machine_id`, `entry_token`, and each entry's kernel, version, token,
-  initrd and its size, and whether its modules are there); and
+  `machine_id`, `entry_token`, and each entry's kernel, version (its
+  directory's name; the entry's own where only that has modules, with
+  `version_by_entry: true`), token, initrd and its size, and whether its
+  modules are there); and
   `generic_uki: true` when a distribution kernel has USE=generic-uki.
   `boot.initramfs.ugrd`, when /etc/ugrd/config.toml exists: its
   `[cryptsetup.NAME]` containers in crypttab's shape (`key_present` too),
@@ -773,6 +913,22 @@ reboot, making nothing: each md array, LUKS container, volume group, pool,
 GELI provider and softraid volume, read back first as the layout's, so a
 resume goes on with `--only mount`, `restore`, `boot` and `close`
 (docs/design/holt-json.md, J14).
+After a restart load no longer knows whether the copy had ended.  So once
+`--only open` has run, the restore stage counts as not done when `--repo` is
+given: it copies what is missing, and `--through close` can't go on to the boot
+stage with files missing.  `status` says that there is no record of the copy.
+Nor does load know which backup it was: give the same `--snapshot` again.  A
+newer backup's files would come beside those that only the older one has; load
+warns of it.
+
+One load that writes runs at a time on a machine, whatever its target disks:
+a second one is refused before it writes anything ("another bko-holt load is
+running").  A plan and `status` can run beside it.
+
+A target disk pulled out while a load runs: load says so within seconds.
+On UFS the copy then fails.  A ZFS pool waits for its disk, though, and the
+copy with it: it can't even be killed, so the system must be restarted (with
+the power button if need be), and the restore started again.
 
 A partition, volume or whole disk that fstab, the mounts or `backup_sources`
 name, with nothing on it that the dump recognised (GEFS, ReiserFS, UDF:
@@ -921,6 +1077,204 @@ isn't the booted one (`pkg update` or `beadm activate`, not rebooted yet),
 format makes the booted one the bootfs, and the boot stage the other again
 once it has seen its files there.
 
+On FreeBSD and MidnightBSD, `load` writes the restored system's `zpool.cache`
+anew, as a start needs it for a pool that `/` isn't on.  FreeBSD can delete that
+file on a UFS and report no error, so ZFS writes it in the rescue system first,
+`load` checks that it names each new pool, and then copies it.  If it isn't right
+`load` tries once more, and then fails (exit 1) and says what to do: run the
+step again, or start the restored system and import the pool there.  Without the
+file, that system stops at its start (single-user mode) if a line of fstab needs
+the pool, and otherwise starts without the pool's files.  If there is
+no such file that it can write, though the source had one (it isn't in the
+backup, or it is a link, or its folder leads outside the restored system), `load`
+warns.
+
+On FreeBSD and MidnightBSD, `load` refuses (exit 4, `securelevel`) before it changes
+anything if the rescue system's `kern.securelevel` is above 0; a plan says it too.
+The kernel then loads no modules (GELI's, for instance) and clears no `schg`,
+`sappnd` or `sunlnk` flag, so the restore could stop with the disks erased.  Start
+a rescue system that doesn't raise the level, and run `load` again.  This holds for
+every layout, also one that might not need any of that.  A run of later stages only
+(`mount`, `restore`, `boot`, `close`) isn't refused.  If the level is raised during
+the restore and a step can't clear a flag, the step says how to go on: start a
+rescue system that doesn't raise it, and go on from `--only open`; or, where a key
+file unlocks a disk, volume or dataset, run the whole `load` again, as its temporary
+key was only in memory (unless you gave that key with `--key-file`).
+
+A file or folder of the source can have a flag that stops a write or a deletion
+(`schg`, `uchg`, `sappnd` or `uappnd`), or a deletion alone (`sunlnk` or
+`uunlnk`); `ls -lo` shows it.  On FreeBSD and MidnightBSD `load` clears it for a
+moment where it must, and sets it again, also when the write failed or you press
+Ctrl-C: on `zpool.cache`, on GELI's metadata backups (`/var/backups/*.eli`,
+`/boot/*.eli`) and their folder, and on the top folder of a UFS that had no
+`.snap`.  If it can't set a flag again, a warning names the file and gives the
+command for the restored system.  If the power goes or the step is killed while
+a flag is cleared, run `load` again (for the GELI backups `--only boot` is enough).
+It then sets the flags of the GELI backups and their folder, as it noted them first
+(in `.bko-had` in that folder, gone at the end).  If a value in that note is damaged, a
+warning says that the flags may not be the source's.  Missing lines aren't noticed: the
+flags they had stay off, and nothing says so (no power cut in our tests did that).
+`load` can't know the other flags, as the dump doesn't have them: those of
+`zpool.cache` and of a UFS's top folder. Nor does it know the flags of the GELI
+backups' folder if the cut came just before the note was on the disk, or just after
+it was deleted; it can't say so then. Set the flags by hand on the restored system,
+for instance `chflags schg /etc/zfs/zpool.cache`. The time of the GELI backups'
+folder isn't the source's after a cut.
+Four things differ:
+
+- A GELI backup is named after its provider.  If the new provider has another
+  name, `load` renames the restored file and writes the new metadata into it.  So it
+  keeps its mode, owner, ACL, extended attributes, flags and other names, and the
+  folder its flags and times.  If the file can't be renamed, `load` writes a new
+  one with its flags, and deletes the old one.  If the source had two for one provider, one stays, with
+  its own flags, and the other is deleted.
+  - If the backup is a link and its name changes, the new one is a plain file (mode
+    600), and the link is deleted.  A warning names the file that it led to, if that
+    still has old metadata.  A link whose name stays is written through.  But if it led
+    to a backup in the same folder that gets another name, it becomes a plain file too, and
+    a warning says so.  After a cut it can stay and lead to nothing, and then a warning
+    says that.
+  - `load` does `/var/backups` first, and `/boot` last.  This matters for a link to a backup
+    in the other folder, if that backup gets another name:
+    - A link in `/boot`: `load` finds the backup by its new name.  The link's provider gets
+      a plain file of its own in `/boot`, and the link is deleted.  It doesn't matter whose
+      backup it led to.  A warning names the link, and that backup by its new name.  But if
+      another provider's backup has the old name now, nothing is said.
+    - A link in `/boot` with an absolute path (such as `/var/backups/ada0p4.eli`) leads out
+      of the restored system while `load` runs.  So it stays, and its provider gets no new
+      backup in `/boot`.  A warning names the link, but not that provider.
+    - A link in `/var/backups` whose name stays: the backup in `/boot` still has its old name
+      when `load` does the link, so the link stays, and leads to nothing in the end.  Its
+      provider has no backup in `/var/backups`.  A warning names the link and the provider.
+  - Each provider that had a backup of its own always has a whole old or a whole new one
+    on the disk, also if the power goes.  Run the boot stage again after that.  But if
+    another provider's link leads to that backup, it can hold the other's metadata, as
+    `load` writes through the link.  With a link in `/var/backups` to one in `/boot`, that
+    is so until `/boot` is done.  With a link in `/boot` to one in `/var/backups`, it stays
+    so after each whole run, and a warning says it.
+  - The disks can have other names when you run the boot stage again (after a restart of
+    the rescue system, with another `--map`).  `load` finds the backups that the earlier
+    run wrote by what is in them, and renames them.  None stays under an earlier name,
+    with two exceptions.  If the source's backup had a second name in that folder,
+    `load` can't tell that from the earlier one: it keeps both, and a warning names them
+    (but not if one of them is the provider's name now).  And if the second run was cut
+    and the third has other names again, a name of the second can stay, which isn't
+    said.
+  - In a second run, a provider that had no backup can get one, if an earlier run gave
+    another's backup its old name.  That needs other names than before, or a backup of
+    the other that is one file with the same name in both folders.  A warning says that
+    this is a new file.
+  - A backup keeps its file on each run, and with it the mode, owner, flags and ACL,
+    whether its name stays or changes.  There are two exceptions, where the folder looks
+    just as it does after a run with other names.  Then what is in the backup comes
+    first: the file goes to the provider whose metadata it has (or only loses the name, if
+    that one has another file there), and the other one gets a new file (mode 600).  A
+    warning names each file whose mode, owner, flags and ACL may not be the source's.
+    - The first: the source had one file for two providers, by a second name (a hard
+      link) in the other folder, for instance `/var/backups/ada1p4.eli` and
+      `/boot/ada0p4.eli`.  This happens in the first run too, with no name changed.
+      Then each of the two has a right backup, unless a link leads to that file as well.
+      If the power goes just while the name in `/boot` is deleted, the file can lose its
+      flags in `/var/backups`, and that isn't said.
+    - The second: a link in `/var/backups` led to another provider's backup in `/boot`, a
+      run was cut between the two folders, and the next run gives the link's provider
+      another name.  If that is the other provider's old name (`ada0p4` and `ada1p4`
+      become `ada1p4` and `ada2p4`, or are swapped), the other provider has no backup in
+      `/boot` after that, so none at all if it had only that one.  Nothing says so.
+  - If two providers' backups in one folder are one file by a second name, and at least
+    one of the names changes, the second provider gets a new file (mode 600).  A warning
+    says so.  If the names change again in a third run, the shared file can lose its
+    flags, and nothing says so.
+  - If a run is cut, and a backup has a link or a hard link to it (also the provider's own,
+    from the other folder), a file can lose its flags after the next run, have another
+    provider's mode, owner and ACL, or be a new one (mode 600).  A warning doesn't always
+    say so.  What is in it is right, except where another provider's link leads to it.
+  - Two providers' backups can be one file: by a link that stays, or by a second name in
+    the same folder.  Then, where both names stay, one of them has the other's metadata.
+    After `/var/backups` and `/boot` are both done, `load` reads each backup that has a
+    new provider's name, and warns of each that isn't that provider's.  The next run leaves
+    that as it is, and warns again: write the backup again as the warning says.  Nothing
+    can be deleted in a folder that has the flag `schg`, `uchg`, `sappnd` or `uappnd`
+    (`ls -ldo` shows it).  The warnings say so: first run `chflags 0 FOLDER`, and set the
+    flags again afterwards.
+  - `load` doesn't warn where a provider has no backup at all, as it can't know whether
+    the source had one.
+  - An empty or damaged file counts too: the provider that has its name, before or
+    now, gets a new backup.
+- A link that leads out of the restored system while `load` runs is left as it is,
+  and a warning says so: an absolute link does, as it leads into the rescue
+  system then.  That holds for a GELI backup, and on the way to `/var/backups`,
+  `/boot`, a `.snap` or a `zpool.cache`.  Such a link that stays in the restored
+  system is followed.  A `.snap` or `zpool.cache` that is a link itself is always
+  left as it is.
+- `newfs` makes a `.snap` in the top folder of each UFS, and `load` removes it
+  where the dump says that the source had none.  One with something in it (made on
+  the source between the dump and the backup) stays as the backup has it, and a
+  warning says so.
+- `load` clears no flag for the copy of its own log in `/var/log/bko-holt`.  If a
+  flag or anything else stops that copy, `load` warns and goes on.  What is there
+  then can be from an earlier restore, or a part of this one's.
+
+On FreeBSD and MidnightBSD, a backup of the running system has the ZFS
+datasets that are mounted, and `load` mounts each where the source had it:
+one with mountpoint=legacy that fstab mounts, a jail's, one mounted by hand
+or by `bectl mount`.  Not in the backup, and so:
+
+- A dataset that isn't mounted (canmount=noauto, a key that isn't loaded, a
+  boot environment that isn't the running one) comes back empty.  `dump`
+  warns of each that holds files, by name, and `load`'s plan says it again.
+- Snapshots, clones, holds and bookmarks: what was a clone comes back as a
+  dataset of its own, and needs the room of one.  So does a file whose
+  blocks were shared with another's (`cp`, where ZFS shares blocks: the default
+  from 2.3).  Where that may be more than the pool has, `dump` warns, and
+  `load`'s plan says it.
+- What another mount hid, mounted later at the same place or on a directory
+  above it: it comes back empty.  `dump` warns of it, and `load` says it.  (A
+  nullfs hides too, but not one of the place itself.  `load` mounts what a
+  nullfs hid all the same, and the nullfs' files go into it.  A partition with
+  a nullfs of its own place on it, and no line in fstab, isn't mounted: its
+  files go into the file system below, and a note says so.)
+- What a ZFS volume holds, other than a UFS that the source had mounted, by
+  /dev/zvol/VOLUME or by its label (/dev/ufs/NAME): the volume comes back
+  empty, and `load` says so.  A UFS that wasn't mounted, but is in fstab, is
+  made again empty.  Not made again: a partition table on a volume, and what
+  is on its partitions.
+- `.zfs` of a dataset with snapdir=visible: a backup that goes through it has
+  the files of every snapshot again.  `load` leaves them out.
+
+Onto the pool's own disks, `load` refuses to erase the datasets and volumes of
+that list, one problem for each pool, until `--accept-empty` names the pool, or
+the dataset or volume (`load`'s part on what no backup has of a pool, above).
+Another boot environment too, if it has more than 1 MiB of its own: `bectl
+create` makes one that has nothing of its own, which only a note names.
+
+An encrypted dataset with a key of its own looks for its key file
+(`keylocation`) where the source's did.  If the key file in the backup isn't
+the key given with `--key-file`, the boot stage warns.
+
+`quota`, `refquota`, the quotas for users, groups and projects (the default
+ones of ZFS 2.4 too), and what `zfs allow` permits are set once the files are
+there.  Files can take more room
+than on the source, where they were written before `compression` or `copies`
+was changed: a quota they are over already isn't set, and `load` says so.
+A cache device, hot spare or part of a mirror that was dead or empty when the
+dump was made is left out of the new pool, and said; a hot spare that was
+standing in for a dead device takes its place for good.  A device counts as
+dead too when it was offline or gone and its name is of a disk or partition
+with something else on it now: nothing is ever made there.  A raidz with a
+dead device, and special, dedup and draid vdevs, are refused before anything
+is erased; `dump` warns of that too.  A property whose value came with `zfs
+receive` keeps the value, but as one set on that dataset (`zfs get` then says
+"local", not "received").  A file system of an older ZFS `version` is made at
+the newest.  One whose `xattr` was never set gets the default of the system it
+is restored with (attributes in the files' own records, or in directories):
+the files and their attributes stay the same.  `xattr=on` means directories in
+ZFS 2.2 and older, and comes back as `xattr=dir`; in 2.3 and newer it means the
+files' own records (`sa`), and stays `on`, which a rescue system with ZFS 2.2 or
+older would take for directories.  Properties set on a pool's
+devices (`zpool set PROPERTY=VALUE POOL DEVICE`) aren't set again; `dump` names
+them.
+
 On OpenBSD, a root in a softraid CRYPTO volume (bioctl's full-disk
 encryption) is made again on its chunk's new partition: `bioctl -c C` with
 the source's KDF rounds and a new passphrase (asked for twice, or
@@ -951,16 +1305,22 @@ lets it on a smaller one.  A disk's own `--fit` wins over `--fit-largest`.
 LVM (on it, or inside LUKS on it): the new extents all go to one logical
 volume, the root's (else the largest), and its filesystem grows with it.
 
-On Linux `load` also holds what the live system needs to what a btrfs or ZFS
-pool made here can hold (`src/load/space.rs`).  `dump` records how much each
+On Linux, and for ZFS on FreeBSD and MidnightBSD, `load` also holds what the
+live system needs to what a btrfs or ZFS pool made here can hold
+(`src/load/space.rs`).  `dump` records how much each
 btrfs subvolume and ZFS dataset holds, in 60 seconds at most
 (`src/btrfs_sizes.rs`).  Where files that were compressed on the source can't
 fit a disk where nothing compresses them, `load` refuses before it erases
 anything; but only if the backup's own list of files says so too, and never
 for a dump without the figures.  Reading that list takes 2 minutes at most; if
 it isn't done then, `load` warns and goes on.  `--no-space-check` makes the
-refusal a warning.  It warns too when the live system may not fit, and names the
-btrfs snapshots that may be missing at the end: they alone never stop a restore.
+refusal a warning.  Copies whose blocks the source shared (`cp` on btrfs, or
+on ZFS, the default from 2.3; a ZFS clone) are written out in full, so a system
+that has many may not fit a disk of the same size.  It warns too when the live
+system may not fit, and names the btrfs snapshots that may be missing at the
+end: they alone never stop a restore.  Not looked at: a ZFS pool on whole
+disks, without partitions; and that warning leaves out the datasets with
+`dedup` on, as how much they will share here isn't known.
 
 ## Reporting a bug
 
@@ -1037,21 +1397,31 @@ bko-recovery-words check aban abil able ...   # or the words on standard input
 
 ## Building
 
-No dependencies; builds offline with Debian 13's own cargo (1.85):
+No dependencies; builds offline with Rust 1.95 or later (rustup's: Debian 13's
+own, 1.85, is too old):
 
 ```
-cargo build --release      # target/release/bko-holt (and bko-recovery-words)
+RUSTFLAGS='-C llvm-args=-unroll-runtime=false' cargo build --release
+# target/release/bko-holt (and bko-recovery-words)
 ```
+
+Don't leave that flag out: Rust before 1.100.0 has a fault that can silently
+make a wrong program (Rust issue 164297), and the flag stops it.  Our build
+scripts add it themselves.  All about it, and when it may go:
+`docs/rust-fault-164297.md`.
 
 The shipped Linux binary is built on Chopin by
-`testvm/holttest1d/build-holt.sh linux` with rustup's 1.94.1, named in
+`testvm/holttest1d/build-holt.sh linux` with rustup's 1.95.0, named in
 `RUSTUP_TOOLCHAIN` (`HOLT_RUST_TOOLCHAIN` changes it), never the host's
-rustup default: that is the Rust the shipped builds have used, so a host
-whose default changes (Chopin's reinstall reset it) still builds the same.
-Holt itself still builds with 1.85 (`rust-version`).  Without that
-toolchain it stops and says how to add it (`rustup toolchain install 1.94.1
+rustup default: a host whose default changes (Chopin's reinstall reset it)
+still builds the same.  1.95 is also the oldest Rust that bko-holt promises
+to build with (`rust-version`).  Without that
+toolchain it stops and says how to add it (`rustup toolchain install 1.95.0
 --profile minimal`).  The other systems build with their own packaged Rust,
-1.85 or later.
+1.95 or later, but for Haiku, whose newest is 1.94.1: `build-holt.sh haiku`
+passes cargo `--ignore-rust-version` until HaikuPorts has 1.95.  So the code
+must not use anything newer than 1.94.1 yet: gate:holt and gate:rescue
+check that too (their `haiku` step).
 
 `testvm/list-decisions [NAME]` lists the design decisions marked in the
 source (`DECISION(name)`), of every program here.
@@ -1168,6 +1538,7 @@ filesystem).  The root-only ones, for a throwaway guest (`--ignored
 | `ovlorigin::tests::open_tree_sees_beneath` | the same |
 | `ovlorigin::tests::restored_btrfs_end_to_end` | btrfs-progs, e2fsprogs; btrfs, overlay; 384 MiB in `$TMPDIR` |
 | `scenarios::zimaos::zimaos_check_past_the_disks_cache` | blockdev |
+| `source::view::tests::mounted::layers_are_one_read_only_directory` | unshare; overlay |
 
 `BKO_HOLT_TEST_TMP` moves the tests' scratch files (default `$TMPDIR`);
 `SOURCE_DATE_EPOCH` fixes the report's timestamp.

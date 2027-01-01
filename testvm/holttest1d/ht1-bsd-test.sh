@@ -556,7 +556,7 @@ say_verdicts() {
     harness() { say "HARN $*"; }
 }
 say_verdicts
-bootstate_of() { local G=$1; eval "$(sed -n '/^GPATH=/,/^esac$/p' "$BSD")"; printf '%s' "$BOOTSTATE"; }
+bootstate_of() { local G=$1; eval "$(sed -n -e '/^GPATH=/,/^esac$/p' -e '/^# t2-only: haiku-sshd$/,/^# t2-only-end$/p' "$BSD")"; printf '%s' "$BOOTSTATE"; }
 stub() { printf '#!/bin/sh\n%s\n' "$2" > "$STUBS/$1"; chmod 755 "$STUBS/$1"; }
 flag() { : > "$T/$1"; }
 unflag() { local x; for x in "$@"; do rm -f "${T:?}/$x"; done; }
@@ -605,12 +605,14 @@ echo \"/packages/openssh-10/.self/lib/openssh/sshd-session -D -R   \$\$        1
 [ -e $T/no-desktop ] || { echo '/boot/system/Deskbar                                 111        6    0    0 '; echo \"/boot/system/Tracker                                 \$\$        9    0    0 \"; }
 [ ! -e $T/notified ] || echo '/boot/system/servers/notification_server             312        2    0    0 '
 [ -e $T/down-a ] || echo '/boot/system/servers/media_server                     64        4    0    0 '
-echo '/boot/system/bin/sshd -D                             120        1    0    0 '
+[ -e $T/user-sshd ] && echo '/bin/sshd                                            120        1    0    0 ' || echo '/boot/system/bin/sshd -D                             120        1    0    0 '
 echo '/bin/ps                                              223        1    0    0 '"
 BOOTSTATE=$(bootstate_of haiku6); rm -f "${T:?}/sleeps"; src_state; dst_state
 chk "haiku6: its services and teams, not what runs on demand nor its own session" eval '[[ $(tr "\n" "|" < "$R/logs/source-bootstate.txt") == "down x-vnd.be-post|up /boot/system/Deskbar|up /boot/system/Tracker|up /boot/system/bin/sshd -D|up /boot/system/servers/launch_daemon user|up /boot/system/servers/media_server|" ]]'
 chk "haiku6: the same restored: PASS, after three readings alike each" eval '[[ $(rep | head -n 1) == "PASS boot state as the source'"'"'s (1 services down on both, 5 teams up)" && $(grep -c x "$T/sleeps") == 4 ]]'
-flag notified; dst_state
+flag user-sshd; dst_state
+chk "haiku6: the listener that the UserBootscript started is sshd as well" eval '[[ $(rep | head -n 1) == "PASS boot state as the source'"'"'s (1 services down on both, 5 teams up)" ]]'
+unflag user-sshd; flag notified; dst_state
 chk "haiku6: a notification server started on demand is no difference" eval '[[ $(rep | head -n 1) == "PASS boot state as "* ]]'
 unflag notified; flag down-a; dst_state
 chk "haiku6: a service that didn't come up: FAIL, only what differs" eval '[[ $(rep | head -n 1) == "FAIL boot state: source up /boot/system/servers/media_server , restored down x-vnd.haiku-media_server " ]]'

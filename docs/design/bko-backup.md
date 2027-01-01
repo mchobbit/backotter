@@ -176,8 +176,10 @@ by name, rather than make a backup that would restore wrong.
    boot-menu.md gets a line saying so.
 2. **Its own crate on bko-holt's library.**  A crate `bko-backup` at the
    repository's top (`backup/`), depending on bko-holt by path
-   (`../holt`) and on nothing else; same edition, MSRV 1.85 and lint
-   policy, `lto` and `strip`.  It uses bko-holt's dump pipeline, stick
+   (`../holt`) and, since DI3, on one library of another's,
+   `minisign-verify`, a copy of which is in `backup/vendor/`
+   (distribution.md, D8); on nothing else.  Same edition, MSRV (1.95 since
+   2026-12-28) and lint policy, `lto` and `strip`.  It uses bko-holt's dump pipeline, stick
    planning, recovery and JSON code (made `pub` where they aren't).
    Outside `holt/` so a bko-backup-only commit doesn't make HoltTest2's
    106 cells due (t2's `holt_code_paths`); the few bko-holt changes it
@@ -272,18 +274,23 @@ by name, rather than make a backup that would restore wrong.
     they hold only while a snapshot in the repository carries
     `bko-read-owed`, so a restored older state can't lose an owed read;
     the tag approved by the user 2026-12-16); and `read-share`, the share
-    of the old packs the next run reads (Run step 11).
+    of the old packs the next run reads (Run step 11); and
+    `release-seen`, the highest release number that `verify-release` has
+    seen, which may be there before setup (distribution.md, "Built (DI3)").
 
 ## CLI
 
 ```
 bko-backup setup [--answers FILE] [--new-id]   interactive, once (again to change it)
+bko-backup install [--switch]
 bko-backup run [--dry-run] [--json] [--no-stick]
 bko-backup status [--json]
 bko-backup stick [--stick ID] [--allow-fixed-disk /dev/X]
 bko-backup stick repair [--stick ID]
+bko-backup stick write [--manifest FILE] [--device /dev/X] IMAGE
 bko-backup check [--full] [--repair]
 bko-backup prune [--dry-run]
+bko-backup verify-release [--older] [--list] MANIFEST [FILE...]
 bko-backup --version [--json]
 ```
 
@@ -291,6 +298,9 @@ bko-backup --version [--json]
   file of the answers, for tests and BackShot1; the password from a file
   it names).  `--new-id`: a new install ID, for a real second machine
   restored from another's backup (open question 11).
+- `install`: only setup's step 2, for backotter-get: puts a tarball's bundle
+  in place, or over an older one, and asks nothing (distribution.md,
+  "Built (DI4)", with `--switch` and its exit statuses).
 - `run`: one backup, never prompts.  What the timer runs.  `--dry-run`
   does every check (supported system, coverage, LUKS keyslots, target
   reachable, room, what would be snapshotted and what read live) and
@@ -312,6 +322,11 @@ bko-backup --version [--json]
   config partition; `stick.json` written again when it alone is bad;
   else, or when that fails, a reformat, only after the user types `YES`
   (stick-config.md, "Repairing the config partition").
+- `stick write`: ERASES a USB stick and writes a signed rescue image to it, after the
+  user types `ERASE` at a terminal; compares it, and puts a BackOtter stick's own
+  settings and records back.  Then `stick`, when setup was done.  It needs no setup.
+  Its 5 means: the image is good, but the settings or this computer's record aren't on
+  the stick (distribution.md, "Writing the USB stick" and "Built (DI5)").
 - `check`: `check --read-data` of the newest snapshot (`--full`: of the
   whole repository).  Never untags anything.  `--repair`: the damaged
   repository path (Run step 13, open question 19).
@@ -339,12 +354,20 @@ bko-backup --version [--json]
   is dropped, so that a prune that can't pass (lost blobs, no room for
   the index) costs no backup (exit 1), and again after, the drive
   synced in between.  `--dry-run` says what would go.
+- `verify-release`: is this download a real BackOtter release, and not an
+  older one?  It needs no setup and no repository, and has exit statuses of
+  its own (distribution.md, "Built (DI3)").
 
 Exit status: 0 checked; 1 failed (the snapshot, if saved, stays
 `bko-unchecked`; or, once checked, its step 14 was stopped by a signal
 or its prune's read failed: result `checked: true`, the read owed to
 the next run's step 11; or the local drive couldn't be synced: step
-12); 2 bad arguments or config; 3 refused (not root, not
+12; or the command would have ended with 0, but its answer couldn't be
+written whole on standard output, said on standard error as
+`bko-backup: standard output: ERROR`; for `run --json` that line also
+says that the backup was made and checked, or a dry run's checks
+passed, and the run's own records have its 0); 2 bad arguments or
+config; 3 refused (not root, not
 Linux, unsupported system or layout, an uncovered file system, a token-only LUKS volume,
 another machine's repository: said why); 4 deferred (target absent,
 system busy: the timer tries again); 5 checked but partial (files that
@@ -368,6 +391,7 @@ refuses: see setup step 11).
    and shows what a backup would capture and how (the capture table,
    below).
 2. Install the bundle (open question 2); a package's stays where it is.
+   `bko-backup install` does this step alone.
 3. **What is backed up.**  Every file system the system mounts or names
    in fstab (and every ZFS dataset of its pools), listed by disk with
    model, size and serial.  The internal disks the system needs (dump's
@@ -455,7 +479,8 @@ install.rs, schedule.rs, live.rs the machine's), backup/src/status.rs;
 whole-setup test tests/setup_whole.rs with rustic-bko .10 and bko-holt, no
 root).*  Where this section left it open:
 - Order: refusals, the bundle found and checked (and `/usr/local/lib`,
-  `/usr/local/sbin` and the folders above them closed to other users; a
+  `/usr/local/sbin`, `/usr/local/bin` and the folders above them closed to
+  other users, and no plain file where the link goes; a
   package's bundle only checked where it is, and two bundles refused
   first of all: DI1),
   then the target (step 4) before the disks (step 3), so the target's
@@ -632,20 +657,26 @@ root).*  Where this section left it open:
   the words go off the screen (scroll-back too) before two are typed
   back, three tries, and the words typed back go off it after.
 - Hooks (step 10): built in BB9 (see "Hooks", Built (BB9)).
-- Step 11: the service runs `/usr/local/lib/backotter/bko-backup run`
-  (a package's: `/usr/libexec/backotter/bko-backup run`),
+- Step 11: the service runs
+  `/usr/bin/env /usr/local/lib/backotter/bko-backup run`
+  (a package's: `/usr/bin/env /usr/libexec/backotter/bko-backup run`),
   the file `bundle::verify` checks, never the `/usr/local/sbin` link
   (that is for people to type) (`Type=oneshot`, `Nice=10`, idle I/O,
   exit 4 counted a success: the timer tries again; `KillMode=mixed`,
   `TimeoutStopSec` from the hooks, since BB9's review: see "Hooks"), the
   timer daily,
   `Persistent=true`, spread over an hour; it must be active and listed
-  after `enable --now`.  Without systemd, `/etc/cron.d/bko-backup` at a
+  after `enable --now`.  Env is there because SELinux would otherwise keep
+  a run from `/usr/local/lib` in systemd's own domain and refuse it the
+  disks (distribution.md, "Built (DI1)"); `SyslogIdentifier=bko-backup`
+  keeps that name on the journal's lines.  Without systemd,
+  `/etc/cron.d/bko-backup` at a
   random minute and hour, the job's output to `logger -t bko-backup`
   where there is one; dcron (told by its program: "dillon's cron daemon",
   `cron.update`) reads that folder's lines without a user field and
-  without variable lines, so its line has neither (not checked on a
-  dcron machine yet).  "Live" for cron is only that the daemon still
+  without variable lines, so its line has neither (on Void, dcron
+  started a backup from it, 2026-12-29; after a restart, see
+  distribution.md, "Built (DI4)").  "Live" for cron is only that the daemon still
   runs; a job isn't run to prove it.  An earlier setup's cron file goes
   when the timer takes over.  The first run, when asked for, starts
   after setup's lock is released.
@@ -770,7 +801,9 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      out); one whose key isn't loaded is refused unless setup left it
      out.  Said, not refused: one nothing mounts that is `mountpoint=legacy`,
      or that has files but no mount point (none, or `canmount=off`), and a
-     volume with no device (`volmode=none`, its key not loaded);
+     volume with no device (`volmode=none`, its key not loaded).  One that is
+     mounted but not in the tree (another mount hides it) is refused, unless
+     setup left it out, or it has neither files nor a mount point of its own;
    - every ZFS pool with labels on a recorded disk is imported (told by its
      GUID), or left out by setup: one that isn't has no datasets in the
      dump, a destroyed one too.  Said (by the dump): an old one with the
@@ -1057,6 +1090,17 @@ this spec left it open, and what later steps fill in:
   machine's `damaged-packs/ID` (kept), then `repair index`, inside
   step 14's items 1-6.  A whole read whose only errors are blobs the
   index lacks (a repair stopped after its move) continues to item 5.
+  When the index lacks a tree, rustic-bko's check stops there and reads
+  no pack: that snapshot is tagged first, and the read made again
+  without it; once every backup is tagged `bko-damaged`, every pack
+  the index names is read by its name instead, and missing trees are
+  then no bar either, so such a repair can still be finished.  When
+  the repository also has packs the index doesn't name (index files
+  lost; those a prune marked for deletion are named), the trees may be
+  in them: `repair index` runs before any snapshot is tagged, and the
+  whole repository is read again.  Packs it can't take in stop the
+  repair instead of that read by name (exit 1, `packs_not_indexed`),
+  the mark as it is.
   With damaged packs and others that couldn't be read (Run step 13:
   neither whole nor damaged), nothing is taken out: the mark is written
   and stays, exit 1 with the unread packs' names.
@@ -2053,10 +2097,14 @@ What was decided where the text above left it open:
   wrapper's pipe), by `close_range(CLOSE_RANGE_CLOEXEC)`, on kernels
   before 5.11 marked one by one up to the soft limit (at most 131072).
 - A hook's commands (`pre` and `post`, resolved, each folder on the way,
-  as named and as its links lead) must be root's (or the run's user's)
-  and writable by no one else (a sticky folder allowed): else the run
-  stops before any `pre` (exit 1 `hook_failed`, nothing saved), a dry run
-  and setup say so.  An answers file others than its owner could write,
+  as named and link by link) must be root's (or the run's user's)
+  and writable by no one else (a sticky folder allowed, but a link in one
+  that others may write to must itself be root's or the run's user's): else
+  the run stops before any `pre` (exit 1 `hook_failed`, nothing saved), a dry run
+  and setup say so.  Each is looked at again right before it starts, a
+  killed run's `post` too: one others could change by then, or that isn't
+  there, isn't started, and counts as any that couldn't be.  An answers
+  file others than its owner could write,
   or not root's (or setup's user's), is refused (exit 2): its hooks run as
   root, its target gets the whole system.
 - Output: a line is filtered whole up to 64 KiB, then cut into 4 KiB
@@ -2157,11 +2205,12 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   coverage judged (Run step 4).  A LUKS2 volume left out, or only there
   while something left out is open, has no header in it, so the snapshot
   hasn't its header either: the read-back asks for the layout's.
-  `storage.left_out`, absent where there is nothing, lists in words what
+  `storage.left_out`, empty where there is nothing (absent then in layouts
+  from before 2026-12-29), lists in words what
   isn't in the backup: what setup left out, also on a disk it doesn't record,
   and what every run only says, as setup has no question for it (a volume or
   a disk with nothing recognised on it, datasets and ZFS volumes; Run step
-  4).  Where that list is, load asks (load/left_out.rs).  Each device of it
+  4).  Where that list has something, load asks (load/left_out.rs).  Each device of it
   that the layout has is marked too, `"left_out": true`, so that load has no
   other note or question about it.
   What load would look into or refuse (LUKS, md, LVM or ZFS members, GELI,
@@ -2254,8 +2303,8 @@ this spec left it open:
 - `bko-holt --repo-file FILE` (load, luks-headers, snapshot-layout) reads
   the address from a 0600 file of its own user as each archiver step
   starts, sets `RUSTIC_REPOSITORY` and `RESTIC_REPOSITORY` in that step's
-  environment only, and takes the password's forms (as typed, encoded,
-  decoded) out of the archiver's stderr and of its stdout as logged.  An
+  environment only, and takes the password (each byte as itself or as
+  `%XX`) out of the archiver's stderr and of its stdout as logged.  An
   address whose login could be read as anything else is refused (a raw
   '/', '?', '#', '\' or '@' in the password, a port that isn't a number:
   rustic-bko would quote it whole in its error); bko-backup checks
@@ -2357,7 +2406,9 @@ this spec left it open:
   has no HTTP or TLS of its own and the machine may have no Python.
 - Cache: `/var/cache/backotter/rustic` (rustic's `--cache-dir`), its
   contents excluded from the backup (the folder kept), so a daily run
-  doesn't read every pack's index again.  Said at setup.  The checks
+  doesn't read every pack's index again.  Said at setup.  So are the
+  contents of `/var/cache/backotter/images`, the rescue images that
+  backotter-get keeps (distribution.md, D4).  The checks
   never use it: every rustic-bko `check`, a run's whole read-back (step
   11; bko-holt's calls by `RUSTIC_NO_CACHE=true`), `check` and `check
   --repair`, and what `prune` reads before it drops anything, read the
@@ -2670,7 +2721,11 @@ a stick plugged in.)*  Where this spec left it open:
   (`stick_other_machine`), or one of the same `repository_id` with a
   later `sequence` (`stick_newer`: another copy of the machine wrote
   it, or it is a backup no longer checked), its `.sha256` matching or
-  not.  *Decided (user, 2026-12-22):* `bko-backup stick` refuses such a
+  not.  Nothing is written either when a system.json is there and can't be
+  read (a disk error), as it may be one of these: `stick_write_failed`
+  (exit 1), saying to remove it if it stays so.  One that isn't text or
+  JSON is replaced.
+  *Decided (user, 2026-12-22):* `bko-backup stick` refuses such a
   later copy too (exit 3, why said, the stick, `stick.json` and
   sticks.json as they were); its first build replaced it with the newest
   checked backup.  The tool can't tell a backup damaged, unchecked or
@@ -3197,6 +3252,7 @@ the other way); BB15 follows on the user's go.
   backup/Cargo.toml.  A tarball there that was changed, or has no line in its
   SHA256SUMS, stops the script: it never gets a new sum.  The machine's user runs
   `sudo ./backotter-backup-VERSION-linux-ARCH/linux-ARCH/bko-backup setup`.
+  With `--kinds` it can also make a `.deb` and an `.rpm` (distribution.md, "Built (DI2)").
 - **The bundle's proof.**  `testvm/backup-bundle-check.sh RUN GUEST TARBALL`
   installs a tarball in a guest and uses it: unpack, `setup --answers`,
   `run`, `check --full`, `status`, bko-holt's `snapshot-layout` of the
@@ -3204,13 +3260,14 @@ the other way); BB15 follows on the user's go.
   Chopin, debian13, 2026-12-22, a staged amd64 set (bko-backup and bko-holt
   of this branch, rustic-bko .10): PASS in under two minutes; a tarball with
   one byte added to bko-holt FAILs.  arm64's has not been run: part 2, step 9.
+  With two packages it proves those instead (distribution.md, "Built (DI2)").
 - **HoltTest2.**  t2's `holt_code_paths` is `holt/` alone and no family
   watches `backup/`, so a bko-backup commit makes no cell due (tested).
 - **Not built: the bundle on the image** (open question 2's partition 1,
   `backotter/bin/linux-ARCH/`).  It changes what the Linux image carries: its
   bins digest, provenance, boot checks and the 256 MiB partition's room
-  (about 48 MB an architecture).  A step of its own; until then the tarball
-  is the only way to install.
+  (about 48 MB an architecture).  A step of its own; until then only the tarball
+  and the packages (not released yet) install it.
 
 Scratch builds of f4255a43 (promoted nowhere; Chopin and Bigfoot,
 `~/backotter-work/bko-backup-bb13/bin`):

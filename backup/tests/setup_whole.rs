@@ -43,6 +43,7 @@ use bko_backup::run::{self, Host, Options, Paths, Start};
 use bko_backup::rustic::{Cache, Probe, Repo, Rustic, TagChange};
 use bko_backup::setup::answers::{Answers, TargetAnswer};
 use bko_backup::setup::ask::{Ask, FromFile, Pw, TargetOffer};
+use bko_backup::setup::install::Links;
 use bko_backup::setup::schedule::Scheduler;
 use bko_backup::setup::{self, Done, SetupHost};
 use bko_backup::snap;
@@ -148,7 +149,10 @@ struct Test {
     /// The package upgraded whole in the middle of setup, once it checked
     /// the bundle (`mount_target` is after that).
     upgrade: bool,
-    /// The same just before that check, its bko-backup too (`others` is
+    /// A file put at the bundle's link's place at that same moment, after
+    /// setup looked there: setup stops as it puts the bundle in place.
+    block_link: Option<PathBuf>,
+    /// `upgrade` just before that check, its bko-backup too (`others` is
     /// between setup's first check and it).
     upgrade_first: bool,
     scheduled: Vec<(Scheduler, PathBuf)>,
@@ -215,6 +219,10 @@ impl Host for Test {
                 &self.places.package,
                 &[RUNNING.to_vec(), fails.clone(), fails],
             );
+        }
+        if let Some(link) = self.block_link.take() {
+            std::fs::remove_file(&link).unwrap();
+            write(&link, b"#!/bin/sh\n");
         }
         Ok(Some(self.drive.clone()))
     }
@@ -329,8 +337,11 @@ impl SetupHost for Test {
         Ok((self.running.clone(), RUNNING.to_vec()))
     }
 
-    fn sbin(&self) -> Option<PathBuf> {
-        Some(self.sbin.clone())
+    fn links(&self) -> Option<Links> {
+        Some(Links {
+            sbin: self.sbin.clone(),
+            bin: self.sbin.with_file_name("bin"),
+        })
     }
 
     fn places(&self) -> Places {
@@ -507,6 +518,7 @@ fn machine(tp: &Path, rustic_bko: &Path, holt: &Path) -> Test {
         },
         upgrade: false,
         upgrade_first: false,
+        block_link: None,
         scheduled: Vec::new(),
         dbs: vec![bko_backup::hook::db::Db::new(
             bko_backup::hook::db::Kind::PostgreSql,
@@ -715,6 +727,155 @@ fn the_packages_bundle() {
         "{done:?} {:?}",
         rep.said
     );
+}
+
+/// `bko-backup install` (docs/design/distribution.md, "Built (DI4)"): the
+/// bundle put in its place, and nothing else.  Its programs aren't started,
+/// so any files do.
+#[test]
+fn installed_without_setup() {
+    let tmp = TempDir::new("bkob-di4");
+    let tp = tmp.path();
+    let program = tp.join("program");
+    write(&program, b"a program\n");
+    let mut t = machine(tp, &program, &program);
+    let (local, package) = (t.places.local.clone(), t.places.package.clone());
+    let (set, sbin, bin) = (tp.join("backotter-backup"), t.sbin.clone(), tp.join("bin"));
+    let tarballs = t.running.clone();
+    // The set's bko-holt and backotter-get replaced: another version.
+    let release = |tag: &str| {
+        let sub = tarballs.parent().unwrap();
+        let arch = sub.file_name().unwrap().to_str().unwrap();
+        write(&sub.join("bko-holt"), format!("holt {tag}\n").as_bytes());
+        write(
+            &sub.join("backotter-get"),
+            format!("get {tag}\n").as_bytes(),
+        );
+        let mut sums = String::new();
+        for n in ["bko-backup", "bko-holt", "rustic-bko", "backotter-get"] {
+            let sum = bko_holt::bytes::sha256_hex(&std::fs::read(sub.join(n)).unwrap());
+            let _ = writeln!(sums, "{sum}  {arch}/{n}");
+        }
+        write(&set.join("SHA256SUMS"), sums.as_bytes());
+    };
+    let place = |t: &mut Test, switch: bool| {
+        let mut rep = Report::default();
+        let done = setup::place_only::place_only(t, switch, &mut rep);
+        assert!(t.scheduled.is_empty() && !t.paths.state.exists());
+        done
+    };
+    let refused = |t: &mut Test, switch: bool, exit: Exit, code: &str, why: &str| {
+        let at = [&local, &package, &sbin, &bin].map(PathBuf::as_path);
+        let was = all_of(&at);
+        let e = place(t, switch).unwrap_err();
+        assert_eq!((e.exit, e.code), (exit, code), "{e:?}");
+        assert!(e.text.contains(why), "{e:?}");
+        assert!(all_of(&at) == was, "something was written");
+    };
+    let holds = |tag: &str| {
+        run::bundle::verify(&local).unwrap();
+        for (n, dir) in [("bko-backup", "sbin"), ("backotter-get", "bin")] {
+            let link = tp.join(dir).join(n);
+            assert_eq!(std::fs::read_link(link).unwrap(), local.join(n));
+        }
+        let get = std::fs::read_to_string(local.join("backotter-get")).unwrap();
+        assert_eq!(get, format!("get {tag}\n"));
+        let left: Vec<_> = std::fs::read_dir(local.parent().unwrap())
+            .unwrap()
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+    };
+
+    // A system that setup refuses: no copy on it.
+    release("1");
+    let good = t.layout.clone();
+    let mut nixos = bko_holt::json::parse(&good).unwrap();
+    *nixos.at_mut(&["os", "id"]).unwrap() = Value::Str("nixos".into());
+    t.layout = nixos.compact();
+    refused(&mut t, false, Exit::Refused, "nixos", "NixOS");
+    t.layout = good;
+    place(&mut t, false).unwrap();
+    holds("1");
+    // Again, and an upgrade: asked of no layout.
+    t.layout = "not read".into();
+    place(&mut t, false).unwrap();
+    release("2");
+    place(&mut t, false).unwrap();
+    holds("2");
+
+    // Killed after the bundles changed places: put right from the installed
+    // folder, with nothing downloaded.
+    let beside = [".backotter.new", ".backotter.old"].map(|n| local.with_file_name(n));
+    for d in &beside {
+        write(&d.join("bko-backup"), b"an earlier one");
+    }
+    std::fs::remove_file(t.sbin.join("bko-backup")).unwrap();
+    std::fs::remove_file(bin.join("backotter-get")).unwrap();
+    t.running = local.join("bko-backup");
+    place(&mut t, false).unwrap();
+    holds("2");
+
+    // A file at the link's place: refused, and the old bundle stays.
+    t.running = tarballs.clone();
+    release("3");
+    let link = t.sbin.join("bko-backup");
+    std::fs::remove_file(&link).unwrap();
+    write(&link, b"#!/bin/sh\n");
+    let why = "isn't a link to the bundle's: move it away";
+    refused(&mut t, false, Exit::Failed, "bundle", why);
+    std::fs::remove_file(&link).unwrap();
+
+    // Someone's own file in the folder would go with the old bundle:
+    // refused.  Nothing is replaced from the installed folder: it stays.
+    let own = local.join("hooks/dump-db.sh");
+    write(&own, b"mine");
+    refused(&mut t, false, Exit::Refused, "other_files", "hooks (move");
+    t.running = local.join("bko-backup");
+    place(&mut t, false).unwrap();
+    assert_eq!(std::fs::read(&own).unwrap(), b"mine");
+    std::fs::remove_dir_all(own.parent().unwrap()).unwrap();
+    t.running = tarballs.clone();
+
+    // Others can write in the folder of backotter-get's link: no link is
+    // made there, and the install is done.  One that is there stays.
+    let open = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let link = bin.join("backotter-get");
+    open(0o775);
+    place(&mut t, false).unwrap();
+    holds("3");
+    std::fs::remove_file(&link).unwrap();
+    place(&mut t, false).unwrap();
+    assert!(!link.exists());
+    open(0o755);
+    place(&mut t, false).unwrap();
+    holds("3");
+
+    // The package beside it: only for a switch, and never from its folder.
+    let packages = packaged(&package, &[RUNNING.to_vec(), b"h".to_vec(), b"r".to_vec()]);
+    refused(
+        &mut t,
+        false,
+        Exit::Refused,
+        "two_bundles",
+        "installed twice",
+    );
+    let was = all_of(&[&package]);
+    place(&mut t, true).unwrap();
+    holds("3");
+    std::fs::remove_dir_all(&local).unwrap();
+    let why = "would add a second one";
+    refused(&mut t, false, Exit::Refused, "package_installed", why);
+    place(&mut t, true).unwrap();
+    holds("3");
+    assert!(all_of(&[&package]) == was, "the package's");
+    t.running = packages;
+    for switch in [false, true] {
+        let why = "the system's package manager puts it in its place";
+        refused(&mut t, switch, Exit::Refused, "package_installed", why);
+    }
 }
 
 /// QA 7: the backup drive is encrypted, unlocked now.  Setup takes it, and
@@ -1186,8 +1347,7 @@ fn whole_setup() {
     // takes that repository, unasked, under the same install ID.
     std::fs::remove_dir_all(machines.join(&rid)).unwrap();
     std::fs::rename(&paths.state, tp.join("state-c")).unwrap();
-    std::fs::remove_file(t.sbin.join("bko-backup")).unwrap();
-    write(&t.sbin.join("bko-backup"), b"#!/bin/sh\n");
+    t.block_link = Some(t.sbin.join("bko-backup"));
     let (d, _) = set_up(&mut t, &again, false);
     let e = d.unwrap_err();
     assert_eq!((e.exit, e.code), (Exit::Failed, "bundle"), "{e:?}");
@@ -1232,15 +1392,10 @@ fn with_partitions(layout: &str, parts: &str) -> String {
     v.compact()
 }
 
-/// QA 2, 8, 10, 43: an earlier bko-backup's setup didn't ask about all that a
-/// run refuses now (`Config::asked_all`).  With its config.json a run stops
-/// before it backs up or changes anything, and status, which still works,
-/// says why.  Setup again, and the runs go.  Without the tools: a script
-/// answers what setup asks of them.
-#[test]
-fn an_earlier_setup_has_to_be_run_again() {
-    let tmp = TempDir::new("bkob-asked");
-    let tp = tmp.path();
+/// rustic-bko and bko-holt as one script in TP, for setup and a run's start.
+/// It says that a repository is there once `init` ran, and makes no file in
+/// it: a run stops at it (`no_repository`).
+fn stand_ins(tp: &Path) -> PathBuf {
     let made = tp.join("made");
     let script = format!(
         r#"#!/bin/sh
@@ -1248,6 +1403,7 @@ for a; do
 	case $a in
 	--version) echo 'rustic 0.11.4+backotter.8'; exit ;;
 	--help) echo '--add-file'; exit ;;
+	key) exit ;;
 	init) : >'{0}'; exit ;;
 	config)
 		[ -e '{0}' ] && echo '{{"version": 2, "id": "{1}"}}' && exit
@@ -1263,6 +1419,19 @@ exit 1
     );
     let tools = tp.join("tools");
     write(&tools, script.as_bytes());
+    tools
+}
+
+/// QA 2, 8, 10, 43: an earlier bko-backup's setup didn't ask about all that a
+/// run refuses now (`Config::asked_all`).  With its config.json a run stops
+/// before it backs up or changes anything, and status, which still works,
+/// says why.  Setup again, and the runs go.  Without the tools: a script
+/// answers what setup asks of them.
+#[test]
+fn an_earlier_setup_has_to_be_run_again() {
+    let tmp = TempDir::new("bkob-asked");
+    let tp = tmp.path();
+    let tools = stand_ins(tp);
     let mut t = machine(tp, &tools, &tools);
     // (The repository has no backup yet: setup asks to take it again.)
     let plain = answers(
@@ -1319,6 +1488,63 @@ exit 1
     assert_eq!(go(&mut t, false).code, "no_repository");
 }
 
+/// A run goes on with the settings that each package's setup wrote, from
+/// 0.2.0 on: a sample of them, with this machine's drive, repository and disk
+/// put in, gets a run as far as a setup made just now does.  What is checked
+/// once the repository is open isn't reached here.
+///
+/// A release that writes other settings adds its own
+/// `tests/data/config-VERSION.json`, with every key it can write, and never
+/// changes an old one.
+#[test]
+fn the_settings_of_every_package_still_run() {
+    let tmp = TempDir::new("bkob-samples");
+    let tp = tmp.path();
+    let tools = stand_ins(tp);
+    let mut t = machine(tp, &tools, &tools);
+    let plain = answers(tp, "plain", r#", "recovery_key": false"#);
+    set_up(&mut t, &plain, false).0.unwrap();
+    let file = t.paths.state.join("config.json");
+    let read = |p: &Path| bko_holt::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let now = read(&file);
+
+    let _turn = turn();
+    let o = Options {
+        dry_run: false,
+        no_stick: true,
+    };
+    let go = |t: &mut Test| run::run(t, &o, &mut Report::default()).unwrap_err();
+    let e = go(&mut t);
+    assert_eq!((e.exit, e.code), (Exit::Failed, "no_repository"), "{e:?}");
+
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let mut samples: Vec<PathBuf> = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    samples.sort();
+    assert!(samples.contains(&data.join("config-0.2.0.json")));
+    for sample in samples {
+        let mut v = read(&sample);
+        *v.get_mut("target").unwrap().get_mut("uuid").unwrap() = UUID.into();
+        for k in ["repository_id", "disks"] {
+            *v.get_mut(k).unwrap() = now.get(k).unwrap().clone();
+        }
+        std::fs::write(&file, v.pretty()).unwrap();
+        let e = go(&mut t);
+        // DECISION(old-settings-still-run): from 0.2.0 on, a new version's backups go on with the
+        // settings of every earlier package, as a package upgrade runs no setup. Alternative:
+        // stop them until setup runs again. Default, not asked.
+        assert_eq!(
+            (e.exit, e.code),
+            (Exit::Failed, "no_repository"),
+            "{}: {e:?}",
+            sample.display()
+        );
+    }
+}
+
 /// A recovery key added to a repository that was there already, by a setup
 /// that stops after it: setup again knows of it, and doesn't say that only
 /// the password opens the repository.  Where setup can't write that down, it
@@ -1327,29 +1553,7 @@ exit 1
 fn a_recovery_key_of_a_setup_that_stopped() {
     let tmp = TempDir::new("bkob-key");
     let tp = tmp.path();
-    let made = tp.join("made");
-    let script = format!(
-        r#"#!/bin/sh
-for a; do
-	case $a in
-	--version) echo 'rustic 0.11.4+backotter.8'; exit ;;
-	--help) echo '--add-file'; exit ;;
-	key) exit ;;
-	init) : >'{0}'; exit ;;
-	config)
-		[ -e '{0}' ] && echo '{{"version": 2, "id": "{1}"}}' && exit
-		echo 'No repository config file found' >&2
-		;;
-	snapshots) echo '[]'; exit ;;
-	esac
-done
-exit 1
-"#,
-        made.display(),
-        "5".repeat(64)
-    );
-    let tools = tp.join("tools");
-    write(&tools, script.as_bytes());
+    let tools = stand_ins(tp);
     let mut t = machine(tp, &tools, &tools);
     let mark = t.paths.state.join("setup-made");
     let plain = answers(
@@ -1372,8 +1576,7 @@ exit 1
     assert!(says(&rep, only), "{:?}", rep.said);
     // Setup adds one, and stops at the bundle's link.
     let link = t.sbin.join("bko-backup");
-    std::fs::remove_file(&link).unwrap();
-    write(&link, b"#!/bin/sh\n");
+    t.block_link = Some(link.clone());
     let e = set_up(&mut t, &keyed(1), false).0.unwrap_err();
     assert_eq!(e.code, "bundle", "{e:?}");
     assert!(!config(&t).recovery_key);

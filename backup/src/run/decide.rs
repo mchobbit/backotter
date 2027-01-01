@@ -27,30 +27,24 @@ pub const DAMAGED_TAG: &str = "bko-damaged";
 /// same repository (bko-stick-backup's, which writes the same layout).
 pub const OWN_TAG: &str = "bko-backup";
 
-/// The ISO weekday (1 Monday to 7 Sunday) of SECS since 1970, UTC: Run
-/// step 11's N of `--read-data-subset N/7` while the state records none
-/// (`owed::next_share`).
-pub fn iso_weekday(secs: i64) -> u32 {
-    // 1970-01-01 was a Thursday (4).
-    let wd = (secs.div_euclid(86_400) + 3).rem_euclid(7) + 1;
-    u32::try_from(wd).unwrap_or(1)
-}
-
 /// The group's newest checked snapshot (Run step 11's C): of HOST, no
 /// label (the run's `--group-by host,label` group), without
-/// `bko-unchecked`, and not EXCEPT (the run's own); each backup once
-/// (`leftovers`).
+/// `bko-unchecked` or `bko-damaged`, and not EXCEPT (the run's own); each
+/// backup once (`leftovers`).
 pub fn newest_checked<'a>(
     snaps: &'a [Snapshot],
     host: &str,
     except: Option<&str>,
 ) -> Option<&'a Snapshot> {
+    // autorewritten
+    // The left-over copies go first: one whose standing copy is damaged
+    // isn't a checked backup.
     each_once(snaps)
         .into_iter()
         .filter(|s| s.hostname == host && s.label.is_empty())
         .filter(|s| !s.has_tag(UNCHECKED) && !s.has_tag(DAMAGED_TAG))
         .filter(|s| Some(s.id.as_str()) != except)
-        .max_by(|a, b| a.utc.cmp(&b.utc).then_with(|| a.id.cmp(&b.id)))
+        .max_by_key(|s| (s.utc, &s.id))
 }
 
 /// What the group's checked backups carry on to the next one.
@@ -76,6 +70,7 @@ pub fn carried(
     known: bool,
     read: &mut dyn FnMut(&Snapshot) -> Result<Option<Value>, String>,
 ) -> Carried {
+    // autorewritten
     let mut out = Carried::default();
     let mut times = Vec::new();
     let mut said = false;
@@ -85,17 +80,20 @@ pub fn carried(
         match read(&s) {
             Ok(Some(doc)) => {
                 out.sequence = out.sequence.max(system::sequence_of(&doc));
+                // The one it says, else the snapshot's own time.
                 times.push(system::snapshot_since(Some(&doc), Some(&s)));
                 said = doc
                     .get_str(bko_holt::stick::LAYOUTS_SINCE_KEY)
-                    .is_some_and(|t| system::stamp(t).is_some());
+                    .and_then(system::stamp)
+                    .is_some();
             }
             Ok(None) => break,
-            Err(e) => out.unread.push((s.id.clone(), e)),
+            Err(why) => out.unread.push((s.id.clone(), why)),
         }
         if known || said {
             break;
         }
+        // Every copy of this backup, not S alone.
         rest.retain(|o| o.first_id() != s.first_id());
     }
     if said || out.unread.is_empty() {
@@ -111,20 +109,26 @@ fn state_tag(t: &str) -> bool {
         || t.starts_with("inconsistent:")
 }
 
+/// The tags of S that no tag change touches, sorted: their order says
+/// nothing.
+fn lasting_tags(s: &Snapshot) -> Vec<&str> {
+    let mut tags: Vec<&str> = s.tags.iter().map(String::as_str).collect();
+    tags.retain(|t| !state_tag(t));
+    tags.sort_unstable();
+    tags
+}
+
 /// Whether A and B are one backup saved twice: the same first ID and the
-/// same tree, alike but for the tags this tool changes.
+/// same tree (a known one), alike but for the tags this tool changes.
 fn same_backup(a: &Snapshot, b: &Snapshot) -> bool {
-    let others = |s: &Snapshot| {
-        let mut t: Vec<String> = s.tags.clone();
-        t.retain(|t| !state_tag(t));
-        t.sort_unstable();
-        t
-    };
     a.utc == b.utc
         && a.first_id() == b.first_id()
         && !a.tree.is_empty()
-        && (&a.tree, &a.hostname, &a.label, &a.paths) == (&b.tree, &b.hostname, &b.label, &b.paths)
-        && others(a) == others(b)
+        && a.tree == b.tree
+        && a.hostname == b.hostname
+        && a.label == b.label
+        && a.paths == b.paths
+        && lasting_tags(a) == lasting_tags(b)
 }
 
 /// The copies left over in SNAPS by a tag change that was cut short, each
@@ -136,6 +140,8 @@ fn same_backup(a: &Snapshot, b: &Snapshot) -> bool {
 /// `bko-read-owed` does both, and on means a read too many, never one too
 /// few.
 pub fn leftovers(snaps: &[Snapshot]) -> Vec<(&Snapshot, &Snapshot)> {
+    // autorewritten
+    // The greatest stands; the ID only settles a tie.
     let rank = |s: &Snapshot| {
         (
             s.has_tag(DAMAGED_TAG),
@@ -150,7 +156,7 @@ pub fn leftovers(snaps: &[Snapshot]) -> Vec<(&Snapshot, &Snapshot)> {
             let stands = snaps
                 .iter()
                 .filter(|o| same_backup(s, o))
-                .max_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.id.cmp(&b.id)))?;
+                .max_by(|a, b| (rank(a), &a.id).cmp(&(rank(b), &b.id)))?;
             (stands.id != s.id).then_some((s, stands))
         })
         .collect()
@@ -165,10 +171,21 @@ pub fn each_once(snaps: &[Snapshot]) -> Vec<&Snapshot> {
         .collect()
 }
 
+/// The ISO weekday (1 Monday to 7 Sunday) of SECS since 1970, UTC: Run
+/// step 11's N of `--read-data-subset N/7` while the state records none
+/// (`owed::next_share`).
+pub fn iso_weekday(secs: i64) -> u32 {
+    let days = secs.div_euclid(86_400);
+    // Day 0, 1970-01-01, was a Thursday: 3 days after a Monday.
+    let since_monday = (days + 3).rem_euclid(7);
+    u32::try_from(since_monday + 1).unwrap_or(1)
+}
+
 /// Run step 11's read of the new snapshot: with a checked snapshot C in
 /// its group, the packs it adds over C in full and of the rest those
 /// `SHARE/7` chooses; with none, all of it (open question 4).
 pub fn read_plan(c: Option<&str>, share: u32) -> ReadData {
+    // autorewritten
     // DECISION(read-back-share): after each backup, its new packs and a seventh of the older ones
     // are read back. Alternative: read all, or only the new ones. User, 2026-12-14.
     match c {
@@ -185,12 +202,12 @@ pub fn read_plan(c: Option<&str>, share: u32) -> ReadData {
 /// `partial:N` added when N files couldn't be read, then `bko-unchecked`
 /// removed (rustic-bko can't add and remove in one call).
 pub fn pass_tags(partial: usize) -> Vec<TagChange> {
-    let mut t = Vec::new();
+    let mut changes = Vec::new();
     if partial > 0 {
-        t.push(TagChange::Add(vec![format!("partial:{partial}")]));
+        changes.push(TagChange::Add(vec![format!("partial:{partial}")]));
     }
-    t.push(TagChange::Remove(vec![UNCHECKED.to_string()]));
-    t
+    changes.push(TagChange::Remove(vec![UNCHECKED.to_string()]));
+    changes
 }
 
 /// What a read the state or the repository says is owed comes to (Run
@@ -215,7 +232,8 @@ pub enum Owed {
 /// white space, at least one; None when it isn't such a list.
 pub fn read_packs_ids(text: &str) -> Option<Vec<String>> {
     let ids: Vec<String> = text.split_whitespace().map(str::to_string).collect();
-    (!ids.is_empty() && ids.iter().all(|i| crate::rustic::parse::is_id(i))).then_some(ids)
+    let whole = |id: &String| crate::rustic::parse::is_id(id);
+    (!ids.is_empty() && ids.iter().all(whole)).then_some(ids)
 }
 
 /// Run step 11's owed read: SNAPS the repository's snapshots, `READ_ALL` and
@@ -229,6 +247,7 @@ pub fn owed(
     read_packs: Option<&str>,
     packs: &[String],
 ) -> Owed {
+    // autorewritten
     let tagged: Vec<String> = snaps
         .iter()
         .filter(|s| s.has_tag(READ_OWED))
@@ -239,25 +258,32 @@ pub fn owed(
             stale: read_all || read_packs.is_some(),
         };
     }
-    let all = |why: &str| Owed::All {
-        tagged: tagged.clone(),
-        why: why.to_string(),
-    };
+    match packs_owed(read_all, read_packs, packs) {
+        Ok(ids) => Owed::Packs { ids, tagged },
+        Err(why) => Owed::All { tagged, why },
+    }
+}
+
+/// The packs an owed read can be kept to (arguments as `owed`'s), or why it
+/// takes the whole repository.
+fn packs_owed(
+    read_all: bool,
+    read_packs: Option<&str>,
+    packs: &[String],
+) -> Result<Vec<String>, String> {
+    // autorewritten
     if read_all {
-        return all("the state's read-all is set");
+        return Err("the state's read-all is set".into());
     }
-    let Some(text) = read_packs else {
-        return all("the state has no read-packs");
-    };
-    let Some(ids) = read_packs_ids(text) else {
-        return all("the state's read-packs isn't a list of whole pack IDs");
-    };
-    if let Some(gone) = ids.iter().find(|i| !packs.contains(i)) {
-        return all(&format!(
+    let text = read_packs.ok_or("the state has no read-packs")?;
+    let ids =
+        read_packs_ids(text).ok_or("the state's read-packs isn't a list of whole pack IDs")?;
+    match ids.iter().find(|id| !packs.contains(id)) {
+        Some(gone) => Err(format!(
             "the state's read-packs names pack {gone}, which the repository no longer has"
-        ));
+        )),
+        None => Ok(ids),
     }
-    Owed::Packs { ids, tagged }
 }
 
 /// What a check found, as the run takes it.
@@ -278,29 +304,31 @@ pub enum Verdict {
 /// The verdict of check C.  Damage first: a damaged pack takes Run step
 /// 13's path whatever else was found.
 pub fn verdict(c: &Checked) -> Verdict {
+    // autorewritten
+    let owned = |ids: Vec<&str>| -> Vec<String> { ids.into_iter().map(str::to_string).collect() };
     let damaged = c.findings.damaged();
     if !damaged.is_empty() {
-        return Verdict::Damaged(damaged.iter().map(|s| (*s).to_string()).collect());
+        return Verdict::Damaged(owned(damaged));
     }
     if c.passed {
         return Verdict::Passed;
     }
     let not_indexed = c.findings.not_indexed();
+    // The errors that aren't about those packs.
     let other: Vec<String> = c
         .findings
         .errors
         .iter()
-        .filter(|e| !not_indexed.iter().any(|p| e.contains(p)))
+        .filter(|e| !not_indexed.iter().any(|id| e.contains(id)))
         .take(10)
         .cloned()
         .collect();
-    if !not_indexed.is_empty() && other.is_empty() {
-        return Verdict::NotIndexed(not_indexed.iter().map(|s| (*s).to_string()).collect());
-    }
-    if other.is_empty() {
-        Verdict::Failed(vec!["rustic-bko check found errors".into()])
-    } else {
+    if !other.is_empty() {
         Verdict::Failed(other)
+    } else if !not_indexed.is_empty() {
+        Verdict::NotIndexed(owned(not_indexed))
+    } else {
+        Verdict::Failed(vec!["rustic-bko check found errors".into()])
     }
 }
 
@@ -312,26 +340,26 @@ pub fn verdict(c: &Checked) -> Verdict {
 ///
 /// A name no pack in LIST starts with, or more than one does.
 pub fn whole_packs(short: &[String], list: &[String]) -> Result<Vec<String>, String> {
+    // autorewritten
     let mut out: Vec<String> = Vec::new();
     for s in short {
         let hits: Vec<&String> = list.iter().filter(|p| p.starts_with(s.as_str())).collect();
-        match hits.as_slice() {
-            [one] => {
-                if !out.contains(one) {
-                    out.push((*one).clone());
-                }
-            }
+        let whole = match hits[..] {
+            [one] => one,
             [] => {
                 return Err(format!(
                     "pack {s}: no pack in the repository's list has that ID"
                 ));
             }
-            many => {
+            _ => {
                 return Err(format!(
                     "pack {s}: {} packs in the repository's list start with it",
-                    many.len()
+                    hits.len()
                 ));
             }
+        };
+        if !out.contains(whole) {
+            out.push(whole.clone());
         }
     }
     Ok(out)
@@ -344,6 +372,7 @@ pub fn whole_packs(short: &[String], list: &[String]) -> Result<Vec<String>, Str
 /// of active keyslots, 0 refused (a clevis keyslot on LUKS1 is kept in
 /// `LUKSMeta`, which the dump doesn't read).
 pub fn token_only(layout: &Value) -> Vec<String> {
+    // autoreviewed: original kept
     let mut out = Vec::new();
     let mut devs: Vec<&Value> = Vec::new();
     for disk in layout.arr_at(&["storage", "disks"]) {
@@ -432,34 +461,36 @@ pub fn token_only_stop(token_only: &[String]) -> Stop {
 ///
 /// The Stop.
 pub fn probe_result(p: Probe, shown: &str, rest: bool) -> Result<RepoConfig, Stop> {
-    match p {
-        Probe::Opens(c) => Ok(c),
-        Probe::WrongPassword => Err(Stop::new(
+    // autorewritten
+    let (exit, code, text) = match p {
+        Probe::Opens(config) => return Ok(config),
+        Probe::WrongPassword => (
             Exit::Failed,
             "wrong_password",
             format!(
                 "the repository {shown} doesn't take the password in /var/lib/backotter/password"
             ),
-        )),
-        Probe::NoConfig if rest => Err(Stop::new(
+        ),
+        Probe::NoConfig if rest => (
             Exit::Failed,
             "no_repository",
             format!(
                 "the server at {shown} gave no repository config: no repository there, a login it refused, or a server error (rustic-bko's REST backend can't tell which)"
             ),
-        )),
-        Probe::NoConfig => Err(Stop::new(
+        ),
+        Probe::NoConfig => (
             Exit::Failed,
             "no_repository",
             format!("no repository at {shown}: run `bko-backup setup` again"),
-        )),
-        Probe::Unreachable(why) => Err(Stop::new(
+        ),
+        Probe::Unreachable(why) => (
             Exit::Deferred,
             "target_absent",
             format!("the server at {shown} can't be reached ({why}); the timer tries again"),
-        )),
-        Probe::Failed(f) => Err(Stop::new(Exit::Failed, "repository_failed", f.to_string())),
-    }
+        ),
+        Probe::Failed(f) => (Exit::Failed, "repository_failed", f.to_string()),
+    };
+    Err(Stop::new(exit, code, text))
 }
 
 /// The repository opened is the one setup recorded (Run step 1).
@@ -468,17 +499,17 @@ pub fn probe_result(p: Probe, shown: &str, rest: bool) -> Result<RepoConfig, Sto
 ///
 /// Exit 3: another repository is at the target.
 pub fn repository_id_check(got: &str, recorded: &str, shown: &str) -> Result<(), Stop> {
+    // autorewritten
     if got == recorded {
-        Ok(())
-    } else {
-        Err(Stop::new(
-            Exit::Refused,
-            "another_repository",
-            format!(
-                "the repository at {shown} is {got}, not the one setup recorded ({recorded}): run `bko-backup setup` again"
-            ),
-        ))
+        return Ok(());
     }
+    Err(Stop::new(
+        Exit::Refused,
+        "another_repository",
+        format!(
+            "the repository at {shown} is {got}, not the one setup recorded ({recorded}): run `bko-backup setup` again"
+        ),
+    ))
 }
 
 /// What the newest snapshot holds at `/.bko-holt/system.json`.
@@ -523,8 +554,9 @@ pub fn none_read(
     passed: Option<NewestSystem>,
     rest: bool,
 ) -> Result<NewestSystem, Stop> {
+    // autorewritten
     match unread {
-        Some(e) if rest => Err(e),
+        Some(stop) if rest => Err(stop),
         Some(_) => Ok(NewestSystem::NoSnapshot),
         None => Ok(passed.unwrap_or(NewestSystem::NoSnapshot)),
     }
@@ -538,35 +570,39 @@ pub fn none_read(
 /// Exit 3: another machine's repository, or a newest snapshot without a
 /// system.json of this format.
 pub fn install_id_check(newest: &NewestSystem, id: &InstallId) -> Result<(), Stop> {
-    let ours = crate::system::system_id(id);
+    // autorewritten
     let refuse = |text: String| Err(Stop::new(Exit::Refused, "another_machine", text));
-    match newest {
-        NewestSystem::NoSnapshot => Ok(()),
-        NewestSystem::Missing(s) => refuse(format!(
-            "the repository's newest snapshot {s} holds no /.bko-holt/system.json: not a repository this tool writes into"
-        )),
-        NewestSystem::Doc(s, Err(e)) => refuse(format!(
-            "the repository's newest snapshot {s}: its /.bko-holt/system.json can't be read ({e})"
-        )),
-        NewestSystem::Doc(s, Ok(v)) => {
-            if v.get_str("format") != Some(crate::system::FORMAT) {
-                return refuse(format!(
-                    "the repository's newest snapshot {s}: its /.bko-holt/system.json isn't a {} document",
-                    crate::system::FORMAT
-                ));
-            }
-            // DECISION(two-machines-one-repository): another machine's repository is refused; a
-            // restored copy needs `setup --new-id`. Alternative: ask once at setup.
-            // User, 2026-12-14.
-            match v.str_at(&["machine", "install_id"]) {
-                Some(theirs) if theirs.eq_ignore_ascii_case(&ours) => Ok(()),
-                theirs => refuse(format!(
-                    "another machine's repository: its newest snapshot {s} is machine {} ({}), this machine is {ours} ({id}); a restored copy on a second machine: `bko-backup setup --new-id` on one",
-                    theirs.unwrap_or("?"),
-                    v.str_at(&["machine", "folder"]).unwrap_or("?"),
-                )),
-            }
+    let (s, doc) = match newest {
+        NewestSystem::NoSnapshot => return Ok(()),
+        NewestSystem::Missing(s) => {
+            return refuse(format!(
+                "the repository's newest snapshot {s} holds no /.bko-holt/system.json: not a repository this tool writes into"
+            ));
         }
+        NewestSystem::Doc(s, Err(e)) => {
+            return refuse(format!(
+                "the repository's newest snapshot {s}: its /.bko-holt/system.json can't be read ({e})"
+            ));
+        }
+        NewestSystem::Doc(s, Ok(doc)) => (s, doc),
+    };
+    if doc.get_str("format") != Some(system::FORMAT) {
+        return refuse(format!(
+            "the repository's newest snapshot {s}: its /.bko-holt/system.json isn't a {} document",
+            system::FORMAT
+        ));
+    }
+    let ours = system::system_id(id);
+    // DECISION(two-machines-one-repository): another machine's repository is refused; a
+    // restored copy needs `setup --new-id`. Alternative: ask once at setup.
+    // User, 2026-12-14.
+    match doc.str_at(&["machine", "install_id"]) {
+        Some(theirs) if theirs.eq_ignore_ascii_case(&ours) => Ok(()),
+        theirs => refuse(format!(
+            "another machine's repository: its newest snapshot {s} is machine {} ({}), this machine is {ours} ({id}); a restored copy on a second machine: `bko-backup setup --new-id` on one",
+            theirs.unwrap_or("?"),
+            doc.str_at(&["machine", "folder"]).unwrap_or("?"),
+        )),
     }
 }
 
@@ -574,24 +610,23 @@ pub fn install_id_check(newest: &NewestSystem, id: &InstallId) -> Result<(), Sto
 /// isn't there (`--only-disk` names no disk here) and the systems and
 /// layouts the dump refuses are refused (3); anything else failed (1).
 pub fn dump_stop(code: u8, message: &str) -> Stop {
-    if code == 2 && message.starts_with("--only-disk") {
-        Stop::new(
+    // autorewritten
+    match code {
+        2 if message.starts_with("--only-disk") => Stop::new(
             Exit::Refused,
             "recorded_disk_missing",
             format!("a disk setup recorded isn't here: {message}"),
-        )
-    } else if code == 3 {
-        Stop::new(
+        ),
+        3 => Stop::new(
             Exit::Refused,
             "dump_refused",
             format!("bko-holt dump: {message}"),
-        )
-    } else {
-        Stop::new(
+        ),
+        _ => Stop::new(
             Exit::Failed,
             "dump_failed",
             format!("bko-holt dump: {message}"),
-        )
+        ),
     }
 }
 
@@ -601,21 +636,26 @@ pub fn exit_of(done: &Result<usize, Stop>) -> Exit {
     match done {
         Ok(0) => Exit::Checked,
         Ok(_) => Exit::Partial,
-        Err(s) => s.exit,
+        Err(stop) => stop.exit,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rustic::Findings;
+    use crate::rustic::{Failed, Findings};
     use bko_holt::json::parse;
 
     const A: &str = "aaaaaaaa00000000000000000000000000000000000000000000000000000001";
     const B: &str = "bbbbbbbb00000000000000000000000000000000000000000000000000000002";
     const C: &str = "cccccccc00000000000000000000000000000000000000000000000000000003";
 
+    fn strings(all: &[&str]) -> Vec<String> {
+        all.iter().map(ToString::to_string).collect()
+    }
+
     fn snap(id: &str, t: i64, host: &str, tags: &[&str]) -> Snapshot {
+        // autorewritten
         Snapshot {
             id: id.into(),
             original: None,
@@ -625,104 +665,295 @@ mod tests {
             hostname: host.into(),
             label: String::new(),
             paths: vec!["/".into()],
-            tags: tags.iter().map(|s| (*s).to_string()).collect(),
+            tags: strings(tags),
             error_count: 0,
         }
     }
 
+    /// A copy of one backup (first ID A), saved as ID with TAGS.
+    fn copy(id: &str, tags: &[&str]) -> Snapshot {
+        Snapshot {
+            original: (id != A).then(|| A.into()),
+            tree: "tree".into(),
+            ..snap(id, 10, "h", tags)
+        }
+    }
+
+    // ---- snapshots
+
     #[test]
-    fn passes_over_only_unchecked_unreadable() {
-        let bad = NewestSystem::Doc("x".into(), Err("ParseError".into()));
-        let missing = NewestSystem::Missing("x".into());
-        let good = NewestSystem::Doc("x".into(), Ok(Value::Null));
-        let unchecked = snap(A, 10, "h", &[UNCHECKED]);
-        let checked = snap(A, 10, "h", &[]);
-        assert!(passes_over(&unchecked, &bad));
-        assert!(passes_over(&unchecked, &missing));
-        assert!(!passes_over(&unchecked, &good));
-        assert!(!passes_over(&checked, &bad));
-        assert!(!passes_over(&checked, &missing));
-        assert!(!passes_over(&snap(A, 10, "h", &[DAMAGED_TAG]), &bad));
+    fn the_newest_checked_of_the_group() {
+        // autorewritten
+        let newest = |snaps: &[Snapshot], host: &str, except: Option<&str>| {
+            newest_checked(snaps, host, except).map(|s| s.id.clone())
+        };
+        let s = [
+            snap(A, 10, "h", &[]),
+            snap(B, 20, "h", &[UNCHECKED]),
+            snap(C, 30, "other", &[]),
+        ];
+        assert_eq!(newest(&s, "h", None).unwrap(), A);
+        assert_eq!(newest(&s, "h", Some(A)), None);
+        assert_eq!(newest(&s, "h", Some(B)).unwrap(), A);
+        assert_eq!(newest(&s, "other", None).unwrap(), C);
+        assert_eq!(newest(&s, "H", None), None);
+        for tags in [&[UNCHECKED, DAMAGED_TAG][..], &[DAMAGED_TAG]] {
+            assert_eq!(newest(&[snap(C, 40, "h", tags)], "h", None), None);
+        }
+        let labelled = Snapshot {
+            label: "x".into(),
+            ..snap(C, 40, "h", &[])
+        };
+        assert_eq!(newest(&[labelled], "h", None), None, "another group");
+    }
+
+    #[test]
+    fn the_newest_by_seconds_then_nanoseconds_then_id() {
+        // autorewritten
+        let at = |id: &str, utc: (i64, u32)| Snapshot {
+            utc,
+            ..snap(id, 0, "h", &[])
+        };
+        for (a, b, c, newest) in [
+            ((2, 0), (1, 9), (1, 9), A),
+            ((1, 8), (1, 9), (1, 7), B),
+            ((1, 9), (1, 9), (1, 9), C),
+        ] {
+            let mut s = [at(A, a), at(B, b), at(C, c)];
+            for _ in 0..s.len() {
+                assert_eq!(newest_checked(&s, "h", None).unwrap().id, newest);
+                s.rotate_left(1);
+            }
+        }
+    }
+
+    /// A tag change cut short, then another on the copy it saved: three
+    /// copies, and the one with the last tags stands for all of them.
+    #[test]
+    fn one_copy_of_a_backup_stands() {
+        // autorewritten
+        let s = [
+            copy(A, &[UNCHECKED]),
+            copy(C, &[READ_OWED]),
+            copy(B, &[]),
+            snap(&A.replace('a', "d"), 10, "h", &[]),
+        ];
+        assert_eq!(leftovers(&s), [(&s[0], &s[1]), (&s[2], &s[1])]);
+        assert_eq!(each_once(&s), [&s[1], &s[3]]);
+        // The same snapshot listed twice isn't left over for itself.
+        assert!(leftovers(&[copy(A, &[]), copy(A, &[])]).is_empty());
+    }
+
+    /// Where the copy that stands is no checked one, or the run's own, its
+    /// older copy isn't the newest checked backup either.
+    #[test]
+    fn a_leftover_copy_is_never_the_newest_checked() {
+        let damaged = [copy(C, &[]), copy(B, &[UNCHECKED, DAMAGED_TAG])];
+        assert_eq!(newest_checked(&damaged, "h", None), None);
+        let own = [copy(A, &[UNCHECKED]), copy(B, &[]), copy(C, &[READ_OWED])];
+        assert_eq!(newest_checked(&own, "h", None).unwrap().id, C);
+        assert_eq!(newest_checked(&own, "h", Some(C)), None);
+    }
+
+    #[test]
+    fn the_copy_with_the_later_tags_stands() {
+        // autorewritten
+        for (left, stands) in [
+            (
+                &[READ_OWED, "partial:1", "inconsistent:zfs"][..],
+                &[UNCHECKED, DAMAGED_TAG][..],
+            ),
+            (&[UNCHECKED, READ_OWED, "partial:1"], &[]),
+            (&["partial:1", "inconsistent:zfs"], &[READ_OWED]),
+            (&[], &["partial:1"]),
+        ] {
+            // The larger ID is the leftover's: the tags decide.
+            let s = [copy(C, left), copy(B, stands)];
+            assert_eq!(leftovers(&s), [(&s[0], &s[1])], "{left:?}, {stands:?}");
+        }
+        let s = [copy(C, &[]), copy(B, &[])];
+        assert_eq!(leftovers(&s), [(&s[1], &s[0])], "the larger ID");
+    }
+
+    #[test]
+    fn what_makes_two_snapshots_one_backup() {
+        // autorewritten
+        let one = copy(A, &["x", "y"]);
+        let are_copies = |change: &dyn Fn(&mut Snapshot)| {
+            let mut other = copy(B, &["x", "y"]);
+            change(&mut other);
+            !leftovers(&[one.clone(), other]).is_empty()
+        };
+        let tagged = |tags: &[&str]| are_copies(&|s| s.tags = strings(tags));
+        assert!(are_copies(&|_| ()));
+        assert!(are_copies(&|s| s.time = "another offset".into()));
+        assert!(are_copies(&|s| s.error_count = 1));
+        assert!(tagged(&["y", "x"]), "in any order");
+        for state in [
+            UNCHECKED,
+            DAMAGED_TAG,
+            READ_OWED,
+            "partial:3",
+            "inconsistent:zfs",
+        ] {
+            assert!(tagged(&["x", state, "y"]), "{state}");
+        }
+
+        for other in [&["x"][..], &["x", "y", "y"], &["x", "y", OWN_TAG]] {
+            assert!(!tagged(other), "{other:?}");
+        }
+        assert!(!are_copies(&|s| s.original = None));
+        assert!(!are_copies(&|s| s.tree = "another".into()));
+        assert!(!are_copies(&|s| s.utc.0 += 1));
+        assert!(!are_copies(&|s| s.utc.1 += 1));
+        assert!(!are_copies(&|s| s.hostname = "other".into()));
+        assert!(!are_copies(&|s| s.label = "x".into()));
+        assert!(!are_copies(&|s| s.paths.push("/home".into())));
+        // Trees the list doesn't give may be two.
+        let unknown = [A, B].map(|id| Snapshot {
+            tree: String::new(),
+            ..copy(id, &[])
+        });
+        assert!(leftovers(&unknown).is_empty());
+    }
+
+    type Read = Result<Option<Value>, String>;
+
+    /// A system.json with SEQUENCE and, unless it's empty, `layouts_since`.
+    fn system_json(sequence: u64, since: &str) -> Value {
+        let since = match since {
+            "" => String::new(),
+            time => format!(r#", "layouts_since": "{time}""#),
+        };
+        let text = format!(r#"{{"format": "backotter-system", "sequence": {sequence}{since}}}"#);
+        parse(&text).unwrap()
+    }
+
+    /// What SNAPS of host h carry on, and the indexes of those read, in
+    /// order; each gives its own of READS.
+    fn carry(snaps: &[Snapshot], known: bool, reads: &[Read]) -> (Vec<usize>, Carried) {
+        let mut read = Vec::new();
+        let carried = carried(snaps, "h", known, &mut |s| {
+            let i = snaps.iter().position(|x| x.id == s.id).unwrap();
+            read.push(i);
+            reads[i].clone()
+        });
+        (read, carried)
     }
 
     /// A checked backup whose system.json can't be read is named, and the
     /// time it carried is looked for in an older one, never made up.
     #[test]
     fn what_the_checked_backups_carry_on() {
+        // autorewritten
         const FIRST: &str = "1970-01-10T00:00:00Z";
+        const TIME_OF_A: &str = "1970-01-12T13:46:40Z";
+        const TIME_OF_B: &str = "1970-01-24T03:33:20Z";
+        const TIME_OF_C: &str = "1970-02-04T17:20:00Z";
+        const LATER: &str = "1970-03-01T00:00:00Z";
         let snaps = [
             snap(A, 1_000_000, "h", &[]),
             snap(B, 2_000_000, "h", &[]),
             snap(C, 3_000_000, "h", &[]),
         ];
-        let doc = |n: u64, since: &str| {
-            let t = format!(r#"{{"format": "backotter-system", "sequence": {n}{since}}}"#);
-            Ok(Some(parse(&t).unwrap()))
-        };
-        let key = format!(r#", "layouts_since": "{FIRST}""#);
+        let doc = |sequence: u64, since: &str| Ok(Some(system_json(sequence, since)));
         let bad = || Err("a bad sector".to_string());
-        // What each of A, B and C gives; the ones read, and what they carry.
-        let go = |known: bool, all: [Result<Option<Value>, String>; 3]| {
-            let mut read = Vec::new();
-            let c = carried(&snaps, "h", known, &mut |s| {
-                let i = snaps.iter().position(|x| x.id == s.id).unwrap();
-                read.push(i);
-                all[i].clone()
-            });
+        let other_format = |since: &str| {
+            let text = format!(r#"{{"format": "x", "sequence": 9, "layouts_since": "{since}"}}"#);
+            Ok(Some(parse(&text).unwrap()))
+        };
+        let go = |known: bool, reads: [Read; 3]| {
+            let (read, c) = carry(&snaps, known, &reads);
+            for (id, why) in &c.unread {
+                let i = snaps.iter().position(|s| s.id == *id).unwrap();
+                assert_eq!(reads[i], Err(why.clone()));
+            }
             (read, c.sequence, c.since, c.unread.len())
         };
-        let first = Some(FIRST.to_string());
+        let since = |t: &str| Some(t.to_string());
+
         // The newest says it: no other is read.
-        let all = [bad(), bad(), doc(3, &key)];
-        assert_eq!(go(false, all), (vec![2], Some(3), first.clone(), 0));
+        let all = [bad(), bad(), doc(3, FIRST)];
+        assert_eq!(go(false, all), (vec![2], Some(3), since(FIRST), 0));
         // It can't be read: the one before it says it.
-        let all = [bad(), doc(2, &key), bad()];
-        assert_eq!(go(false, all), (vec![2, 1], Some(2), first.clone(), 1));
+        let all = [bad(), doc(2, FIRST), bad()];
+        assert_eq!(go(false, all), (vec![2, 1], Some(2), since(FIRST), 1));
         // None that can be read does: not known, never a later time.
         let all = [doc(1, ""), bad(), doc(3, "")];
         assert_eq!(go(false, all), (vec![2, 1, 0], Some(3), None, 1));
         // The run after that one, the older one read again.
-        let all = [bad(), doc(2, &key), doc(3, "")];
-        assert_eq!(go(false, all), (vec![2, 1], Some(3), first, 0));
+        let all = [bad(), doc(2, FIRST), doc(3, "")];
+        assert_eq!(go(false, all), (vec![2, 1], Some(3), since(FIRST), 0));
         // The first backup says none: its own time.
         let all = [doc(1, ""), doc(2, ""), doc(3, "")];
-        let since = Some("1970-01-12T13:46:40Z".to_string());
-        assert_eq!(go(false, all), (vec![2, 1, 0], Some(3), since, 0));
+        let want = (vec![2, 1, 0], Some(3), since(TIME_OF_A), 0);
+        assert_eq!(go(false, all), want);
         // The state knows it: the newest alone, said when it can't be read.
         assert_eq!(go(true, [bad(), bad(), bad()]), (vec![2], None, None, 1));
+        let all = [doc(1, FIRST), doc(2, FIRST), doc(3, "")];
+        assert_eq!(go(true, all), (vec![2], Some(3), since(TIME_OF_C), 0));
         // One that holds none ends it.
         let all = [bad(), Ok(None), doc(3, "")];
-        let since = Some("1970-02-04T17:20:00Z".to_string());
-        assert_eq!(go(false, all), (vec![2, 1], Some(3), since, 0));
+        assert_eq!(go(false, all), (vec![2, 1], Some(3), since(TIME_OF_C), 0));
+        // The largest sequence and the earliest time, whichever has them.
+        let all = [bad(), doc(7, LATER), doc(3, "")];
+        assert_eq!(go(false, all), (vec![2, 1], Some(7), since(TIME_OF_C), 0));
+        // What isn't a time says nothing.
+        let all = [bad(), doc(2, FIRST), doc(3, "soon")];
+        assert_eq!(go(false, all), (vec![2, 1], Some(3), since(FIRST), 0));
+        // Another format's sequence doesn't count; the time it says does.
+        let all = [bad(), other_format(LATER), doc(3, "")];
+        assert_eq!(go(false, all), (vec![2, 1], Some(3), since(TIME_OF_C), 0));
+        let all = [bad(), other_format(FIRST), bad()];
+        assert_eq!(go(false, all), (vec![2, 1], None, since(FIRST), 1));
+        // One without a time, then the end: the earlier of the two read.
+        let all = [Ok(None), doc(2, ""), doc(3, "")];
+        let want = (vec![2, 1, 0], Some(3), since(TIME_OF_B), 0);
+        assert_eq!(go(false, all), want);
+    }
+
+    /// Copies of one backup are one, even where their trees tell them
+    /// apart; another host's and an unchecked one are none.
+    #[test]
+    fn each_backup_is_read_once() {
+        // autorewritten
+        let snaps = [
+            copy(A, &[]),
+            Snapshot {
+                tree: "rewritten".into(),
+                ..copy(B, &[])
+            },
+            snap(C, 20, "other", &[]),
+            snap(&C.replace('c', "d"), 30, "h", &[UNCHECKED]),
+        ];
+        let reads = [1, 2, 3, 4].map(|n| Ok(Some(system_json(n, ""))));
+        let (read, carried) = carry(&snaps, false, &reads);
+        assert_eq!((read, carried.sequence), (vec![1], Some(2)));
+        assert_eq!(carry(&[], false, &[]), (vec![], Carried::default()));
     }
 
     /// However many backups were made while the oldest one's system.json
     /// couldn't be read, it is still reached: none of theirs is the time.
     #[test]
     fn an_unread_backup_is_reached_past_any_number_of_later_ones() {
+        // autorewritten
         const FIRST: &str = "1970-01-01T00:16:40Z";
         let key = system::SINCE_UNREAD_KEY;
         let later = format!(r#"{{"format": "backotter-system", "sequence": 2, "{key}": true}}"#);
-        let first = format!(
-            r#"{{"format": "backotter-system", "sequence": 1, "layouts_since": "{FIRST}"}}"#
-        );
         let snaps: Vec<Snapshot> = (1..=201)
             .map(|n| snap(&format!("{n:064x}"), n * 1000, "h", &[]))
             .collect();
-        let go = |oldest: Result<&str, &str>| {
-            let c = carried(&snaps, "h", false, &mut |s| {
-                let text = if s.id == snaps[0].id {
-                    oldest.map_err(String::from)?
-                } else {
-                    &later
-                };
-                Ok(Some(parse(text).unwrap()))
-            });
-            (c.since, c.unread.len())
-        };
-        assert_eq!(go(Err("a bad sector")), (None, 1));
-        assert_eq!(go(Ok(&first)), (Some(FIRST.to_string()), 0));
+        let mut reads = vec![Ok(Some(parse(&later).unwrap())); snaps.len()];
+        reads[0] = Err("a bad sector".into());
+        let (read, c) = carry(&snaps, false, &reads);
+        assert_eq!(read.len(), snaps.len());
+        assert_eq!((c.since, c.unread.len()), (None, 1));
+        reads[0] = Ok(Some(system_json(1, FIRST)));
+        let (_, c) = carry(&snaps, false, &reads);
+        assert_eq!((c.since, c.unread.len()), (Some(FIRST.to_string()), 0));
     }
+
+    // ---- read-back
 
     #[test]
     fn weekdays() {
@@ -731,220 +962,299 @@ mod tests {
         assert_eq!(iso_weekday(4 * 86_400), 1);
         // 2026-12-16 (Wednesday) 23:59:59 UTC.
         assert_eq!(iso_weekday(1_797_465_599), 3);
+        assert_eq!(iso_weekday(1_797_465_600), 4);
         assert_eq!(iso_weekday(-1), 3, "1969-12-31 was a Wednesday");
-    }
-
-    #[test]
-    fn the_newest_checked_of_the_group() {
-        let s = [
-            snap(A, 10, "h", &[]),
-            snap(B, 20, "h", &[UNCHECKED]),
-            snap(C, 30, "other", &[]),
-        ];
-        assert_eq!(newest_checked(&s, "h", None).unwrap().id, A);
-        assert_eq!(newest_checked(&s, "h", Some(A)), None);
-        assert_eq!(newest_checked(&s, "other", None).unwrap().id, C);
-        let mut d = snap(C, 40, "h", &[UNCHECKED, DAMAGED_TAG]);
-        assert_eq!(newest_checked(&[d.clone()], "h", None), None);
-        d.tags = vec![DAMAGED_TAG.into()];
-        assert_eq!(newest_checked(&[d], "h", None), None);
-        let mut l = snap(C, 40, "h", &[]);
-        l.label = "x".into();
-        assert_eq!(newest_checked(&[l], "h", None), None, "another group");
-    }
-
-    /// A tag change cut short, then another on the copy it saved: three
-    /// copies, and the one with the last tags stands for all of them.
-    #[test]
-    fn one_copy_of_a_backup_stands() {
-        let copy = |id: &str, tags: &[&str]| Snapshot {
-            original: (id != A).then(|| A.into()),
-            tree: B.into(),
-            ..snap(id, 10, "h", tags)
-        };
-        let s = [
-            copy(A, &[UNCHECKED]),
-            copy(C, &[READ_OWED]),
-            copy(B, &[]),
-            snap(&A.replace('a', "d"), 10, "h", &[]),
-        ];
-        let left: Vec<(&str, &str)> = leftovers(&s)
-            .iter()
-            .map(|(l, by)| (l.id.as_str(), by.id.as_str()))
-            .collect();
-        assert_eq!(left, [(A, C), (B, C)]);
-        assert_eq!(each_once(&s), [&s[1], &s[3]]);
-        // A damaged backup's older copy isn't a checked one.
-        let s = [copy(C, &[]), copy(B, &[UNCHECKED, DAMAGED_TAG])];
-        assert_eq!(newest_checked(&s, "h", None), None);
+        assert_eq!((iso_weekday(i64::MIN), iso_weekday(i64::MAX)), (7, 7));
     }
 
     #[test]
     fn the_read_back_reads() {
         assert_eq!(read_plan(None, 3), ReadData::All);
-        assert_eq!(
-            read_plan(Some(A), 3),
-            ReadData::New {
-                parent: A.into(),
-                n: 3,
-                m: 7
-            }
-        );
-        assert!(matches!(read_plan(Some(A), 9), ReadData::New { n: 7, .. }));
+        for (share, n) in [(0, 1), (1, 1), (3, 3), (7, 7), (9, 7)] {
+            let parent = A.to_string();
+            let want = ReadData::New { parent, n, m: 7 };
+            assert_eq!(read_plan(Some(A), share), want, "{share}");
+        }
     }
 
     #[test]
     fn tags_of_a_pass() {
-        assert_eq!(pass_tags(0), [TagChange::Remove(vec![UNCHECKED.into()])]);
-        assert_eq!(
-            pass_tags(4),
-            [
-                TagChange::Add(vec!["partial:4".into()]),
-                TagChange::Remove(vec![UNCHECKED.into()])
-            ]
-        );
+        let checked = TagChange::Remove(vec![UNCHECKED.into()]);
+        assert_eq!(pass_tags(0), [checked.clone()]);
+        for n in [1, 4] {
+            let partial = TagChange::Add(vec![format!("partial:{n}")]);
+            assert_eq!(pass_tags(n), [partial, checked.clone()]);
+        }
+    }
+
+    #[test]
+    fn a_read_packs_file() {
+        // autorewritten
+        let ids = read_packs_ids;
+        assert_eq!(ids(A).unwrap(), [A]);
+        assert_eq!(ids(&format!("\n{B}\t{A}  {B}\r\n")).unwrap(), [B, A, B]);
+        for empty in ["", " \n"] {
+            assert_eq!(ids(empty), None);
+        }
+        for bad in ["nope", &A[1..], &A.to_uppercase()] {
+            assert_eq!(ids(bad), None, "{bad}");
+            assert_eq!(ids(&format!("{B}\n{bad}\n{B}")), None, "{bad}");
+        }
     }
 
     #[test]
     fn what_is_owed() {
-        let packs = vec![A.to_string(), B.to_string()];
-        let none = [snap(C, 1, "h", &[])];
-        assert_eq!(
-            owed(&none, false, None, &packs),
-            Owed::Nothing { stale: false }
-        );
-        assert_eq!(
-            owed(&none, true, None, &packs),
-            Owed::Nothing { stale: true }
-        );
-        assert_eq!(
-            owed(&none, false, Some(A), &packs),
-            Owed::Nothing { stale: true }
-        );
-        let tagged = [snap(C, 1, "h", &[READ_OWED])];
-        assert_eq!(
-            owed(&tagged, false, Some(&format!("{A}\n{B}\n")), &packs),
-            Owed::Packs {
-                ids: packs.clone(),
-                tagged: vec![C.into()]
-            }
-        );
-        for (all, rp, want) in [
-            (true, Some(A), "read-all"),
-            (false, None, "no read-packs"),
-            (false, Some("nope"), "isn't a list"),
-            (false, Some(""), "isn't a list"),
-            (false, Some(C), "no longer has"),
+        // autorewritten
+        let packs = strings(&[A, B]);
+        let none = [snap(C, 1, "h", &[UNCHECKED])];
+        for (all, text, stale) in [
+            (false, None, false),
+            (true, None, true),
+            (false, Some(A), true),
+            (false, Some(""), true),
         ] {
-            match owed(&tagged, all, rp, &packs) {
-                Owed::All { tagged, why } => {
-                    assert_eq!(tagged, [C]);
-                    assert!(why.contains(want), "{why}");
-                }
-                other => panic!("{other:?}"),
+            assert_eq!(owed(&none, all, text, &packs), Owed::Nothing { stale });
+        }
+
+        // Every one that carries the tag, of any host, in order.
+        let snaps = [
+            snap(C, 1, "h", &[READ_OWED]),
+            snap(B, 2, "h", &[]),
+            snap(A, 3, "other", &[UNCHECKED, READ_OWED]),
+        ];
+        let tagged = strings(&[C, A]);
+        assert_eq!(
+            owed(&snaps, false, Some(&format!("{B}\n{A}\n")), &packs),
+            Owed::Packs {
+                ids: strings(&[B, A]),
+                tagged: tagged.clone()
             }
+        );
+        let gone = C.replace('c', "d");
+        // Two that are gone: the first in the file's order is named.
+        let two_gone = format!("{A} {gone} {C}");
+        let names_gone =
+            format!("the state's read-packs names pack {gone}, which the repository no longer has");
+        let no_list = "the state's read-packs isn't a list of whole pack IDs";
+        for (all, text, why) in [
+            (true, Some(A), "the state's read-all is set"),
+            (true, None, "the state's read-all is set"),
+            (false, None, "the state has no read-packs"),
+            (false, Some("nope"), no_list),
+            (false, Some(""), no_list),
+            (false, Some(two_gone.as_str()), names_gone.as_str()),
+        ] {
+            let want = Owed::All {
+                tagged: tagged.clone(),
+                why: why.into(),
+            };
+            assert_eq!(owed(&snaps, all, text, &packs), want);
         }
     }
 
+    // ---- verdict
+
     fn checked(lines: &[&str]) -> Checked {
-        let mut f = Findings::default();
-        for l in lines {
-            f.add(l);
+        let mut findings = Findings::default();
+        for line in lines {
+            findings.add(line);
         }
         Checked {
-            passed: f.errors.is_empty(),
-            findings: f,
+            passed: findings.errors.is_empty(),
+            findings,
         }
     }
 
     #[test]
     fn verdicts() {
+        // autorewritten
+        let corrupt = "[ERROR] error checking pack 15c67743 : Hash mismatch";
+        let not_indexed =
+            format!("[ERROR] pack {A}: named to be read, but the index has no such pack");
+        let unreadable = "[ERROR] error reading pack 15c67743 : timeout";
+        let damaged = Verdict::Damaged(vec!["15c67743".into()]);
+
         assert_eq!(verdict(&checked(&[])), Verdict::Passed);
+        let c = checked(&["[ERROR] something else", &not_indexed, corrupt]);
+        assert_eq!(verdict(&c), damaged);
         assert_eq!(
-            verdict(&checked(&[
-                "[ERROR] error checking pack 15c67743 : Hash mismatch",
-                "[ERROR] something else",
-            ])),
-            Verdict::Damaged(vec!["15c67743".into()])
-        );
-        assert_eq!(
-            verdict(&checked(&[&format!(
-                "[ERROR] pack {A}: named to be read, but the index has no such pack"
-            )])),
+            verdict(&checked(&[&not_indexed])),
             Verdict::NotIndexed(vec![A.into()])
         );
-        assert!(matches!(
-            verdict(&checked(&["[ERROR] error reading pack 15c67743 : timeout"])),
-            Verdict::Failed(_)
-        ));
+        // Whatever rustic-bko's own word is, damage counts.
+        let passed = |line: &str| Checked {
+            passed: true,
+            ..checked(&[line])
+        };
+        assert_eq!(verdict(&passed(corrupt)), damaged);
+        assert_eq!(verdict(&passed(&not_indexed)), Verdict::Passed);
+
+        // Beside another error, a pack not indexed isn't what failed.
+        assert_eq!(
+            verdict(&checked(&[&not_indexed, unreadable])),
+            Verdict::Failed(vec!["error reading pack 15c67743 : timeout".into()])
+        );
         let not_passed = Checked {
             passed: false,
             findings: Findings::default(),
         };
-        assert!(matches!(verdict(&not_passed), Verdict::Failed(_)));
+        assert_eq!(
+            verdict(&not_passed),
+            Verdict::Failed(vec!["rustic-bko check found errors".into()])
+        );
+    }
+
+    #[test]
+    fn a_failed_check_says_its_first_lines() {
+        let errors: Vec<String> = (1..=12).map(|n| format!("trouble {n}")).collect();
+        let mut c = checked(&[&format!(
+            "[ERROR] pack {A}: named to be read, but the index has no such pack"
+        )]);
+        for e in &errors {
+            c.findings.add(&format!("[ERROR] {e}"));
+        }
+        assert_eq!(verdict(&c), Verdict::Failed(errors[..10].to_vec()));
     }
 
     #[test]
     fn short_pack_ids() {
-        let list = vec![A.to_string(), B.to_string()];
+        // autorewritten
+        let twin = format!("aaaaaaaa{}", &B[8..]);
+        let whole = |short: &[&str], list: &[&str]| whole_packs(&strings(short), &strings(list));
+        assert_eq!(whole(&[], &[A]).unwrap(), strings(&[]));
         assert_eq!(
-            whole_packs(&["aaaaaaaa".into(), A.into(), "bbbbbbbb".into()], &list).unwrap(),
-            [A, B]
+            whole(&["bbbbbbbb", "aaaaaaaa", A, "bbbbbbbb"], &[A, B]).unwrap(),
+            [B, A]
         );
-        assert!(whole_packs(&["cccccccc".into()], &list).is_err());
-        let twin = vec![A.to_string(), format!("aaaaaaaa{}", &B[8..])];
-        assert!(
-            whole_packs(&["aaaaaaaa".into()], &twin)
-                .unwrap_err()
-                .contains("2 packs")
+        assert_eq!(whole(&[A], &[A, &twin]).unwrap(), [A]);
+        // The first bad name, in the order given, is the one said.
+        assert_eq!(
+            whole(&["bbbbbbbb", "cccccccc", "aaaaaaaa"], &[A, B, &twin]).unwrap_err(),
+            "pack cccccccc: no pack in the repository's list has that ID"
         );
+        assert_eq!(
+            whole(&["aaaaaaaa", "cccccccc"], &[A, B, &twin]).unwrap_err(),
+            "pack aaaaaaaa: 2 packs in the repository's list start with it"
+        );
+        // Its start, not any part of it.
+        assert!(whole(&["00000001"], &[A]).is_err());
     }
 
-    fn luks(content: &str) -> Value {
-        parse(&format!(
-            r#"{{"storage": {{"disks": [{{"name": "vda", "partitions": [{{"name": "vda3", "content": {content}}}]}}]}}}}"#
+    // ---- keyslots
+
+    fn layout(storage: &str) -> Value {
+        parse(&format!(r#"{{"storage": {{{storage}}}}}"#)).unwrap()
+    }
+
+    /// What is said of partition vda3 with a LUKS volume of these MEMBERS.
+    fn said_of_luks(members: &str) -> Vec<String> {
+        token_only(&layout(&format!(
+            r#""disks": [{{"name": "vda", "partitions": [{{"name": "vda3", "content":
+                {{"type": "crypto_LUKS", "uuid": "U", {members}}}}}]}}]"#
+        )))
+    }
+
+    /// ... of a LUKS2 one with these KEYSLOTS and TOKENS (their JSON).
+    fn said_of_luks2(keyslots: &str, tokens: &str) -> Vec<String> {
+        said_of_luks(&format!(
+            r#""version": "2", "keyslots": [{keyslots}], "tokens": [{tokens}]"#
         ))
-        .unwrap()
+    }
+
+    fn no_key_opens(keyslots: &str) -> [String; 1] {
+        [format!(
+            "vda3 (LUKS2, UUID U): no keyslot a passphrase or recovery key opens (keyslots: {keyslots})"
+        )]
     }
 
     #[test]
     fn the_keyslot_rule() {
-        let ok = luks(
-            r#"{"type": "crypto_LUKS", "version": "2", "uuid": "U", "keyslots": [{"id": "0"}, {"id": "1"}], "tokens": [{"id": "0", "type": "systemd-tpm2", "keyslots": ["1"]}]}"#,
-        );
-        assert!(token_only(&ok).is_empty());
-        let recovery = luks(
-            r#"{"type": "crypto_LUKS", "version": "2", "uuid": "U", "keyslots": [{"id": "1"}, {"id": "2"}], "tokens": [{"id": "0", "type": "systemd-tpm2", "keyslots": ["1"]}, {"id": "1", "type": "systemd-recovery", "keyslots": ["2"]}]}"#,
-        );
-        assert!(
-            token_only(&recovery).is_empty(),
-            "a recovery keyslot is usable"
-        );
-        for ty in ["systemd-tpm2", "systemd-fido2", "systemd-pkcs11", "clevis"] {
-            let only = luks(&format!(
-                r#"{{"type": "crypto_LUKS", "version": "2", "uuid": "U", "keyslots": [{{"id": "1"}}], "tokens": [{{"id": "0", "type": "{ty}", "keyslots": [1]}}]}}"#
-            ));
-            let t = token_only(&only);
-            assert_eq!(t.len(), 1, "{ty}");
-            assert!(t[0].contains("vda3") && t[0].contains(ty), "{}", t[0]);
+        // autorewritten
+        let tpm2 = r#"{"type": "systemd-tpm2", "keyslots": ["1"]}"#;
+        let recovery = r#"{"type": "systemd-recovery", "keyslots": ["2"]}"#;
+        let usable = said_of_luks2(r#"{"id": "0"}, {"id": "1"}"#, tpm2);
+        assert!(usable.is_empty(), "{usable:?}");
+        let tokens = format!("{tpm2}, {recovery}");
+        let usable = said_of_luks2(r#"{"id": "1"}, {"id": "2"}"#, &tokens);
+        assert!(usable.is_empty(), "a recovery keyslot is usable");
+
+        // A slot is the same one as a string and as a number.
+        for (id, held) in [(r#""1""#, "1"), ("1", r#""1""#), ("1", "1")] {
+            for kind in ["systemd-tpm2", "systemd-fido2", "systemd-pkcs11", "clevis"] {
+                let said = said_of_luks2(
+                    &format!(r#"{{"id": {id}}}"#),
+                    &format!(r#"{{"type": "{kind}", "keyslots": [{held}]}}"#),
+                );
+                assert_eq!(said, no_key_opens(&format!("1 ({kind})")));
+            }
         }
-        let empty = luks(
-            r#"{"type": "crypto_LUKS", "version": "2", "uuid": "U", "keyslots": [], "tokens": []}"#,
+        // Each keyslot with every machine token that holds it; one that
+        // isn't there doesn't matter, nor a recovery token on the same.
+        let tokens =
+            format!(r#"{{"type": "clevis", "keyslots": ["2", "1", "7"]}}, {recovery}, {tpm2}"#);
+        assert_eq!(
+            said_of_luks2(r#"{"id": "1"}, {"id": "2"}"#, &tokens),
+            no_key_opens("1 (clevis, systemd-tpm2), 2 (clevis)")
         );
-        assert!(token_only(&empty)[0].contains("none"));
+        assert_eq!(said_of_luks2("", tpm2), no_key_opens("none"));
         // A header the dump couldn't read: no keyslot of it is known.
-        let unread = luks(
-            r#"{"type": "crypto_LUKS", "version": "2", "uuid": "U", "json_error": "unexpected character at 0"}"#,
+        assert_eq!(
+            said_of_luks(r#""version": "2", "json_error": "unexpected character at 0""#),
+            no_key_opens("none")
         );
-        assert_eq!(token_only(&unread), token_only(&empty));
-        let l1 =
-            luks(r#"{"type": "crypto_LUKS", "version": "1", "uuid": "U", "keyslots_active": 0}"#);
-        assert_eq!(token_only(&l1).len(), 1);
-        let l1ok =
-            luks(r#"{"type": "crypto_LUKS", "version": "1", "uuid": "U", "keyslots_active": 2}"#);
-        assert!(token_only(&l1ok).is_empty());
-        let s = token_only_stop(&token_only(&empty));
-        assert_eq!(s.exit, Exit::Refused);
+    }
+
+    #[test]
+    fn the_keyslot_rule_for_luks1() {
+        assert_eq!(
+            said_of_luks(r#""version": "1", "keyslots_active": 0"#),
+            ["vda3 (LUKS1, UUID U) has no active keyslot"]
+        );
+        for usable in [r#", "keyslots_active": 2"#, ""] {
+            let said = said_of_luks(&format!(r#""version": "1"{usable}"#));
+            assert!(said.is_empty(), "{said:?}");
+        }
+    }
+
+    /// Every device that can hold a volume is looked at, each disk before
+    /// its partitions; other content is nothing to say.
+    #[test]
+    fn where_luks_volumes_are_looked_for() {
+        // autorewritten
+        let luks = |name: &str| {
+            format!(
+                r#"{{"name": "{name}", "content": {{"type": "crypto_LUKS", "version": "1", "keyslots_active": 0}}}}"#
+            )
+        };
+        let l = layout(&format!(
+            r#""other_devices": [{}], "loop_devices": [{}], "dm_devices": [{}], "md_arrays": [{}],
+            "disks": [
+                {{"name": "vda", "content": {{"type": "crypto_LUKS"}}, "partitions": [{}, {{"name": "vda2"}}]}},
+                {{"name": "vdb", "content": {{"type": "ext4"}}, "partitions": [{}]}},
+                {{"content": {{"type": "crypto_LUKS"}}}}
+            ]"#,
+            luks("nbd0"),
+            luks("loop0"),
+            luks("dm-0"),
+            luks("md0"),
+            luks("vda1"),
+            luks("vdb1"),
+        ));
+        let said = token_only(&l);
+        let names: Vec<&str> = said.iter().filter_map(|s| s.split(' ').next()).collect();
+        assert_eq!(
+            names,
+            ["vda", "vda1", "vdb1", "?", "md0", "dm-0", "loop0", "nbd0"]
+        );
+        assert!(said[0].contains("(LUKS2, UUID ?)"), "{}", said[0]);
+        assert!(token_only(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn the_refusal_of_token_only_volumes() {
+        let s = token_only_stop(&strings(&["vda3: x", "vdb1: y"]));
+        assert_eq!((s.exit, s.code), (Exit::Refused, "luks_token_only"));
+        assert!(s.text.starts_with("vda3: x\nvdb1: y\nA restore opens"));
         assert!(s.text.contains("systemd-cryptenroll --recovery-key"));
     }
 
@@ -959,101 +1269,177 @@ mod tests {
         assert!(token_only(&l).is_empty());
     }
 
+    // ---- stops
+
     #[test]
     fn probes() {
-        let cfg = RepoConfig {
+        // autorewritten
+        let config = RepoConfig {
             id: A.into(),
             version: 2,
         };
-        assert_eq!(probe_result(Probe::Opens(cfg.clone()), "r", false), Ok(cfg));
-        let code = |p: Probe, rest: bool| probe_result(p, "r", rest).unwrap_err();
-        assert_eq!(
-            code(Probe::Unreachable("x".into()), true).exit,
-            Exit::Deferred
-        );
-        assert_eq!(code(Probe::NoConfig, false).exit, Exit::Failed);
-        let rest = code(Probe::NoConfig, true);
-        assert!(rest.text.contains("can't tell"), "{}", rest.text);
-        assert_eq!(code(Probe::WrongPassword, false).code, "wrong_password");
-        assert_eq!(
-            repository_id_check(A, B, "r").unwrap_err().exit,
-            Exit::Refused
-        );
-        assert!(repository_id_check(A, A, "r").is_ok());
+        let opens = Probe::Opens(config.clone());
+        assert_eq!(probe_result(opens, "r", false), Ok(config));
+
+        let stops = |p: Probe, rest: bool, stop: (Exit, &str), says: &str| {
+            let e = probe_result(p, "REPO", rest).unwrap_err();
+            assert_eq!((e.exit, e.code), stop);
+            assert!(e.text.contains(says), "{}", e.text);
+        };
+        let password = (Exit::Failed, "wrong_password");
+        stops(Probe::WrongPassword, false, password, "repository REPO ");
+        let none = (Exit::Failed, "no_repository");
+        stops(Probe::NoConfig, false, none, "no repository at REPO: ");
+        stops(Probe::NoConfig, true, none, "the server at REPO ");
+        stops(Probe::NoConfig, true, none, "can't tell");
+        let absent = (Exit::Deferred, "target_absent");
+        let unreachable = Probe::Unreachable("no route".into());
+        stops(unreachable.clone(), false, absent, "the server at REPO ");
+        stops(unreachable, true, absent, "(no route)");
+        let failed = Probe::Failed(Failed {
+            what: "cat config".into(),
+            end: None,
+            said: "a bad sector".into(),
+            tail: Vec::new(),
+        });
+        let said = "rustic-bko cat config: a bad sector";
+        stops(failed, false, (Exit::Failed, "repository_failed"), said);
     }
 
     #[test]
-    fn install_ids() {
-        let id = InstallId::parse("0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0").unwrap();
-        let doc = |mid: &str| {
-            NewestSystem::Doc(
-                A.into(),
-                parse(&format!(
-                    r#"{{"format": "backotter-system", "machine": {{"install_id": "{mid}", "folder": "x"}}}}"#
-                ))
-                .map_err(|e| format!("{e:?}")),
-            )
-        };
-        assert!(install_id_check(&NewestSystem::NoSnapshot, &id).is_ok());
-        assert!(install_id_check(&doc("0F1E2D3C-4B5A-4968-8776-A5B4C3D2E1F0"), &id).is_ok());
-        let e = install_id_check(&doc("11111111-4b5a-4968-8776-a5b4c3d2e1f0"), &id).unwrap_err();
-        assert_eq!((e.exit, e.code), (Exit::Refused, "another_machine"));
-        assert!(e.text.contains("another machine"), "{}", e.text);
-        let e = install_id_check(&NewestSystem::Missing(A.into()), &id).unwrap_err();
-        assert_eq!(e.exit, Exit::Refused);
-        let e = install_id_check(&NewestSystem::Doc(A.into(), Err("bad".into())), &id).unwrap_err();
-        assert_eq!(e.exit, Exit::Refused);
-        let other = NewestSystem::Doc(
-            A.into(),
-            parse(r#"{"format": "x"}"#).map_err(|e| format!("{e:?}")),
-        );
-        assert_eq!(
-            install_id_check(&other, &id).unwrap_err().exit,
-            Exit::Refused
-        );
+    fn the_repository_setup_recorded() {
+        assert_eq!(repository_id_check(A, A, "REPO"), Ok(()));
+        let e = repository_id_check(A, B, "REPO").unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Refused, "another_repository"));
+        let says = format!("the repository at REPO is {A}, not the one setup recorded ({B}): ");
+        assert!(e.text.starts_with(&says), "{}", e.text);
+        assert!(repository_id_check(A, &A.to_uppercase(), "REPO").is_err());
+    }
+
+    #[test]
+    fn passes_over_only_unchecked_unreadable() {
+        // autorewritten
+        let bad = NewestSystem::Doc("x".into(), Err("ParseError".into()));
+        let missing = NewestSystem::Missing("x".into());
+        let good = NewestSystem::Doc("x".into(), Ok(Value::Null));
+        let unchecked = snap(A, 10, "h", &[UNCHECKED]);
+        assert!(passes_over(&unchecked, &bad));
+        assert!(passes_over(&unchecked, &missing));
+        assert!(!passes_over(&unchecked, &good));
+        assert!(!passes_over(&unchecked, &NewestSystem::NoSnapshot));
+        for tags in [&[][..], &[DAMAGED_TAG]] {
+            let checked = snap(A, 10, "h", tags);
+            assert!(!passes_over(&checked, &bad));
+            assert!(!passes_over(&checked, &missing));
+        }
     }
 
     /// With no system.json read, only a local repository is taken as this
     /// machine's, and only where one couldn't be read.
     #[test]
     fn whose_repository_when_none_is_read() {
+        // autorewritten
         let unread = || Some(Stop::new(Exit::Failed, "snapshot_read", "x"));
         let passed = || Some(NewestSystem::Missing(A.into()));
-        assert_eq!(
-            none_read(None, None, true).unwrap(),
-            NewestSystem::NoSnapshot
-        );
         for rest in [false, true] {
-            assert_eq!(Some(none_read(None, passed(), rest).unwrap()), passed());
+            assert_eq!(none_read(None, None, rest), Ok(NewestSystem::NoSnapshot));
+            assert_eq!(none_read(None, passed(), rest).ok(), passed());
         }
         for passed in [None, passed()] {
-            let e = none_read(unread(), passed.clone(), true).unwrap_err();
-            assert_eq!((e.exit, e.code), (Exit::Failed, "snapshot_read"));
+            assert_eq!(none_read(unread(), passed.clone(), true).err(), unread());
             assert_eq!(
-                none_read(unread(), passed, false).unwrap(),
-                NewestSystem::NoSnapshot
+                none_read(unread(), passed, false),
+                Ok(NewestSystem::NoSnapshot)
             );
         }
     }
 
     #[test]
+    fn install_ids() {
+        // autorewritten
+        const OURS: &str = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0";
+        const THEIRS: &str = "11111111-4B5A-4968-8776-a5b4c3d2e1f0";
+        let id = InstallId::parse(OURS).unwrap();
+        let doc = |text: &str| NewestSystem::Doc(A.into(), Ok(parse(text).unwrap()));
+        let of_machine = |machine: &str| {
+            doc(&format!(
+                r#"{{"format": "backotter-system", "machine": {{{machine}}}}}"#
+            ))
+        };
+        let named = |install_id: &str| {
+            of_machine(&format!(r#""install_id": "{install_id}", "folder": "den""#))
+        };
+        assert_eq!(install_id_check(&NewestSystem::NoSnapshot, &id), Ok(()));
+        assert_eq!(install_id_check(&named(OURS), &id), Ok(()));
+        assert_eq!(install_id_check(&named(&OURS.to_uppercase()), &id), Ok(()));
+        // A folder's name around the UUID doesn't make another machine.
+        let root = InstallId::parse(&format!("root-{OURS}")).unwrap();
+        assert_eq!(install_id_check(&named(OURS), &root), Ok(()));
+
+        let another_format = doc(&format!(
+            r#"{{"format": "x", "machine": {{"install_id": "{OURS}"}}}}"#
+        ));
+        for (newest, id, says) in [
+            (
+                NewestSystem::Missing(A.into()),
+                &id,
+                format!("newest snapshot {A} holds no /.bko-holt/system.json"),
+            ),
+            (
+                NewestSystem::Doc(A.into(), Err("bad".into())),
+                &id,
+                format!("newest snapshot {A}: its /.bko-holt/system.json can't be read (bad)"),
+            ),
+            (
+                another_format,
+                &id,
+                format!("newest snapshot {A}: its /.bko-holt/system.json isn't a backotter-system"),
+            ),
+            (
+                named(THEIRS),
+                &root,
+                format!(
+                    "another machine's repository: its newest snapshot {A} is machine {THEIRS} (den), this machine is {OURS} (root-{OURS});"
+                ),
+            ),
+            (
+                of_machine(""),
+                &id,
+                "is machine ? (?), this machine is".to_string(),
+            ),
+        ] {
+            let e = install_id_check(&newest, id).unwrap_err();
+            assert_eq!((e.exit, e.code), (Exit::Refused, "another_machine"));
+            assert!(e.text.contains(&says), "{}", e.text);
+        }
+    }
+
+    #[test]
     fn dump_refusals() {
-        assert_eq!(
-            dump_stop(
-                2,
-                "--only-disk S123: no whole disk here has that name or serial"
-            )
-            .code,
-            "recorded_disk_missing"
-        );
-        assert_eq!(dump_stop(3, "unsupported").exit, Exit::Refused);
-        assert_eq!(dump_stop(2, "--sysroot x").exit, Exit::Failed);
-        assert_eq!(dump_stop(1, "x").exit, Exit::Failed);
+        // autorewritten
+        let gone = "--only-disk S123: no whole disk here has that name or serial";
+        for (code, message, exit, name) in [
+            (2, gone, Exit::Refused, "recorded_disk_missing"),
+            (3, gone, Exit::Refused, "dump_refused"),
+            (3, "unsupported", Exit::Refused, "dump_refused"),
+            (2, "--sysroot x", Exit::Failed, "dump_failed"),
+            (2, "not --only-disk", Exit::Failed, "dump_failed"),
+            (1, gone, Exit::Failed, "dump_failed"),
+        ] {
+            let s = dump_stop(code, message);
+            assert_eq!((s.exit, s.code), (exit, name), "{code} {message}");
+            let before = match name {
+                "recorded_disk_missing" => "a disk setup recorded isn't here",
+                _ => "bko-holt dump",
+            };
+            assert_eq!(s.text, format!("{before}: {message}"));
+        }
     }
 
     #[test]
     fn exit_statuses() {
         assert_eq!(exit_of(&Ok(0)), Exit::Checked);
+        assert_eq!(exit_of(&Ok(1)), Exit::Partial);
         assert_eq!(exit_of(&Ok(3)), Exit::Partial);
         for e in Exit::ALL {
             assert_eq!(exit_of(&Err(Stop::new(e, "x", "y"))), e);

@@ -35,6 +35,24 @@
    "why": "Anaconda's ostree fstab lists /home (a link to var/home) before /var; findmnt resolves the link, systemd orders the mounts itself, and HoltTest1 sees the same on source and restore (bazzite.md, What B6 found)"
   }
  },
+ "kinoite45": {
+  "image:free": {
+   "lines": ["/ is at least 90% full"],
+   "why": "carried from kinoite44, not run yet: / is the composefs overlay, a read-only EROFS image that df always shows 100% full; the physical root's btrfs shows at /etc and /var"
+  },
+  "after:boot-state": {
+   "lines": ["state degraded"],
+   "why": "carried from kinoite44, no GuestTest2 run yet: systemd-remount-fs fails at every boot (below). HoltTest1 p3k2 found Kinoite 45 degraded too, before and after its restore (docs/design/bazzite45-aurora.md, What P3 found)"
+  },
+  "after:failed-units": {
+   "lines": ["failed systemd-remount-fs.service"],
+   "why": "carried from kinoite44, no GuestTest2 run yet: it remounts / with fstab's options and the composefs overlay refuses. The one failed unit of Kinoite 45 in P1 and in P3 (docs/design/bazzite45-aurora.md)"
+  },
+  "after:fstab": {
+   "lines": ["findmnt --verify failed", "findmnt: [E] wrong order: /var/home specified before /var"],
+   "why": "carried from kinoite44, no GuestTest2 run yet: Anaconda's ostree fstab lists /home (a link to var/home) before /var. Kinoite 45's fstab has the same order, and HoltTest1 p3k2 got one error from findmnt --verify on the source and on the restore, but its report doesn't have the error's text"
+  }
+ },
  "mageia10": {
   "after:boot-state": {
    "lines": ["state degraded"],
@@ -75,14 +93,14 @@
  },
  "pclinuxos": {
   "after:shadow": {
-   "lines": ["/proc is shadowed by a later mount on /proc", "/proc/sys/fs/binfmt_misc is shadowed by a later mount on /proc/sys/fs/binfmt_misc"],
-   "why": "fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
+   "lines": ["/dev/pts is shadowed by a later mount on /dev/pts", "/dev/shm is shadowed by a later mount on /dev/shm", "/proc is shadowed by a later mount on /proc", "/proc/sys/fs/binfmt_misc is shadowed by a later mount on /proc/sys/fs/binfmt_misc", "/run is shadowed by a later mount on /run"],
+   "why": "Since the 2026-12 update dracut-mkinitrd replaces mkinitrd and nash, and dracut's initramfs hands its own /dev/pts, /dev/shm and /run on to the system, over which the boot scripts mount them again as before; the boot is otherwise clean (GuestTest2 t2v-20261231T1624-089d, both guests, both attempts). With mkinitrd's image: fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
   }
  },
  "pclinuxos-bios": {
   "after:shadow": {
-   "lines": ["/proc is shadowed by a later mount on /proc", "/proc/sys/fs/binfmt_misc is shadowed by a later mount on /proc/sys/fs/binfmt_misc"],
-   "why": "fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
+   "lines": ["/dev/pts is shadowed by a later mount on /dev/pts", "/dev/shm is shadowed by a later mount on /dev/shm", "/proc is shadowed by a later mount on /proc", "/proc/sys/fs/binfmt_misc is shadowed by a later mount on /proc/sys/fs/binfmt_misc", "/run is shadowed by a later mount on /run"],
+   "why": "Since the 2026-12 update dracut-mkinitrd replaces mkinitrd and nash, and dracut's initramfs hands its own /dev/pts, /dev/shm and /run on to the system, over which the boot scripts mount them again as before; the boot is otherwise clean (GuestTest2 t2v-20261231T1624-089d, both guests, both attempts). With mkinitrd's image: fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
   }
  },
  "pearos2611": {

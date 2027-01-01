@@ -11,9 +11,10 @@ can be made. The reasons are in docs/design/distribution.md, "Trust" and "Built 
 |---|---|---|
 | main (minisign) | each release's list of files, `latest.json` | the spare takes its place |
 | spare (minisign) | nothing, until main is lost | you make a new one |
-| GPG | the package lists for `apt`, `dnf` and `zypper` (from step DI6) | you make a new one; users must get it too |
+| GPG | the `.rpm` packages, and the package lists for `apt`, `dnf` and `zypper` | you make a new one; users must get it too |
 
-Each BackOtter holds the two *public* minisign keys, and takes a release signed with either.
+Each BackOtter holds the two *public* minisign keys, and takes a release signed with either. The second signing of a
+release uses both keys, main and GPG.
 
 ## What you need
 - A 64-bit PC (Intel or AMD). A Mac with an Apple chip can't start this stick.
@@ -123,57 +124,107 @@ Anyone may see these. On your usual computer, from T:
 
 1. In `backup/release-keys`, add two lines: `main` and `spare`, each with a space and the last line of its `.pub`
    file. Claude may do this. Compare both with your photo or note, letter by letter at the start and the end.
-2. On `https://kotter.dev/key/`: the three files.
-3. In README.md: the two minisign keys, whole, and the GPG key's fingerprint, both as in your photo or note. The
+2. `stick/backotter-packages.asc`: T's file of that name, unchanged. Claude may do this. Each package carries it. The
+   `gpg --show-keys` line above must print the fingerprint of your photo or note for it.
+3. On `https://kotter.dev/key/`: the three files. `release.sh` puts them in the site's folder `key/`.
+4. In README.md: the two minisign keys, whole, and the GPG key's fingerprint, both as in your photo or note. The
    `gpg --show-keys` line above must print the same fingerprint for T's file (a Mac needs gpg installed first).
-4. Look at the public pages from another network, such as your phone's, and compare again.
+5. Look at the public pages from another network, such as your phone's, and compare again.
 
 ## Sign a release
-1. `release.sh` (step DI6) stops and names `latest.json`. On your usual computer, copy it to T. Run
-   `shasum -a 256 latest.json` (Linux: `sha256sum latest.json`), and note the first and last eight characters.
+You sign twice, in one session. The offline PC stays on, and only T goes back and forth. It takes about half an hour.
+
+**First signing: the .rpm packages**
+
+1. `release.sh prepare V` stops and prints a command. Run it on your usual computer: it empties T's folders and copies
+   the folder `pass1` to T. Then run `shasum -a 256 /Volumes/T/pass1/SHA256SUMS` (Linux: `sha256sum`), and note the
+   first and last eight characters. Eject T.
 2. Start the live system. Put in T and A, and run:
 
    ```sh
-   A=/media/$USER/A; mkdir ~/sign; cd ~/sign; cp /media/$USER/T/latest.json .
-   sha256sum latest.json
+   A=/media/$USER/A T=/media/$USER/T; mkdir ~/sign1; cd ~/sign1; cp $T/pass1/* .
+   date -u; sha256sum SHA256SUMS; sha256sum -c SHA256SUMS
+   ```
+
+3. Don't sign unless the date is right, the first sum is the one you noted, each file says `OK`, and the names have
+   the version you expect. There is one file for each kind of computer: `x86_64`, and `aarch64` if this release has
+   it.
+4. Sign. gpg asks for its password:
+
+   ```sh
+   gpg --import $A/keys/backotter-packages.secret.asc
+   ok=yes
+   for f in $(cut -c 67- SHA256SUMS); do
+     [ "$(head -c 4 $f | od -An -tx1)" = " 8e ad e8 01" ] &&
+     gpg --yes -u "BackOtter packages" --digest-algo SHA512 --output $f.sig --detach-sign $f || ok=
+   done
+   [ "$ok" ] && cp *.header.sig $T/pass1/ && echo DONE
+   ```
+
+   Without `DONE`, run these lines again. If it still doesn't come, a file isn't what it should be: stop.
+5. Eject A and T. **Leave the PC on, and offline.** Keep A with you, and don't leave the PC with anyone.
+6. On your usual computer, run the two commands that `prepare` printed: one copies T's `.sig` files back, the other is
+   `release.sh signed V`. It stops again, and prints the command for the folder `pass2`. Do as in step 1, and note the
+   sum of `/Volumes/T/pass2/SHA256SUMS`.
+
+**Second signing: the lists**
+
+7. Put T and A in the offline PC again, and run, in the same terminal:
+
+   ```sh
+   mkdir ~/sign2; cd ~/sign2; cp $T/pass2/* .
+   sha256sum SHA256SUMS; sha256sum -c SHA256SUMS
    ls -v $A/signed | tail -n 1
    tail -qn 1 $A/keys/backotter-main.pub $A/keys/backotter-spare.pub
    less latest.json
    ```
 
-3. Don't sign unless all of this holds (`q` leaves `less`):
-   - The sum is the one you noted.
+8. Don't sign unless all of this holds (`q` leaves `less`):
+   - The first sum is the one you noted, and the four files say `OK`.
    - Its `number` is one higher than the one that `ls` printed (the highest folder in `signed`), or 1 if you never
      signed. Go by your own stick, never by the website.
    - The version and the date are right, and the files are those you expect.
    - The two lines under `keys` are the two that `tail` printed, main first. If not, someone changed the keys in the
      program: stop.
-4. Sign, and keep both files. The third line prints the number and the version: they must be the ones you just read.
+9. Sign, and keep all of it on A. The third line prints the number and the version: they must be the ones you just read.
 
    ```sh
    N=$(sed -n 's/^ "number": \([0-9]*\),$/\1/p' latest.json)
    V=$(sed -n 's/^ "version": "\(.*\)",$/\1/p' latest.json)
    echo "$N $V"
+   g() { gpg --yes -u "BackOtter packages" --digest-algo SHA512 "$@"; }
    [ ! -e $A/signed/$N ] &&
    minisign -S -s $A/keys/backotter-main.key -x latest.json.minisig -m latest.json -t "BackOtter release $N, $V" &&
    minisign -V -p $A/keys/backotter-main.pub -x latest.json.minisig -m latest.json &&
-   mkdir $A/signed/$N && cp latest.json latest.json.minisig $A/signed/$N/ &&
-   cp latest.json.minisig /media/$USER/T/ && echo DONE
+   g --output InRelease --clear-sign Release &&
+   g --armor --output repomd-x86_64.xml.asc --detach-sign repomd-x86_64.xml &&
+   g --armor --output repomd-aarch64.xml.asc --detach-sign repomd-aarch64.xml &&
+   mkdir $A/signed/$N && cp latest.json* *Release repomd-* $A/signed/$N/ &&
+   cp latest.json.minisig InRelease repomd-*.asc $T/pass2/ && echo DONE
    ```
 
    Without `DONE`, nothing was signed, or not all was kept: give nothing to anyone. After a mistyped password, run it
    again. If it stops without asking for a password, that number was signed before: stop.
-5. Put in A2 and run this, even if the release is never published. Then shut down.
+10. Put in A2 and run this, even if the release is never published:
 
-   ```sh
-   A=/media/$USER/A2; mkdir $A/signed/$N && cp latest.json latest.json.minisig $A/signed/$N/ && echo DONE
-   ```
+    ```sh
+    A=/media/$USER/A2; mkdir $A/signed/$N && cp latest.json* *Release repomd-* $A/signed/$N/ && echo DONE
+    ```
 
-6. On your usual computer, take only `latest.json.minisig` from T. With minisign there, check it, with main's key
-   from the README: `minisign -V -P KEY -x latest.json.minisig -m latest.json`
+11. On your usual computer, run the two commands that `release.sh signed V` printed. **Shut the offline PC down only
+    when it says that all four signatures are good.** To check the list yourself:
+    `minisign -V -P KEY -x latest.json.minisig -m latest.json`, with main's key from the README.
+12. If it names a bad or missing file, don't sign again. Put T and A in the offline PC (it may have been restarted),
+    and copy the signatures from A, with the release's number as N. Then do step 11 again:
 
-The main key signs `latest.json` files, and nothing else but the test file above. A changed `latest.json` gets a new
-number, and a file that was built again a new version. Signing with GPG adds a step here, described when DI6 is built.
+    ```sh
+    A=/media/$USER/A T=/media/$USER/T N=7
+    cd $A/signed/$N && cp latest.json.minisig InRelease repomd-*.asc $T/pass2/ && echo DONE
+    ```
+
+The main key signs `latest.json` files, and nothing else but the test file above. The GPG key signs the `.header`
+files, `Release` and the two `repomd` files, and nothing else but the test file. A changed `latest.json` gets a new
+number, and a file that was built again a new version.
 
 ## A key is lost or stolen
 A stolen stick is two stolen keys: A or A2 is main and GPG, B is spare and GPG. If you aren't sure that a stick is
@@ -189,8 +240,24 @@ only lost, it is stolen.
 | main and spare lost | Make two new keys. Installed copies can't check a new release any more: people install it by hand, as the first time |
 | main and spare stolen | The same, today, and warn everyone: each computer takes the thief's releases until BackOtter is installed on it again by hand |
 | a paper lost | Change the passwords today (below), and write two new papers |
-| GPG lost | Make a new one. Computers with the package need its public half before their next update (DI6 says how) |
-| GPG stolen | The same, and publish the `.rev` file. First take away the `:` before `-----BEGIN` in it |
+| GPG lost (gone from A, A2 and B) | Make a new key and do "A new GPG key" below, without its first release. Until `backotter-get install` has run once on a computer, its package manager brings nothing new from BackOtter. Say so on the site |
+| GPG stolen | Do "A new GPG key" below, today. Publish the `.rev` file (first take away the `:` before `-----BEGIN` in it), and say on the site what its step 5 says. A thief also needs the site to do harm |
+
+**A new GPG key** takes two releases, soon after one another: then most computers follow by themselves.
+
+1. In the live system, make it as in "Make the keys" (only the `gpg` lines and the `cp` of the `.rev` file), but call
+   the three files `backotter-packages-new…`. Copy them to A, A2 and B, beside the old ones, and the public one to T.
+2. `stick/backotter-packages.asc` gets both public keys, **the new one above the old one**. Claude may do this.
+3. Make a release, and sign it with the **old** key, as always. `release.sh` refuses the new one here.
+4. Once it is on the site: on A, A2 and B, delete the three old files and give the new ones their names.
+   `stick/backotter-packages.asc` gets the new key alone. Do "Give the public keys" again. Then make the next release,
+   and sign it with the new key.
+5. Say on the site: "If you have Fedora, RHEL, openSUSE or a relative of them, or your system says that BackOtter's
+   list isn't signed right, run `backotter-get install` once." Until then those systems go on trusting the old key,
+   openSUSE gets nothing new from BackOtter, nor do Fedora's automatic updates bring it, and on RHEL 10 the automatic
+   updates can fail.
+
+A version from before the change then comes only with `backotter-get install --version V`, not from the package manager.
 
 **New keys after main is gone.** Do this in the live system, in this order:
 
@@ -209,7 +276,8 @@ only lost, it is stolen.
 5. Sign the old releases again, as follows. Only then make and sign the next release.
 
 **Sign the old releases again** after main has changed; otherwise a new BackOtter calls them forged, and `release.sh`
-can't make the next one. These are the last list you signed, published or not, and that of each release still offered.
+can't make the next one. These are the last list you signed, published or not, and that of each version that was on the
+site and isn't withdrawn, as the package lists hold them all. `release.sh prepare` names the numbers.
 Sign the *unchanged* `latest.json` in your own folder `signed`, with its number as N. For each one, with A and T in:
 
 ```sh
@@ -219,8 +287,8 @@ minisign -V -p $A/keys/backotter-main.pub -x latest.json.minisig -m latest.json 
 mkdir -p /media/$USER/T/$N && cp latest.json.minisig /media/$USER/T/$N/ && echo DONE
 ```
 
-Then copy `signed` to A2, and give `release.sh` the new `.minisig` files for `release/VERSION/`. Only here is a number
-signed twice, and only for the very same bytes.
+Then copy `signed` to A2, copy T's numbered folders to the computer that makes releases, and run
+`release.sh renewed FOLDER` there. Only here is a number signed twice, and only for the very same bytes.
 
 **Change the passwords** on one stick, and check it, before you touch the next: a mistake then costs one copy. For A,
 with K as in "Check the copies" (the last line asks for the new password; where another asks, it is for the old one

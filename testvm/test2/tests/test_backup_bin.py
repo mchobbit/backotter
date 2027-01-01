@@ -39,6 +39,7 @@ LINUX = sys.platform.startswith("linux") and shutil.which("flock")
 B40, H40 = "b" * 40, "a" * 40
 UNROLL_FIX = "-C llvm-args=-unroll-runtime=false"   # (Rust issue 164297: docs/rust-fault-164297.md)
 RUSTIC = "c" * 40 + " (local)\nrustic_core " + "d" * 40 + " (local)\n"
+LICENCES = "rustic " + RUSTIC.replace(" (local)", "") + "rust 1.95.0\nlicences: MIT ISC\n\na made-up library 1.0.0 (MIT): 1\n"
 
 
 def build_note(data, commit=B40, version="0.1.0", flag=" " + UNROLL_FIX):
@@ -207,7 +208,7 @@ class Untouched(unittest.TestCase):
 
     PATHS = ["backup/src/main.rs", "backup/Cargo.toml", "backup/Cargo.lock", "backup/tests/run_whole.rs",
              "stick/backup-package.sh", "stick/backup-package-install.sh", "stick/backup-package-remove.sh",
-             "stick/backup-package-licence.txt"]
+             "stick/backup-package-licence.txt", "stick/licences.py", "stick/licences-rustic.txt", "stick/licences-other.txt"]
 
     def test_not_in_holts_code(self):
         self.assertEqual(carry.holt_code_paths(self.PATHS + ["holt/src/main.rs"]), ["holt/src/main.rs"])
@@ -243,6 +244,8 @@ class SetCase(unittest.TestCase):
         # (No program here is run: this host is of neither architecture.)
         self.bin = os.path.join(self.t, "bin")
         wr(os.path.join(self.bin, "uname"), "#!/bin/sh\necho sparc64\n", 0o755)
+        self.licences = os.path.join(self.t, "licences-rustic.txt")
+        wr(self.licences, LICENCES)
 
     def built(self, p, commit=B40, tag=""):
         """build-holt.sh's bko-backup for P, of COMMIT."""
@@ -258,7 +261,8 @@ class SetCase(unittest.TestCase):
         wr(os.path.join(self.w, "bko-bin", "linux-arm64", "SHA256SUMS"), f"{x['linux-arm64']}  ./rustic-bko\n")
 
     def env(self, **over):
-        e = dict(os.environ, BKO_WORK=self.w, BACKUP_BUILD=self.src, PATH=self.bin + os.pathsep + os.environ["PATH"])
+        e = dict(os.environ, BKO_WORK=self.w, BACKUP_BUILD=self.src, PATH=self.bin + os.pathsep + os.environ["PATH"],
+                 LICENCES_RUSTIC=self.licences, PACKAGE_GPL3=os.path.join(os.path.dirname(STICK), "LICENSE"))
         for k in ("BACKUP_BIN", "HOLT_BIN", "BKO_BIN", "BKO_IMG_DIR", "T2_HOST_ROOT", "SOURCE_DATE_EPOCH", "BKO_ALLOW_NO_UNROLL_FIX"):
             e.pop(k, None)
         e.update(over)
@@ -469,18 +473,21 @@ class Tarball(SetCase):
             top = self.NAME % a
             with tarfile.open(os.path.join(self.out, top + ".tar")) as t:
                 ms = {m.name: m for m in t.getmembers()}
-                self.assertEqual(sorted(ms), sorted([top, f"{top}/SHA256SUMS", f"{top}/linux-{a}"]
+                self.assertEqual(sorted(ms), sorted([top, f"{top}/SHA256SUMS", f"{top}/LICENCES.txt", f"{top}/linux-{a}"]
                                                     + [f"{top}/linux-{a}/{n}" for n in (*THREE, "backotter-get", *self.FROM)]))
                 self.assertEqual({(m.uid, m.gid, m.mtime) for m in ms.values()}, {(0, 0, 1767225600)})
                 self.assertEqual({ms[f"{top}/linux-{a}/{n}"].mode for n in (*THREE, "backotter-get")}, {0o755})
-                self.assertEqual(ms[f"{top}/SHA256SUMS"].mode, 0o644)
+                self.assertEqual([ms[f"{top}/{n}"].mode for n in ("SHA256SUMS", "LICENCES.txt")], [0o644] * 2)
+                text = t.extractfile(f"{top}/LICENCES.txt").read()
+                self.assertEqual(text.decode(), "".join(rd(os.path.join(STICK, n)) for n in ("backup-package-licence.txt", "licences-other.txt"))
+                                 + LICENCES + rd(os.path.join(os.path.dirname(STICK), "LICENSE")))
                 # The set's form, which setup's install.rs reads one folder up; only this ARCH's lines,
-                # then the script, which isn't in the set, and what the three were built from.
+                # then the script, which isn't in the set, what the three were built from, and the licences.
                 src = (B40 + "\n", H40 + "\n", RUSTIC.replace(" (local)", ""), "0.1.0\n")
                 self.assertEqual(t.extractfile(f"{top}/SHA256SUMS").read().decode(),
                                  "".join(f"{sha(program(n, p))}  linux-{a}/{n}\n" for n in THREE)
                                  + f"{sha(rd(GET, 'rb'))}  linux-{a}/backotter-get\n"
-                                 + "".join(f"{sha(x)}  linux-{a}/{n}\n" for n, x in zip(self.FROM, src)))
+                                 + "".join(f"{sha(x)}  linux-{a}/{n}\n" for n, x in zip(self.FROM, src)) + f"{sha(text)}  LICENCES.txt\n")
                 self.assertEqual(t.extractfile(f"{top}/linux-{a}/backotter-get").read(), rd(GET, "rb"))
                 self.assertEqual([t.extractfile(f"{top}/linux-{a}/{n}").read().decode() for n in self.FROM], list(src))
 
@@ -577,6 +584,21 @@ class Tarball(SetCase):
                 self.setUp()
                 d = os.path.join(self.kb, "linux-amd64")
 
+    def test_licences_of_another_rustic_bko(self):
+        for text in (None, "", LICENCES.replace("c" * 40, "e" * 40), LICENCES.replace("d" * 40, "e" * 40), "\n" + LICENCES):
+            with self.subTest(text=text):
+                os.remove(self.licences) if text is None else wr(self.licences, text)
+                r = self.tarball()
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(f"{self.licences} isn't of this set's rustic-bko.", r.stderr)
+                self.assertIn(f"  stick/licences.py make --rustic REPO --rev {'c' * 40} --out stick/licences-rustic.txt\n", r.stderr)
+                self.assertFalse(os.path.exists(self.out))
+
+    def test_another_gpl(self):
+        for p in (self.licences, self.t + "/none"):
+            r = self.tarball(PACKAGE_GPL3=p)
+            self.assertEqual((r.returncode, "isn't the GPL's text" in r.stderr), (2, True), r.stderr)
+
     def test_an_unsealed_or_changed_set_refuses(self):
         wr(os.path.join(self.kb, "linux-arm64", "bko-holt"), "x", 0o755)
         r = self.tarball()
@@ -593,7 +615,7 @@ class Tarball(SetCase):
         holds a release's list, that sh can't read, or that isn't there makes no tarball."""
         d = os.path.join(self.t, "stick")
         os.mkdir(d)
-        for n in ("backup-tarball.sh", "backup-package.sh", "backup-set.sh"):
+        for n in ("backup-tarball.sh", "backup-package.sh", "backup-set.sh", "backup-package-licence.txt", "licences-other.txt"):
             shutil.copy(os.path.join(STICK, n), d)
         begin, end = "# RELEASE LINES: begin (x)\nrelease_lines() {\n    cat <<'END_RELEASE'\n", "END_RELEASE\n}\n# RELEASE LINES: end\n"
 

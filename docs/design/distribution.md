@@ -10,7 +10,9 @@ procedure) is built and tested, but no real key exists yet. DI4 (the script
 backotter-get) is built, and its proof passed on our hosts and in 30 amd64
 guests and two arm64 ones. DI5 (`bko-backup stick write`) is built, and its proof
 passed in six amd64 guests, on virtual USB sticks only: no real stick was written
-yet. No package is released or signed. Nothing else is built.
+yet. DI6 (release.sh, and the repositories for the system's own updates) is built,
+and its proof passed in nine amd64 guests, with throwaway keys and a test site. No
+package is released or signed, and nothing here can upload anything: that is DI8.
 
 Labels: **[D…]** is a decision for the user, with a recommendation.
 **[A…]** is an assumption that a test must check.
@@ -33,18 +35,20 @@ are still offered for download); the systems `bko-backup setup` refuses in v1
 - **The bundle.** `stick/backup-tarball.sh` makes
   `backotter-backup-VERSION-linux-ARCH.tar` for amd64 and arm64: three static
   programs (bko-backup, bko-holt, rustic-bko), about 48 MB an architecture,
-  and since DI4 the script backotter-get, with SHA256SUMS. The same set and
-  script give the same bytes.
+  and since DI4 the script backotter-get, with SHA256SUMS. Since DI6 it also has the
+  licences. The same set and script give the same bytes.
 - **Its install.** `bko-backup setup`, as root, checks the bundle and copies it
   to `/usr/local/lib/backotter/`. `bko-backup install` (DI4) does only that. Every run checks it again and refuses a
   folder that anyone but root can write.
 - **Fixed paths.** That folder was a constant in two places. Since DI1 the
   two known folders are in backup/src/run/place.rs (below, "Built (DI1)").
-- **Images.** `stick/img-publish.sh SET` compresses a proven set of images on a
-  build host. It doesn't upload anything. The Linux image was 1.28 GB raw and
+- **Images.** `stick/img-publish.sh SET` gets a proven set of images ready on a build
+  host: the Linux one stays raw, the others are compressed. It doesn't upload anything. The Linux image was 1.28 GB raw and
   0.99 GB as `.xz` when measured (img-speed.md). The bundle isn't on the image.
 - **Packages.** Since DI2 the same script also makes a `.deb` and an `.rpm`
   (below, "Built (DI2)"). None is released.
+- **Releases.** Since DI6 `stick/release.sh` makes a release from all of these, with
+  the APT and RPM repositories, in a folder (below, "Built (DI6)").
 - **Signatures.** Since DI3 `bko-backup verify-release` checks a release's
   signed list of files (below, "Built (DI3)"). It has no keys yet.
 - **Upgrade and removal.** Since DI4 the script `backotter-get` does both, for
@@ -64,10 +68,12 @@ https://kotter.dev/release/latest.json     the manifest, and latest.json.minisig
 https://kotter.dev/release/VERSION/        tarballs, .deb, .rpm, SHA256SUMS, and
                                            this version's own latest.json and
                                            latest.json.minisig, and its script, sh
-https://kotter.dev/deb/                    the APT repository
-https://kotter.dev/rpm/                    the DNF and Zypper repository
+https://kotter.dev/deb/                    the APT repository, and backotter.sources
+https://kotter.dev/rpm/                    the DNF and Zypper repository, and backotter.repo
 https://kotter.dev/key/                    the public keys
 ```
+
+Every file of a release is at `release/VERSION/NAME`, where VERSION is the file's own version.
 
 **The manifest** is the one list of what is current. For each file it gives
 the kind, version, architecture, size, SHA-256 and URL. It also has a release
@@ -207,8 +213,8 @@ on a machine with no network.
   *Recommend:* keep the previous one too, so a bad image leaves a way back.
 - **Raw or `.xz`:** `.xz` saves about a quarter of the Linux image and needs `xz`
   on the machine. [D6] *Recommend:* the script downloads the raw Linux image.
-  img-publish-host.sh deletes the raw copy today, so it must learn to keep it.
-  The other images shrink far more and stay `.xz`.
+  Since DI6 img-publish-host.sh makes only the raw one. The other images shrink far
+  more and stay `.xz`.
 
 ## Writing the USB stick
 
@@ -250,6 +256,9 @@ script: `bko-backup stick write [--manifest FILE] [--device /dev/X] IMAGE`, as r
 | kotter.dev is broken into, on a first install | **none that is automatic**: the script itself could be replaced |
 | The site offers an old version with a known bug | the release number may not go down; the manifest's date is shown |
 | A normal user swaps a file before root uses it | root copies the file first, then checks its own copy |
+| kotter.dev is broken into, and the system's updates read it | the package lists and each `.rpm` are signed with the GPG key. The package manager takes that key only from a file that the installed package owns, never from the site |
+| The site offers the system's updates an older list, rightly signed | **nothing in `apt`, `dnf` or `zypper`.** An ordinary update changes nothing then. `zypper dup` and `dnf distro-sync` go back to the older version without a question |
+| Someone has stolen the GPG key | `backotter-get install` takes the old key out of rpm once a new one is released; rpm never forgets a key by itself. The thief would also need the site |
 
 - **First install.** The script holds the version and the SHA-256 of the
   tarballs and packages, written in when a release is made. So `sh`'s first
@@ -263,6 +272,8 @@ script: `bko-backup stick write [--manifest FILE] [--device /dev/X] IMAGE`, as r
   offline by the user, with a backup copy. Claude never handles them. The
   program holds a second, unused public key, so a lost first key can be
   replaced.
+- **An older package list.** Only `backotter-get` refuses an older release. The package managers have no such
+  check, and a list with an end date would have to be signed again on a schedule.
 - **Checking in Rust.** bko-holt and bko-backup have no outside dependencies on
   purpose. [D8] *Recommend:* allow one, `minisign-verify` (it has none of its
   own), copied into the repository so builds stay offline. Writing our own
@@ -272,20 +283,22 @@ script: `bko-backup stick write [--manifest FILE] [--device /dev/X] IMAGE`, as r
 
 ## Making a release
 
-`stick/release.sh VERSION`, on Bigfoot under its farm claim, only on the
-user's say-so:
+`stick/release.sh`, only on the user's say-so. It runs on any one host, from a clean
+worktree at `origin/main`; the plan is Bigfoot. It starts nothing on the farm, so it needs no claim.
 
-1. Refuses unless the bundle is a whole `backup-bin` set and the images passed
-   img-publish's checks.
-2. Makes the tarballs, packages, repositories, manifest and the script with
-   its SHA-256 values.
-3. Stops. The user signs `latest.json` on a PC that is offline, started from a
-   Debian live stick (docs/release-keys.md). It checks the signature.
-4. Uploads to a staging address, and installs from there in the test guests
-   below. A fault found here means a new number, and a new version for each
-   file that is built again.
-5. On the user's yes: uploads the files first, and the manifest and script
-   last, so nobody is pointed at a file that isn't there yet.
+1. `release.sh prepare V --images DIR --no-image arm64` (or `--images-of V0`, for an earlier release's images)
+   checks everything, runs bko-backup's unit tests on the released commit, and makes the packages. Then it stops.
+2. The user signs each `.rpm`'s header with the GPG key, on a PC that is offline, started from a
+   Debian live stick (docs/release-keys.md, "Sign a release").
+3. `release.sh signed V` puts those signatures in, and makes the repositories and the manifest. It stops again.
+   The user signs these four lists in the same session: the manifest with minisign, the others with GPG.
+4. `release.sh signed V` checks all four signatures, writes the script with its SHA-256 values, and
+   puts the whole site in a folder.
+5. `release.sh stage V DEST` copies that folder to a staging site, and the test guests install from there.
+   A fault found here means a new number, and a new version for each file that is built again.
+6. On the user's yes: the upload, in the same order. The files come first, and the manifest and script last, so nobody
+   is pointed at a file that isn't there yet. **Nothing does this yet** (DI8).
+7. `release.sh uploaded V`, or `release.sh withdrawn V`. Without one of them no next release can be made.
 
 A broken release is withdrawn by a new release with a higher number.
 
@@ -296,9 +309,8 @@ These need an answer from someone qualified; this spec only names them.
 - **Source code.** Publishing the images means passing on GPL programs (Linux,
   GRUB and many more), which brings a duty to offer their source.
 - **Libraries' licences.** The Rust libraries built into the three programs have
-  licences of their own. The packages hold the text of one (minisign-verify),
-  and say that the others' are missing. The tarballs hold no licence text at
-  all, which both the MIT licence and the GPL ask for: do that in DI6.
+  licences of their own. Since DI6 the packages and the tarballs hold all their texts
+  (below, "Built (DI6)"). Whether that is enough in law is still to be answered.
 - **Ubuntu's name.** The Linux image is a changed Ubuntu. Canonical's rules on
   passing on changed versions, and on its trademarks, must be read.
 - **ZFS and firmware** on the images: the terms for passing them on.
@@ -312,7 +324,7 @@ These need an answer from someone qualified; this spec only names them.
 | DI3 (built) | the manifest, `verify-release`, the keys' procedure | tests with a wrong key, an altered file and an older release |
 | DI4 (built) | the script: install, upgrade, remove, try, cache | `dash`, `bash` and busybox `sh`; every guest family, and a cut-off at each step |
 | DI5 (built) | `bko-backup stick write` | QEMU USB sticks in six guests: blank, with files, with settings, with backups, in use, pulled out and killed at each step, and the system's own disk |
-| DI6 | release.sh, repositories, staging site | a full release to staging, installed from there |
+| DI6 (built) | release.sh, repositories, staging site | a full release to staging, installed from there and upgraded by each package manager |
 | DI7 | the bundle on the Linux image | an image round; install and run from the stick with no network |
 | DI8 | the public site and the first release | the user's go, after the legal checks |
 
@@ -544,18 +556,14 @@ site that hides a new release looks like one with nothing new; the date is shown
 - *A kept image* keeps its manifest and signature, checked with `--older`. If the
   signature is bad, fetch that version's again once: a change of keys renews it.
 
-**For DI6, release.sh:**
+**What release.sh does for the manifest** (since DI6):
 - It keeps every signed manifest, once `minisign -V` with a key of backup/release-keys has
-  taken it, and gives each as `--previous`. Never the site's. It checks the last one again
-  before each release. After a change of keys the user signs that one again first.
+  taken it, and gives each as `--previous`. Never the site's. Before each release it checks the last one again,
+  and that of every version on the site. After a change of keys the user signs those again first.
 - It runs bko-backup's unit tests on the released commit: they refuse the tests' own keys.
 - It refuses a set whose COMMIT isn't on `origin/main`.
-- Staging: the manifest has the final URLs. A test setting of the script gives another
-  base address, and it fetches `BASE/NAME`; the signed sizes and sums still hold.
-- To choose: GPG-sign each `.rpm` before the manifest (two trips to the offline PC; a
-  new line in SHA256SUMS), or only the repository's data (one trip). Recommended: one,
-  if Fedora (45 too), RHEL and openSUSE take it in a test.
-- Images need X.Y.Z in their names, and img-publish must keep the raw Linux one (D6).
+- On a staging site the manifest has the final URLs. A test setting of the script, `BACKOTTER_BASE`, gives another
+  base address, and it fetches `BASE/VERSION/NAME`; the signed sizes and sums still hold.
 
 **Defaults the user may change:** Ed25519 minisign keys; a GPG key of RSA 4096 with no
 end date and no mail address; images in mchobbit/backotter's GitHub releases, tag
@@ -609,9 +617,10 @@ has changed. A restored computer has no downloaded images. The user approved tha
 (2026-12-28).
 
 **To test:** testvm/make-test-release.sh (Chopin) makes whole releases, with throwaway keys
-in a clone; with `--arm64 m@bigfoot.local` for arm64 too, whose bko-backup Bigfoot builds. testvm/release-server.py serves them on 127.0.0.1. testvm/backotter-get-check.sh
+in a clone, and stages each one (below, "Built (DI6)"); with `--arm64 m@bigfoot.local` for arm64 too, whose bko-backup Bigfoot builds. testvm/release-server.py serves them on 127.0.0.1. testvm/backotter-get-check.sh
 runs the script on them: with `host`, the real programs, apt-get and rpm in a small root of
-its own; with a guest's name, a whole life in that guest. `BACKOTTER_BASE=URL` makes the
+its own; with a guest's name, a whole life in that guest. Since DI6 it refuses arm64, as test releases
+have no image for it. `BACKOTTER_BASE=URL` makes the
 script fetch from another address; every check stays the same.
 
 With `host` it passed on 2026-12-29 on Chopin (`.deb` and `.rpm`) and Cinqcent (`.deb`), both
@@ -707,7 +716,7 @@ accepts it, and it started a backup that passed.
 |---|---|---|
 | Q1 | a command that upgrades the tarball's copy without setup's questions | yes, `bko-backup install` |
 | Q2 | changes while a backup, check or setup runs | none, not even by a package |
-| Q3 | a tarball's copy where a package would fit | asks, default no, until DI6 |
+| Q3 | a tarball's copy where a package would fit | asks, default yes since DI6 |
 | Q4 | what `--yes` covers | only "Go on?": no setup, no switch, no image after an install, and no stick |
 | Q5 | kept images when BackOtter is removed | stay; the script names them |
 | Q6 | the image where BackOtter isn't installed, or for another system | a plain file in the current folder |
@@ -722,15 +731,12 @@ accepts it, and it started a backup that passed.
 `latest.json` and `latest.json.minisig` beside it, by which `bko-backup stick write` checks it.
 In the script, `write_stick` starts that command.
 
-**For DI6, release.sh:**
-- After the signature was checked it runs `stick/release_script.py --manifest latest.json
-  --out FILE`, and publishes FILE as `/sh` and as `release/V/sh`, last of all. So the script
-  and the signed list can't differ. A first install of an older version needs that version's
-  own script.
-- A tarball's and a package's bytes now depend on stick/backotter-get.sh too: a changed
+**What a release must do for the script** (release.sh does it since DI6):
+- The list in the script comes from the signed `latest.json` (`stick/release_script.py`), and the script is published
+  last, as `/sh` and as `release/V/sh`. So the script and the signed list can't differ. A first
+  install of an older version needs that version's own script.
+- A tarball's and a package's bytes depend on stick/backotter-get.sh too: a changed
   script needs a new version.
-- In the script, `package_note` says that the system's updates don't bring new versions yet:
-  change it, and Q3's default, once the repositories are there.
 
 **For DI7:** the image's bundle needs backotter-get beside the three programs.
 
@@ -854,6 +860,152 @@ sticks (`usb-storage`), a real Linux image and throwaway keys. The release was b
 | `stick-write-fstab` | a stick named in fstab or crypttab is refused | show it in the question |
 | `get-stick-asks` | the script asks, default no; `--yes` only prints the command | `--yes` starts it |
 
+## Built (DI6)
+
+Code: stick/release.sh (the command), release_repo.py (both repositories' lists), release_gpg.py (an `.rpm`'s header out,
+its signature in), backotter.sources and backotter.repo (the source files), licences.py with licences-rustic.txt and
+licences-other.txt. Changed: backotter-get.sh, backup-package.sh and its removal script, backup-tarball.sh,
+img-publish-host.sh. For tests: testvm/make-test-release.sh, release-server.py, release-check.sh.
+
+**Until the user makes the keys,** no real release and no package can be made: `stick/backotter-packages.asc` and
+`backup/release-keys` are empty places. How to make the keys and how to sign is in docs/release-keys.md.
+
+### How a release is made
+
+`release.sh prepare V`, `signed V` (twice), `stage V DEST`, then `uploaded V` or `withdrawn V`; `show` says where each
+version stands and what comes next. "Making a release" above has the steps.
+
+- **Two signings, one session.** The lists hold the sums of the signed `.rpm` files, so these must be signed first. The
+  offline PC stays on; only stick T goes back and forth.
+- **Its state** is in `BKO_RELEASES` (`~/backotter-work/releases`): every list that was ever signed, and each release's
+  files. Don't lose it. `prepare` refuses when it is empty (unless `--first` is given), has a gap, or has an earlier version that is
+  neither uploaded nor withdrawn, and says the cure.
+- **A step that was stopped:** the same command again. It never asks for a second signature of the same file.
+- **The images** are a published set's (`--images DIR`), or those of an earlier release under their old names
+  (`--images-of V0`). Either way they must have the same bko-holt as the programs.
+- **`--test`** is for test releases only. It works only in a checkout with no remote, and a real release only in one that has
+  ours. So neither can pass for the other.
+- **`stage`** first checks the whole site by its signed lists. It copies in the order of a later upload, and refuses to change
+  a file that was published, or to put an older site over a newer one.
+- **`withdrawn V`** refuses while a later release, whose lists already have V, is being signed. It says the cure.
+
+### How the updates reach a computer
+
+| | By | Why |
+|---|---|---|
+| the key, `/usr/share/backotter/backotter-packages.asc` | the package owns it | an upgrade brings a new key; the site can't swap it |
+| the source file | the script, after the package is in, and only where none is there | installing a package starts nothing by itself. The user's own edit stays |
+| the removal of both | the package's removal script | a source without its key makes `apt update` complain |
+
+The source file is `/etc/apt/sources.list.d/backotter.sources`, `/etc/zypp/repos.d/backotter.repo` or
+`/etc/yum.repos.d/backotter.repo`. On rpm systems the script also gives rpm our key whenever `install` runs, and takes our older ones out.
+
+**A new GPG key** takes two releases (docs/release-keys.md, "A new GPG key"). This is what the computers do:
+
+| | The first release (old signature, both keys) | The second (new key alone) |
+|---|---|---|
+| apt | comes by itself | comes by itself |
+| dnf 5 | comes by itself | by `dnf upgrade`, which asks about the new key. `dnf5 automatic` asks too, and with nobody there it takes dnf's default answer. That is no on Fedora, so BackOtter stays as it is, with no error. It is yes on Ultramarine, so there it comes by itself |
+| dnf 4 | comes by itself | by `dnf upgrade`. `dnf-automatic` stops with "GPG check FAILED", and updates nothing else either; in one trial it passed over our source instead |
+| zypper | comes by itself | refused |
+
+`backotter-get install`, run once, cures each of these, and takes the old key out of rpm.
+
+### Known limits
+
+- **An older list, rightly signed, is taken** by `zypper dup` and `dnf distro-sync` ("Trust").
+- Going back to a version from before a change of GPG keys brings the old key file back. The system's updates then
+  refuse our list until `backotter-get install` is run.
+- When the site's list of packages is damaged, dnf 5 passes over our source and says so only in `/var/log/dnf5.log`. Nothing
+  wrong is installed, but the user sees no word of it. (It does show a bad signature.)
+- A removal by the package manager alone leaves our key in rpm, as rpm is busy then. `backotter-get remove` takes it out.
+- A withdrawn version is still offered until the next release is on the site.
+- Ubuntu's automatic updates take only Ubuntu's own packages, so a new version waits for the user's own update.
+- release.sh compares only rustic-bko's compiler: a set doesn't record which one made bko-holt or bko-backup.
+
+### To test
+
+```
+testvm/make-test-release.sh --new-key 0.9.3 OUT 0.9.1 0.9.2 0.9.3 0.9.4
+testvm/release-check.sh RUN GUEST OUT [CASE...]
+```
+
+The first makes whole test releases with release.sh itself, with throwaway keys, in a clone without a remote:
+
+```
+OUT/V/          the whole site as it stood once V was staged
+OUT/site        a link to the last one
+OUT/thief/      with --new-key: a package 9.9.9, signed by the old key alone
+OUT/stranger/   the last release's lists, signed by strangers' keys
+```
+
+release-check.sh starts a guest and serves OUT/V on the host's 127.0.0.1, one version after the other. Its cases are in the
+script: a first install, updates by each package manager, by hand and unattended, going back, lying sites, both kinds
+of removal, a change of keys, and a thief. Each case starts without BackOtter, so they can be spread over several guests.
+It also looks in the server's log, as an update that never asked our site proves nothing.
+backotter-get-check.sh and stick-write-check.sh take the same OUT.
+
+**Where the driver differs from a real computer:**
+- An unattended update runs with the system's own sources off, as it would upgrade the whole system. Only the case b3 has them on.
+- dnf keeps a list for 6 hours. The driver tells it that they have passed.
+- unattended-upgrades is told to take our source. By itself it doesn't.
+
+**The proof** passed on 2027-01-01, on amd64 only. make-test-release.sh made 0.9.1 to 0.9.4; 0.9.3 and 0.9.4 were a change of
+GPG keys. Every case of release-check.sh that the guest has passed in the end:
+
+| Guest | Passed |
+|---|---|
+| debian13 | a b b2 b3 c d e (all five) e2 f g h i k (both) l m |
+| debian12, ubuntu26-uefi | a b b2 c d e e2 h k |
+| mint22 | a b h |
+| fedora44 | all, b by `pkcon` too |
+| ultramarine45 | all but b3, b by dnf 4 and `pkcon` too |
+| rocky10, leap16 | all |
+| tumbleweed | a a2 b b2 c d e e2 h k l m |
+
+- backotter-get-check.sh passed on `host` and on debian13, fedora44, leap16, rocky10, arch, microos and kinoite44 (refused there, as
+  it should be). stick-write-check.sh passed case 16 on debian13.
+- release.sh made one release twice from the same programs, signatures and date: every file was the same.
+- **What it found:** on Fedora, `dnf5 automatic` doesn't bring the second release of a key change, and dnf 5 doesn't say on
+  the screen that it passes over a damaged list. Both are above. The other faults were in the test tools, and are mended.
+- After the first round no program changed, only test tools and these docs. So only the cases that these touched ran again:
+  all of leap16 and tumbleweed, and e-sums, k-unattended and m on fedora44 and ultramarine45.
+- b3 upgraded 4 packages on debian13, 73 on fedora44, 89 on leap16 and 159 on rocky10.
+
+**Not proved,** and not covered by it either:
+- Making the packages on an arm64 host (Bigfoot), and a release with arm64: today's amd64 and arm64 programs are of two rounds.
+- The script on arm64: test releases have no image for arm64, so backotter-get-check.sh refuses there.
+- A real live stick, its password windows, and the two signings done by a person. The test releases run the same lines.
+- A real web server with HTTPS and caching, and an upload.
+- Real RHEL, a stock Fedora 45, GNOME Software and Discover, and an apt older than 2.6.
+- PackageKit's own copies of a key after a change of keys.
+- Whether `dnf5 automatic` on Fedora still installs the system's other updates while its question about our new key stands.
+- A setup and a backup across an update from the repository: DI2 and DI4 proved that with files.
+- A release from the real `origin/main` with a real set of images: only unit tests cover those checks.
+- Whether the licence texts are enough in law.
+
+### Defaults (`DECISION(...)` in the code), not asked yet, the most important first
+
+| Name | Choice | Alternative |
+|---|---|---|
+| `rpm-signed-two-passes` | each `.rpm` is signed: two signings in one session | unsigned, one signing. It fails on Fedora 45's `rpm` and dnf 4, and on hardened systems |
+| `release-host` | Bigfoot (the user approved it); release.sh runs on any host | Chopin |
+| `repo-file-by-script` | the script adds the source file; the package owns the key | the package adds both |
+| `release-image-version` | new images, or an earlier release's under their old names, only with the same bko-holt | also with an older bko-holt |
+| `older-version-not-held` | an older version lasts until the next system update; the script says how to stop that | hold it |
+| `get-keeps-the-kind` | the switch to the package is asked, default yes | default no |
+| `repo-names` | `https://kotter.dev/deb/ stable main`; `/rpm/$basearch/` | hard to change once published |
+| `gpg-key-change-in-two` | a new GPG key takes two releases, the first signed with the old key | at once: every computer is cut off until `backotter-get install` |
+| `rpm-key-goes` | the script takes our old keys out of rpm, and all at a removal | they stay, and a stolen one is trusted for ever |
+| `repo-keeps-all-versions` | every uploaded version stays in the lists | the newest few |
+| `release-ended-first` | no new release while an earlier one is neither uploaded nor withdrawn | guess |
+| `release-first-is-said` | number 1 only with `--first` | an empty folder means the first |
+| `release-test-mode` | `--test`, never with a remote | separate test code |
+| `release-one-word-signed` | one word for both signings | two words |
+| `repo-own-metadata` | our own Python writes the lists | createrepo_c and apt-ftparchive |
+| `licences-committed` | one committed text, made again when rustic-bko changes | made at each build |
+| `publish-linux-raw-only` | no `.xz` of the Linux image | both |
+
 ## For users (for the site, later)
 
 | | Type this |
@@ -874,8 +1026,39 @@ sticks (`usb-storage`), a real Linux image and throwaway keys. The release was b
 
 ## For users of the packages (for the site, later)
 
-The commands need DI6's signed repositories and weren't tried in this form: DI2's
-proof installed from files.
+The easiest way is the Install line above: it also adds BackOtter to your system's updates. To do the same by hand,
+run these lines once. They also install BackOtter.
+
+Debian, Ubuntu and their relatives:
+
+```
+sudo mkdir -p /usr/share/backotter
+curl -fsSL https://kotter.dev/key/backotter-packages.asc | sudo tee /usr/share/backotter/backotter-packages.asc >/dev/null
+curl -fsSL https://kotter.dev/deb/backotter.sources | sudo tee /etc/apt/sources.list.d/backotter.sources >/dev/null
+sudo apt update && sudo apt install backotter
+```
+
+Fedora, RHEL and their relatives:
+
+```
+sudo mkdir -p /usr/share/backotter
+curl -fsSL https://kotter.dev/key/backotter-packages.asc | sudo tee /usr/share/backotter/backotter-packages.asc >/dev/null
+curl -fsSL https://kotter.dev/rpm/backotter.repo | sudo tee /etc/yum.repos.d/backotter.repo >/dev/null
+sudo rpm --import /usr/share/backotter/backotter-packages.asc
+sudo dnf install backotter
+```
+
+openSUSE:
+
+```
+sudo mkdir -p /usr/share/backotter
+curl -fsSL https://kotter.dev/key/backotter-packages.asc | sudo tee /usr/share/backotter/backotter-packages.asc >/dev/null
+curl -fsSL https://kotter.dev/rpm/backotter.repo | sudo tee /etc/zypp/repos.d/backotter.repo >/dev/null
+sudo rpm --import /usr/share/backotter/backotter-packages.asc
+sudo zypper refresh backotter && sudo zypper install backotter
+```
+
+Afterwards:
 
 | | Debian, Ubuntu | Fedora, RHEL | openSUSE |
 |---|---|---|---|
@@ -884,10 +1067,17 @@ proof installed from files.
 | Remove | `sudo apt remove backotter` | `sudo dnf remove backotter` | `sudo zypper remove backotter` |
 
 - **After installing,** run `sudo bko-backup setup`. Until then nothing is backed up.
+- **New versions** come when you update your system. The rescue image doesn't: then run `backotter-get image`.
+- **To stop the updates,** write `Enabled: no` in `/etc/apt/sources.list.d/backotter.sources`, or `enabled=0` in
+  `/etc/yum.repos.d/backotter.repo` (openSUSE: `/etc/zypp/repos.d/backotter.repo`).
+- **If you installed a downloaded `.deb` or `.rpm` by hand,** you get no updates until you run
+  `backotter-get install` once. It offers them.
+- **If your system says that BackOtter's list isn't signed right,** run `backotter-get install` once.
 - **Upgrading** keeps your settings and your daily backups. Don't upgrade while a
   backup runs (`sudo bko-backup status` shows it). If you did, let the next backup
   replace that one.
-- **After going back to an older version,** run `sudo bko-backup status`. If it
+- **After going back to an older version,** your system's next update brings the newest one again, unless you stop the
+  updates as above. Also run `sudo bko-backup status`. If it
   stops with an error about `config.json`, that version can't read the newer
   settings, and no backups are made. Run setup again, with the same backup drive
   and password. It has forgotten what you left out and your hooks: give them again.

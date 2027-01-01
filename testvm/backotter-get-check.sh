@@ -2,8 +2,10 @@
 # backotter-get-check.sh RUN GUEST|host RELEASES: the script backotter-get
 # proved with real programs (docs/design/distribution.md, "Built (DI4)").
 # RELEASES: testvm/make-test-release.sh's folder, with two versions or more.
-# testvm/release-server.py serves it, on this host's 127.0.0.1 only; nothing
-# asks kotter.dev or GitHub.
+# testvm/release-server.py serves its last site, on this host's 127.0.0.1 only; nothing
+# asks kotter.dev or GitHub.  They must have an image for this host's
+# architecture; make-test-release.sh makes none for arm64 (since DI6), so
+# there this check is refused.
 #
 #   WEAR_TAG=bko-backup:RUN ~/backotter-work/cmp-run.sh --reserve 2 2 \
 #       testvm/backotter-get-check.sh RUN host RELEASES
@@ -40,15 +42,16 @@
 set -uo pipefail
 die() { echo "backotter-get-check: $*" >&2; exit 2; }
 [[ $# -eq 3 && $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $2 =~ ^[a-z0-9-]+$ ]] || die "usage: backotter-get-check.sh RUN GUEST|host RELEASES"
-RUN=$1 GUEST=$2 REL=$3
+RUN=$1 GUEST=$2 REL=$(realpath -m -- "$3")
 WORK=${BKO_WORK:-$HOME/backotter-work}
 HERE=$(cd "$(dirname "$0")" && pwd)
 case $(uname -m) in x86_64) ARCH=amd64 ;; aarch64) ARCH=arm64 ;; *) die "this host is $(uname -m)" ;; esac
-[[ -f $REL/latest.json && -f $REL/stranger/latest.json.minisig ]] || die "$REL isn't make-test-release.sh's folder"
+[[ -f $REL/site/release/latest.json && -f $REL/stranger/latest.json.minisig ]] || die "$REL isn't make-test-release.sh's folder"
 mapfile -t VS < <(cd "$REL" && printf '%s\n' [0-9]*/sh | sed 's|/sh$||' | sort -V)
 [[ ${#VS[@]} -ge 2 ]] || die "$REL has one version: this needs two"
 V1=${VS[0]} V2=${VS[-1]}
 IMG=backotter-live-linux-$V2-$ARCH.img
+[[ -f $REL/site/release/$V2/$IMG ]] || die "$REL has no rescue image for $ARCH, which this check needs"
 # KIND: what an install puts there.
 # (The two arm64 guests on Bigfoot: CLAUDE.md doesn't allow them with this driver.  The user did, for DI4's
 # proof only (2026-12-29): ask again.)
@@ -96,10 +99,14 @@ result() {
 }
 
 # What every step starts with (sh; in the guest, or in host's small root).  V1, V2, ARCH, KIND and BASE are set.
+# (Updates by the package manager itself are testvm/release-check.sh's.)
 cat >"$T_/lib.sh" <<'EOL'
 L=/usr/local/lib/backotter P=/usr/libexec/backotter I=/var/cache/backotter/images S=/var/tmp/get-check
 SVC=/etc/systemd/system/bko-backup.service CRON=/etc/cron.d/bko-backup
 WHOLE="bko-backup bko-holt rustic-bko SHA256SUMS"
+KEY=/usr/share/backotter/backotter-packages.asc
+# The source files, by which the system's updates find BackOtter.
+SOURCES="/etc/apt/sources.list.d/backotter.sources /etc/yum.repos.d/backotter.repo /etc/zypp/repos.d/backotter.repo"
 fail() { echo "$*"; exit 1; }
 absent() { for f; do [ ! -e "$f" ] && [ ! -L "$f" ] || fail "$f is there"; done; }
 said() { grep -qF -- "$1" "$S/said" || fail "it didn't say: $1"; }
@@ -121,15 +128,20 @@ only() {
     [ "$(readlink -f "$s/bko-backup") $(readlink -f "$b/backotter-get")" = "$f/bko-backup $f/backotter-get" ] || fail "the links don't lead to $f"
     absent "$o" "$ob/backotter-get" "$os/bko-backup" "${L%/*}/.backotter.new" "${L%/*}/.backotter.old" "$I/.work"
     [ "$(find "$f" ! -user 0 | wc -l)" = 0 ] || fail "not all of $f is root's"
+    if [ "$1" = tar ]; then absent "$KEY" $SOURCES
+    else
+        [ -f "$KEY" ] || fail "no $KEY"
+        [ "$(grep -lF "${BASE%/release}/" $SOURCES 2>/dev/null | wc -l)" = 1 ] || fail "no source file names ${BASE%/release}"
+    fi
 }
 # rpm_left: what a cut rpm was writing (NAME;NUMBER), in each folder where the package has a file.
-rpm_left() { find "$P" /usr/bin /usr/sbin /usr/share/licenses/backotter -maxdepth 1 -name '*;*' 2>/dev/null; }
+rpm_left() { find "$P" /usr/bin /usr/sbin /usr/share/licenses/backotter /usr/share/backotter -maxdepth 1 -name '*;*' 2>/dev/null; }
 none() {
     absent "$L" "$P" /usr/bin/backotter-get /usr/local/bin/backotter-get /usr/sbin/bko-backup /usr/local/sbin/bko-backup "${L%/*}/.backotter.new" \
-        /usr/share/licenses/backotter $(rpm_left)
+        /usr/share/licenses/backotter /usr/share/backotter $SOURCES $(rpm_left)
 }
 # state: every file of the two copies and the images, with its time, and the programs' sums.
-state() { find "$L" "$P" "$I" /usr/local/sbin /usr/local/bin "$SVC" "$CRON" ! -path "$I" ! -path "$I/.*" -exec ls -ldn {} + 2>/dev/null; find "$L" "$P" -type f -exec sha256sum {} + 2>/dev/null; }
+state() { find "$L" "$P" "$I" /usr/local/sbin /usr/local/bin "$SVC" "$CRON" "$KEY" $SOURCES ! -path "$I" ! -path "$I/.*" -exec ls -ldn {} + 2>/dev/null; find "$L" "$P" -type f -exec sha256sum {} + 2>/dev/null; }
 same() { state >"$S/after"; diff "$S/before" "$S/after" || fail "something was changed"; }
 # starts FOLDER: the service, or the cron file, names FOLDER's program.
 starts() { cat $SVC $CRON 2>/dev/null | grep -F "$1/bko-backup run" || fail "the daily backups don't start $1/bko-backup"; }
@@ -209,13 +221,13 @@ if [[ $CLASS == host ]]; then
                 put dpkg dpkg-deb dpkg-query dpkg-split dpkg-trigger apt-get ldconfig start-stop-daemon
                 for f in /usr/lib/apt/methods/*; do put "$f"; done
                 mkdir "$W/usr/share"; cp -r /usr/share/dpkg "$W/usr/share/"
-                mkdir -p "$W"/etc/{apt/apt.conf.d,apt/preferences.d,dpkg/dpkg.cfg.d} "$W"/var/lib/dpkg/{info,updates,triggers} "$W"/var/lib/apt/lists/partial "$W"/var/cache/apt/archives/partial "$W"/var/log/apt
+                mkdir -p "$W"/etc/{apt/apt.conf.d,apt/preferences.d,apt/sources.list.d,dpkg/dpkg.cfg.d} "$W"/var/lib/dpkg/{info,updates,triggers} "$W"/var/lib/apt/lists/partial "$W"/var/cache/apt/archives/partial "$W"/var/log/apt
                 printf 'Package: dpkg\nStatus: install ok installed\nArchitecture: %s\nVersion: 1.22\nMaintainer: test <test@invalid>\nDescription: test\n\n' $ARCH >"$W/var/lib/dpkg/status"
                 printf 'ID=debian\nVERSION_ID="13"\nPRETTY_NAME="Debian, a test"\n' >"$W/etc/os-release" ;;
             rpm)
-                put rpm rpmdb
+                put rpm rpmdb rpmkeys rpm2cpio cpio
                 cp -r /usr/lib/rpm "$W/usr/lib/"
-                mkdir -p "$W/var/lib/rpm" "$T_/rpmbuild"
+                mkdir -p "$W/var/lib/rpm" "$W/etc/yum.repos.d" "$T_/rpmbuild"
                 # (`rpm -q rpm` must know a package, and the shell must be some package's.)
                 printf 'Name: rpm\nVersion: 1\nRelease: 1\nSummary: test\nLicense: test\nBuildArch: noarch\nProvides: /bin/sh\n%%description\ntest\n%%files\n' >"$T_/rpm.spec"
                 rpmbuild --quiet --define "_topdir $T_/rpmbuild" -bb "$T_/rpm.spec" >"$LOGS/rpmbuild.log" 2>&1 || die "no test rpm"
@@ -226,8 +238,9 @@ if [[ $CLASS == host ]]; then
 # A stand-in: the dnf calls that backotter-get makes, by rpm.
 echo "dnf $*" >>/var/tmp/get-check/calls
 [ "$1" = -y ] || exit 64; shift
-case $1 in --disablerepo=*) shift ;; esac
-case $1:$2 in
+while case $1 in --disablerepo=* | --enablerepo=*) ;; *) false ;; esac; do shift; done
+case $1:${2-} in
+    makecache:) exit 0 ;;
     remove:backotter) exec rpm -e backotter ;;
     install:/*) exec rpm -U "$2" ;;
     reinstall:/*) exec rpm -U --replacepkgs --replacefiles "$2" ;;
@@ -244,7 +257,7 @@ echo "systemctl $*" >>/var/tmp/get-check/calls
 case "$*" in *is-enabled*) [ -e /etc/systemd/system/bko-backup.timer ] && echo enabled || { echo disabled; exit 1; } ;; esac
 EOD
         chmod 755 "$W/usr/bin/systemctl"
-        for v in "$V1" "$V2"; do cp "$REL/$v/sh" "$W/root/site-$v.sh"; done
+        for v in "$V1" "$V2"; do cp "$REL/site/release/$v/sh" "$W/root/site-$v.sh"; done
         cp "$T_/lib.sh" "$W/root/lib.sh"
         cat >>"$W/root/lib.sh" <<'EOL'
 tester() { sh -c "$*"; }     # (one user there)
@@ -256,7 +269,7 @@ EOL
         local rc=0 n=$KIND-$1
         cat >"$W/root/step.sh"
         # shellcheck disable=SC2016  # (the namespace's sh expands it)
-        timeout 600 env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=dumb V1="$V1" V2="$V2" ARCH=$ARCH KIND="$KIND" BACKOTTER_BASE="$BASE" \
+        timeout 600 env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=dumb V1="$V1" V2="$V2" ARCH=$ARCH KIND="$KIND" BASE="$BASE" BACKOTTER_BASE="$BASE" \
             unshare -rmpf --mount-proc sh -c '
                 # (A mount of its own: bko-backup makes / private.)
                 mount --bind "$1" "$1" && mount -t proc proc "$1/proc" || exit 99
@@ -267,17 +280,17 @@ EOL
     # Three sites that lie: a manifest changed after it was signed, one that a stranger signed, an older one as the latest.
     declare -A AT
     for x in changed stranger older; do
-        mkdir "$T_/$x"; ln -s "$REL"/backotter* "$T_/$x/"
+        mkdir -p "$T_/$x/release"; ln -s "$REL"/site/release/[0-9]* "$T_/$x/release/"
         case $x in
-            changed) sed 's/"number": [0-9]*/"number": 99/' "$REL/latest.json" >"$T_/$x/latest.json"; cp "$REL/latest.json.minisig" "$T_/$x/"
-                ! cmp -s "$REL/latest.json" "$T_/$x/latest.json" || die "latest.json wasn't changed" ;;
-            stranger) cp "$REL"/stranger/latest.json* "$T_/$x/" ;;
-            older) cp "$REL/$V1"/latest.json* "$T_/$x/" ;;
+            changed) sed 's/"number": [0-9]*/"number": 99/' "$REL/site/release/latest.json" >"$T_/$x/release/latest.json"; cp "$REL/site/release/latest.json.minisig" "$T_/$x/release/"
+                ! cmp -s "$REL/site/release/latest.json" "$T_/$x/release/latest.json" || die "latest.json wasn't changed" ;;
+            stranger) cp "$REL"/stranger/latest.json* "$T_/$x/release/" ;;
+            older) cp "$REL/site/release/$V1"/latest.json* "$T_/$x/release/" ;;
         esac
-        serve $x "$T_/$x"; AT[$x]=http://127.0.0.1:$PORT
+        serve $x "$T_/$x"; AT[$x]=http://127.0.0.1:$PORT/release
     done
-    serve good "$REL"
-    GOOD=http://127.0.0.1:$PORT
+    serve good "$REL/site"
+    GOOD=http://127.0.0.1:$PORT/release
     say "backotter-get check $RUN: $V1 and $V2 on $(uname -n), $(date -u +%FT%TZ)"
     KINDS="deb"
     if command -v rpm >/dev/null && command -v rpmbuild >/dev/null; then KINDS+=" rpm"; else say "note  no rpm and rpmbuild here: the .rpm isn't tried"; fi
@@ -297,7 +310,7 @@ get 0 site $V1 install --tarball --yes
 only tar $V1; said "BackOtter $V1 is installed. Nothing is backed up yet."
 mkdir $L/hooks; echo mine >$L/hooks/dump-db.sh; state >$S/before
 for w in install remove; do get 3 backotter-get $w --yes; said "hooks"; said "Move them away"; same; done
-mkdir /root/b; curl -fsS $BACKOTTER_BASE/backotter-backup-$V2-linux-$ARCH.tar | tar -C /root/b -xf -
+mkdir /root/b; curl -fsS $BACKOTTER_BASE/$V2/backotter-backup-$V2-linux-$ARCH.tar | tar -C /root/b -xf -
 get 3 /root/b/*/linux-$ARCH/bko-backup install; said "hooks"; same
 rm -r $L/hooks
 get 0 backotter-get install --yes; only tar $V2
@@ -411,8 +424,8 @@ for VPORT in 2682 2683 2684 2685 2686 2687 2688 2689 ""; do
     ! flock -n 9 || [[ -n $(ss -Hltn "sport = :$VPORT" 2>/dev/null) ]] || break
 done
 # (The image is cut once: check 4.)
-serve good "$REL" --cut "$IMG:20000000:1"
-BASE=http://10.0.2.2:$PORT      # this host, as the guest sees it
+serve good "$REL/site" --cut "$IMG:20000000:1"
+BASE=http://10.0.2.2:$PORT/release      # this host, as the guest sees it
 step() {  # NAME WHAT [SECONDS] <SCRIPT
     local rc=0
     T=${3:-1800} vm_ssh "cat >/root/get-step.sh && V1=$V1 V2=$V2 ARCH=$ARCH KIND=$KIND BASE=$BASE sh -c \". /root/get-lib.sh; . /root/get-step.sh\" </dev/null" >"$LOGS/$1.log" 2>&1 || rc=$?
@@ -545,7 +558,7 @@ EOL
 # (These two's os-release names only the Debian that they are built on.)
 case $GUEST in proxmox9) NAMED=Proxmox ;; truenas25) NAMED=TrueNAS ;; *) NAMED= ;; esac
 echo "ROOTED=$ROOTED FULL=$([[ $CLASS == full ]] && echo yes) GUEST=$GUEST NAMED=$NAMED" >>"$T_/lib.sh"
-vm_ssh 'mkdir -p -m 755 /var/tmp/get-check' && vm_put "$REL/$V2/sh" /var/tmp/get-check/site.sh 644 && vm_put "$T_/lib.sh" /root/get-lib.sh 644 || { bad "the first files into the guest"; end; }
+vm_ssh 'mkdir -p -m 755 /var/tmp/get-check' && vm_put "$REL/site/release/$V2/sh" /var/tmp/get-check/site.sh 644 && vm_put "$T_/lib.sh" /root/get-lib.sh 644 || { bad "the first files into the guest"; end; }
 step tester "a user tester$([[ $ROOTED == no ]] || echo ", who may become root")" <<'EOS'
 # (TrueNAS writes /etc/passwd again from its own list while it starts.)
 [ "$NAMED" != TrueNAS ] || timeout 600 systemctl is-system-running --wait

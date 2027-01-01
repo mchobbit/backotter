@@ -11,12 +11,12 @@
 # platform's image), refuses a platform whose current image didn't pass C4's
 # rows (ImgTest2 and the +img panel, in the Mac's ledger) or whose OS epoch is
 # past the 14-day cadence (D3), naming it, and then, there, copies each release
-# image to images/publish/SET/P/ (or --out's), compresses it with xz -T0 under
-# a reservation, checks that it decompresses to the raw image's SHA-256 and
-# writes P/SHA256SUMS with both (stick/img-publish-host.sh).  images/P/ is
-# only read.  stick/img_publish.py holds the rules.  Exit 0 when published (or
-# publishable, with --dry-run); 1 when the host step failed; 2 on bad usage;
-# 3 when refused.
+# image to images/publish/SET/P/ (or --out's), compresses it (but Linux's,
+# which stays raw) with xz -T0 under a reservation, checks that it decompresses
+# to the raw image's SHA-256 and writes P/SHA256SUMS
+# (stick/img-publish-host.sh).  images/P/ is only read.  stick/img_publish.py
+# holds the rules.  Exit 0 when published (or publishable, with --dry-run); 1
+# when the host step failed; 2 on bad usage; 3 when refused.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 case ${1:-} in

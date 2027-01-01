@@ -5,6 +5,8 @@
 #   OUT/backotter-backup-VERSION-linux-ARCH.tar
 # holding one folder of the tarball's name with
 #   SHA256SUMS                                 a line for each file below
+#   LICENCES.txt                               the licences of all that is in it,
+#                                              as in the packages (backup-package.sh)
 #   linux-ARCH/{bko-backup,bko-holt,rustic-bko}
 #   linux-ARCH/backotter-get                   the script that upgrades and removes
 #                                              BackOtter: backotter-get.sh, beside
@@ -24,7 +26,8 @@
 # "Built (DI2)") hold the same three programs and backotter-get:
 #   OUT/backotter_VERSION_ARCH.deb   OUT/backotter-VERSION-1.{x86_64,aarch64}.rpm
 # They need a VERSION of X.Y.Z, a bko-backup that knows /usr/libexec/backotter,
-# the GPL's text on this host, and dpkg-deb or rpmbuild.  All that is said below
+# the public key stick/backotter-packages.asc (docs/release-keys.md), and
+# dpkg-deb or rpmbuild.  All that is said below
 # of the tarballs holds for them too, but one thing: their bytes depend on the
 # set and on this host's versions of dpkg, rpm and liblzma.
 #
@@ -49,7 +52,9 @@
 # depend on the set and on that script, and a changed script needs a new
 # version, as changed programs do.  Refused: a script with a release's list in
 # it (stick/release_script.py fills in a copy, for the site), as its sums can't
-# be those of a file that holds it; and one that sh can't read.
+# be those of a file that holds it; and one that sh can't read.  The licences
+# are this checkout's too, but for the GPL's text, which is this host's.
+# Refused: licences of another rustic-bko than the set's (stick/licences.py).
 #
 # The same set and script give the same bytes on every host: sorted names, root:root,
 # modes 755 and 644, one time (SOURCE_DATE_EPOCH, default 2026-01-01).  Each
@@ -88,7 +93,7 @@ done
 for a; do [[ $a == amd64 || $a == arm64 ]] || die "ARCH: amd64 or arm64, not '$a'"; done
 kinds="" packages=""   # (each once, in this order)
 for k in tar deb rpm; do [[ ,$list, != *,$k,* ]] || { kinds+=" $k"; [[ $k == tar ]] || packages+=" $k"; }; done
-[[ -z $packages ]] || why=$(package_ready $packages) || die "$why"
+why=$(package_ready $kinds) || die "$why"
 GET=$(cd "$(dirname "$0")" && pwd)/backotter-get.sh
 [[ -f $GET ]] || die "no backotter-get.sh beside this script"
 why=$(sh -n "$GET" 2>&1) || die "sh can't read $GET: $why"
@@ -115,6 +120,7 @@ for a; do
     [[ -d $SET/linux-$a ]] || die "$SET has no linux-$a"
     LC_ALL=C grep -aqF repo_file -- "$SET/linux-$a/bko-holt" || die "$SET/linux-$a/bko-holt has no repo_file, which bko-backup needs"
     LC_ALL=C grep -aqF -e --read-data-packs-from -- "$SET/linux-$a/rustic-bko" || die "$SET/linux-$a/rustic-bko has no check --read-data-packs-from, which bko-backup needs"
+    why=$(licences_fit "$a") || die "$why"
     [[ -z $packages ]] || why=$(package_fits "$a") || die "$why"
 done
 when=${SOURCE_DATE_EPOCH:-1767225600}
@@ -153,8 +159,9 @@ package_tar() {
         cp -- "$GET" "$t/in/$n/linux-$a/backotter-get" &&
         backup_set_rustic "$SET/linux-$a/rustic-commit" | sed 's/ /\nrustic_core /' >"$t/in/$n/linux-$a/rustic-commit" &&
         backup_set_lines "$SET" "linux-$a" >"$t/in/$n/SHA256SUMS" &&
-        (cd "$t/in/$n" && for f in backotter-get $FROM; do sha256sum "linux-$a/$f" || exit 1; done) >"$t/from" && cat "$t/from" >>"$t/in/$n/SHA256SUMS" &&
-        (cd "$t/in/$n" && chmod 755 . "linux-$a" && cd "linux-$a" && chmod 755 $FILES backotter-get && chmod 644 $FROM ../SHA256SUMS) &&
+        package_licence >"$t/in/$n/LICENCES.txt" &&
+        (cd "$t/in/$n" && for f in backotter-get $FROM; do sha256sum "linux-$a/$f" || exit 1; done && sha256sum LICENCES.txt) >"$t/from" && cat "$t/from" >>"$t/in/$n/SHA256SUMS" &&
+        (cd "$t/in/$n" && chmod 755 . "linux-$a" && cd "linux-$a" && chmod 755 $FILES backotter-get && chmod 644 $FROM ../SHA256SUMS ../LICENCES.txt) &&
         tar -C "$t/in" --format=ustar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$when" -cf "$3" "$n" &&
         tar -C "$t/back" -xf "$3" && (cd "$t/back/$n" && sha256sum -c --quiet --strict SHA256SUMS)
 }

@@ -13,14 +13,14 @@
 # have SHA256, the image the Mac proved (C4); its provenance.json, bko-bin.sha256,
 # bko-holt.commit and bko-rescue.commit go along, each required (every image
 # carries bko-rescue since 2026-12-14; img_publish.py refuses one without it
-# first).  Then, under `cmp-run.sh --reserve 0 MEM` (BKO_PUBLISH_MEM, default
+# first).  Linux's image stays raw, and P/SHA256SUMS gets its line ("SHA256
+# NAME", as compress-images.sh writes them).  Another one is compressed there
+# with xz -9 -T0, under `cmp-run.sh --reserve 0 MEM` (BKO_PUBLISH_MEM, default
 # 8 GiB; xz's memory limit is a GiB under it, which lowers its thread count to
-# fit), WEAR_TAG=publish:SET:P, it is compressed
-# there with xz -9 -T0; the .xz must decompress to SHA256 (C8), and
-# P/SHA256SUMS gets both lines ("SHA256  NAME", as compress-images.sh writes
-# them).  The raw copy goes, and once every platform is done INFO (the Mac's
-# JSON: what was proved, and where) is PUBLISHED.json and OUT/.SET.part becomes
-# OUT/SET.  IMAGES/P is only read.
+# fit), WEAR_TAG=publish:SET:P; the .xz must decompress to SHA256 (C8),
+# P/SHA256SUMS gets both lines, and the raw copy goes.  Once every platform is
+# done INFO (the Mac's JSON: what was proved, and where) is PUBLISHED.json and
+# OUT/.SET.part becomes OUT/SET.  IMAGES/P is only read.
 #
 # CMP_RUN names cmp-run.sh (default /home/m/backotter-work/cmp-run.sh).  A
 # failure removes OUT/.SET.part.  Exit 0 when published, 1 when a step failed,
@@ -70,6 +70,13 @@ for e in "$@"; do
     exec 7>&-
     got=$(sum <"$o/$name")
     [[ $got == "$want" ]] || fail "$p: $I/$p/$name is ${got:0:12}, not the proven ${want:0:12}"
+    # DECISION(publish-linux-raw-only): no .xz of Linux's image: a release takes only the raw one (release_manifest.py).
+    # Alternative: both. Default, not asked.
+    if [[ $p == linux ]]; then
+        echo "$want  $name" >"$o/SHA256SUMS" || fail "$p: can't write SHA256SUMS"
+        echo "$p: $name ($(($(wc -c <"$o/$name") / 1048576)) MiB), raw"
+        continue
+    fi
     lim=$((MEM - 1))
     WEAR_TAG=publish:$SET:$p "$CMP" --reserve 0 "$MEM" sh -c \
         'nice -n 10 xz -9 -T0 --memlimit-compress="$2"GiB -c "$1" >"$1.xz.part"' sh "$o/$name" "$lim" ||

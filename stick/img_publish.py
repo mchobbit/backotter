@@ -28,10 +28,11 @@ by itself after farm rebuilds.
    core, as pick-host ranks).
 4. Publish.  stick/img-publish-host.sh runs there (sent over ssh): under each platform's shared
    images/.lock-P it links (or copies) the release image into OUT/.SET.part/P and checks its
-   SHA-256, compresses it there with xz -9 -T0 under a cmp-run.sh reservation, checks that
-   the .xz decompresses to the raw image's SHA-256 (C8), writes P/SHA256SUMS with both, and
-   renames the whole to OUT/SET.  It never writes images/P/.  OUT is --out, else the host's
-   images/publish (its BKO_IMG_DIR, which --remote-env sets for a trial, /publish).
+   SHA-256.  Linux's stays raw.  The others it compresses there with xz -9 -T0 under a
+   cmp-run.sh reservation, and checks that the .xz decompresses to the raw image's SHA-256
+   (C8).  It writes P/SHA256SUMS with the sum of the raw image, and the .xz's where there is
+   one, and renames the whole to OUT/SET.  It never writes images/P/.  OUT is --out, else the
+   host's images/publish (its BKO_IMG_DIR, which --remote-env sets for a trial, /publish).
 
 SET is a name ([A-Za-z0-9][A-Za-z0-9._-]*).  Exit 0 when published (or, with --dry-run,
 publishable); 1 when the host step failed; 2 on bad usage; 3 when refused.

@@ -29,7 +29,8 @@
 set -uo pipefail
 die() { echo "stick-write-check: $*" >&2; exit 2; }
 [[ $# -ge 3 && $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $2 =~ ^[a-z0-9-]+$ ]] || die "usage: stick-write-check.sh RUN GUEST RELEASES [CASE...]"
-RUN=$1 GUEST=$2 REL=$(realpath -m -- "$3"); shift 3
+RUN=$1 GUEST=$2 RELEASES=$(realpath -m -- "$3"); shift 3
+REL=$RELEASES/site/release       # (the last site has every version)
 WORK=${BKO_WORK:-$HOME/backotter-work}
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOOL=$HERE/stick-write-tool.py
@@ -84,9 +85,9 @@ done
 for p in mcopy sfdisk mkfs.vfat mkfs.ext4 mkswap qemu-img qemu-system-x86_64; do command -v $p >/dev/null || die "no $p on this host ($(uname -n))"; done
 GDIR=$WORK/vms/$GUEST
 [[ -f $GDIR/$GUEST.qcow2 && -f $GDIR/id_ed25519 ]] || die "$GUEST isn't cached on this host: no $GDIR/$GUEST.qcow2"
-[[ -f $REL/latest.json && -f $REL/stranger/latest.json.minisig ]] || die "$REL isn't make-test-release.sh's folder"
+[[ -f $REL/latest.json && -f $RELEASES/stranger/latest.json.minisig ]] || die "$RELEASES isn't make-test-release.sh's folder"
 mapfile -t VS < <(cd "$REL" && printf '%s\n' [0-9]*/sh | sed 's|/sh$||' | sort -V)
-[[ ${#VS[@]} -ge 2 ]] || die "$REL has one version: this needs two"
+[[ ${#VS[@]} -ge 2 ]] || die "$RELEASES has one version: this needs two"
 V1=${VS[0]} V2=${VS[-1]}
 IMAGE=$REL/$V2/backotter-live-linux-$V2-amd64.img
 IB=$(stat -Lc %s "$IMAGE") || die "no $IMAGE"
@@ -430,7 +431,7 @@ case_11() {
     for f in "$V1/latest.json" "$V1/latest.json.minisig" "$V1/$i1" "$V1/$t1"; do vm_put "$REL/$f" "/root/r/${f#*/}" 644; done
     guest "cd /root/r; cp $i1 packed.img.xz; printf x | dd of=$i1 bs=1 seek=40000000 conv=notrunc 2>/dev/null
         mkdir -p s; chmod 700 s"
-    for f in latest.json latest.json.minisig; do vm_put "$REL/stranger/$f" "/root/r/s/$f" 644; done
+    for f in latest.json latest.json.minisig; do vm_put "$RELEASES/stranger/$f" "/root/r/s/$f" 644; done
     refused 1 "$i1 isn't the released file (SHA-256 " a -- "/root/r/$i1"
     refused '1|3' "isn't signed with BackOtter's release keys" a -- --manifest /root/r/s/latest.json "$IMG"
     refused 3 "not a rescue image for this computer (linux, amd64)" a -- "/root/r/$t1"
@@ -527,12 +528,12 @@ case_15() {
 case_16() {
     guest 'tool curl'
     : >"$T_/port"
-    python3 -I "$HERE/release-server.py" "$REL" --log "$LOGS/server.log" >"$T_/port" 2>"$LOGS/server.err" &
+    python3 -I "$HERE/release-server.py" "$RELEASES/site" --log "$LOGS/server.log" >"$T_/port" 2>"$LOGS/server.err" &
     echo $! >"$T_/server.pid"
     for _ in {1..100}; do port=$(grep -oE '[0-9]+' "$T_/port" | head -n 1) || true; [[ -z $port ]] || break; sleep 0.1; done
     [[ -n $port ]] || fail "the server doesn't start"
     stick a $GB2; plug a
-    RUNS="BACKOTTER_BASE=http://10.0.2.2:$port \$(cat /root/sw-folder)/backotter-get" \
+    RUNS="BACKOTTER_BASE=http://10.0.2.2:$port/release \$(cat /root/sw-folder)/backotter-get" \
         sw 0 "say:Write it to a USB stick now?" 'type:y\n' "${ERASE[@]}" -- image
     written; is_image a
 }

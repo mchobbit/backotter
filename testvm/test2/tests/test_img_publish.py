@@ -447,7 +447,7 @@ class Rules(unittest.TestCase):
 
 @unittest.skipUnless(BASH and shutil.which("xz") and shutil.which("sha256sum"), "no xz or sha256sum here")
 class HostSide(unittest.TestCase):
-    """img-publish-host.sh on a fixture images directory: copy, xz, the C8 check, SHA256SUMS."""
+    """img-publish-host.sh on a fixture images directory: copy, xz, the C8 check, SHA256SUMS; Linux's stays raw."""
 
     def setUp(self):
         self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-i5-h-"))
@@ -461,7 +461,7 @@ class HostSide(unittest.TestCase):
            '\nshift 3\n[ -z "$CMP_HOOK" ] || exec sh -c "$CMP_HOOK" sh "$@"\nexec "$@"\n', 0o755)
         self.i = os.path.join(self.t, "images")
         self.sums = {}
-        for p in ("netbsd", "haiku"):
+        for p in ("netbsd", "haiku", "linux"):
             d = os.path.join(self.i, p)
             wr(os.path.join(d, f"bko-rescue-{p}.img"), (p + " image\n") * 5000)
             wr(os.path.join(d, "done.exit"), "0\n")
@@ -484,25 +484,32 @@ class HostSide(unittest.TestCase):
         r = self.run_host()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         out = os.path.join(self.i, "publish", "s1")
-        self.assertEqual(sorted(os.listdir(out)), ["PUBLISHED.json", "haiku", "netbsd"])
+        self.assertEqual(sorted(os.listdir(out)), ["PUBLISHED.json", "haiku", "linux", "netbsd"])
         for p, h in self.sums.items():
             n = f"bko-rescue-{p}.img"
             o = os.path.join(out, p)
-            self.assertEqual(sorted(os.listdir(o)), sorted(["SHA256SUMS", n + ".xz", "provenance.json", "bko-bin.sha256",
-                                                            "bko-holt.commit", "bko-rescue.commit"]))
-            with lzma.open(os.path.join(o, n + ".xz")) as f:
-                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), h)
-            self.assertEqual(rd(os.path.join(o, "SHA256SUMS")),
-                             f"{h}  {n}\n{sha_file(os.path.join(o, n + '.xz'))}  {n}.xz\n")
+            raw = p == "linux"
+            self.assertEqual(sorted(os.listdir(o)), sorted(["SHA256SUMS", n if raw else n + ".xz", "provenance.json",
+                                                            "bko-bin.sha256", "bko-holt.commit", "bko-rescue.commit"]))
+            if raw:
+                self.assertTrue(os.path.samefile(os.path.join(o, n), os.path.join(self.i, p, n)))
+                self.assertEqual(rd(os.path.join(o, "SHA256SUMS")), f"{h}  {n}\n")
+            else:
+                with lzma.open(os.path.join(o, n + ".xz")) as f:
+                    self.assertEqual(hashlib.sha256(f.read()).hexdigest(), h)
+                self.assertEqual(rd(os.path.join(o, "SHA256SUMS")),
+                                 f"{h}  {n}\n{sha_file(os.path.join(o, n + '.xz'))}  {n}.xz\n")
             # images/P only read: the raw image is there, the same file, and nothing new beside it.
             st = os.stat(os.path.join(self.i, p, n))
             self.assertEqual((st.st_ino, st.st_size, st.st_mtime_ns, st.st_nlink),
-                             (self.before[p].st_ino, self.before[p].st_size, self.before[p].st_mtime_ns, 1))
+                             (self.before[p].st_ino, self.before[p].st_size, self.before[p].st_mtime_ns, 2 if raw else 1))
             self.assertEqual(sorted(os.listdir(os.path.join(self.i, p))),
                              sorted([n, "done.exit", "provenance.json", "bko-bin.sha256", "bko-holt.commit",
                                      "bko-rescue.commit"]))
         self.assertEqual(json.loads(rd(os.path.join(out, "PUBLISHED.json"))), {"set": "s1"})
-        self.assertIn("publish:s1:netbsd --reserve 0 8", rd(os.path.join(self.t, "cmp.log")))
+        log = rd(os.path.join(self.t, "cmp.log"))
+        self.assertIn("publish:s1:netbsd --reserve 0 8", log)
+        self.assertNotIn("linux", log)      # (no xz for it)
         # A set is published once.
         r = self.run_host()
         self.assertEqual(r.returncode, 3)
@@ -523,11 +530,12 @@ class HostSide(unittest.TestCase):
         self.assertIn("netbsd: its bko-bin.sha256 has no ./bko-rescue (rebuild it)", r.stderr)
 
     def test_an_image_that_isnt_the_proven_one_is_refused(self):
-        r = self.run_host(f"netbsd=bko-rescue-netbsd.img={'0' * 64}")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("not the proven", r.stderr)
-        self.assertFalse(os.path.exists(os.path.join(self.i, "publish", "s1")))
-        self.assertFalse(os.path.exists(os.path.join(self.i, "publish", ".s1.part")))
+        for p in ("netbsd", "linux"):
+            r = self.run_host(f"{p}=bko-rescue-{p}.img={'0' * 64}")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("not the proven", r.stderr)
+            self.assertFalse(os.path.exists(os.path.join(self.i, "publish", "s1")))
+            self.assertFalse(os.path.exists(os.path.join(self.i, "publish", ".s1.part")))
 
     def test_a_bad_xz_fails_c8(self):
         # (The hook's $5 is the image: sh -c SCRIPT sh IMAGE LIMIT.)

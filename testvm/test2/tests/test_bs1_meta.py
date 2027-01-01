@@ -464,6 +464,46 @@ class Gone(Case):
             with self.subTest(rel=rel):
                 self.lacks(rel, 0)
 
+    def test_a_users_journal_archived(self):
+        """aeon-20261121-20261123-134515 (a100, 2027-01-01): gone only when
+        its archive, the same journal by its CRTIME, is there instead."""
+        d = "var/log/journal/53f215921c464e728effbc5427ffc73b"
+        rel, offline, odd = f"{d}/user-1000.journal", f"{d}/user-1000@{'5c' * 16}-00000000000012ab-000660f152ef46b3.journal", f"{d}/user-1000@000660f152ef46b3-c3c2062008f47781.journal~"
+        was = dict(mode="0o100640", gid=475, size=8388608, **{LABEL: label("var_log_t"), ACL: acl((1, 6), (4, 4, 1000), (4, 5), (16, 4), (32, 0)), M.CRTIME: b"\1" * 8})
+        now = {**was, "extra": "bb", "mtime": LATER}
+        for name in (offline, odd):
+            for b in (now, {**now, M.BTRFS_COMPRESSION: b"zstd"}, {**now, "size": 4194304}):
+                rc, out = self.compare({rel: row(**was)}, {name: row(**b)})
+                self.assertEqual(rc, 0, out)
+                self.assertIn("missing: 1, of which unexpected: 0\n", out)
+                self.assertIn(f"journald: {rel} is gone under that name, archived as {os.path.basename(name)} ", out)
+        lost = {"no archive": {},
+                "another journal's": {offline: row(**{**now, M.CRTIME: b"\2" * 8})},
+                "no creation time": {offline: row(**{k: v for k, v in now.items() if k != M.CRTIME})},
+                "another user's": {offline.replace("user-1000", "user-1001"): row(**now)},
+                "the system's": {offline.replace("user-1000", "system"): row(**now)},
+                "another machine's": {offline.replace("53f2", "53f3"): row(**now)},
+                "another name": {f"{d}/user-1000@x.journal": row(**now)},
+                "empty": {offline: row(**{**now, "size": 0})},
+                "another mode": {offline: row(**{**now, "mode": "0o100600"})},
+                "another owner": {offline: row(**{**now, "uid": 1000})},
+                "another group": {offline: row(**{**now, "gid": 0})},
+                "another label": {offline: row(**{**now, LABEL: label("var_t")})},
+                "no ACL": {offline: row(**{k: v for k, v in now.items() if k != ACL})}}
+        for why, new in lost.items():
+            with self.subTest(why=why):
+                rc, out = self.compare({rel: row(**was)}, new)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"\nmissing: {rel}\n", out)
+        # An archive the baseline had already isn't this one's.
+        rc, out = self.compare({rel: row(**was), offline: row(**now)}, {offline: row(**now)})
+        self.assertEqual(rc, 1, out)
+        # A baseline's journal without a creation time can't be told, and the
+        # system's, which journald always makes again, has no such rule.
+        none = {k: v for k, v in was.items() if k != M.CRTIME}
+        self.assertEqual(self.compare({rel: row(**none)}, {offline: row(**none)})[0], 1)
+        self.assertEqual(self.compare({f"{d}/system.journal": row(**was)}, {offline.replace("user-1000", "system"): row(**now)})[0], 1)
+
     def test_a_steam_client_that_updated_itself(self):
         """What the update removes, and only of a client that did: its
         package/ has another manifest, or one of another channel."""

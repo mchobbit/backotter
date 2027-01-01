@@ -1016,7 +1016,7 @@ class Script(unittest.TestCase):
         self.assertIn('tag --add "partial:$PARTIAL" "$SNAP_ID"', t)
         self.assertLess(t.index('tag --add "partial:$PARTIAL"'), t.index('tag --remove bko-unchecked "$SNAP_ID"'))
         # Plain disks: a backup's exit 3 still stops the run, as v1's must did.
-        self.assertIn('if [[ $STACKED == no ]]; then\n    must "${bk[@]}"', t)
+        self.assertIn('if [[ $STACKED == no ]]; then\n    far_run backup - "${bk[@]}" || die', t)
 
     def test_each_retag_looked_up_by_the_first_id(self):
         # rustic's tag --add and --remove can't go in one call, and every

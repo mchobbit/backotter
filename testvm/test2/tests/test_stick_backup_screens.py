@@ -2,6 +2,10 @@
 """bko-stick-backup's screens (docs/design/stick-backup.md, "What the screen says"): one plain
 line a step, the rest in the log; the confirm screen; the password questions; how a run ends.
 The same words as the FreeBSD stick's, with Linux's own facts."""
+import io
+import importlib.machinery
+import importlib.util
+import json
 import shlex
 import unittest
 
@@ -9,6 +13,8 @@ import test_stick_backup_stacks as stacks
 from test_stick_backup_stacks import BASH, SCRIPT, exe, function
 
 GIB = 1 << 30
+_loader = importlib.machinery.SourceFileLoader("bko_store_screens", str(stacks.BIN / "bko-store"))
+_loader.exec_module(store := importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader)))
 TEXT = SCRIPT.read_text()
 
 
@@ -70,7 +76,8 @@ class Split(stacks.LibBase):
 @unittest.skipUnless(BASH, "needs bash")
 class Base(stacks.LibBase):
     FNS = ("left_text", "vol_size", "gaps_words", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
-           "restore_whys", "excl_text", "listed", "confirm_screen", "holt_kept", "why_in", "failed_words", "result_lines", "finish")
+           "restore_whys", "excl_text", "listed", "confirm_screen", "holt_kept", "why_in", "failed_words", "far_run", "time_words",
+           "how_long", "reopen", "excl_bytes", "result_lines", "finish")
     STATE = f"""PLAIN=yes ENDS=$$ OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=() LEFT_EMPTY=()
 SNAP_ID= SNAP_CHECKED=no PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=BKOBACKUP
 STAMP=s MDIR= WROTE=no STORING=no RESULT=FAIL NEW_PART=no NEW_REPO=no HALF= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= OLD_AT= OLD_WHAT=
@@ -109,6 +116,7 @@ Its disks, which are only read, never written:
   The stick gets a number of its own (stick_id), kept on its BACKOTTER partition.
   This is this PC's first backup on this stick.
   This PC's files take 10.0 GiB; the stick has room for 50.0 GiB.
+  How long it takes depends on the stick: that is measured first, and said.
 Never saved, and that is no fault:
   what is in swap
 ======================================================================
@@ -288,6 +296,127 @@ printf 'Message:\\nThe password that has been entered, seems to be incorrect. No
         # A file's (a test bench's) is tried once.
         (self.t / "pw").write_text("wrong")
         self.assertNotIn("Try again", self.ask("no", [], f"PW={shlex.quote(str(self.t / 'pw'))}").stdout)
+
+
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class Progress(unittest.TestCase):
+    """bko-store progress: what the person sees of rustic-bko --json-progress, and what the log gets."""
+
+    def status(self, done, of=10 * GIB, left=None, secs=None):
+        d = {"message_type": "status", "total_bytes": of, "bytes_done": done}
+        d.update({k: v for k, v in (("seconds_remaining", left), ("seconds_elapsed", secs)) if v is not None})
+        return d
+
+    def go(self, lines, step=5, tty=True, total=None):
+        import signal
+        keep = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        clock = iter(range(0, 100000, step))
+        src = io.BytesIO(b"".join(x if isinstance(x, bytes) else json.dumps(x).encode() + b"\n" for x in lines))
+        log, screen = io.BytesIO(), Terminal() if tty else io.StringIO()
+        import tempfile
+        with tempfile.NamedTemporaryFile() as err:
+            try:
+                self.assertEqual(store.progress(err.name, total, src, log, screen, lambda: next(clock)), 0)
+            finally:
+                for s, h in keep.items():
+                    signal.signal(s, h)
+            return screen.getvalue(), log.getvalue().decode(), open(err.name).read()
+
+    def test_words(self):
+        w = store.far_words
+        self.assertEqual(w(self.status(int(3.9 * GIB), int(10.6 * GIB), 400), None), "  36% (3.9 GiB of 10.6 GiB), about 7 minutes left")
+        self.assertEqual(w(self.status(5 << 20, 0), None), "  5 MiB read so far")
+        # (A raw volume's: rustic-bko reads a pipe, and can't tell how much comes.)
+        self.assertEqual(w(self.status(GIB, 0, secs=60), 2 * GIB), "  50% (1.0 GiB of 2.0 GiB), about 1 minute left")
+        self.assertEqual([store.time_words(x) for x in (0, 60, 61, 7100, 7200, 9000, 9100)],
+                         ["1 minute", "1 minute", "2 minutes", "119 minutes", "2 hours", "3 hours", "3 hours"])
+
+    def test_one_line_on_a_terminal(self):
+        out, log, _ = self.go([self.status(GIB, left=90), b"[INFO] hello\n", self.status(5 * GIB, left=50), self.status(10 * GIB, left=0)])
+        self.assertEqual([x.rstrip(" ") for x in out.split("\r")[1:]], [
+            "  10% (1.0 GiB of 10.0 GiB), about 2 minutes left", "  50% (5.0 GiB of 10.0 GiB), about 1 minute left",
+            "  100% (10.0 GiB of 10.0 GiB)".ljust(74) + "\n"])
+        self.assertTrue(all(len(x.rstrip("\n")) == 74 for x in out.split("\r")[1:]))
+        self.assertEqual(log, "[INFO] hello\n", "no progress in the log, and all else")
+
+    def test_not_more_than_every_4_seconds_or_a_line_a_minute(self):
+        lines = [self.status(i << 20) for i in range(1, 121)]
+        self.assertLessEqual(self.go(lines, step=1)[0].count("\r"), 120 // 4 + 1)
+        out = self.go(lines, step=1, tty=False)[0]
+        self.assertNotIn("\r", out)
+        self.assertIn(out.count("\n"), (1, 2, 3))
+
+    def test_errors_go_to_the_log_and_to_rustics_own(self):
+        err = {"message_type": "error", "error": {"message": "Error: no (os error 5)"}, "during": "archival", "item": "/usr/bin"}
+        out, log, own = self.go([err, {"message_type": "exit_error", "code": 3, "message": "Warning: some"}, b"{not json\n"])
+        self.assertEqual(out, "")
+        self.assertEqual(log, "error: archival /usr/bin: Error: no (os error 5)\nerror: Warning: some\n{not json\n")
+        # As rustic-bko writes it itself without --json-progress: unreadable_list reads that.
+        self.assertEqual(own, "[WARN] - error: archival /usr/bin: Error: no (os error 5)\n")
+
+    def test_speed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            clock = iter((10.0, 12.0))
+            self.assertEqual(store.write_speed(d, 4, lambda: next(clock)), 2 << 20)
+            self.assertEqual(list(__import__("os").listdir(d)), [], "its file is removed")
+
+
+class Long(Base):
+    """far_run, how_long and reopen in the script."""
+
+    def test_far_run(self):
+        exe(self.t / "bin" / "rustic-bko", """#!/bin/bash
+echo "ARGS $*"
+echo '{"message_type":"error","error":{"message":"bad"},"during":"scan","item":"/x"}' >&2
+for i in 1 2 3; do echo '{"message_type":"status","total_bytes":100,"bytes_done":50}'; done
+exit 3
+""")
+        (self.t / "run" / "log").mkdir()
+        r = self.go('FAR=yes; far_run backup - rustic-bko --no-progress --no-cache backup; echo "RC=$? $RUN_RC"')
+        log = (self.t / "work" / "run.log").read_text()
+        self.assertIn("RC=3 3\n", r.stdout)
+        self.assertNotIn("ARGS", r.stdout)
+        self.assertIn("ARGS --json-progress --progress-interval 1s --no-cache backup\nerror: scan /x: bad\n", log)
+        self.assertNotIn("status", log)
+        self.assertIn("exit 3 after", log)
+        self.assertEqual((self.t / "run" / "log" / "backup.log").read_text(), "[WARN] - error: scan /x: bad\n")
+        # An older rustic-bko, without the option: as before.
+        r = self.go('FAR=no; far_run backup - rustic-bko --no-progress backup; echo "RC=$?"')
+        self.assertIn("RC=3\n", r.stdout)
+        self.assertIn("ARGS --no-progress backup\n", (self.t / "work" / "run.log").read_text())
+
+    def test_how_long(self):
+        for speed, snap, want in ((100 << 20, "", "The stick writes 100 MiB a second: saving up to 10.0 GiB takes about 2 minutes.  "
+                                   "Then all of it is read back, which takes more time.\n"),
+                                  (5 << 20, 9 * GIB, "The stick writes 5 MiB a second: saving up to 1.5 GiB takes about 6 minutes.")):
+            r = self.go(f"BK={self.t} RAW_NEW=0\nSTOREPY=fake; fake() {{ echo {speed}; }}; SNAP_BYTES={snap}; how_long")
+            self.assertIn("Measuring how fast the stick writes\n" + want, r.stdout)
+            self.assertEqual("This stick is slow." in r.stdout, speed < 10_000_000)
+
+    def test_a_stick_that_takes_nothing_stops_it(self):
+        r = self.go(f"BK=/nowhere RAW_NEW=0 SNAP_BYTES= WROTE=yes; trap finish EXIT; how_long")
+        self.assertIn("Don't rely on this backup: the stick can't be written to: No such file or directory.\n", r.stdout)
+
+    def test_the_check_reads_the_stick_itself(self):
+        b = self.t / "bk"
+        b.mkdir()
+        r = self.go(f"""BK={b} LOG={b}/run.log STICK=sdb MARK=mark ON_STICK=yes; echo before >"$LOG"
+umount() {{ echo "umount $*"; echo "log $LOG" >>{self.t}/seen; }}; mount() {{ echo "mount $*"; }}; btrfs() {{ :; }}; json_get() {{ echo x; }}
+reopen; echo "AFTER $LOG $ON_STICK" """)
+        self.assertIn(f"AFTER {b}/run.log yes\n", r.stdout)
+        self.assertEqual((self.t / "seen").read_text(), f"log {self.t}/work/run.log\n", "the log is off the stick meanwhile")
+        log = (b / "run.log").read_text()
+        self.assertRegex(log, r"(?s)^before\n.*umount .*blockdev --flushbufs.*mount -t btrfs -o noatime /dev/sdb4")
+        r = self.go(f"""BK={b} LOG={b}/run.log STICK=sdb MARK=mark ON_STICK=yes WROTE=yes; trap finish EXIT
+umount() {{ return 32; }}; btrfs() {{ :; }}; reopen""")
+        self.assertIn("RESULT: FAIL.  Don't rely on this backup: the stick's partition 4 can't be taken off: a program or a shell uses it.", r.stdout)
+        # It comes before the check, and the check before "checked".
+        self.assertRegex(TEXT, r"(?s)\nreopen\n.{0,80}far_run check .*?tag --remove bko-unchecked")
 
 
 @unittest.skipUnless(BASH, "needs bash")

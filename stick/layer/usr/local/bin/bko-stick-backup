@@ -13,7 +13,8 @@
 # docs/design/backup-store.md), each snapshot carrying the machine's
 # system.json, its disk layout (bko-holt dump) inside, at /.bko-holt/system.json
 # (--add-file), and reads the whole backup back (check --read-data, and the
-# system.json).  A snapshot is tagged bko-unchecked until that read-back
+# system.json), with partition 4 unmounted and mounted again first, so that it
+# is the stick that is read.  A snapshot is tagged bko-unchecked until that read-back
 # passes.  Its last line comes only once everything is on the stick and flushed.
 #
 # A machine's folder in the old layout (backups/machines/<install-id>, before
@@ -170,6 +171,7 @@ ESP_COPIES='' SNAPOPTS=()
 # on the stick (backed up as /run/bko-be, F6).  BE_UNREADABLE: what of them
 # rustic-bko couldn't read.
 BE_COPIES='' BE_UNREADABLE=no
+FAR=no                              # whether this rustic-bko can say how far it is (far_run)
 STORING=no                          # whether the store may hold something of this run's
 # A switched-off deepin 25 (deepin_root), and what it mounts over its own root
 # (source_view's JSON; empty for every other system): resolve_in_src.
@@ -716,7 +718,7 @@ raw_stream() {
         cmd=("${RUSTIC[@]}" $(rlog "backup-raw-$i") backup - --force --label bko-raw --tag bko-unchecked
             "${SNAPOPTS[@]}" --stdin-filename "$image")
         say "\$ bko-store raw-read $dev $bytes | ${cmd[*]}"
-        "$STOREPY" raw-read "$dev" "$bytes" "$WORK/raw.sum" 2>"$WORK/raw.err" | "${cmd[@]}" 2>&1 | to_log
+        "$STOREPY" raw-read "$dev" "$bytes" "$WORK/raw.sum" 2>"$WORK/raw.err" | far_run "backup-raw-$i" "$bytes" "${cmd[@]}"
         st=("${PIPESTATUS[@]}")
         cat "$WORK/raw.err" >>"$LOG"
         err=$(tail -n 1 "$WORK/raw.err")
@@ -904,7 +906,8 @@ confirm_screen() {
 
     l=("This PC has backups on the stick.  This one is added to them.")
     [[ $NEW_REPO == no ]] || l=("This is this PC's first backup on this stick.")
-    l+=("This PC's files take $(hsize "$used"); the stick has room for $(hsize "$room").")
+    l+=("This PC's files take $(hsize "$used"); the stick has room for $(hsize "$room")."
+        "How long it takes depends on the stick: that is measured first, and said.")
     listed "" "${l[@]}"
 
     l=()
@@ -1261,6 +1264,62 @@ failed_words() {
     echo "${1##*/} failed (exit ${RUN_RC:-?})${w:+: $w}"
 }
 
+# far_run NAME TOTAL CMD...: run, for a long rustic-bko command: how far it is
+# goes to the screen (bko-store progress), where this rustic-bko can say it.
+# NAME: its rlog, which gets the files that it can't read, as without
+# --json-progress.  TOTAL: how many bytes, where rustic-bko can't tell; or -.
+far_run() {
+    local name=$1 total=$2 a cmd=() t0=$SECONDS
+    shift 2
+    [[ $FAR == yes ]] || { run "$@"; return; }
+    for a in "$@"; do
+        if [[ $a == --no-progress ]]; then cmd+=(--json-progress --progress-interval 1s); else cmd+=("$a"); fi
+    done
+    [[ $total != - ]] || total=
+    say "\$ ${cmd[*]}"
+    { "${cmd[@]}" 2>&1 | "$STOREPY" progress "$RUN/log/$name.log" $total 3>&4 | to_log; RUN_RC=${PIPESTATUS[0]}; } 4>&1
+    say "  exit $RUN_RC after $((SECONDS - t0)) s"
+    return "$RUN_RC"
+}
+
+# time_words SECONDS: as the progress line says it (bko-store's time_words).
+time_words() {
+    local m=$((($1 + 59) / 60))
+    if [[ $m -le 1 ]]; then echo "1 minute"; elif [[ $m -lt 120 ]]; then echo "$m minutes"; else echo "$(((m + 30) / 60)) hours"; fi
+}
+
+# how_long: the stick's speed, and what it means for this backup.  Up to: of
+# what is there already, only what grew counts, and 5% of the rest.
+how_long() {
+    local speed new all=$((used - $(excl_bytes)))
+    tell "Measuring how fast the stick writes"
+    speed=$("$STOREPY" write-speed "$BK" 2>"$WORK/store.err")
+    [[ $speed =~ ^[1-9][0-9]*$ ]] || { to_log <"$WORK/store.err"; die "$(sed -n 's/^bko-store: //p' "$WORK/store.err" | grep . || echo "the stick's speed can't be measured")"; }
+    say "the stick writes $speed bytes a second"
+    new=$((all + RAW_ALL))
+    if [[ -n $SNAP_BYTES ]]; then
+        new=$((RAW_NEW + (all + RAW_ALL) / 20))
+        [[ $all -le $SNAP_BYTES ]] || new=$((new + all - SNAP_BYTES))
+    fi
+    tell "The stick writes $(hsize "$speed") a second: saving up to $(hsize "$new") takes about $(time_words $((new / speed))).  Then all of it is read back, which takes more time."
+    [[ $speed -ge 10000000 ]] || tell "This stick is slow.  A USB 3 stick or drive, in a USB 3 port, would be much faster."
+}
+
+# reopen: partition 4 off and on again, so that what follows is read from the
+# stick, not from this PC's memory.  The log is in RAM meanwhile.
+reopen() {
+    local on=$LOG
+    cp "$LOG" "$WORK/run.log" || die "can't keep the log in RAM"
+    btrfs filesystem sync "$BK" 2>/dev/null
+    LOG=$WORK/run.log ON_STICK=no
+    run umount "$BK" || die "the stick's partition $PARTNO can't be taken off: a program or a shell uses it"
+    run blockdev --flushbufs "/dev/$STICK"
+    must mount -t btrfs -o noatime "$P4" "$BK"
+    [[ $(json_get "$BK/$MARK" stick_id) == "$STICK_ID" ]] || die "$P4 changed under us"
+    cp "$LOG" "$on" || die "can't write the log to the stick"
+    LOG=$on ON_STICK=yes
+}
+
 # result_lines: the last screen: how it ended, and where the log is.
 result_lines() {
     local w=${REASON%.} tg
@@ -1466,6 +1525,7 @@ copy_tools "$CFG"
 # rustic-bko without --add-file (before 0.12.0+backotter.5) can't.
 [[ $("$BIN/rustic-bko" backup --help 2>&1) == *--add-file* ]] ||
     die "this stick's rustic-bko ($("$BIN/rustic-bko" --version 2>/dev/null | head -n 1)) has no --add-file, which each backup needs to carry its own layout: write a newer image to the stick"
+[[ $("$BIN/rustic-bko" backup --help 2>&1) != *--json-progress* ]] || FAR=yes
 # The users' desktop keyboard layouts too, where this bko-holt reads them
 # (holt-json.md's open question 33).
 DUMP_EXTRA=()
@@ -2252,6 +2312,8 @@ print("mode %04o, owner %d:%d, %d xattr(s)%s" % (r["mode"], r["uid"], r["gid"], 
       " (SELinux label %s)" % bytes.fromhex(x["hex"]).rstrip(b"\0").decode(errors="replace")
       if (x := next((x for x in r["xattrs"] if x["name"] == "security.selinux"), None)) else ""))' "$WORK/bko/system.json" 2>>"$LOG")"
 
+step "the stick's speed"
+how_long
 STORING=yes
 step "backing up" "Saving this PC's files"
 # A folder left out keeps itself, its owner, mode and times; for /home, each
@@ -2332,12 +2394,12 @@ UNREADABLE=no ESP_UNREADABLE=no
 bk=("${RUSTIC[@]}" $(rlog backup) backup --set-atime yes --group-by "host,label" --as-path / --tag bko-unchecked "${opts[@]}"
     --add-file "/.bko-holt/system.json=$WORK/bko/system.json" "$SRC")
 if [[ $STACKED == no ]]; then
-    must "${bk[@]}"
+    far_run backup - "${bk[@]}" || die "$(failed_words "${bk[@]}")"
 else
     # Exit 3 (RUSTIC_STRICT_EXIT): the snapshot is saved, less what couldn't
     # be read: D2's PARTIAL, the files listed (unreadable_list) once the
     # snapshot is known.
-    run "${bk[@]}"
+    far_run backup - "${bk[@]}"
     rc=$?
     if [[ $rc -eq 3 ]]; then
         UNREADABLE=yes
@@ -2435,8 +2497,10 @@ if [[ $UNREADABLE == yes ]]; then
     [[ $PARTIAL -gt 0 ]] || PARTIAL=1 LEFT_OUT=0 PARTIAL_UNNAMED=yes
 fi
 
-step "checking the backup (reading all of its data)" "Checking the backup: reading all of it back from the stick"
-must "${RUSTIC[@]}" $(rlog check) check --read-data
+step "checking the backup (reading all of its data)" "Checking the backup: taking the stick's partition off and on again, so that everything is read from the stick"
+reopen
+# shellcheck disable=SC2046  # rlog's words
+far_run check - "${RUSTIC[@]}" $(rlog check) check --read-data || die "$(failed_words "${RUSTIC[@]}" check --read-data)"
 save_rustic_log check
 if [[ ${#RAWS[@]} -gt 0 ]]; then
     # As bko-holt load's plan looks for the images (load/rawlist.rs).

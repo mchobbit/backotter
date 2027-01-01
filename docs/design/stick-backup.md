@@ -148,7 +148,9 @@ machine leaves the stick and the disks byte-for-byte as they were.
 7. **Back up**: the installed system is mounted read-only by its fstab
    (since step 2), the dump from step 4 is copied across, then
    `rustic-bko backup --set-atime yes` with `RUSTIC_STRICT_EXIT=true`,
-   then `rustic-bko check --read-data`.
+   then partition 4 is unmounted and mounted again (so that the stick is
+   read, not this PC's memory; the log is in RAM meanwhile), then
+   `rustic-bko check --read-data`.
 8. **Finish**: unmount everything, `btrfs filesystem sync`, `sync`,
    `blockdev --flushbufs` on the stick, and only then print the result and the
    last line.  A partition 4 that can't be unmounted makes it a FAIL.
@@ -177,6 +179,17 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
   Only Linux has the lines about LUKS2 headers, raw volumes, ESPs that the
   system doesn't mount, and a folder in the old layout.
   Swap is named whether or not the PC has any.
+- **How long it takes.** Before the backup it writes 64 MiB to partition 4,
+  each MiB flushed (`bko-store write-speed`), and says the speed, how much
+  there is to save at most, and how long that takes; under 10 MB a second it
+  says that the stick is slow.
+- **How far it is**, for the system's files, each raw volume and the check:
+  `  37% (3.9 GiB of 10.6 GiB), about 7 minutes left`, one line written over
+  every 4 seconds on a terminal, else a line a minute.  It comes from
+  rustic-bko's `--json-progress`, through `bko-store progress`; with a
+  rustic-bko that hasn't got it there is no such line.  With it rustic-bko
+  leaves read errors out of its own log, so `progress` adds them there, as
+  rustic-bko would: the PARTIAL list is read from that log.
 - **A run that wrote nothing** ends `STOPPED: why.` and "Nothing was written",
   not `RESULT: FAIL`; its exit status is still 1.
 - **`RESULT: FAIL.`** is kept for a run that wrote to the stick, and says

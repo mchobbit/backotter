@@ -311,7 +311,7 @@ class Shell(Base):
     def sh(self, snippet, stdin="", tty=False, **env):
         t, x = self.t, self.TEXT
         funcs = between(x, "# vol_size BYTES", "# partial_words: what a PARTIAL")
-        funcs += "".join(function(x, n) for n in ("estimate", "raw_room", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial", "restore_whys", "excl_bytes", "excl_text", "result_lines"))
+        funcs += "".join(function(x, n) for n in ("estimate", "raw_room", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial", "restore_whys", "excl_bytes", "excl_text", "far_run", "result_lines"))
         funcs += between(x, "FITS=()\n", "# A new repository's estimate needs no password")
         if tty:
             funcs = funcs.replace("[[ -t 0 ]]", "true").replace("! -t 0 ]]", "1 == 2 ]]")
@@ -320,6 +320,7 @@ export LC_ALL=C PATH={t}/bin:$PATH FAKE_T={t}
 . {LIB}
 RUN={t}/run WORK={t}/work LOG={t}/work/run.log LOGDIR={t}/work BIN={t}/bin SRC={t}/src BK={t} MDIR={t}/m THIS=bko-stick-backup
 STOREPY={STOREPY} DRY=no TRY=no STEP=test REASON= SRC_DOC= SNAP_BYTES= GIB={GIB} STACKED=no ON_STICK=no SNAP_ID= PARTIAL=0 LEFT_OUT=0 PARTIAL_UNNAMED=no RESTORE=
+FAR=no
 {between(x, "RAWS=() RAW_ALL=0", "KEYS=()")}
 EXCL=() PREV=() SNAPOPTS=(--tag excluded:x --host h) merged=() prev_json=$WORK/snapshots-tree.json tree_snap=({snap(1)["id"]})
 declare -A CAND=()

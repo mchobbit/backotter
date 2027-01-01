@@ -69,6 +69,17 @@ Commands (each reads and writes only what it names; none writes a disk but
   raw-stored FILE tree SNAPSHOTS ID | raw-stored FILE image PATH BYTES ROOM
       keep in FILE (raw-stored.tsv) what this run stored whole, for the next
       run's raw-room
+  progress ERRLOG [TOTAL]
+      filters rustic-bko's output under --json-progress (stdin): how far it is
+      goes to file descriptor 3 (a terminal: one line, written over; else a
+      line a minute), all but that to stdout, for the log.  The errors, which
+      rustic-bko doesn't write to its own log then, are added to ERRLOG as it
+      writes them without --json-progress.  TOTAL: how many bytes there are,
+      where rustic-bko can't tell.  It ends with its input, never by Ctrl-C.
+  write-speed DIR
+      the bytes a second that DIR's filesystem takes: 64 MiB of random bytes,
+      each MiB on the disk before the next (less when it is nearly full), in
+      a file that is removed again
   raw-read DEV BYTES SUMFILE
       DEV's BYTES to standard output, read once, and "SHA256 BYTES" to SUMFILE
       when that was all of it.  Exit 3: it couldn't be read; 4: nothing took
@@ -120,11 +131,13 @@ Commands (each reads and writes only what it names; none writes a disk but
 """
 
 import calendar
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -775,6 +788,125 @@ def raw_read(dev, size, sumfile):
     return 0
 
 
+def size_words(n):
+    return "%.1f GiB" % (n / (1 << 30)) if n >= 1 << 30 else "%.0f MiB" % (n / (1 << 20))
+
+
+def time_words(secs):
+    """SECS in words, as the FreeBSD stick says them (holt stick::backup::archive)."""
+    m = -(-int(secs) // 60)
+    if m <= 1:
+        return "1 minute"
+    return "%d minutes" % m if m < 120 else "%d hours" % ((m + 30) // 60)
+
+
+def far_words(st, total):
+    """How far a status line ST of --json-progress says it is; None: it doesn't."""
+    done, of, left = st.get("bytes_done"), st.get("total_bytes") or 0, st.get("seconds_remaining")
+    if not isinstance(done, int):
+        return None
+    if not of:
+        of, secs, left = total or 0, st.get("seconds_elapsed") or 0, None
+        if of >= done > 0 and secs:
+            left = secs * (of - done) // done
+    if not of or of < done:
+        return "  %s read so far" % size_words(done)
+    return "  %d%% (%s of %s)%s" % (done * 100 // of, size_words(done), size_words(of),
+                                    "" if left is None or done == of else ", about %s left" % time_words(left))
+
+
+def progress(errlog, total, src=None, log=None, screen=None, clock=time.monotonic):
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, signal.SIG_IGN)
+    src, log = src or sys.stdin.buffer, log or sys.stdout.buffer
+    if screen is None:
+        try:
+            screen = os.fdopen(3, "w")
+        except OSError:
+            screen = open(os.devnull, "w")
+    tty = screen.isatty()
+    every, told, line, shown = (4 if tty else 60), clock(), None, None
+    if tty:
+        told -= 3       # the first after a second
+    def show():
+        nonlocal shown
+        if line == shown:
+            return
+        try:
+            screen.write("\r%-74s" % line if tty else line + "\n")
+            screen.flush()
+        except OSError:
+            pass
+        shown = line
+    for raw in src:
+        d = None
+        if raw.startswith(b"{"):
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                pass
+        kind = d.get("message_type") if isinstance(d, dict) else None
+        if kind == "status":
+            line = far_words(d, total) or line
+            if line and clock() - told >= every:
+                told = clock()
+                show()
+            continue
+        if kind in ("error", "exit_error"):
+            why = (d.get("error") or {}).get("message") if kind == "error" else d.get("message")
+            about = " ".join(x for x in (d.get("during"), d.get("item")) if x)
+            raw = ("error: %s%s\n" % (about + ": " if about else "", why)).encode("utf-8", "surrogateescape")
+            if kind == "error":
+                try:
+                    with open(errlog, "ab") as f:
+                        f.write(b"[WARN] - " + raw)
+                except OSError as e:
+                    raw += ("(not added to %s: %s)\n" % (errlog, e.strerror)).encode()
+        try:
+            log.write(raw)
+            log.flush()
+        except OSError:     # nothing takes it any more: the progress goes on
+            log = open(os.devnull, "wb")
+            os.dup2(log.fileno(), 1)
+    if tty and shown:
+        show()
+        screen.write("\n")
+        screen.flush()
+    return 0
+
+
+def write_speed(where, blocks=64, clock=time.monotonic):
+    """Bytes a second."""
+    path, block, n = os.path.join(where, ".bko-speed-test"), os.urandom(1 << 20), 0
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            start = clock()
+            while n < blocks:
+                try:
+                    rest = memoryview(block)
+                    while rest:
+                        rest = rest[os.write(fd, rest):]
+                    os.fdatasync(fd)
+                except OSError as e:
+                    if n and e.errno == errno.ENOSPC:
+                        break       # little room: measured by less
+                    raise
+                n += 1
+            return int((n << 20) / max(clock() - start, 0.001))
+        finally:
+            os.close(fd)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def raw_check(list_path, listing_path):
     """What LISTING lacks of LIST's images, as bko-holt load will look."""
     with open(listing_path) as f:
@@ -1327,6 +1459,14 @@ def main(argv):
     elif cmd == "raw-stored" and ((len(rest) == 4 and rest[1] == "tree") or
                                   (len(rest) == 5 and rest[1] == "image" and (rest[3] + rest[4]).isdigit())):
         raw_stored(*rest)
+    elif cmd == "progress" and (len(rest) == 1 or len(rest) == 2 and rest[1].isdigit()):
+        return progress(rest[0], int(rest[1]) if len(rest) == 2 else None)
+    elif cmd == "write-speed" and len(rest) == 1:
+        try:
+            print(write_speed(rest[0]))
+        except OSError as e:
+            die("the stick is full.  Use a larger stick" if e.errno == errno.ENOSPC
+                else "the stick can't be written to: %s" % e.strerror)
     elif cmd == "raw-read" and len(rest) == 3 and rest[1].isdigit():
         return raw_read(rest[0], int(rest[1]), rest[2])
     elif cmd == "raw-check" and len(rest) == 2:

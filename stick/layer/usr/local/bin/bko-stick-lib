@@ -58,7 +58,8 @@ stick_lock() {
 # (step's second argument), what goes wrong and what is asked (tell, warn);
 # the log gets those and all the rest: say, step and run, with the times.
 PLAIN=no
-to_log() { if [[ $PLAIN == yes ]]; then cat >>"$LOG"; else tee -a "$LOG"; fi; }
+# (Ctrl-C reaches the whole pipe: the log still gets a stopped command's last words.)
+to_log() { if [[ $PLAIN == yes ]]; then (trap '' INT; exec cat >>"$LOG"); else tee -a "$LOG"; fi; }
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | to_log; }
 # tell TEXT: for the person: on the screen as it is; in the log with the time.
 tell() {

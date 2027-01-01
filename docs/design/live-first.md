@@ -194,7 +194,7 @@ They stay in the main restore, unlike D 208-213. Today a failed snapshot's are d
 back. Now they are renamed to `.bko-holt-<name>` in the same directory; but those of one that the backup hasn't got are deleted, as no later try makes it. Naming them back is a step of its own for each late one, also for one that is whole already, and never over a file that is there; its failure counts as one of that snapshot.
 That keeps their metadata exact and needs no more archiver runs.
 
-Limit: if the power fails before a late snapshot is made, Snapper's `info.xml` is there without its snapshot. Snapper doesn't list it until Go on has made it (seen on Tumbleweed, test 1) [NV: whether it uses its number again]. If its cleanup deletes that directory, Go on makes the snapshot without its `info.xml`.
+Limit: if the power fails before a late snapshot is made, Snapper's `info.xml` is there without its snapshot. Snapper doesn't list it while it is missing (seen on Tumbleweed, test 1). It lists it once it is there, and doesn't use its number again, as the directory stays: a new snapshot gets the next free number (both tried with Tumbleweed's Snapper 0.13.1 on a copy of test 1's disk, with snapshots made by btrfs in the place of Go on's). If its cleanup deletes that directory, Go on makes the snapshot without its `info.xml`.
 Timeshift is a case for the design's stage 3, which brings its snapshots: it deletes all there is of a snapshot without `info.json` (comment above `tidy`), so a renamed one could be lost there.
 
 ### 3.8 bko-rescue

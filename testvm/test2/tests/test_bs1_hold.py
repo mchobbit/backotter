@@ -6,7 +6,7 @@ systemd, nothing at all.  It must never hold what bs1-backup and bs1-verify
 hold and judge themselves (bs1-common's UPDATERS, SNAPSHOTTERS,
 UPDATER_DAEMONS, SYSUPDATE_MASK).
 
-No root, no systemd: fakes for id, systemctl, runuser and systemd-run, whose
+No root, no systemd: fakes for id, systemctl, runuser, setpriv and systemd-run, whose
 units are files under T/u (loaded, active, masked), and BS1_HOLD_ROOT in front
 of /run, of /proc/1 (PID 1's comm and exe: systemd or not) and of the user
 units' directories."""
@@ -44,7 +44,7 @@ case "$1 $2 $3" in
 "--global mask --runtime") [ ! -e "$U/fail-mask/$4" ] || exit 1
     mkdir -p "$BS1_HOLD_ROOT/run/systemd/user" && ln -s /dev/null "$BS1_HOLD_ROOT/run/systemd/user/$4"; exit ;;
 "--global unmask --runtime") [ ! -e "$U/fail-unmask/$4" ] || exit 1; rm "$BS1_HOLD_ROOT/run/systemd/user/$4"; exit ;;
-"--user daemon-reload "|"--user stop "*) [ ! -e "$U/fail-user" ]; exit ;;
+"--user daemon-reload "|"--user stop "*) [ ! -e "$U/fail-user" ] || { echo "Failed to connect" >&2; exit 1; }; exit ;;
 esac
 case $1 in
 show) eval "u=\${$#}"; shift
@@ -157,7 +157,7 @@ class Case(unittest.TestCase):
         self.root = self.t / "root"
         (self.root / "run").mkdir(parents=True)
         self.pid1("systemd")
-        exe(self.t / "bin/id", '#!/bin/sh\ncase $1:$2 in -u:) cat "$T/uid" ;; -nu:1000) echo m ;; -nu:*) exit 1 ;; *) exit 9 ;; esac\n')
+        exe(self.t / "bin/id", '#!/bin/sh\ncase $1:$2 in -u:) cat "$T/uid" ;; -nu:1000) echo m ;; -g:1000) echo 1001 ;; -nu:*|-g:*) exit 1 ;; *) exit 9 ;; esac\n')
         exe(self.t / "bin/runuser", '#!/bin/sh\n[ "$1 $3" = "-u --" ] || exit 9\necho "runuser $2 ${5#XDG_RUNTIME_DIR=$BS1_HOLD_ROOT}" >>"$T/log"\nshift 3\nexec "$@"\n')
         (self.t / "uid").write_text("0\n")
         exe(self.t / "bin/systemctl", SYSTEMCTL)
@@ -472,6 +472,30 @@ class Hold(Case):
         self.assertIn("systemctl --user daemon-reload", log)
         self.assertFalse([ln for ln in log if " start gnome" in ln])
 
+    def test_gnome_software_without_runuser(self):
+        """GNOME OS has no runuser (x13, 2027-01-01): setpriv, by the user's
+        numbers.  Neither there: a failure, which says why."""
+        (self.t / "bin/runuser").unlink()
+        for c in ("sh", "env", "cat", "sed", "grep", "mkdir", "mv", "rm", "ln", "touch", "readlink"):
+            (self.t / "bin" / c).symlink_to(shutil.which(c))
+        path = {"PATH": str(self.t / "bin")}
+        sh, self.sh = self.sh, shutil.which(self.sh)
+        self.addCleanup(setattr, self, "sh", sh)
+        self.user_unit(1000, 60578)
+        r, _ = self.go("on", **path)
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stderr, r"user 1000: systemctl --user daemon-reload: .*setpriv.*not found")
+        exe(self.t / "bin/setpriv", '#!/bin/sh\n[ "$4" = -- ] || exit 9\n'
+            'echo "setpriv $1 $2 $3 ${6#XDG_RUNTIME_DIR=$BS1_HOLD_ROOT}" >>"$T/log"\nshift 4\nexec "$@"\n')
+        r, log = self.go("on", **path)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        by = "setpriv --reuid=1000 --regid=1001 --clear-groups /run/user/1000"
+        self.assertEqual([ln for ln in log if "--user" in ln or "setpriv" in ln],
+                         [by, "systemctl --user daemon-reload", by, "systemctl --user stop gnome-software.service"])
+        r, log = self.go("off", **path)
+        self.assertEqual((r.returncode, r.stderr, self.state), (0, "", None))
+        self.assertIn(by, log)
+
     def test_gnome_software_before_the_login(self):
         self.user_unit()
         r, log = self.go("on")
@@ -493,6 +517,8 @@ class Hold(Case):
                 r, _ = self.go("on")
                 self.assertEqual(r.returncode, 1)
                 self.assertIn(said, r.stderr)
+                if f == "fail-user":
+                    self.assertIn("user 1000: systemctl --user daemon-reload: Failed to connect", r.stderr)
                 (self.t / "u" / f).unlink()
 
     def test_off_without_state(self):

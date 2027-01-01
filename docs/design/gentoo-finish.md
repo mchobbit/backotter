@@ -421,6 +421,11 @@ left goes in this order: the publish, the corpus dumps, then GuestTest2
 - **systemd-boot's machine-id.** The `bls` arm depends on the restored
   `/etc/machine-id` matching the ESP's directory name. A source whose two
   differ (a reinstalled ESP) must be refused, not given a fresh directory.
+- **An XBOOTLDR at /boot is tested by scenarios only.** With the ESP at /efi
+  and the kernels and entries on an XBOOTLDR /boot, `boot.gentoo.bls.esp` is
+  /boot, and load remakes each initramfs there with its mode and owner kept
+  (code review of 2026-12-31, issue 13). No guest has that layout. The `uki`
+  layout's UKIs are still taken from an ESP alone.
 - **Four or five new guests add to the nightly queue.** GuestTest2 grows by
   about 20 min a night (est.).
 - **GF3's subvolume check reaches every btrfs BackShot1.** CachyOS, NixOS,

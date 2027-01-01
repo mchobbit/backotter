@@ -11,6 +11,7 @@ use crate::json::Value;
 use crate::load::commands::{self, Built, Cmd, DRACUT_ONE_IMAGE};
 use crate::load::gentoo_bls::BOOTCTL_KEEP_ETC;
 use crate::load::{Parsed, Stage, layout::Layout, target::Mapping};
+use crate::parttable::XBOOTLDR;
 use crate::parttable::build::{GptSpec, write_gpt};
 use crate::sys::FakeRunner;
 use crate::testutil::Tree;
@@ -135,6 +136,40 @@ fn gentoo_sdboot(uki: bool) -> Tree {
     t
 }
 
+/// gentoo-sdboot with an XBOOTLDR at /boot: a fourth partition of type `kind`
+/// (XBOOTLDR's), a 10 MiB FAT, with the kernels and the entries; the ESP at
+/// /efi keeps systemd-boot and its loader.conf, as `bootctl install` leaves it.
+fn gentoo_xbootldr(kind: &'static str) -> Tree {
+    const SWAP: &str = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f";
+    let t = gentoo_sdboot(false);
+    let mut img = std::fs::read(t.p("/dev/vda")).unwrap();
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: "6f1c2c3d-0000-4000-8000-00000000fffd",
+            parts: vec![
+                (ESP, ESP_UUID, 2048, 73727, 0, ""),
+                (SWAP, "4e5f6a7b-3333-4222-8333-944455557777", 73728, 81919, 0, ""),
+                (LINUX, "4e5f6a7b-3333-4222-8333-944455558888", 81920, 204_766, 0, ""),
+                (kind, "4e5f6a7b-3333-4222-8333-944455559999", 204_800, 225_279, 0, ""),
+            ],
+        },
+    );
+    put(&mut img, 204_800, &fat::sample::fat16(20480, 0x1234_abcd, ""));
+    let add = |path: &str, line: &str| {
+        let text = std::fs::read_to_string(t.p(path)).unwrap();
+        std::fs::write(t.p(path), format!("{text}{line}\n")).unwrap();
+    };
+    add("/proc/self/mountinfo", "28 26 254:4 / /boot rw,relatime shared:3 - vfat /dev/vda4 rw,fmask=0077,dmask=0077");
+    add("/etc/fstab", "UUID=1234-ABCD  /boot  vfat  umask=0077          0 2");
+    t.disk("vda", "254:0", &img, 512).partition("vda", "vda4", "254:4", 4, 204_800, 20480, &img).dir("/boot/loader");
+    for moved in [MID, "loader/entries", "loader/entries.srel"] {
+        std::fs::rename(t.p(&format!("/efi/{moved}")), t.p(&format!("/boot/{moved}"))).unwrap();
+    }
+    t
+}
+
 /// The dump of TREE (as `change` leaves it) and its plan, the disk on vdb.
 fn plan(t: &Tree, change: impl Fn(&mut Value)) -> (Value, Built) {
     let mut v = run(t, true, FakeRunner::default());
@@ -217,6 +252,58 @@ fn gentoo_sdboot_bls() {
     assert!(b.notes.iter().any(|n| n.contains("installkernel's bls layout")), "{:?}", b.notes);
 }
 
+/// The entries and kernels on an XBOOTLDR /boot, loader.conf alone on the
+/// ESP: each initramfs is remade on /boot, where a file can have a mode of
+/// its own, and nothing says that it is on the ESP.
+#[test]
+fn gentoo_sdboot_xbootldr() {
+    use crate::load::commands::DRACUT_ONE_IMAGE_KEEP_MODE;
+    let (v, b) = plan(&gentoo_xbootldr(XBOOTLDR), |_| {});
+    assert_eq!(super::refusals(&v), []);
+    let esps = arr(&v, &["boot", "esps"]);
+    assert_eq!((esps.len(), s(&esps[0], &["mounted_at"])), (1, "/efi"));
+    assert_eq!(s(&v, &["boot", "systemd_boot", "loader_conf", "timeout"]), "3");
+    assert_eq!(arr(&v, &["boot", "systemd_boot", "entries"]).len(), 2);
+    let bls = v.at(&["boot", "gentoo", "bls"]).expect("boot.gentoo.bls");
+    assert_eq!(s(bls, &["esp"]), "/boot");
+    let sizes: Vec<_> = arr(bls, &["kernels"]).iter().map(|k| k.get_u64("initrd_bytes")).collect();
+    assert_eq!(sizes, [Some(1536), Some(2048)]);
+
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let bt = boot_stage(&b);
+    let q = crate::load::shell_quote(DRACUT_ONE_IMAGE_KEEP_MODE);
+    let dracut = |k: &str| bt.find(&format!("chroot /mnt/bko-target sh -c {q} sh {k} /boot/{MID}/{k}/initrd\n")).expect(&bt);
+    let bootctl = bt.find(&keep_etc_bootctl()).expect(&bt);
+    let nvram = bt
+        .find("efibootmgr --quiet --create --disk /dev/vdb --part 1 --label 'Linux Boot Manager' --loader '\\EFI\\systemd\\systemd-bootx64.efi'\n")
+        .expect(&bt);
+    assert!(dracut(KV).max(dracut(KV_OLD)) < bootctl && bootctl < nvram, "{bt}");
+    let remade = format!("the kernels and their entries on /boot (/boot/{MID}/) came back as they were");
+    assert!(b.notes.iter().any(|n| n.contains(&remade)), "{:?}", b.notes);
+    let whys = b.stage(Stage::Boot).iter().filter_map(|c| c.why.as_deref());
+    let whys: Vec<&str> = whys.filter(|w| w.contains("bls layout")).collect();
+    assert_eq!(whys.len(), 2, "{whys:?}");
+    assert!(whys.iter().all(|w| w.contains("initramfs on /boot, where") && w.contains("mode and owner")), "{whys:?}");
+}
+
+/// Entries in a /boot that systemd-boot doesn't read: the directory under an
+/// XBOOTLDR that isn't mounted, or a partition of another type.  They aren't
+/// taken for the machine's: the dump warns, and load refuses.
+#[test]
+fn gentoo_sdboot_no_xbootldr() {
+    let unmounted = gentoo_xbootldr(XBOOTLDR);
+    let mounts = unmounted.p("/proc/self/mountinfo");
+    let text = std::fs::read_to_string(&mounts).unwrap();
+    std::fs::write(&mounts, text.lines().filter(|l| !l.contains(" /boot ")).map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    for (t, why) in [(unmounted, "/boot"), (gentoo_xbootldr(LINUX), "an XBOOTLDR partition at /boot")] {
+        let (v, b) = plan(&t, |_| {});
+        assert_eq!(arr(&v, &["boot", "systemd_boot", "entries"]).len(), 0, "{why}");
+        let refused = super::refusals(&v);
+        assert!(refused.iter().any(|(text, _)| text.contains(why)), "{refused:?}");
+        assert!(b.problems.iter().any(|p| p.contains("no boot.gentoo.bls")), "{:?}", b.problems);
+    }
+}
+
 /// An entry whose `version` line is text of the owner's: the kernel is still
 /// its directory's, in the dump and for dracut.
 #[test]
@@ -294,7 +381,7 @@ fn gentoo_sdboot_refusals() {
     assert_eq!(b.problems.len(), 1, "{:?}", b.problems);
     assert!(
         b.problems.iter().all(|p| p.contains(&format!("no systemd-boot entry keeps a kernel under /efi/{other}/, the directory the source's /etc/machine-id ({other}) names; the entries' kernels are under /efi/{MID}/:"))
-            && p.contains("refuses an ESP whose kernel directory isn't the machine's")),
+            && p.contains("refuses a source whose kernel directory isn't the machine's")),
         "{:?}",
         b.problems
     );

@@ -431,8 +431,10 @@ pub(crate) const DRACUT_ONE_IMAGE: &str = dracut_one_image!("", "");
 /// dracut writes its image under its umask 077, so it comes out 0600 where
 /// the restored one (installkernel's) was 0644.  Only a regular file IMAGE
 /// (not a link) is read; with none, dracut's mode stays.  A failed chown or
-/// chmod is the script's failure.  Gentoo's alone (`gentoo_initramfs`):
-/// the other users of `DRACUT_ONE_IMAGE` keep it as it is.
+/// chmod is the script's failure.  Gentoo's alone: `gentoo_initramfs`, and
+/// the bls layout's kernels on a /boot that isn't the ESP
+/// (`load/gentoo_bls.rs`); the other users of `DRACUT_ONE_IMAGE` keep it as
+/// it is.
 pub(crate) const DRACUT_ONE_IMAGE_KEEP_MODE: &str =
     dracut_one_image!(image_mode!(), image_mode_back!());
 

@@ -4883,6 +4883,12 @@ pub fn build_with(
         .unwrap_or(Value::Null);
         unmounted.push((e.dev.clone(), Some(e.path.clone()), inv));
     }
+    let xbootldr = mountinfo.iter().any(|m| {
+        m.target == "/boot"
+            && ctx
+                .by_devno(&m.devno)
+                .is_some_and(|d| ctx.is_xbootldr_partition(d))
+    });
     activated.go_on()?;
     let boot = crate::boot::boot_json(
         sys,
@@ -4893,6 +4899,8 @@ pub fn build_with(
         mbr_codes,
         boot_disks,
         ostree_json,
+        transactional.is_some(),
+        xbootldr,
         proxmox,
         &unmounted,
         &zfs_tools,
@@ -4981,7 +4989,8 @@ pub fn build_with(
         && out.str_at(&["boot", "grub", "dir"]) != Some("/boot/grub2")
         && !esps().any(|(_, m)| !crate::load::espdir::is_tree_esp_path(m));
     // So too installkernel's bls and uki layouts, when no kernel of theirs
-    // was found on any ESP, whatever fstab says (load/gentoo_bls.rs).
+    // was found on any ESP (or, for bls, on /boot), whatever fstab says
+    // (load/gentoo_bls.rs).
     let uki = |f: &Value| {
         f.get("path").and_then(Value::as_str).is_some_and(|p| {
             p.to_ascii_lowercase()
@@ -5017,9 +5026,15 @@ pub fn build_with(
         if let Some(e) = lines.clone().find(|e| !mounted(e)) {
             sys.warn_refused(no_esp(e), None);
         } else if let Some(l) = no_kernels {
+            // load keeps UKIs from an ESP alone.
+            let or_boot = if l == "bls" {
+                " or an XBOOTLDR partition at /boot"
+            } else {
+                ""
+            };
             sys.warn_refused(
                 format!(
-                    "Gentoo: installkernel's layout={l} keeps the kernels on the ESP, but this dump found none there: bko-holt load refuses this layout; mount the ESP if it isn't mounted, then dump and back up again"
+                    "Gentoo: installkernel's layout={l} keeps the kernels on the ESP{or_boot}, but this dump found none there: bko-holt load refuses this layout; mount the ESP{or_boot} if it isn't mounted, then dump and back up again"
                 ),
                 None,
             );

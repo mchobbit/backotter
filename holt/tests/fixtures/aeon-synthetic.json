@@ -1064,6 +1064,7 @@
       "package": null,
       "evidence": [
         "firmware booted \\EFI\\systemd\\shim.efi",
+        "that is shim in systemd-boot's own directory, which loads systemd-boot",
         "LoaderInfo says \"systemd-boot 258.3+suse.11.g0123abcd\"",
         "shim's MOK variables are set"
       ]

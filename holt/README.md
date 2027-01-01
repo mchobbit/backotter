@@ -325,7 +325,8 @@ passed on the first Thinkpad (OpenRC, LVM) and twice on the A100 (systemd
 with LVM on LUKS2, `gentoo-2.18-20261127-203852`; OpenRC on btrfs,
 `gentoo-2.18-20261201-140722`).  Since GF1-GF8 (HoltTest1 passed on their
 guests, 2026-12-26 and 27) `load` also puts dracut's image's mode and owner
-back (`DRACUT_ONE_IMAGE_KEEP_MODE`), remakes the initramfs on the ESP for
+back (`DRACUT_ONE_IMAGE_KEEP_MODE`), remakes the initramfs on the ESP (or on
+an XBOOTLDR /boot, keeping its mode and owner) for
 installkernel's `bls` layout under systemd-boot (only this machine's
 entry token's entries; a reinstalled ESP is refused), keeps the prebuilt
 `generic-uki` of the `uki` layout as restored, remakes ugrd's images in
@@ -825,6 +826,9 @@ hand, then `--only boot`.
   spaces, as systemd-boot joins them, and when it has more than one
   `initrd` line `initrds` lists them all in order (`initrd` is the last
   one's, as before, often the initramfs after a microcode image).
+  Where the ESP has loader.conf but no entry, the entries are those of an
+  XBOOTLDR partition mounted at /boot (not on ostree or transactional-update
+  systems).
   Where rpm gives no package list there is no `packages`, but
   `packages_error` (why), and the initramfs generator is found by its own
   program.
@@ -876,8 +880,8 @@ hand, then `--only boot`.
   luet opens it read-write).
 - `boot.gentoo`, on Gentoo only: `chost` (the CHOST most packages were
   built for) and `split_usr` (/bin not a link into /usr); with
-  installkernel's `bls` layout, `bls` (the ESP the entries were read on,
-  `machine_id`, `entry_token`, and each entry's kernel, version (its
+  installkernel's `bls` layout, `bls` (`esp`, the ESP or XBOOTLDR /boot the
+  entries were read on, `machine_id`, `entry_token`, and each entry's kernel, version (its
   directory's name; the entry's own where only that has modules, with
   `version_by_entry: true`), token, initrd and its size, and whether its
   modules are there); and

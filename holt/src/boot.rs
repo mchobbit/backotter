@@ -1712,11 +1712,14 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
                 shim = true;
                 // Shim in another loader's own directory loads that loader
                 // (refind-install --shim: rEFInd as grubx64.efi beside it in
-                // EFI/refind); elsewhere it loads GRUB.
+                // EFI/refind; openSUSE's sdbootutil: systemd-boot as grub.efi
+                // in EFI/systemd); elsewhere it loads GRUB.
                 name = Some(if u.contains("\\REFIND\\") {
                     "refind"
                 } else if u.contains("\\LIMINE\\") {
                     "limine"
+                } else if u.contains("\\EFI\\SYSTEMD\\") {
+                    "systemd-boot"
                 } else {
                     "grub"
                 });
@@ -2056,9 +2059,11 @@ fn with_solus_kernels(
 
 /// Everything in this module, for the report's "boot" section.  `esps` are
 /// the mounted ESPs (device, mount point); `ostree` is boot.ostree on an
-/// ostree system (`crate::ostree::json`); `proxmox` is `boot.proxmox_boot`
-/// (`proxmox_boot_json`), whose ESPs that aren't mounted join boot.esps with
-/// `mounted_at` null; `unmounted` are other ESPs nothing mounts, read
+/// ostree system (`crate::ostree::json`); `transactional` is whether the
+/// system has boot.transactional (`crate::transactional`); `xbootldr` is
+/// whether an XBOOTLDR partition is mounted at /boot; `proxmox` is
+/// `boot.proxmox_boot` (`proxmox_boot_json`), whose ESPs that aren't mounted
+/// join boot.esps with `mounted_at` null; `unmounted` are other ESPs nothing mounts, read
 /// elsewhere (device, where the backup's tree has it, contents: `TrueNAS`'s,
 /// `crate::truenas`, at none; those `bko-holt source open` mounted under
 /// `TREE_ESP_DIR`, at theirs), which join it the same way after them; `zfs_tools` is storage.zfs.tools, whose boot
@@ -2076,6 +2081,8 @@ pub(crate) fn boot_json(
     mbr_codes: Vec<(String, String)>,
     boot_disks: Vec<String>,
     ostree: Option<Value>,
+    transactional: bool,
+    xbootldr: bool,
     proxmox: Option<ProxmoxBoot>,
     unmounted: &[(String, Option<String>, Value)],
     zfs_tools: &Value,
@@ -2087,7 +2094,7 @@ pub(crate) fn boot_json(
     // The machine's boot names (crate::arch): BOOTX64.EFI or BOOTAA64.EFI.
     let names = crate::arch::names_of(sys);
     let mut sd_boot = None;
-    // Where sd_boot was read (an unmounted ESP's: none).
+    // Where sd_boot's entries were read (an unmounted ESP's: none).
     let mut sd_boot_at: Option<String> = None;
     // (device, mount point, contents, systemd-boot's files)
     let mut read: Vec<(String, Option<String>, Value, Option<Value>)> = esps
@@ -2163,12 +2170,33 @@ pub(crate) fn boot_json(
                 .build(),
         );
     }
-    if sd_boot.is_none() && ostree.is_none() {
-        // systemd-boot can also keep its entries on an XBOOTLDR at /boot.
-        // Not on ostree: those are ostree's own entries, which GRUB's
-        // blscfg reads (boot.ostree.entries).
-        sd_boot = systemd_boot_json(sys, "/boot");
-        sd_boot_at = sd_boot.as_ref().map(|_| "/boot".to_string());
+    // systemd-boot can also keep its entries on an XBOOTLDR at /boot; the ESP
+    // may then have only its loader.conf, which `bootctl install` writes, and
+    // that stays.  Not on ostree: those are ostree's own entries, which GRUB's
+    // blscfg reads (boot.ostree.entries).  Nor, beside an ESP's loader.conf,
+    // on a transactional system: load takes its entries to be on the ESP
+    // (docs/design/aeon.md); nor from a /boot of another kind (the directory
+    // under an XBOOTLDR that isn't mounted), which systemd-boot doesn't read.
+    let has_entry = |sd: &Value| !sd.arr_at(&["entries"]).is_empty();
+    let look_on_boot = match &sd_boot {
+        None => true,
+        Some(sd) => !has_entry(sd) && !transactional && xbootldr,
+    };
+    if look_on_boot
+        && ostree.is_none()
+        && let Some(on_boot) = systemd_boot_json(sys, "/boot")
+    {
+        match &mut sd_boot {
+            None => {
+                sd_boot = Some(on_boot);
+                sd_boot_at = Some("/boot".to_string());
+            }
+            Some(sd) if has_entry(&on_boot) => {
+                sd.put("entries", on_boot.arr_at(&["entries"]).to_vec());
+                sd_boot_at = Some("/boot".to_string());
+            }
+            Some(_) => {}
+        }
     }
     let current_file = efi_boot
         .get("boot_current")
@@ -2694,6 +2722,85 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         ];
         assert_eq!(grub_via_shim(true, None, &suse), Some(true));
         assert_eq!(grub_via_shim(true, None, &suse[..2]), Some(false));
+    }
+
+    /// openSUSE's sdbootutil: shim in EFI/systemd, which loads systemd-boot.
+    /// In a source the stick opened no LoaderInfo says so.
+    #[test]
+    fn loader_shim_in_systemd_boots_directory() {
+        let packages = pk(&["shim", "systemd-boot"]);
+        for offline in [true, false] {
+            let v = detect_loader(&Evidence {
+                uefi: true,
+                current_file: Some("\\EFI\\systemd\\shim.efi".into()),
+                loader_info: None,
+                shim_variables: false,
+                mbr_codes: vec![],
+                boot_disks: vec![],
+                packages: &packages,
+                esp_files: vec!["EFI/systemd/grub.efi".into(), "EFI/systemd/shim.efi".into()],
+                fallback_copy_of: None,
+                zbm_images: vec![],
+                offline,
+            });
+            assert_eq!(v.get_str("name"), Some("systemd-boot"), "{offline}");
+            assert_eq!(v.get_bool("via_shim"), Some(true), "{offline}");
+            let evidence = v.get("evidence").unwrap().compact();
+            let why = "shim in systemd-boot's own directory, which loads systemd-boot";
+            assert!(evidence.contains(why), "{evidence}");
+        }
+    }
+
+    /// An ESP at /efi with loader.conf alone and the entries on an XBOOTLDR
+    /// /boot: those are taken, with the ESP's loader.conf.  Not where the
+    /// ESP has an entry, no XBOOTLDR is mounted at /boot, or the system is
+    /// transactional or an ostree one.
+    #[test]
+    fn systemd_boot_entries_on_an_xbootldr() {
+        let t = Tree::new("boot-xbootldr");
+        t.file("/efi/loader/loader.conf", "timeout 3\n")
+            .file("/boot/loader/loader.conf", "timeout 9\n")
+            .file("/boot/loader/entries/b.conf", "linux /t/6.2/linux\n");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let esps = [("vda1".to_string(), "/efi".to_string())];
+        let read = |xbootldr: bool, transactional: bool, ostree: bool| {
+            let b = boot_json(
+                &s,
+                &[],
+                None,
+                &esps,
+                Value::Null,
+                vec![],
+                vec![],
+                ostree.then(|| Obj::new().build()),
+                transactional,
+                xbootldr,
+                None,
+                &[],
+                &Value::Null,
+            );
+            let sd = b.get("systemd_boot").unwrap();
+            let files = sd.arr_at(&["entries"]).iter();
+            (
+                sd.str_at(&["loader_conf", "timeout"]).map(str::to_string),
+                files
+                    .filter_map(|e| Some(e.get_str("file")?.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        };
+        let said = |timeout: &str, files: &str| (Some(timeout.to_string()), files.to_string());
+        assert_eq!(read(true, false, false), said("3", "b.conf"));
+        assert_eq!(read(true, true, false), said("3", ""));
+        assert_eq!(read(true, false, true), said("3", ""));
+        assert_eq!(read(false, false, false), said("3", ""));
+        t.file("/efi/loader/entries/e.conf", "linux /t/6.1/linux\n");
+        assert_eq!(read(true, false, false), said("3", "e.conf"));
+        // No entry anywhere: the ESP's loader.conf still.
+        for entry in ["/efi/loader/entries/e.conf", "/boot/loader/entries/b.conf"] {
+            std::fs::remove_file(t.p(entry)).unwrap();
+        }
+        assert_eq!(read(true, false, false), said("3", ""));
     }
 
     #[test]
@@ -3894,6 +4001,8 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             vec![],
             vec![],
             Some(Obj::new().set("booted", true).build()),
+            false,
+            false,
             None,
             &[],
             &Value::Null,
@@ -3910,6 +4019,8 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             vec![],
             vec![],
             None,
+            false,
+            false,
             None,
             &[],
             &Value::Null,
@@ -3962,6 +4073,8 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             vec![("vda".into(), "grub2".into())],
             vec![],
             None,
+            false,
+            false,
             None,
             &[],
             &Value::Null,

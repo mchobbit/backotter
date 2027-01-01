@@ -3,7 +3,8 @@
 //!
 //! installkernel's `bls` layout: kernel-install puts each kernel and its
 //! initramfs on the ESP, as ENTRY-TOKEN/KVER/linux and initrd, and a loader
-//! entry names them.  /boot has none of them, so boot.kernels doesn't list
+//! entry names them; or on an XBOOTLDR at /boot, in the same directories.
+//! /boot itself has none of them, so boot.kernels doesn't list
 //! them; boot.gentoo.bls does.
 //!
 //! installkernel's `uki` layout with the distribution kernel's prebuilt
@@ -24,8 +25,8 @@ pub(crate) const ENTRY_TOKEN: [&str; 2] =
     ["/etc/kernel/entry-token", "/usr/lib/kernel/entry-token"];
 
 /// boot.gentoo.bls: the kernels that installkernel's bls layout put on the
-/// ESP mounted at `mount`, from the loader entries in `sd` (the ESP's
-/// boot.systemd_boot): each whose path has kernel-install's shape,
+/// ESP, or the XBOOTLDR (/boot), mounted at `mount`, from the loader entries
+/// read there, in `sd` (boot.systemd_boot): each whose path has kernel-install's shape,
 /// /TOKEN/KVER/linux.  (A hand-written /EFI/gentoo/vmlinuz is one too: load
 /// tells them apart by the token.)  None when no entry names such a kernel.
 ///

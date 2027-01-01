@@ -3,7 +3,7 @@
 use super::Builder;
 use super::cmd::{Cmd, dq_escape};
 use crate::json::Value;
-use crate::load::shared::Plan;
+use crate::load::shared::{Plan, glob_plain};
 use crate::load::{RUN_DIR, shell_quote};
 use crate::redact::address;
 
@@ -48,6 +48,16 @@ fn make_run_dir(steps: &mut Vec<Cmd>) {
 /// Whether one of GLOBS lets something through.
 fn lets_some_through(globs: &[String]) -> bool {
     globs.iter().any(|g| !g.starts_with('!'))
+}
+
+/// For a restore by hand, a note for each path that GLOBS leave out whole, and
+/// WHY; not one more for what is in it (`/**`): a directory's WHY says that.
+fn whole_notes(globs: &[String], why: &str) -> Vec<Cmd> {
+    let paths = globs.iter().filter(|g| !g.ends_with("/**"));
+    let paths = paths.map(|g| glob_plain(g.trim_start_matches('!')));
+    paths
+        .map(|p| Cmd::note(format!("leave out {p} too ({why})")))
+        .collect()
 }
 
 /// The backup tool's own files in the snapshot, never put in the tree,
@@ -415,19 +425,44 @@ impl Builder<'_> {
         notes.extend(self.thin_by_hand_note());
         notes.extend(self.rawpart_by_hand_note());
         notes.extend(self.root_meta_by_hand_note());
+        // Every kind of path that `main_restore` leaves out, by name, so that a
+        // new one doesn't build until it is given a note, or left out here.
+        let Globs {
+            // Their own notes, above.
+            bes: _,
+            raw: _,
+            // The plan's notes name the aliases and snapshots (btrfsplan.rs,
+            // reformat.rs), the pools (`Layout::only_pools`) and the empty
+            // mount points (`left_empty_note`).  What is let through again
+            // below an alias has no note.
+            btrfs: _,
+            has_alias_points: _,
+            has_mounts_below: _,
+            has_filled: _,
+            reformat: _,
+            pools: _,
+            windows: _,
+            unlisted,
+            moved,
+            puppy,
+            easyos,
+            zimaos,
+            snapdirs,
+            journals,
+        } = self.globs();
         let kept_empty = [
             (
-                self.puppy_restore_globs(),
+                puppy,
                 "Puppy",
                 "its save folder's work/ restored empty: overlayfs's scratch",
             ),
             (
-                self.zimaos_restore_globs(),
+                zimaos,
                 "ZimaOS",
                 "p7's work_etc restored empty: overlayfs's scratch",
             ),
             (
-                self.easyos_restore_globs(),
+                easyos,
                 "EasyOS",
                 "its .session/tempwork restored empty: overlayfs's work directory",
             ),
@@ -440,22 +475,30 @@ impl Builder<'_> {
         }
         // A filesystem mounted at two paths (load/unlisted.rs): its
         // files restored at the one that holds them.
-        let twice = self.unlisted_globs.iter();
+        let twice = unlisted.iter();
         let twice = twice.filter(|g| g.starts_with('!') || g.ends_with("/**"));
         notes.extend(twice.map(|g| {
-            Cmd::note(match g.strip_prefix('!') {
+            Cmd::note(match glob_plain(g).strip_prefix('!') {
                 Some(g) => format!("leave out {g} too (a filesystem mounted at two paths, its files restored at the other: the plan's notes say which)"),
                 None => format!("but restore {g} (it isn't what that filesystem has at the other)"),
             })
         }));
         // What the backup has where one was hidden (load/elsewhere.rs).
-        let moved = self.moved_globs.iter().filter(|g| g.ends_with("/**"));
+        let moved = moved.iter().filter(|g| g.ends_with("/**"));
         notes.extend(moved.map(|g| {
-            Cmd::note(match g.strip_prefix('!') {
+            Cmd::note(match glob_plain(g).strip_prefix('!') {
                 Some(g) => format!("leave out {g} too (a filesystem was hidden there, whose files are restored at another place: the plan's notes say which)"),
                 None => format!("but restore {g} (what was mounted there goes back onto that)"),
             })
         }));
+        notes.extend(whole_notes(
+            &snapdirs,
+            "with all that is in it, for which rustic needs a second --glob, '!PATH/**' beside '!PATH'; a ZFS dataset's snapshots, as snapdir=visible shows them: nothing can be written there",
+        ));
+        notes.extend(whole_notes(
+            &journals,
+            "a UFS's journal: the new file system has its own, which the kernel writes to, and the backup's put over it can spoil other files",
+        ));
         notes
     }
 

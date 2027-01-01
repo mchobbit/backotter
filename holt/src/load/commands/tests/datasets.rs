@@ -1052,6 +1052,34 @@ fn a_visible_snapdir_is_left_out_of_the_restore() {
 fn no_hidden_snapdir_is_left_out() {
     let b = freebsd_plan(&freebsd_zfs_with(&[], &[]));
     assert_lacks!(words(&b, Stage::Restore), ".zfs");
+    let b = built_on(&freebsd_zfs_with(&[], &[]), &[("vtbd0", "vtbd4")], &[]);
+    assert_lacks!(text(b.stage(Stage::Restore)), ".zfs");
+}
+
+/// Without --repo, the notes name each `.zfs` once, its path as it is, and say
+/// that what is in it goes too (rustic's glob for a directory doesn't do that).
+#[test]
+fn by_hand_leaves_out_a_visible_snapdir() {
+    let v = freebsd_zfs_with(
+        &[
+            ("/zroot/vis", "zroot/vis"),
+            ("/zroot/vis/k[id]", "zroot/vis/kid"),
+        ],
+        &[
+            ("zroot/vis", &[], &[("snapdir", "visible")]),
+            ("zroot/vis/kid", &[], &[]),
+        ],
+    );
+    let b = built_on(&v, &[("vtbd0", "vtbd4")], &[]);
+    let said = text(b.stage(Stage::Restore));
+    assert_order!(
+        said,
+        [
+            "leave out /zroot/vis/.zfs too (with all that is in it, for which rustic needs a second --glob, '!PATH/**'",
+            "leave out /zroot/vis/k[id]/.zfs too (with all that is in it",
+        ]
+    );
+    assert_eq!(said.matches("/.zfs").count(), 2, "{said}");
 }
 
 // What a FreeBSD backup lacks (load/zfslost.rs): the datasets that weren't

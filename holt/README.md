@@ -432,7 +432,8 @@ below):
   `newfs`, with `newfs`'s own size, and the backup's copy isn't restored: put
   over the new one while the kernel writes to it, it can spoil other files.
   When you restore a UFS by hand, leave it out too (restic: `--exclude
-  /.sujournal`; rustic: `--glob '!/.sujournal'`).
+  /.sujournal`; rustic: `--glob '!/.sujournal'`).  `load` without `--repo`
+  names each one in its plan.
 - GELI, glabel and UFS may be on a partition or on a whole disk (`geli init
   /dev/da1`, then `newfs /dev/da1.eli`), and fstab may name what is inside by
   its label.  The key files are those that the loader's settings name
@@ -1247,7 +1248,10 @@ or by `bectl mount`.  Not in the backup, and so:
   made again empty.  Not made again: a partition table on a volume, and what
   is on its partitions.
 - `.zfs` of a dataset with snapdir=visible: a backup that goes through it has
-  the files of every snapshot again.  `load` leaves them out.
+  the files of every snapshot again.  `load` leaves them out, and without
+  `--repo` its plan names each `.zfs` for you to leave out, with all that is in
+  it (restic: `--exclude PATH`; rustic: both `--glob '!PATH'` and `--glob
+  '!PATH/**'`).
 
 Onto the pool's own disks, `load` refuses to erase the datasets and volumes of
 that list, one problem for each pool, until `--accept-empty` names the pool, or

@@ -771,20 +771,23 @@ fn an_fstab_line_not_mounted_when_backed_up() {
 /// point to leave out.
 #[test]
 fn by_hand_leaves_out_the_second_mount() {
-    let mut v = neon();
-    mounted(&mut v, "/srv/debian", "nvme0n1p3", "ext4", "/", "ro");
-    let l = Layout::from_json(v).unwrap();
-    let crate::load::Parsed::Run(o) = crate::load::parse_args(&["l.json".to_string()]).unwrap()
-    else {
-        unreachable!()
-    };
-    let m = Mapping {
-        pairs: vec![("nvme0n1".into(), "nvme0n1".into())],
-        ..Mapping::default()
-    };
-    let b = build(&l, &o, &m);
-    let r = text(b.stage(Stage::Restore));
-    assert!(r.contains("leave out /srv/debian/** too"), "{r}");
+    // (A path with a glob's characters as it is, not escaped.)
+    for at in ["/srv/debian", "/srv/deb[1]an"] {
+        let mut v = neon();
+        mounted(&mut v, at, "nvme0n1p3", "ext4", "/", "ro");
+        let l = Layout::from_json(v).unwrap();
+        let crate::load::Parsed::Run(o) = crate::load::parse_args(&["l.json".to_string()]).unwrap()
+        else {
+            unreachable!()
+        };
+        let m = Mapping {
+            pairs: vec![("nvme0n1".into(), "nvme0n1".into())],
+            ..Mapping::default()
+        };
+        let b = build(&l, &o, &m);
+        let r = text(b.stage(Stage::Restore));
+        assert!(r.contains(&format!("leave out {at}/** too")), "{r}");
+    }
 }
 
 /// A snapper snapshot (read-only, of @rootfs) mounted by hand at

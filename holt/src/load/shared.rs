@@ -414,6 +414,16 @@ pub(crate) fn glob_literal(path: &str) -> String {
     out
 }
 
+/// The path that `glob_literal` made GLOB from, for people to read.
+pub(crate) fn glob_plain(glob: &str) -> String {
+    let mut out = String::with_capacity(glob.len());
+    let mut chars = glob.chars();
+    while let Some(c) = chars.next() {
+        out.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    out
+}
+
 /// The mount points among MOUNT_POINTS strictly below the alias ALIAS:
 /// the backup holds there what was mounted there, another filesystem or
 /// another subvolume, not the aliased subvolume's files (audit meta-1).
@@ -1647,6 +1657,7 @@ mod tests {
                 });
             }
             assert_eq!(back, path);
+            assert_eq!(glob_plain(&g), path);
         }
     }
 

@@ -188,3 +188,37 @@ fn a_ufs_journal_is_left_out_of_the_restore() {
     let said: String = b.stage(Stage::Restore).iter().map(Cmd::shell).collect();
     assert!(said.contains("!/.sujournal"), "{said}");
 }
+
+/// Without --repo, the restore stage's notes name each journal to leave out, its
+/// path as it is; none where the UFS has no journal.
+#[test]
+fn by_hand_leaves_out_a_ufs_journal() {
+    use crate::load::{Stage, commands::Cmd};
+    let said = |newfs: &str| -> String {
+        let text = corpus_dump("ghostbsd26").pretty();
+        let mut v = crate::json::parse(&text.replacen("newfs -O 2 ", newfs, 1)).unwrap();
+        let Value::Arr(m) = member(member(&mut v, "storage"), "mounts") else {
+            unreachable!()
+        };
+        m.push(crate::json::parse(r#"{"target": "/var/a [b]", "source": "/dev/ada1p1.eli", "fstype": "ufs", "options": "rw", "device": null}"#).unwrap());
+        let disk = v.at(&["storage", "disks", "0", "name"]);
+        let disk = disk.and_then(Value::as_str).unwrap().to_string();
+        let l = crate::load::layout::Layout::from_json(v).unwrap();
+        let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()])
+        else {
+            unreachable!()
+        };
+        let m = crate::load::target::Mapping {
+            pairs: vec![(disk.clone(), disk)],
+            ..Default::default()
+        };
+        let b = crate::load::commands::build(&l, &o, &m);
+        b.stage(Stage::Restore).iter().map(Cmd::shell).collect()
+    };
+    let with = said("newfs -O 2 -j ");
+    for path in ["/.sujournal", "/var/a [b]/.sujournal"] {
+        assert!(with.contains(&format!("leave out {path} too (")), "{with}");
+    }
+    let without = said("newfs -O 2 ");
+    assert!(!without.contains("sujournal"), "{without}");
+}

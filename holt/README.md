@@ -1067,7 +1067,8 @@ end, say what is missing and what the backup has of it.  The boot stage gives
 the group's lines in /etc/fstab and /etc/crypttab `nofail`, so that the system
 starts without them.  `load` refuses the option for a group that it can make,
 and where the system needs the group, such as for its / or /usr
-(`src/load/leftvg.rs`).
+(`src/load/leftvg.rs`).  The rescue stick's menus offer it too, with the next
+images.
 
 A volume group whose LVM metadata the dump couldn't read on any of its PVs
 (a PV's content has `metadata_error`) isn't in `storage.lvm`: `dump` warns of

@@ -1,0 +1,78 @@
+ BackOtter rescue                                                         Review
+  ┌──────────────────── Problem: the plan has a problem ─────────────────────┐  
+  │                                                                          │  
+  │ What happened: bko-holt found a problem with the plan, so the restore    │  
+  │ can't start: volume group archive was exported (vgexport) when the dump  │  
+  │ was made, and LVM activates no volume of such a group: the restore would │  
+  │ stop there with the disks wiped; import it on the source (vgimport       │  
+  │ archive, then vgchange --activate y archive), then dump and back up      │  
+  │ again; or, if the source is gone, give load --leave-out-vg archive to    │  
+  │ restore everything but that group                                        │  
+  │                                                                          │  
+  │ Why: bko-holt checks everything before it writes anything, and stops at  │  
+  │ the first thing it can't do as the backup was.                           │  
+  │                                                                          │  
+  │ What can be done: If you still have the old system, put the volume group │  
+  │ right there, then back up again.  If not, leave the group out:           │  
+  │ everything else is restored, and nothing of the group.  Else go back, or │  
+  │ make a report.                                                           │  
+  │                                                                          │  
+  │ Your backup is safe: nothing in it has been changed.                     │  
+  │                                                                          │  
+  │ < Leave the group out >  < Try again >  < Shell >  < Report >  < Back >  │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+ Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddddDDDDDDDDDDDDDddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbssssssb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                         Review
+  +-------------------- Problem: the plan has a problem ---------------------+  
+  |                                                                          |  
+  | What happened: bko-holt found a problem with the plan, so the restore    |  
+  | can't start: volume group archive was exported (vgexport) when the dump  |  
+  | was made, and LVM activates no volume of such a group: the restore would |  
+  | stop there with the disks wiped; import it on the source (vgimport       |  
+  | archive, then vgchange --activate y archive), then dump and back up      |  
+  | again; or, if the source is gone, give load --leave-out-vg archive to    |  
+  | restore everything but that group                                        |  
+  |                                                                          |  
+  | Why: bko-holt checks everything before it writes anything, and stops at  |  
+  | the first thing it can't do as the backup was.                           |  
+  |                                                                          |  
+  | What can be done: If you still have the old system, put the volume group |  
+  | right there, then back up again.  If not, leave the group out:           |  
+  | everything else is restored, and nothing of the group.  Else go back, or |  
+  | make a report.                                                           |  
+  |                                                                          |  
+  | Your backup is safe: nothing in it has been changed.                     |  
+  |                                                                          |  
+  | < Leave the group out >  < Try again >  < Shell >  < Report >  < Back >  |  
+  +--------------------------------------------------------------------------+  
+ Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       

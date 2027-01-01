@@ -69,6 +69,10 @@ pub const BYSTANDER_CODES: &[&str] = &["bystander_touched", "target_bystander", 
 /// (`images`), which isn't written then either.
 pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 
+/// The note of a volume group that `--leave-out-vg` left out (holt-json.md):
+/// what the restored system comes back without (`Problem::missing`).
+pub const VG_LEFT_OUT: &str = "vg_left_out";
+
 /// What isn't in the backup, and the restore would erase, leave empty or do
 /// without (holt-json.md, "Plan problems"; audit 2026-12-14 A27 and A18).
 /// Its `dev` may come back empty (`--accept-empty`), on an explicit yes:
@@ -235,6 +239,47 @@ pub struct Problem {
     /// `BOOT_AREA_MISSING`'s: what to do about it once the restore is done, in
     /// bko-holt's words.
     pub again: Option<String>,
+    /// `unsupported`'s for a volume group that LVM can't make or activate again:
+    /// its name.  `only_copy`'s where that group is left out: the one on `dev`.
+    pub vg: Option<String>,
+    /// The same one's UUID, where the problem is that `--leave-out-vg` isn't for
+    /// it.
+    pub uuid: Option<String>,
+    /// That `unsupported`'s: why LVM can't, a sentence of bko-holt's.
+    pub says: Option<String>,
+    /// Its ways to restore everything else: one, or one for each of two groups
+    /// with one name.  Empty: the system needs them (`vg_needed`).
+    pub leave_out_vg: Vec<VgWay>,
+    /// Those groups that can't be left out, each with the reason (`why`).
+    pub vg_needed: Vec<Vg>,
+    /// `VG_LEFT_OUT`'s: what is missing, each a clause.
+    pub missing: Vec<String>,
+    /// The volumes that are missing with a group; `only_copy`'s: those that the
+    /// backup has nothing of.
+    pub volumes: Vec<String>,
+}
+
+/// A volume group of the source, as a person tells it from another.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Vg {
+    pub name: String,
+    pub uuid: String,
+    /// The devices that it is on (`sda3`).
+    pub on: Vec<String>,
+    /// Why it can't be left out, words within a sentence.
+    pub why: Option<String>,
+}
+
+/// A way to restore everything but one or more volume groups.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VgWay {
+    /// What `--leave-out-vg` takes, one for each group.
+    pub vgs: Vec<String>,
+    pub groups: Vec<Vg>,
+    /// Where something of them was mounted, or is by fstab.
+    pub mounts: Vec<String>,
+    /// What is missing then, each a clause.
+    pub missing: Vec<String>,
 }
 
 /// One of `disk_not_in_backup`'s `images`: the volume it is of (`VG/LV`), and
@@ -257,6 +302,24 @@ impl Problem {
     /// Whether it is an `only_copy` of what the restore makes nothing in place of.
     pub fn is_unmade(&self) -> bool {
         self.code == "only_copy" && (self.unrecognised || self.left_empty) && self.seed_of.is_none()
+    }
+}
+
+fn vg(v: &Value) -> Vg {
+    Vg {
+        name: st(v, "name").unwrap_or_default(),
+        uuid: st(v, "uuid").unwrap_or_default(),
+        on: strs(v, "on"),
+        why: st(v, "why"),
+    }
+}
+
+fn vg_way(v: &Value) -> VgWay {
+    VgWay {
+        vgs: strs(v, "vgs"),
+        groups: v.arr_at(&["groups"]).iter().map(vg).collect(),
+        mounts: strs(v, "mounts"),
+        missing: strs(v, "missing"),
     }
 }
 
@@ -315,6 +378,20 @@ pub(crate) fn problem(p: &Value) -> Problem {
         boots: st(p, "boots"),
         loader: p.get_bool("loader") == Some(true),
         again: st(p, "again"),
+        vg: st(p, "vg"),
+        uuid: st(p, "uuid"),
+        says: st(p, "says"),
+        // (One that says nothing of what is missing, or what to type, is no
+        // way to offer.)
+        leave_out_vg: p
+            .arr_at(&["leave_out_vg"])
+            .iter()
+            .map(vg_way)
+            .filter(|w| !w.vgs.is_empty() && !w.groups.is_empty() && !w.missing.is_empty())
+            .collect(),
+        vg_needed: p.arr_at(&["needed"]).iter().map(vg).collect(),
+        missing: strs(p, "missing"),
+        volumes: strs(p, "volumes"),
     }
 }
 
@@ -632,6 +709,17 @@ impl Plan {
         self.problems
             .iter()
             .find(|p| p.code == NOT_IN_BACKUP && !p.disks.is_empty())
+    }
+
+    /// The problem of volume groups that LVM can't make or activate again, where
+    /// everything else can be restored.
+    pub fn vg_to_leave_out(&self) -> Option<&Problem> {
+        self.problems.iter().find(|p| !p.leave_out_vg.is_empty())
+    }
+
+    /// What the plan says is missing with each volume group left out.
+    pub fn vgs_left_out(&self) -> impl Iterator<Item = &Problem> {
+        self.notes.iter().filter(|n| n.code == VG_LEFT_OUT)
     }
 
     /// What the plan says of a restore that may run out of room: first of the live
@@ -1694,13 +1782,19 @@ mod tests {
             "what",
             "boots",
             "again",
+            "vg",
+            "uuid",
+            "says",
         ];
         let texts = texts.map(|k| format!(r#""{k}": "{k}""#)).join(", ");
         let p = problem_of(&format!(
             r#"{{{texts}, "disks": ["sda"], "images": [{{"name": "vg/a"}}], "accept": false, "undated": true, "loader": true,
                 "unrecognised": true, "left_empty": true, "beside": true,
                 "lvs": [{{"code": "only_copy", "lvs": [{{}}]}}], "partitions": ["md0p2 (ext4)"],
-                "datasets": [{{"name": "tank/a"}}, {{"name": "tank/b", "hidden": true}}]}}"#
+                "datasets": [{{"name": "tank/a"}}, {{"name": "tank/b", "hidden": true}}],
+                "leave_out_vg": [{{"vgs": ["U1"], "groups": [{{"name": "vg0", "uuid": "U1", "on": ["sdb1"]}}], "volumes": ["vg0/a"], "mounts": ["/srv"], "missing": ["gone"]}},
+                                 {{"vgs": [], "groups": [{{}}], "missing": ["gone"]}}, {{"vgs": ["U3"], "groups": [{{}}], "missing": []}}],
+                "needed": [{{"name": "vg0", "uuid": "U2", "on": ["sda2"], "why": "/ is on it"}}], "missing": ["m"], "volumes": ["vg0/v"]}}"#
         ));
         let shown = format!("{p:?}");
         let (shown, lvs) = shown.split_once("lvs: [").unwrap();
@@ -1708,7 +1802,7 @@ mod tests {
             shown,
             r#"Problem { code: "code", text: "text", disk: Some("disk"), lv: Some("lv"), target: Some("target"), name: Some("name"), disks: ["sda"], os: Some("os"), images: [Image { name: "vg/a", disks: ["sda"] }], dev: Some("dev"), accept: Some(false), mount: Some("mount"), fstype: Some("type"), why: Some("why"), way: Some("way"), seed_of: Some("seed_of"), by: Some("by"), left_out: Some("left_out"), pool: Some("pool"), guid: Some("guid"), live_guid: Some("live_guid"), container: Some("container"), container_at: Some("container_at"), unread: Some("unread"), undated: true, unrecognised: true, left_empty: true, "#
         );
-        let tail = r#"], partitions: ["md0p2 (ext4)"], datasets: ["tank/a", "tank/b"], hides: true, beside: true, what: Some("what"), boots: Some("boots"), loader: true, again: Some("again") }"#;
+        let tail = r#"], partitions: ["md0p2 (ext4)"], datasets: ["tank/a", "tank/b"], hides: true, beside: true, what: Some("what"), boots: Some("boots"), loader: true, again: Some("again"), vg: Some("vg"), uuid: Some("uuid"), says: Some("says"), leave_out_vg: [VgWay { vgs: ["U1"], groups: [Vg { name: "vg0", uuid: "U1", on: ["sdb1"], why: None }], mounts: ["/srv"], missing: ["gone"] }], vg_needed: [Vg { name: "vg0", uuid: "U2", on: ["sda2"], why: Some("/ is on it") }], missing: ["m"], volumes: ["vg0/v"] }"#;
         assert!(lvs.ends_with(tail), "{lvs}");
         assert_eq!(p.lvs[0].code, "only_copy");
         // One without a code is `other`, an LV's own too.

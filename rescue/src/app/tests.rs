@@ -4808,6 +4808,258 @@ fn a_disk_with_none_of_the_backup_is_left_out_on_a_yes() {
     assert!(t.app.leave_out.is_empty() && t.app.leave_out_asked.is_empty());
 }
 
+/// A volume group that LVM can't make or activate again (the user,
+/// 2027-01-01): Disks asks, the focus on No, with bko-holt's reason and all
+/// that is missing without the group; Yes gives every load after it
+/// `--leave-out-vg`, and Review says what is missing.
+#[test]
+fn a_volume_group_that_lvm_cant_make_is_left_out_on_a_yes() {
+    let mut t = disks_t("app-lovelace-leave-out-vg", false);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        // Asked at once: Yes.
+        &[Reply::Yes],
+        &[P, Pick(0), Pick(0), Pick(0), P],
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[Serials(vec!["F3A9C1".into(), "XK7HPL".into()]), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let title = s::LEAVE_OUT_VG_TITLE;
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 1, "asked once: {:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(q.contains("Volume group archive was exported (vgexport) when the dump was made, and LVM activates no volume of such a group."), "{q}");
+    for missing in ["its volumes archive/media and archive/old", "what was mounted at /srv/media", "sdb3 is made and left blank", "the backup has nothing of archive/media and archive/old", "gets nofail"] {
+        assert!(q.contains(missing), "{missing}: {q}");
+    }
+    // No is the default: Enter and Esc say no.
+    assert!(q.contains("With No, nothing is written here.") && q.contains("Enter: No | Esc: no"), "{q}");
+    let lines = holt_lines(&t);
+    assert!(!lines[0].0.contains("--leave-out-vg"), "{lines:#?}");
+    assert!(lines[1..].iter().all(|(l, _)| l.ends_with(" --leave-out-vg archive")), "{lines:#?}");
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("Volume group archive (UUID Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff, on sdb3) isn't made, so these are missing: its volumes archive/media and archive/old"), "{review}");
+    assert_eq!(only_run(&t).leave_out_vg, ["archive"]);
+    ui.golden(title, 0, "disks-leave-out-vg");
+    // Another snapshot or machine: asked again.
+    t.app.forget_disks();
+    assert!(t.app.leave_out_vg.is_empty() && t.app.leave_out_vg_asked.is_empty());
+}
+
+/// No on Disks: never asked again there, no load has the option, and Review
+/// blocks with the problem, whose fix asks again (No: refused still; Yes:
+/// planned again without the group).
+#[test]
+fn a_volume_group_stays_unless_the_user_says_so() {
+    let mut t = disks_t("app-lovelace-leave-out-vg", false);
+    let pass = b"two words".to_vec();
+    let both = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Reply::No],
+        &[Pick(0), Pick(0), Pick(0), P],
+        &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[both(), B(20), Reply::No, P, both(), B(20), Reply::Yes],
+        // The status, then the plan, both without it.
+        &[P, P, both(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles().iter().filter(|x| *x == s::LEAVE_OUT_VG_TITLE).count(), 3, "{:?}", ui.titles());
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("< Leave the group out >") && help.contains("everything else is restored, and nothing of the group"), "{help}");
+    let lines = holt_lines(&t);
+    let with: Vec<usize> = lines.iter().enumerate().filter(|(_, (l, _))| l.contains("--leave-out-vg")).map(|(i, _)| i).collect();
+    assert_eq!(with, [lines.len() - 2, lines.len() - 1], "{lines:#?}");
+    assert!(lines[lines.len() - 2].0.contains(" --only status "), "{lines:#?}");
+    assert_eq!(only_run(&t).leave_out_vg, ["archive"]);
+    ui.golden("Problem: the plan has a problem", 0, "review-leave-out-vg");
+}
+
+/// A volume group of bko-holt's `groups`, and a way without it.
+fn vg_way(name: &str, uuid: &str, on: &str, mounts: &[&str]) -> plan::VgWay {
+    plan::VgWay {
+        vgs: vec![uuid.into()],
+        groups: vec![plan::Vg { name: name.into(), uuid: uuid.into(), on: vec![on.into()], why: None }],
+        mounts: mounts.iter().map(|m| m.to_string()).collect(),
+        missing: vec![format!("volume group {name} (on {on}) isn't made"), format!("{on} is made and left blank")],
+    }
+}
+
+fn two_named_vg0() -> plan::Problem {
+    plan::Problem {
+        code: "unsupported".into(),
+        text: "the source has 2 volume groups named vg0".into(),
+        vg: Some("vg0".into()),
+        says: Some("the source has 2 volume groups named vg0".into()),
+        leave_out_vg: vec![vg_way("vg0", "UUID-A", "sdb1", &["/srv"]), vg_way("vg0", "UUID-B", "sdc1", &[])],
+        ..plan::Problem::default()
+    }
+}
+
+/// Two volume groups with one name: the user picks by device and UUID, then
+/// says yes to that one; its UUID is what every load gets.  Back from the
+/// list, or No to the one picked, leaves none out.
+#[test]
+fn of_two_volume_groups_with_one_name_the_user_picks() {
+    for (replies, chosen) in [
+        (&[Pick(1), Reply::Yes][..], Some("UUID-B")),
+        (&[Pick(0), Reply::Yes], Some("UUID-A")),
+        (&[Pick(0), Reply::No], None),
+        (&[Pick(1), Reply::Back], None),
+        (&[Reply::Back], None),
+    ] {
+        let mut t = disks_t("app-lovelace", false);
+        t.app.layout = Some("/x/layout.json".into());
+        t.app.accept_empty = vec!["vg0/srv".into()];
+        t.app.accept_luks_defaults = vec!["sdb1".into()];
+        let mut ui = Shots::new(script(&[replies]));
+        assert_eq!(t.app.leave_out_vg_question(&mut ui, "Disks", &two_named_vg0()).ok(), Some(chosen.is_some()));
+        ui.done();
+        let list = ui.flat(s::WHICH_VG_TITLE, 0);
+        for row in ["Leave out the one on sdb1 UUID UUID-A mounted at /srv", "Leave out the one on sdc1 UUID UUID-B nothing of it was mounted"] {
+            assert!(list.contains(row), "{row}: {list}");
+        }
+        let given: Vec<String> = chosen.iter().map(|c| c.to_string()).collect();
+        // Every run of load has it, one after a reboot too.
+        for stage in [holt_args::Stage::Plan, holt_args::Stage::Status, holt_args::Stage::Through("close".into()), holt_args::Stage::Only("boot".into())] {
+            assert_eq!(t.app.full_load(stage, false).unwrap().leave_out_vg, given);
+        }
+        // Its yes stands for no other answer: what was accepted is asked again.
+        assert_eq!(t.app.accept_empty.is_empty(), chosen.is_some());
+        assert_eq!(t.app.accept_luks_defaults.is_empty(), chosen.is_some());
+        if chosen == Some("UUID-B") {
+            let q = ui.flat(s::LEAVE_OUT_VG_TITLE, 0);
+            assert!(q.contains("sdc1 is made and left blank") && !q.contains("sdb1 is made"), "only the one picked: {q}");
+            ui.golden(s::WHICH_VG_TITLE, 0, "which-vg");
+        }
+    }
+}
+
+/// A volume group that the restored system needs: bko-holt gives no way, so
+/// nothing is offered, and Review says why.  Of two with one name, the
+/// question names the one that can't be left out.
+#[test]
+fn a_volume_group_that_the_system_needs_is_not_offered() {
+    let needed = plan::Vg { name: "vg0".into(), uuid: "UUID-A".into(), on: vec!["sdb1".into()], why: Some("the restored system's / is on it".into()) };
+    let p = plan::Problem { leave_out_vg: Vec::new(), vg_needed: vec![needed.clone()], ..two_named_vg0() };
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[Reply::Back]]));
+    t.app.review_problem(&mut ui, &p);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("The restored system needs that volume group, so it can't be left out.") && !help.contains(s::BTN_TO_LEAVE_OUT_VG), "{help}");
+    let p = plan::Problem { leave_out_vg: vec![vg_way("vg0", "UUID-B", "sdc1", &[])], vg_needed: vec![needed], ..two_named_vg0() };
+    let mut ui = Shots::new(script(&[&[Reply::No]]));
+    assert_eq!(t.app.leave_out_vg_question(&mut ui, "Disks", &p).ok(), Some(false));
+    ui.done();
+    let q = ui.flat(s::LEAVE_OUT_VG_TITLE, 0);
+    assert!(q.contains("The one on sdb1 can't be left out: the restored system's / is on it."), "{q}");
+}
+
+/// A group left out on Review where a restore was begun: the status is read
+/// again with the option, and Resume asks again; where none was, Review goes
+/// on.
+#[test]
+fn leaving_a_group_out_on_review_asks_about_a_begun_restore_again() {
+    for begun in [false, true] {
+        let mut t = disks_t("app-lovelace-leave-out-vg", false);
+        let pass = b"two words".to_vec();
+        let mut ui = Shots::new(script(&[
+            &to_disks(),
+            &[Reply::No, Pick(0), Pick(0), Pick(0), P],
+            &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass]), P, P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        t.app.resume = Some(false);
+        if begun {
+            t.seen.borrow_mut().status = Some(|d| {
+                let v = d.replace(r#""restore_started": false"#, r#""restore_started": true"#);
+                assert_ne!(v, d);
+                v
+            });
+        }
+        let p = t.app.plan.as_ref().unwrap().vg_to_leave_out().unwrap().clone();
+        let mut ui = Shots::new(script(&[&[B(20), Reply::Yes, P]]));
+        let go = t.app.review_problem(&mut ui, &p);
+        assert!(go == if begun { Go::Swap(super::Step::Resume) } else { Go::Stay }, "begun {begun}");
+        ui.done();
+        assert!(t.app.resume.is_none());
+        let last = holt_lines(&t).last().unwrap().0.clone();
+        assert!(last.contains(" --only status ") && last.ends_with(" --leave-out-vg archive"), "{last}");
+    }
+}
+
+/// A group left out that bko-holt can make after all (a bigger disk chosen
+/// since): back in, said on Disks, and asked about afresh if it is refused
+/// again.
+#[test]
+fn a_group_that_can_be_made_after_all_is_back_in() {
+    let fits = |vg: &str| plan::Plan { problems: vec![plan::Problem { code: "other".into(), vg: Some(vg.into()), uuid: Some("UUID-A".into()), ..plan::Problem::default() }], ..plan::Plan::default() };
+    let mut t = disks_t("app-lovelace", false);
+    t.app.leave_out_vg = vec![vg_way("vg0", "UUID-A", "sdb1", &[])];
+    t.app.leave_out_vg_asked = vec!["vg0".into()];
+    assert!(!t.app.takes_vg_back(&plan::Plan::default()));
+    assert!(t.app.takes_vg_back(&fits("vg0")));
+    assert!(t.app.leave_out_vg.is_empty() && t.app.leave_out_vg_asked.is_empty());
+    assert!(t.app.disks_notice.as_deref().unwrap().contains("Volume group vg0 can be made after all"), "{:?}", t.app.disks_notice);
+    assert!(!t.app.takes_vg_back(&fits("vg0")), "once");
+}
+
+/// The same on Disks: the next plan has the group again, and as bko-holt
+/// refuses it here still, it is asked about again.
+#[test]
+fn disks_takes_a_group_back_in_by_the_plan() {
+    let mut t = disks_t("app-lovelace-leave-out-vg", false);
+    t.seen.borrow_mut().disks_plan = Some(|_, p| {
+        if !p.contains(r#""code": "vg_left_out""#) {
+            return p;
+        }
+        let v = p.replace(r#""problems": ["#, r#""problems": [{"code": "other", "text": "load can make it", "vg": "archive", "uuid": "U"}, "#);
+        assert!(v.contains("load can make it"));
+        v
+    });
+    let mut ui = Shots::new(script(&[&to_disks(), &[Reply::Yes, P, P, Reply::No, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles().iter().filter(|x| *x == s::LEAVE_OUT_VG_TITLE).count(), 2, "{:?}", ui.titles());
+    assert!(t.app.leave_out_vg.is_empty());
+    let d = ui.flat("Where each disk goes", 0);
+    assert!(d.contains("Volume group archive can be made after all: not left out."), "{d}");
+    let given: Vec<bool> = holt_lines(&t).iter().map(|(l, _)| l.contains("--leave-out-vg")).collect();
+    assert_eq!(given, [false, true, false]);
+}
+
+/// What a restore would erase of a group left out has its own words: nothing is
+/// made in its place, and it was not "mounted nowhere".
+#[test]
+fn the_only_copy_in_a_group_left_out_says_it_is_erased() {
+    let p = plan::Problem {
+        code: "only_copy".into(),
+        text: "sdb3: ...".into(),
+        dev: Some("sdb3".into()),
+        vg: Some("archive".into()),
+        volumes: vec!["archive/media".into(), "archive/old".into()],
+        disk: Some("sdb".into()),
+        fstype: Some("LVM2_member".into()),
+        accept: Some(true),
+        ..plan::Problem::default()
+    };
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+    assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("If you need what is in that volume group, stop here"), "{help}");
+    let q = ui.flat("Erase its only copy?", 0);
+    assert!(q.contains("Volume group archive, which you leave out, is now on") && q.contains("The backup has nothing of archive/media, archive/old"), "{q}");
+    assert!(q.contains("sdb3 is made and left blank") && !q.contains("mounted nowhere") && !q.contains("EMPTY"), "{q}");
+    assert!(q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!((t.app.accept_empty.clone(), t.app.accept_empty_gone.clone()), (vec!["sdb3".to_string()], vec!["sdb3".to_string()]));
+}
+
 /// No on Disks: the disk goes on as before (onto the WD Red here), never
 /// asked again there; Review's plan is refused and its problem offers it
 /// again (No: refused still; Yes: planned again without it).
@@ -5214,7 +5466,7 @@ fn review_at_its_fullest() {
 
 // ---- RT12 part 2: Restore, Done, Failure ----
 
-use super::restore::{B_CANCEL, B_COMMANDS as B_SHOW, B_FIX as R_FIX, B_HELP, B_LEAVE, B_RAW as B_RAW_OUT, B_RESTART, B_STOP, B_TO_DO, B_TRY as R_TRY, LogAt};
+use super::restore::{B_CANCEL, B_COMMANDS as B_SHOW, B_FIX as R_FIX, B_HELP, B_LEAVE, B_MISSING, B_RAW as B_RAW_OUT, B_RESTART, B_STOP, B_TO_DO, B_TRY as R_TRY, LogAt};
 
 /// app-rec-*: to Review, its serials typed: up to the Restore's first
 /// tick.
@@ -5780,6 +6032,38 @@ fn a_full_done_puts_the_boot_areas_behind_a_button() {
                 }
             }
         }
+    }
+}
+
+/// A volume group left out, on Done: what is missing, by the plan that was run,
+/// in full where the box has room, else one line and a button that shows it.
+#[test]
+fn done_says_what_is_missing_with_a_volume_group_left_out() {
+    let mut t = restore_t("app-rec-restore", false);
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(B_RESTART)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    let title = "lovelace is restored";
+    assert!(!ui.flat(title, 0).contains(s::VGS_MISSING), "none left out");
+    for long in [false, true] {
+        let mut missing = vec!["volume group archive isn't made, so these are missing: its volume archive/media".to_string()];
+        if long {
+            missing.extend((0..12).map(|n| format!("the backup has no files of /srv/media/number/{n}")));
+        }
+        let note = plan::Problem { code: plan::VG_LEFT_OUT.into(), name: Some("archive".into()), missing, ..plan::Problem::default() };
+        t.app.plan.as_mut().unwrap().notes = vec![note];
+        let mut ui = Shots::new(script(&[if long { &[B(B_MISSING), P] } else { &[] }, &[B(B_RESTART)]]));
+        t.app.done(&mut ui);
+        ui.done();
+        let flat = ui.flat(title, 0);
+        assert!(flat.contains("Remove the stick, then press Enter to restart into lovelace. < Restart >"), "{flat}");
+        assert_eq!(flat.contains("You left this out, so it isn't there: Volume group archive isn't made"), !long, "{flat}");
+        assert_eq!(flat.contains("You left volume group archive out, so what was on it isn't there (see < Missing >)."), long, "{flat}");
+        assert!(!flat.contains("< To do >"), "{flat}");
+        if long {
+            let all = ui.flat(s::MISSING_TITLE, 0);
+            assert!(all.contains("Volume group archive isn't made") && all.contains("/srv/media/number/0"), "{all}");
+        }
+        ui.golden(title, 0, if long { "done-vg-missing-long" } else { "done-vg-missing" });
     }
 }
 

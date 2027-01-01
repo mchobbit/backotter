@@ -47,7 +47,7 @@
 
 use crate::secret::Secret;
 use crate::text::{cap, Clean};
-use crate::ui::{self, Answer, Button, Chrome, Cycle, CycleRow, Message, Passphrase, Question, Review, SerialRow, TextView, Ui};
+use crate::ui::{self, Answer, Button, Chrome, Cycle, CycleRow, Menu, Message, Passphrase, Question, Review, SerialRow, TextView, Ui};
 
 use crate::widgets::serials;
 
@@ -81,7 +81,7 @@ fn way_of(x: &plan::Problem) -> Option<String> {
 }
 
 /// How much of a question may be names; the text before them is never cut off.
-const NAMES_MAX: usize = 64 * 1024;
+pub(crate) const NAMES_MAX: usize = 64 * 1024;
 
 /// NAMES in a row, and how many more there are where they are too much for any screen.
 fn named(names: &[String]) -> String {
@@ -95,6 +95,22 @@ fn named(names: &[String]) -> String {
         s.push_str(n.as_str());
     }
     s
+}
+
+/// What bko-holt says is missing, each clause on its own.
+fn clauses(all: &[String]) -> Vec<String> {
+    all.iter().map(|c| Clean::line(c, NAMES_MAX).as_str().to_string()).collect()
+}
+
+/// The devices of the volume group G, in a row.
+fn vg_on(g: &plan::Vg) -> String {
+    let on: Vec<String> = g.on.iter().map(|d| Clean::line(d, 64).as_str().to_string()).collect();
+    on.join(", ")
+}
+
+/// What is missing with a volume group left out, by the plan's note N.
+pub(crate) fn vg_left_out(n: &plan::Problem) -> String {
+    s::sentence(&clauses(&n.missing).join("; "))
 }
 
 fn o(s: &str) -> Clean {
@@ -651,10 +667,11 @@ impl App {
             Err(g) => return g,
         };
         self.plan = Some(p.clone());
-        // A disk left out here, after the passphrases: those typed for it go,
+        // A disk or a volume group left out here, after the passphrases: those typed for it go,
         // and the plan is made again, as this one was given their files.  (One with
         // a problem may name no keys for that alone.)
-        if !self.leave_out.is_empty() && self.key_retry.is_none() && p.problems.is_empty() {
+        let leaves_out = !self.leave_out.is_empty() || !self.leave_out_vg.is_empty();
+        if leaves_out && self.key_retry.is_none() && p.problems.is_empty() {
             let keys = self.asked_keys();
             if self.drop_unasked(&keys) {
                 return Go::Stay;
@@ -1003,6 +1020,7 @@ impl App {
             };
             v.push(s::left_out_change(&name, self.images_on(std::slice::from_ref(d)).as_deref()));
         }
+        v.extend(p.vgs_left_out().map(vg_left_out));
         if !self.keys.is_empty() && self.status.as_ref().is_none_or(|st| !st.work_found()) {
             v.push(s::CHANGE_PASSPHRASE.to_string());
         }
@@ -1059,6 +1077,7 @@ impl App {
             "zfs_stale_pool" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
             plan::BOOT_AREA_MISSING if fs.is_some() => vec![(s::BTN_WITHOUT_BOOT_AREA.to_string(), Go::Swap(Step::Review))],
             plan::LUKS_UNREAD if luks.is_some() => vec![(s::BTN_LUKS_DEFAULTS.to_string(), Go::Swap(Step::Review))],
+            _ if !x.leave_out_vg.is_empty() => vec![(s::BTN_TO_LEAVE_OUT_VG.to_string(), Go::Swap(Step::Review))],
             plan::NOT_IN_BACKUP if out.is_some() => vec![(s::BTN_TO_LEAVE_OUT.to_string(), Go::Swap(Step::Review))],
             // holt-json.md, "Plan problems": a disk's, or a plan that
             // changed since it was shown, goes back to Disks.
@@ -1089,6 +1108,12 @@ impl App {
                 s::LV_UNREAD_TODO.to_string()
             } else if out.is_some() {
                 if x.images.is_empty() { s::LEAVE_OUT_TODO } else { s::LEAVE_OUT_IMAGES_TODO }.to_string()
+            } else if !x.leave_out_vg.is_empty() {
+                s::LEAVE_OUT_VG_TODO.to_string()
+            } else if !x.vg_needed.is_empty() {
+                s::VG_NEEDED_TODO.to_string()
+            } else if fs.is_some() && x.code == "only_copy" && x.vg.is_some() {
+                s::VG_ONLY_COPY_TODO.to_string()
             } else if fs.is_some() && x.code == "only_copy" && x.left_out.is_some() {
                 s::LEFT_OUT_TODO.to_string()
             } else if luks.is_some() {
@@ -1131,6 +1156,13 @@ impl App {
         let go = self.problem(ui, p);
         if let Some(d) = or_out.filter(|_| go == Go::BackTo(Step::Review)) {
             return self.leave_out_question(ui, s::SCR_REVIEW, x.os.as_deref(), &d).map_or_else(|g| g, |_| Go::Stay);
+        }
+        if go == Go::Swap(Step::Review) && !x.leave_out_vg.is_empty() {
+            return match self.leave_out_vg_question(ui, s::SCR_REVIEW, x) {
+                Ok(true) => self.status_again(ui),
+                Ok(false) => Go::Stay,
+                Err(g) => g,
+            };
         }
         if let (Go::Swap(Step::Review), Some(dev)) = (&go, &luks) {
             return self.luks_defaults_question(ui, dev);
@@ -1201,7 +1233,7 @@ impl App {
         let g = self.accept_empty(ui, dev.to_string(), title, &text, yes);
         if (!plan::Lack::of(x).empties() || !x.partitions.is_empty()) && self.accept_empty.iter().any(|d| d == dev) {
             self.accept_empty_part.push(dev.to_string());
-        } else if x.is_unmade() && self.accept_empty.iter().any(|d| d == dev) {
+        } else if (x.is_unmade() || x.vg.is_some()) && self.accept_empty.iter().any(|d| d == dev) {
             self.accept_empty_gone.push(dev.to_string());
         }
         g
@@ -1231,6 +1263,10 @@ impl App {
         if let Some(things) = x.left_out.as_deref().filter(|_| x.code == "only_copy") {
             let things = Clean::line(things, cap::PROBLEM);
             (s::LEFT_OUT_TITLE, s::left_out(things.as_str(), &disk().unwrap_or(dev)), s::BTN_ERASE_IT)
+        } else if let Some(vg) = word(&x.vg).filter(|_| x.code == "only_copy") {
+            let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
+            let text = s::vg_only_copy(&dev, &vg, &named(&x.volumes), disk().as_deref(), why.as_deref());
+            (s::ONLY_COPY_TITLE, text, s::BTN_ERASE_IT)
         } else if !x.datasets.is_empty() {
             let sets = named(&x.datasets);
             let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
@@ -1330,24 +1366,102 @@ impl App {
                     self.map.retain(|(src, _, _)| src != d);
                     self.fit.retain(|(src, _, _)| src != d);
                 }
-                // What was accepted may name a device of a disk now left
-                // out, which bko-holt refuses as naming nothing; its name
-                // (`VG/LV`, dm-3) doesn't say which disk it is on.  So all
-                // of it goes, and Review asks again about what is left.
-                self.accept_empty.clear();
-                self.accept_empty_pools.clear();
-                self.accept_empty_part.clear();
-                self.accept_empty_gone.clear();
-                self.accept_empty_seeds.clear();
-                self.accept_empty_boot.clear();
-                self.accept_luks_defaults.clear();
-                // What will be written changed: the serials go.
-                self.serials.clear();
+                // (A volume group on that disk goes with it.)
+                self.forget_vgs();
+                self.forget_accepted();
                 Ok(true)
             }
             Answer::Ok(false) | Answer::Back => Ok(false),
             a => Err(Go::of(a)),
         }
+    }
+
+    /// What was accepted may name a device of what is left out now, which
+    /// bko-holt refuses as naming nothing; its name (`VG/LV`, dm-3) doesn't
+    /// say what it is on.  So all of it goes, and Review asks again about what
+    /// is left.
+    fn forget_accepted(&mut self) {
+        self.accept_empty.clear();
+        self.accept_empty_pools.clear();
+        self.accept_empty_part.clear();
+        self.accept_empty_gone.clear();
+        self.accept_empty_seeds.clear();
+        self.accept_empty_boot.clear();
+        self.accept_luks_defaults.clear();
+        // What will be written changed: the serials go.
+        self.serials.clear();
+    }
+
+    /// The volume groups left out, and that they were asked about: the layout
+    /// that the answers were for is another one now.
+    pub(crate) fn forget_vgs(&mut self) {
+        self.leave_out_vg.clear();
+        self.leave_out_vg_asked.clear();
+    }
+
+    /// Whether the volume group of X, which LVM can't make or activate again, is
+    /// left out of the restore: asked on its own, the focus on No, Esc No.  Of
+    /// two with one name the user picks which first.  Only what bko-holt
+    /// offers is (`plan::VgWay`).  Ok(true): left out (`--leave-out-vg` on every
+    /// load from now on).
+    pub(crate) fn leave_out_vg_question(&mut self, ui: &mut dyn Ui, screen: &str, x: &plan::Problem) -> Result<bool, Go> {
+        let says = s::sentence(Clean::line(x.says.as_deref().unwrap_or(&x.text), cap::PROBLEM).as_str());
+        let needed: Vec<String> = x
+            .vg_needed
+            .iter()
+            .filter_map(|g| Some(s::vg_needed(&vg_on(g), Clean::line(g.why.as_deref()?, cap::LINE).as_str())))
+            .collect();
+        let i = if x.leave_out_vg.len() > 1 {
+            let item = |w: &plan::VgWay| {
+                let each: Vec<String> = w.groups.iter().map(|g| s::vg_row(&vg_on(g), Clean::line(&g.uuid, 64).as_str())).collect();
+                let mounts: Vec<String> = w.mounts.iter().map(|m| Clean::line(m, 64).as_str().to_string()).collect();
+                let row = format!("{}\n{}", each.join("\n"), s::vg_row_mounts(&mounts));
+                (Clean::text(&row, cap::PROBLEM), Clean::default())
+            };
+            let items = x.leave_out_vg.iter().map(item).collect();
+            let mut m = Menu::new(Chrome::ours(screen, s::WHICH_VG_TITLE), Clean::text(&format!("{says}\n\n{}", s::WHICH_VG), 2 * cap::PROBLEM), items);
+            m.buttons = vec![Button::back()];
+            match ui.menu(&m) {
+                Answer::Ok(i) if i < x.leave_out_vg.len() => i,
+                Answer::Ok(_) | Answer::Back => return Ok(false),
+                a => return Err(Go::of(a)),
+            }
+        } else {
+            0
+        };
+        let Some(way) = x.leave_out_vg.get(i) else { return Ok(false) };
+        let missing = clauses(&way.missing);
+        let text = s::leave_out_vg(&says, &needed, &missing, way.groups.len() > 1);
+        let mut q = Question::new(Chrome::ours(screen, s::LEAVE_OUT_VG_TITLE), Clean::text(&text, NAMES_MAX + 2 * cap::PROBLEM));
+        q.yes = o(s::BTN_LEAVE_OUT);
+        q.no = o(s::BTN_DONT);
+        q.no_first = true;
+        q.esc_no = true;
+        match ui.yes_no(&q) {
+            Answer::Ok(true) => {
+                self.leave_out_vg.push(way.clone());
+                self.forget_accepted();
+                Ok(true)
+            }
+            Answer::Ok(false) | Answer::Back => Ok(false),
+            a => Err(Go::of(a)),
+        }
+    }
+
+    /// A volume group was left out on Review.  The status read before was of a
+    /// restore with it: read again, and Resume asks again where a restore was
+    /// begun.
+    fn status_again(&mut self, ui: &mut dyn Ui) -> Go {
+        let Some(l) = self.full_load(Stage::Status, false) else { return Go::Back };
+        match self.status_run(ui, &l) {
+            Ok(st) => self.status = Some(st),
+            Err(g) => return g,
+        }
+        self.resume = None;
+        if self.status.as_ref().is_some_and(plan::Status::work_found) {
+            return Go::Swap(Step::Resume);
+        }
+        Go::Stay
     }
 
     /// A disk `--only-disk` leaves alone that the plan would still touch

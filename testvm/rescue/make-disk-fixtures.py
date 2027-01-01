@@ -41,6 +41,9 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
   app-lovelace-leave-out  lovelace, its sdb holding none of the backup
                      (disk_not_in_backup, audit 2026-12-14 A6) until
                      --leave-out-disk sdb: Disks asks, Review's problem too
+  app-lovelace-leave-out-vg  lovelace, with a volume group that LVM can't make
+                     again (unsupported's leave_out_vg) until --leave-out-vg
+                     archive: Disks asks, Review's problem too
   app-lovelace-only-copy  app-lovelace, its Review plan refused for sdb2,
                      mounted nowhere at dump time and its only copy on the
                      WD Red (only_copy, audit 2026-12-14 A27), and for sda4,
@@ -201,7 +204,7 @@ def sha(n):
     return ("%064x" % (0x51d0 + n))
 
 
-def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=(), only=None, wiped=False, leave=(), luks=()):
+def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, removable=False, empty=(), only=None, wiped=False, leave=(), luks=(), leave_vg=()):
     """A load argv as holt_args.rs builds it.  STAGE: plan, status, or a
     writing run's: close (--through close), only-STAGE (--only STAGE);
     COMMIT adds --expect-plan and --commit, as Load::run_of does.  ONLY:
@@ -241,6 +244,8 @@ def load(stage, keys=(), maps=(), erase=0, fit=None, reformat=(), commit=False, 
         a += ["--accept-luks-defaults", d]
     for d in leave:
         a += ["--leave-out-disk", d]
+    for g in leave_vg:
+        a += ["--leave-out-vg", g]
     if removable:
         a += ["--removable", "--no-nvram"]
     if commit:
@@ -1841,6 +1846,64 @@ def lovelace_leave_out():
                 "(disk_not_in_backup, audit 2026-12-14 A6) until --leave-out-disk sdb.\n")
 
 
+# The refusal of a volume group that LVM can't make again (the user,
+# 2027-01-01; holt-json.md's unsupported with leave_out_vg; unseen.rs's and
+# leftvg.rs's texts), hand-set on lovelace: an exported group on sdb3.
+ARCHIVE = {"name": "archive", "uuid": "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff", "on": ["sdb3"]}
+ARCHIVE_SAYS = "volume group archive was exported (vgexport) when the dump was made, and LVM activates no volume of such a group"
+ARCHIVE_GONE = {
+    "volumes": ["archive/media", "archive/old"], "mounts": ["/srv/media"],
+    "missing": ["volume group archive (UUID Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff, on sdb3) isn't made, so these are missing: its volumes archive/media and archive/old, what was mounted at /srv/media",
+                "sdb3 is made and left blank",
+                "the backup has no files of /srv/media",
+                "the backup has nothing of archive/media and archive/old",
+                "the restored system's line for /srv/media gets nofail, so that it starts without it"]}
+VG_EXPORTED = {"code": "unsupported",
+               "text": ARCHIVE_SAYS + ": the restore would stop there with the disks wiped; import it on the source (vgimport archive, then vgchange --activate y archive), then dump and back up again; or, if the source is gone, give load --leave-out-vg archive to restore everything but that group",
+               "vg": "archive", "why": "exported", "says": ARCHIVE_SAYS,
+               "leave_out_vg": [dict({"vgs": ["archive"], "groups": [ARCHIVE]}, **ARCHIVE_GONE)], "needed": []}
+VG_LEFT_OUT = dict({"code": "vg_left_out", "text": "--leave-out-vg: WARNING: " + "; ".join(ARCHIVE_GONE["missing"])}, **ARCHIVE, **ARCHIVE_GONE)
+
+
+def lovelace_leave_out_vg():
+    """app-lovelace-leave-out-vg: lovelace with a volume group on sdb3 that LVM
+    can't make again, until --leave-out-vg archive: Disks asks first; Yes plans
+    with the option (its note says what is missing), No goes on with the group,
+    and Review's plan, refused, offers it again."""
+    scen = "app-lovelace-leave-out-vg"
+    fresh(scen)
+    stick(scen)
+    cands = json.loads(json.dumps([CT1000, WDRED_HERE, KINGSTON, STICK]))
+    keys = ("cryptroot", "cryptsrv")
+    n = [10]
+
+    def w(argv, doc):
+        write(scen, "%02d" % n[0], argv, doc)
+        n[0] += 1
+    red = {"sdb": (WDRED_HERE, "serial")}
+    one = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "serial")}
+    both = {"sda": (CT1000, "map"), "sdb": (WDRED_HERE, "map")}
+    maps = [("sda", CT), ("sdb", WD)]
+    # Without the option, then with it: the same restore, refused or not.
+    for vgs in ((), ("archive",)):
+        problems = () if vgs else [VG_EXPORTED]
+
+        def doc(*a, **k):
+            d = plan(cands, *a, extra_problems=problems, **k)
+            if vgs:
+                d["notes"].append(dict(VG_LEFT_OUT))
+            return d
+        w(load("plan", leave_vg=vgs), doc(red))
+        w(load("plan", maps=maps[:1], erase=1, leave_vg=vgs), doc(one, maps=[1]))
+        w(load("plan", maps=maps, erase=2, leave_vg=vgs), doc(both, maps=[1, 2]))
+        for k in ((), keys):
+            w(load("status", k, maps, leave_vg=vgs), STATUS_FRESH)
+        w(load("plan", keys, maps, 2, only=True, leave_vg=vgs), doc(both, maps=[1, 2], keys_given=True, only=True))
+    with open(os.path.join(SC, scen, "README"), "w") as f:
+        f.write("Hand-written by ../../make-disk-fixtures.py: lovelace, with an exported volume group\n"
+                "on sdb3 (holt-json.md's unsupported with leave_out_vg) until --leave-out-vg archive.\n")
+
+
 def unread(lvs):
     def edit(doc):
         for lv in lvs:
@@ -2027,6 +2090,7 @@ if __name__ == "__main__":
     lovelace("app-lovelace-bystander", review=bystander_touched)
     lovelace_empty()
     lovelace_leave_out()
+    lovelace_leave_out_vg()
     lovelace_only_copy()
     lovelace("app-lovelace-root-unrecognised", review=refused([ROOT_UNRECOGNISED]))
     lovelace_stale_pool()

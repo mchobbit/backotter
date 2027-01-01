@@ -138,6 +138,10 @@ pub struct Load {
     /// nothing erased or written for them, on every plan and run after the
     /// yes (bko-holt needs it on each stage).
     pub leave_out_disk: Vec<String>,
+    /// `--leave-out-vg NAME|UUID`: the volume groups that LVM can't make or
+    /// activate again and that the user agreed to leave out: on every plan and
+    /// run after the yes, as above.
+    pub leave_out_vg: Vec<String>,
     /// `--removable --no-nvram` (Failure's "install without an entry").
     pub removable: bool,
     /// What the caller asks for: in a dry run it is never passed.
@@ -168,6 +172,7 @@ impl Load {
             accept_empty: Vec::new(),
             accept_luks_defaults: Vec::new(),
             leave_out_disk: Vec::new(),
+            leave_out_vg: Vec::new(),
             removable: false,
             commit: false,
         }
@@ -386,6 +391,9 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
             for d in &l.leave_out_disk {
                 v.extend([os("--leave-out-disk"), os(d)]);
             }
+            for g in &l.leave_out_vg {
+                v.extend([os("--leave-out-vg"), os(g)]);
+            }
             if l.removable {
                 v.extend([os("--removable"), os("--no-nvram")]);
             }
@@ -405,10 +413,11 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
 /// arguments `argv` makes of CMD need, beyond what every bko-holt that
 /// passes `api` takes: a bko-holt without one refuses the flag as an
 /// unknown argument (holt-json.md's open question 50).  `--accept-empty`,
-/// `--accept-luks-defaults`, `--leave-out-disk` and `--only open` are left
-/// out: they are passed only for bko-holt's own `lv_unread`, `luks_unread`
-/// and `disk_not_in_backup` problems (`--accept-empty`'s others too) and
-/// status's `resume.stages`, which a bko-holt without them never writes.
+/// `--accept-luks-defaults`, `--leave-out-disk`, `--leave-out-vg` and
+/// `--only open` are left out: they are passed only for bko-holt's own
+/// `lv_unread`, `luks_unread` and `disk_not_in_backup` problems
+/// (`--accept-empty`'s others too), a problem's `leave_out_vg` and status's
+/// `resume.stages`, which a bko-holt without them never writes.
 ///
 /// The user is told of the first one lacking, so their order counts.
 pub fn needs(cmd: &HoltCmd, dry_run: bool) -> Vec<&'static str> {
@@ -522,6 +531,7 @@ mod tests {
             accept_empty: vec!["pve/vm-101-disk-0".into(), "pve/vm-102-disk-0".into()],
             accept_luks_defaults: vec!["sda3".into(), "sdb3".into()],
             leave_out_disk: vec!["vdb".into(), "mmcblk0".into()],
+            leave_out_vg: vec!["vg0".into(), "Hc7n2m-aaaa".into()],
             removable: true,
             commit: true,
         }
@@ -536,7 +546,8 @@ mod tests {
         --fit sda=5 --fit sdb=fill --fit sdc=fill-lv --reformat /srv=xfs --reformat /home=ext4 \
         --accept-empty pve/vm-101-disk-0 --accept-empty pve/vm-102-disk-0 \
         --accept-luks-defaults sda3 --accept-luks-defaults sdb3 \
-        --leave-out-disk vdb --leave-out-disk mmcblk0 --removable --no-nvram";
+        --leave-out-disk vdb --leave-out-disk mmcblk0 \
+        --leave-out-vg vg0 --leave-out-vg Hc7n2m-aaaa --removable --no-nvram";
 
     /// Every stage a run is made with: Start again's close and partition
     /// too.
@@ -810,6 +821,30 @@ mod tests {
             ..plan()
         };
         let left_out = "--leave-out-disk vdb --leave-out-disk mmcblk0";
+        check_load(
+            &review,
+            false,
+            &format!("load /r/layout.json --json --through plan {left_out}"),
+        );
+        for (stage, words) in stages() {
+            check_load(
+                &review.run_of(stage, "cdcd"),
+                false,
+                &format!(
+                    "load /r/layout.json --json {words} --expect-plan cdcd {left_out} --commit"
+                ),
+            );
+        }
+    }
+
+    /// The same for a volume group left out (`--leave-out-vg`).
+    #[test]
+    fn a_volume_group_left_out_is_named_on_every_load() {
+        let review = Load {
+            leave_out_vg: vec!["vg0".into(), "Hc7n2m-aaaa".into()],
+            ..plan()
+        };
+        let left_out = "--leave-out-vg vg0 --leave-out-vg Hc7n2m-aaaa";
         check_load(
             &review,
             false,

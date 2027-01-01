@@ -334,6 +334,8 @@ impl App {
         l.accept_empty = self.accept_empty.clone();
         l.accept_luks_defaults = self.accept_luks_defaults.clone();
         l.leave_out_disk = self.leave_out.clone();
+        let vgs = self.leave_out_vg.iter().flat_map(|w| &w.vgs);
+        l.leave_out_vg = vgs.cloned().collect();
         Some(l)
     }
 
@@ -574,11 +576,51 @@ impl App {
         let p = self.plan_run(ui, &l, s::PLANNING)?;
         // The question names the old disks from it.
         self.plan = Some(p.clone());
-        if self.leaves_out_more(ui, &p)? {
+        if self.leaves_out_more(ui, &p)?
+            || self.takes_vg_back(&p)
+            || self.leaves_out_a_vg(ui, &p)?
+        {
             // Planned again without them.
             return Err(Go::Stay);
         }
         Ok(p)
+    }
+
+    /// The volume groups that LVM can't make or activate again, where
+    /// bko-holt can restore everything else: asked about once here, No the
+    /// default.  True: left out, so plan P is out of date.
+    fn leaves_out_a_vg(&mut self, ui: &mut dyn Ui, p: &Plan) -> Result<bool, Go> {
+        let Some(x) = p.vg_to_leave_out() else {
+            return Ok(false);
+        };
+        let name = x.vg.clone().unwrap_or_default();
+        if self.leave_out_vg_asked.contains(&name) {
+            return Ok(false);
+        }
+        self.leave_out_vg_asked.push(name);
+        self.leave_out_vg_question(ui, s::SCR_DISKS, x)
+    }
+
+    /// A volume group left out that bko-holt can make after all, as the disks
+    /// chosen since have the room for it: back in.  True: plan P is out of
+    /// date.
+    pub(crate) fn takes_vg_back(&mut self, p: &Plan) -> bool {
+        let names = |x: &super::plan::Problem, w: &super::plan::VgWay| {
+            let it = [&x.vg, &x.uuid];
+            let mut own = w.vgs.iter().chain(w.groups.iter().map(|g| &g.uuid));
+            x.code == "other" && own.any(|n| it.contains(&&Some(n.clone())))
+        };
+        let back = self
+            .leave_out_vg
+            .iter()
+            .position(|w| p.problems.iter().any(|x| names(x, w)));
+        let Some(back) = back else { return false };
+        let way = self.leave_out_vg.remove(back);
+        let name = way.groups.first().map_or("", |g| g.name.as_str());
+        self.leave_out_vg_asked.retain(|n| n != name);
+        self.disks_notice = Some(s::vg_back_in(&line(name, cap::LINE)));
+        self.serials.clear();
+        true
     }
 
     /// The old disks that hold none of the backup (audit 2026-12-14 A6):
@@ -609,6 +651,8 @@ impl App {
             Ok(true) => {}
             Ok(false) => {
                 self.leave_out.retain(|x| x != src);
+                // (The answer was for a layout without that disk.)
+                self.forget_vgs();
                 self.serials.clear();
             }
             Err(g) => return g,

@@ -394,6 +394,11 @@ pub struct App {
     /// The old disks Disks has asked about (yes or no): asked once there;
     /// Review's problem and the disk's own row ask again.
     pub(crate) leave_out_asked: Vec<String>,
+    /// The volume groups that LVM can't make or activate again, and that the
+    /// user agreed to leave out (`--leave-out-vg`).
+    pub(crate) leave_out_vg: Vec<plan::VgWay>,
+    /// The names of those Disks has asked about, as `leave_out_asked`.
+    pub(crate) leave_out_vg_asked: Vec<String>,
     /// What `status --json` found on the disks mapped.
     pub(crate) status: Option<plan::Status>,
     /// Resume's answer: Some(true) Go on, Some(false) Start again.
@@ -553,6 +558,8 @@ impl App {
             leave_out: Vec::new(),
             leave_out_images: Vec::new(),
             leave_out_asked: Vec::new(),
+            leave_out_vg: Vec::new(),
+            leave_out_vg_asked: Vec::new(),
             status: None,
             resume: None,
             pass_round: None,
@@ -983,6 +990,8 @@ impl App {
         self.leave_out.clear();
         self.leave_out_images.clear();
         self.leave_out_asked.clear();
+        self.leave_out_vg.clear();
+        self.leave_out_vg_asked.clear();
         self.status = None;
         self.resume = None;
         self.pass_round = None;

@@ -576,7 +576,7 @@ live on.
   Each refusal says what to do on the source before a new dump: `vgimport`,
   `vgrename`, or `pvresize`.  It names `--leave-out-disk` too where load
   takes that.  If the source is gone, `--leave-out-vg` restores everything
-  but the group; the refusal gives the words to type, or says why the system
+  but the group, and the rescue stick's menus offer it; the refusal gives the words to type, or says why the system
   can't do without the group ("Command line" below).
   `dump` warns of each such group, by the same rule (`unseen.rs`
   `refusals`), while the source can still be corrected ("What dump must

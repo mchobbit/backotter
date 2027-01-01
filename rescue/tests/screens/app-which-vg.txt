@@ -1,0 +1,78 @@
+ BackOtter rescue                                                          Disks
+                                                                                
+                                                                                
+  ┌────────────────────────── Which volume group? ───────────────────────────┐  
+  │                                                                          │  
+  │ The source has 2 volume groups named vg0.                                │  
+  │                                                                          │  
+  │ Everything else can be restored if one is left out.  Which one?  You are │  
+  │ asked once more before it is.                                            │  
+  │                                                                          │  
+  │  ┌────────────────────────────────────────────────────────────────────┐  │  
+  │  │ Leave out the one on sdb1                                          │  │  
+  │  │   UUID UUID-A                                                      │  │  
+  │  │   mounted at /srv                                                  │  │  
+  │  │ Leave out the one on sdc1                                          │  │  
+  │  │   UUID UUID-B                                                      │  │  
+  │  │   nothing of it was mounted                                        │  │  
+  │  └────────────────────────────────────────────────────────────────────┘  │  
+  │                                                                          │  
+  │                                <  Back  >                                │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+ Arrows: move | Tab: next | Enter: Back | Esc: back                             
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDdddddsb
+bbdddddDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDdddddsb
+bbdddddDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDdddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                          Disks
+                                                                                
+                                                                                
+  +-------------------------- Which volume group? ---------------------------+  
+  |                                                                          |  
+  | The source has 2 volume groups named vg0.                                |  
+  |                                                                          |  
+  | Everything else can be restored if one is left out.  Which one?  You are |  
+  | asked once more before it is.                                            |  
+  |                                                                          |  
+  |  +--------------------------------------------------------------------+  |  
+  |  | Leave out the one on sdb1                                          |  |  
+  |  |   UUID UUID-A                                                      |  |  
+  |  |   mounted at /srv                                                  |  |  
+  |  | Leave out the one on sdc1                                          |  |  
+  |  |   UUID UUID-B                                                      |  |  
+  |  |   nothing of it was mounted                                        |  |  
+  |  +--------------------------------------------------------------------+  |  
+  |                                                                          |  
+  |                                <  Back  >                                |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+ Arrows: move | Tab: next | Enter: Back | Esc: back                             

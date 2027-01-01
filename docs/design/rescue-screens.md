@@ -2561,6 +2561,37 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   problem has the same fix, < Leave the disk out >, asking the same;
   Review then plans again and lists it under Changes.  Another snapshot
   or machine asks again.
+- `unsupported` with `leave_out_vg` (the user, 2027-01-01): a volume group
+  that LVM can't make or activate again (an exported one, one of two with the
+  same name, one with a PV bigger than its device), where everything else can
+  be restored.  bko-rescue offers only what is in that field; it never decides
+  which groups are fit.
+  - Disks asks once, when its first plan has it ("Leave a volume group out?",
+    the focus on No, Esc no): bko-holt's reason (`says`) and each thing that is
+    missing without the group (`missing`).  With several ways (two groups with
+    one name) a list comes first ("Which volume group?": each one's devices,
+    UUID and mounts; Back leaves none out), then the question about that one.
+  - A yes passes `--leave-out-vg` with the way's `vgs` on every load from then
+    on: the plans, the status, and the run, one gone on with after a restart of
+    the computer too.  It answers nothing else.  What was accepted before is
+    asked again, and the serials are typed as ever.
+  - With No the restore can't start: Review has the problem, and its fix, < Leave the
+    group out >, asks the same.  After a yes there the status is read again,
+    and a restore that was begun is asked about again (Resume offer).
+  - A group that the restored system needs (`needed`) is never offered: the
+    help says so, and bko-holt's text says why.
+  - Review's Changes and Done say what is missing, from the plan's
+    `vg_left_out` note.  Where that doesn't fit Done's box, it has one line and
+    < Missing >, which shows it all.
+  - If another disk is chosen and bko-holt can make the group after all, it is
+    back in, and Disks says so.  Another snapshot or machine asks again.
+  - What the group's own disk still holds of it is an `only_copy` with `vg`:
+    its question says that the restore erases it and makes nothing there.
+  - A bko-rescue that only looks on at another one's restore ("A restore
+    another bko-rescue still runs") has no plan, so its Done doesn't say it;
+    bko-holt's close writes it to the log.
+  - The same program runs on every rescue stick, so Linux, BSD, illumos and
+    Haiku don't differ here.  It comes with the next images.
 - `raw_image_missing`: a plan problem, the snapshot lacks an image the plan
   needs.  With an `lv` (2026-12-22: a raw volume the backup hasn't): the
   fix `lv_unread` has, saying that the volume isn't in the backup, that

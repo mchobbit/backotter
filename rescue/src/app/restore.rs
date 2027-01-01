@@ -86,6 +86,7 @@ pub(crate) const B_FIRST: usize = 74;
 pub(crate) const B_WARNINGS: usize = 75;
 pub(crate) const B_LOOK: usize = 76;
 pub(crate) const B_TO_DO: usize = 77;
+pub(crate) const B_MISSING: usize = 78;
 
 /// The most of the events file read at each look (rescue-tui.md: the
 /// follower reads 4 MiB a tick).
@@ -1807,6 +1808,16 @@ impl App {
             head.push_str("\n\n");
         }
         let boot = self.boot_areas_again();
+        let vgs = self.vgs_missing();
+        let mut left_out = String::new();
+        if !vgs.is_empty() {
+            left_out.push_str(s::VGS_MISSING);
+            for g in &vgs {
+                left_out.push('\n');
+                left_out.push_str(&g.1);
+            }
+            left_out.push_str("\n\n");
+        }
         let mut to_do = String::new();
         if !boot.is_empty() {
             to_do.push_str(s::BOOT_AREAS_AGAIN);
@@ -1829,13 +1840,20 @@ impl App {
         let tail = s::remove_stick(&host);
         let words = self.log_words(false);
         let build = |to_do: &str| self.end_text(full, &rows, &words, |log| format!("{head}{to_do}{last}{log}\n\n{tail}"));
-        let (mut text, mut way) = build(&to_do);
+        let (mut text, mut way) = build(&format!("{left_out}{to_do}"));
         // Too long for the box with any of the log's words, and the warnings
         // only counted: a line in their place, and a button that shows them.
-        let short = full && !boot.is_empty() && !fits(&text);
+        let short = full && !(boot.is_empty() && vgs.is_empty()) && !fits(&text);
         if short {
+            let mut brief = String::new();
+            if let Some((name, _)) = vgs.first() {
+                brief.push_str(&format!("{}\n\n", s::vgs_missing_short(name, vgs.len() - 1)));
+            }
             let first = self.accept_empty_boot.iter().find(|b| b.1.is_some()).map(|b| Clean::line(&b.0, cap::LINE));
-            (text, way) = build(&format!("{}\n\n", s::boot_areas_short(first.as_ref().map_or("", Clean::as_str), boot.len() - 1)));
+            if let Some(first) = &first {
+                brief.push_str(&format!("{}\n\n", s::boot_areas_short(first.as_str(), boot.len() - 1)));
+            }
+            (text, way) = build(&brief);
         }
         let title = if missing > 0 { s::done_title_missing(&host) } else { s::done_title(&host) };
         let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&title, cap::LINE)), text);
@@ -1843,15 +1861,19 @@ impl App {
         if missing > 0 {
             m.buttons.insert(1, Button::other(s::BTN_TRY_AGAIN, None, B_TRY));
         }
-        if short {
+        if short && !boot.is_empty() {
             m.buttons.insert(1, Button::other(s::BTN_TO_DO, None, B_TO_DO));
+        }
+        if short && !vgs.is_empty() {
+            m.buttons.insert(1, Button::other(s::BTN_MISSING, None, B_MISSING));
         }
         m.chrome.keys = Some(o(s::DONE_KEYS));
         loop {
             match self.end_message(ui, &mut m, &way) {
-                Answer::Button(B_TO_DO) => {
-                    let lines = crate::text::wrap(&Clean::text(to_do.trim_end(), cap::PROBLEM * 2), usize::from(crate::widgets::TEXT_W));
-                    let mut v = TextView::new(Chrome::ours(s::SCR_DONE, s::TO_DO_TITLE), lines);
+                Answer::Button(b @ (B_TO_DO | B_MISSING)) => {
+                    let (all, title) = if b == B_TO_DO { (&to_do, s::TO_DO_TITLE) } else { (&left_out, s::MISSING_TITLE) };
+                    let lines = crate::text::wrap(&Clean::text(all.trim_end(), super::review::NAMES_MAX + cap::PROBLEM * 2), usize::from(crate::widgets::TEXT_W));
+                    let mut v = TextView::new(Chrome::ours(s::SCR_DONE, title), lines);
                     v.buttons.push(Button::back());
                     match ui.view(&v) {
                         Answer::Ok(()) | Answer::Back => {}
@@ -1928,6 +1950,14 @@ impl App {
             .iter()
             .filter_map(|(d, a)| Some(s::boot_area_again(Clean::line(d, cap::LINE).as_str(), Clean::line(a.as_deref()?, cap::PROBLEM).as_str())))
             .collect()
+    }
+
+    /// The volume groups left out, by the plan that was run: the name of each,
+    /// and what is missing with it.
+    fn vgs_missing(&self) -> Vec<(String, String)> {
+        let notes = self.plan.iter().flat_map(Plan::vgs_left_out);
+        let name = |n: &super::plan::Problem| Clean::line(n.name.as_deref().unwrap_or_default(), cap::LINE).as_str().to_string();
+        notes.map(|n| (name(n), super::review::vg_left_out(n))).collect()
     }
 
     /// "After the first start": the tokens to enrol again, the

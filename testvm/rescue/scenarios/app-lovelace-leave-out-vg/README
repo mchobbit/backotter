@@ -1,0 +1,2 @@
+Hand-written by ../../make-disk-fixtures.py: lovelace, with an exported volume group
+on sdb3 (holt-json.md's unsupported with leave_out_vg) until --leave-out-vg archive.

@@ -8499,6 +8499,9 @@ Built 2026-12-07 (RT10N_FIX).
       `--accept-luks-defaults` only for its `luks_unread` problem.
     - `--leave-out-disk`: only for bko-holt's own `disk_not_in_backup`
       problem, and an `only_copy` with `disks`, not for `unsupported` with `disk` (coded 2026-12-18; the flag is older, 2026-12-03).
+    - `--leave-out-vg`: only for what an `unsupported` problem has in its
+      `leave_out_vg`, which only a bko-holt that takes the flag writes
+      (2027-01-01).
     - Not covered before: load's `--only-disk` (3997e3e5, 2026-12-05,
       after `snapshot_layout` and before `open_stage`), passed on every
       plan from Review on, dry runs too; `--wipe-secret` (e6ad44ee,

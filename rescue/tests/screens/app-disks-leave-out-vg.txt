@@ -1,0 +1,78 @@
+ BackOtter rescue                                                          Disks
+  ┌─────────────────────── Leave a volume group out? ────────────────────────┐  
+  │                                                                          │  
+  │ Volume group archive was exported (vgexport) when the dump was made, and │  
+  │ LVM activates no volume of such a group.  So the restore can't go on     │  
+  │ with that group.                                                         │  
+  │                                                                          │  
+  │ Everything else can be restored.  Without that group:                    │  
+  │ - volume group archive (UUID Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff, on  │  
+  │ sdb3) isn't made, so these are missing: its volumes archive/media and    │  
+  │ archive/old, what was mounted at /srv/media                              │  
+  │ - sdb3 is made and left blank                                            │  
+  │ - the backup has no files of /srv/media                                  │  
+  │ - the backup has nothing of archive/media and archive/old                │  
+  │ - the restored system's line for /srv/media gets nofail, so that it      │  
+  │ starts without it                                                        │  
+  │                                                                          │  
+  │ If you still have the old system, answer No, put that group right there  │  
+  │ and back up again.  With No, nothing is written here.                    │  
+  │ v more below                                                             │  
+  │                                                                          │  
+  │                      < Yes, leave out >    <  No  >                      │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+ Arrows: text and buttons | Enter: No | Esc: no                                 
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddddddddddddddddddddddDDDDDDDDdddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbssssssssssssssssssssssssssssssssb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                          Disks
+  +----------------------- Leave a volume group out? ------------------------+  
+  |                                                                          |  
+  | Volume group archive was exported (vgexport) when the dump was made, and |  
+  | LVM activates no volume of such a group.  So the restore can't go on     |  
+  | with that group.                                                         |  
+  |                                                                          |  
+  | Everything else can be restored.  Without that group:                    |  
+  | - volume group archive (UUID Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff, on  |  
+  | sdb3) isn't made, so these are missing: its volumes archive/media and    |  
+  | archive/old, what was mounted at /srv/media                              |  
+  | - sdb3 is made and left blank                                            |  
+  | - the backup has no files of /srv/media                                  |  
+  | - the backup has nothing of archive/media and archive/old                |  
+  | - the restored system's line for /srv/media gets nofail, so that it      |  
+  | starts without it                                                        |  
+  |                                                                          |  
+  | If you still have the old system, answer No, put that group right there  |  
+  | and back up again.  With No, nothing is written here.                    |  
+  | v more below                                                             |  
+  |                                                                          |  
+  |                      < Yes, leave out >    <  No  >                      |  
+  +--------------------------------------------------------------------------+  
+ Arrows: text and buttons | Enter: No | Esc: no                                 

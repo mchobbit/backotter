@@ -130,7 +130,7 @@ SOURCE_DATE_EPOCH, when set, fixes the report's timestamp.
 /// under `BKO_HOLT_NO_COMMIT` they refuse to run at all (load never runs them
 /// without --commit, which the variable refuses, so only a bug or a hand
 /// would).
-const WRITING_HELPERS: [&str; 18] = [
+const WRITING_HELPERS: [&str; 19] = [
     "snapcore-boot-areas",
     "boot-areas",
     "md-lbs",
@@ -144,6 +144,7 @@ const WRITING_HELPERS: [&str; 18] = [
     "write-table",
     "rewrite",
     "fat-set",
+    "ufs-id",
     bko_holt::load::snapshots::VERB,
     "log-copy",
     "atimes-back",
@@ -162,13 +163,15 @@ const DUMP_VALUE_FLAGS: &[&str] = &[
 ];
 
 fn main() -> ExitCode {
+    // autorewritten
     // std::env::args() would panic on an argument that isn't UTF-8.
-    let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let args: Vec<String> = given
-        .iter()
-        .filter_map(|a| a.to_str().map(str::to_string))
+    let given: Vec<_> = std::env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
         .collect();
-    if let Some(i) = given.iter().position(|a| a.to_str().is_none()) {
+    let odd = given.iter().position(Result::is_err);
+    let args: Vec<String> = given.into_iter().flatten().collect();
+    if let Some(i) = odd {
         return not_utf8(i + 1, &args);
     }
     let code = command(&args);
@@ -191,25 +194,26 @@ fn main() -> ExitCode {
 /// stick call for a reboot over disks that are closed).  `source open`'s
 /// isn't one: what it opened is only in its text.
 fn tells_what_it_did(args: &[String]) -> bool {
-    let Some(cmd) = args.first().map(String::as_str) else {
+    // autorewritten
+    let Some((cmd, rest)) = args.split_first() else {
         return false;
     };
-    let has = |f: &str| args.iter().any(|a| a == f);
+    let has = |flag: &str| rest.iter().any(|a| a == flag);
     if has("--help") || has("-h") {
         return false;
     }
-    WRITING_HELPERS.contains(&cmd)
-        || matches!(
-            cmd,
-            "recovery-key-file" | "recovery-words" | "luks-headers" | "snapshot-layout"
-        )
-        || cmd == "source" && args.get(1).is_some_and(|a| a == "close")
-        || cmd == "stick" && (has("--copy") || has("--boot-default"))
+    match cmd.as_str() {
+        "recovery-key-file" | "recovery-words" | "luks-headers" | "snapshot-layout" => true,
+        "source" => rest.first().is_some_and(|a| a == "close"),
+        "stick" => has("--copy") || has("--boot-default"),
+        cmd => WRITING_HELPERS.contains(&cmd),
+    }
 }
 
 /// Argument N isn't UTF-8; READABLE are those that are.  It isn't quoted:
 /// it may hold a repository's password.
 fn not_utf8(n: usize, readable: &[String]) -> ExitCode {
+    // autoreviewed: original kept
     let line = format!(
         "bko-holt: argument {n} isn't UTF-8 text, which bko-holt can't take: give a file by a path in UTF-8, such as a symbolic link to it"
     );
@@ -220,31 +224,19 @@ fn not_utf8(n: usize, readable: &[String]) -> ExitCode {
     ExitCode::from(2)
 }
 
+/// Runs the command ARGS names: its exit status.
 fn command(args: &[String]) -> ExitCode {
-    if let Some(h) = args
-        .first()
-        .filter(|a| WRITING_HELPERS.contains(&a.as_str()))
+    // autorewritten
+    if let Some(verb) = args.first()
+        && WRITING_HELPERS.contains(&verb.as_str())
+        && jsonout::no_commit().is_some()
     {
-        if jsonout::no_commit().is_some() {
-            eprintln!("{}", jsonout::helper_refusal(h));
-            return ExitCode::from(2);
-        }
+        eprintln!("{}", jsonout::helper_refusal(verb));
+        return ExitCode::from(2);
     }
     match args.first().map(String::as_str) {
         Some("dump") => dump(&args[1..]),
-        Some("load") => {
-            let code = bko_holt::load::main(&args[1..]);
-            if matches!(
-                code,
-                bko_holt::load::EXIT_FAILED
-                    | bko_holt::load::EXIT_SNAPSHOTS
-                    | bko_holt::load::EXIT_UNSUPPORTED
-                    | bko_holt::load::EXIT_PANIC
-            ) {
-                eprint!("{}", report_hint());
-            }
-            ExitCode::from(code)
-        }
+        Some("load") => load(&args[1..]),
         Some("report-bug") => bko_holt::bugreport::main(&args[1..]),
         Some("recovery-key-file") => {
             ExitCode::from(bko_holt::snapcore::recovery_key_main(&args[1..]))
@@ -280,6 +272,7 @@ fn command(args: &[String]) -> ExitCode {
         Some("rawpart-stage") => ExitCode::from(bko_holt::rawpart::main(&args[1..])),
         Some("write-table") => ExitCode::from(bko_holt::load::writetable::main(&args[1..])),
         Some("rewrite") => ExitCode::from(bko_holt::load::rewrite::main(&args[1..])),
+        Some("ufs-id") => ExitCode::from(bko_holt::load::ufsid::main(&args[1..])),
         Some("fat-set") => ExitCode::from(bko_holt::load::fatset::main(&args[1..])),
         Some(bko_holt::load::snapshots::VERB) => {
             ExitCode::from(bko_holt::load::snapshots::main(&args[1..]))
@@ -309,32 +302,7 @@ fn command(args: &[String]) -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        // `--version --json` (or -V --json): which documents and schemas
-        // this bko-holt speaks (J1).  An older one prints its text line to
-        // this too, which bko-rescue reads as "too old".
-        Some("-V" | "--version") if args.get(1).is_some_and(|a| jsonout::is_json_flag(a)) => {
-            let flag = &args[1];
-            match jsonout::check_schema(flag) {
-                Ok(()) => {
-                    jsonout::write_stdout(&jsonout::api_doc());
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    let line = format!("bko-holt: {e}");
-                    jsonout::write_stdout(&jsonout::error_doc(
-                        2,
-                        jsonout::ErrorCode::SchemaUnknown,
-                        &line,
-                    ));
-                    eprintln!("{line}");
-                    ExitCode::from(2)
-                }
-            }
-        }
-        Some("-V" | "--version") => {
-            println!("bko-holt {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
+        Some("-V" | "--version") => version(&args[1..]),
         Some("--license") => {
             print!("{LICENSE}");
             ExitCode::SUCCESS
@@ -350,6 +318,40 @@ fn command(args: &[String]) -> ExitCode {
     }
 }
 
+/// `load`, and after a failure that may be a bug, how to report it.
+fn load(args: &[String]) -> ExitCode {
+    // autorewritten
+    use bko_holt::load::{EXIT_FAILED, EXIT_PANIC, EXIT_SNAPSHOTS, EXIT_UNSUPPORTED};
+    let code = bko_holt::load::main(args);
+    if matches!(
+        code,
+        EXIT_FAILED | EXIT_SNAPSHOTS | EXIT_UNSUPPORTED | EXIT_PANIC
+    ) {
+        eprint!("{}", report_hint());
+    }
+    ExitCode::from(code)
+}
+
+/// `--version`, and `--version --json` (or -V --json): which documents and
+/// schemas this bko-holt speaks (J1).  An older one prints its text line to
+/// this too, which bko-rescue reads as "too old".
+fn version(args: &[String]) -> ExitCode {
+    // autorewritten
+    let Some(flag) = args.first().filter(|a| jsonout::is_json_flag(a)) else {
+        println!("bko-holt {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    };
+    if let Err(e) = jsonout::check_schema(flag) {
+        let line = format!("bko-holt: {e}");
+        let code = jsonout::ErrorCode::SchemaUnknown;
+        jsonout::write_stdout(&jsonout::error_doc(2, code, &line));
+        eprintln!("{line}");
+        return ExitCode::from(2);
+    }
+    jsonout::write_stdout(&jsonout::api_doc());
+    ExitCode::SUCCESS
+}
+
 /// After a fatal error: how to report it, if it's a bug.
 fn report_hint() -> String {
     format!(
@@ -359,6 +361,7 @@ fn report_hint() -> String {
 }
 
 fn dump(args: &[String]) -> ExitCode {
+    // autorewritten
     // dump writes JSON already: --json is refused, as a document; beside
     // --help, the help, which is for people.
     if let Some(flag) = jsonout::find_json_flag(args, DUMP_VALUE_FLAGS) {
@@ -376,6 +379,10 @@ fn dump(args: &[String]) -> ExitCode {
         eprintln!("{line}");
         return ExitCode::from(2);
     }
+    let misused = |why: &str| {
+        eprintln!("bko-holt dump: {why}\n\n{DUMP_USAGE}");
+        ExitCode::from(2)
+    };
     // cryptsetup's children hold keys, and a LUKS header's copy is in memory
     // (lukscopy.rs).
     bko_holt::sys::no_core_dumps();
@@ -393,25 +400,19 @@ fn dump(args: &[String]) -> ExitCode {
             "--keyboard-desktop" => keyboard_desktop = true,
             "--disk" => match args.next() {
                 Some(d) => disks.push(d.clone()),
-                None => {
-                    eprintln!("bko-holt dump: --disk needs a device\n\n{DUMP_USAGE}");
-                    return ExitCode::from(2);
-                }
+                None => return misused("--disk needs a device"),
             },
-            "--only-disk" | "--exclude-disk" => match args.next() {
-                Some(d) if a == "--only-disk" => only.push(d.clone()),
+            "--only-disk" => match args.next() {
+                Some(d) => only.push(d.clone()),
+                None => return misused("--only-disk needs a disk"),
+            },
+            "--exclude-disk" => match args.next() {
                 Some(d) => exclude.push(d.clone()),
-                None => {
-                    eprintln!("bko-holt dump: {a} needs a disk\n\n{DUMP_USAGE}");
-                    return ExitCode::from(2);
-                }
+                None => return misused("--exclude-disk needs a disk"),
             },
             "--keep-luks-header" => match args.next() {
                 Some(d) => luks.keep.push(d.clone()),
-                None => {
-                    eprintln!("bko-holt dump: --keep-luks-header needs a device\n\n{DUMP_USAGE}");
-                    return ExitCode::from(2);
-                }
+                None => return misused("--keep-luks-header needs a device"),
             },
             "--luks-header-dir" => match args.next() {
                 Some(d) if d.starts_with('/') => luks.dir = Some(d.clone()),
@@ -433,13 +434,10 @@ fn dump(args: &[String]) -> ExitCode {
                 print!("{DUMP_USAGE}");
                 return ExitCode::SUCCESS;
             }
-            other => {
-                eprintln!("bko-holt dump: unknown argument {other:?}\n\n{DUMP_USAGE}");
-                return ExitCode::from(2);
-            }
+            other => return misused(&format!("unknown argument {other:?}")),
         }
     }
-    let req = bko_holt::DumpRequest {
+    write_layout(&bko_holt::DumpRequest {
         no_sizes: false,
         compact,
         sysroot,
@@ -448,37 +446,20 @@ fn dump(args: &[String]) -> ExitCode {
         exclude,
         luks,
         keyboard_desktop,
-    };
-    // The whole dump but the parsing above and the write below
-    // (bko_holt::dump_layout, which bko-backup runs in-process too).
+    })
+}
+
+/// The whole dump but its arguments: the layout REQ asks for
+/// (`bko_holt::dump_layout`, which bko-backup runs in-process too) on
+/// standard output, and what there is to say on standard error.
+fn write_layout(req: &bko_holt::DumpRequest) -> ExitCode {
+    // autorewritten
     let mut warned = Vec::new();
-    let result = bko_holt::dump_layout_warned(&req, &mut warned);
-    // Also in the layout's "warnings": a person who runs dump sees them here,
-    // and a refused dump has no layout.
-    let warnings = || {
-        for w in &warned {
-            let w: String = bko_holt::redact::scrub_recovery_keys(w)
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            // The layout is written: a closed standard error is no failure.
-            let _ = writeln!(std::io::stderr(), "bko-holt dump: warning: {w}");
-        }
-    };
-    let text = match result {
-        Ok(t) => t,
+    let text = match bko_holt::dump_layout_warned(req, &mut warned) {
+        Ok(text) => text,
         Err(e) => {
-            warnings();
-            bko_holt::sys::end_if_stopped(&format!("bko-holt dump: {}", e.message));
-            if e.usage {
-                eprintln!("bko-holt dump: {}\n\n{DUMP_USAGE}", e.message);
-            } else {
-                eprintln!("bko-holt dump: {}", e.message);
-            }
-            if e.report_hint {
-                eprint!("{}", report_hint());
-            }
-            return ExitCode::from(e.code);
+            print_warnings(&warned);
+            return refused(&e);
         }
     };
     let mut out = std::io::stdout().lock();
@@ -486,6 +467,252 @@ fn dump(args: &[String]) -> ExitCode {
         print::keep(e); // told by main
         return ExitCode::from(1);
     }
-    warnings();
+    print_warnings(&warned);
     ExitCode::SUCCESS
+}
+
+/// What the dump warned of, on standard error.  Also in the layout's
+/// "warnings": a person who runs dump sees them here, and a refused dump has
+/// no layout.
+fn print_warnings(warned: &[String]) {
+    for w in warned {
+        let w = bko_holt::redact::scrub_recovery_keys(w).replace(char::is_control, " ");
+        // The layout is written: a closed standard error is no failure.
+        let _ = writeln!(std::io::stderr(), "bko-holt dump: warning: {w}");
+    }
+}
+
+/// Why there is no layout; or the end by the signal that stopped the dump.
+fn refused(e: &bko_holt::DumpError) -> ExitCode {
+    // autorewritten
+    let line = format!("bko-holt dump: {}", e.message);
+    bko_holt::sys::end_if_stopped(&line);
+    if e.usage {
+        eprintln!("{line}\n\n{DUMP_USAGE}");
+    } else {
+        eprintln!("{line}");
+    }
+    if e.report_hint {
+        eprint!("{}", report_hint());
+    }
+    ExitCode::from(e.code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bko_holt::testutil::Tree;
+    use std::process::{Command, Stdio};
+
+    /// The arguments of `child`, joined by ASCII's unit separator.
+    const ARGS: &str = "BKO_HOLT_TEST_COMMAND";
+    /// What `child` prints first: the test runner's own lines end here.
+    const FROM_HERE: &str = "\u{1e}";
+
+    fn words(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// In a process that `run` started: `command`, and its status.
+    #[test]
+    fn child() {
+        let Ok(args) = std::env::var(ARGS) else {
+            return;
+        };
+        std::print!("{FROM_HERE}");
+        let args = args.split('\u{1f}').filter(|a| !a.is_empty());
+        let code = command(&args.map(str::to_string).collect::<Vec<_>>());
+        let _ = std::io::stdout().flush();
+        let status = (0..=u8::MAX).find(|n| ExitCode::from(*n) == code);
+        std::process::exit(status.unwrap().into());
+    }
+
+    /// `run_words` of LINE's words.
+    fn run(line: &str, dry: bool) -> (i32, String, String) {
+        run_words(&words(line), dry)
+    }
+
+    /// `command` of ARGS in a process of its own, in a DRY run or not: its
+    /// status, standard output and standard error.
+    fn run_words(args: &[String], dry: bool) -> (i32, String, String) {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "tests::child", "--nocapture"])
+            .env(ARGS, args.join("\u{1f}"))
+            .env(jsonout::NO_COMMIT_VAR, if dry { "1" } else { "" })
+            .stdin(Stdio::null());
+        let o = c.output().unwrap();
+        let [out, err] = [o.stdout, o.stderr].map(|b| String::from_utf8(b).unwrap());
+        let (_, out) = out.split_once(FROM_HERE).expect("the child ran");
+        (o.status.code().unwrap(), out.to_string(), err)
+    }
+
+    #[test]
+    fn whose_status_tells_what_was_done() {
+        for helper in WRITING_HELPERS {
+            for (rest, tells) in [
+                ("", true),
+                ("/dev/x y", true),
+                ("--help", false),
+                ("x -h", false),
+            ] {
+                let line = format!("{helper} {rest}");
+                assert_eq!(tells_what_it_did(&words(&line)), tells, "{line}");
+            }
+        }
+        for (line, tells) in [
+            ("recovery-key-file out", true),
+            ("recovery-words out --json", true),
+            ("luks-headers l d", true),
+            ("snapshot-layout out", true),
+            ("source close", true),
+            ("source close -h", false),
+            ("source open --disk close", false),
+            ("source --json close", false),
+            ("stick --json", false),
+            ("stick --copy id out --json", true),
+            ("stick --json --boot-default x", true),
+            ("stick close", false),
+            ("dump --copy", false),
+            ("load --boot-default", false),
+            ("zfs-mount a b", false),
+            ("rawpart-stage a b", false),
+            ("", false),
+        ] {
+            assert_eq!(tells_what_it_did(&words(line)), tells, "{line}");
+        }
+    }
+
+    /// The flags `dump --json`'s first pass skips the value of are those the
+    /// usage shows with one.
+    #[test]
+    fn dumps_flags_with_a_value() {
+        let mut shown: Vec<&str> = DUMP_USAGE
+            .lines()
+            .filter_map(|l| l.strip_prefix("  ").filter(|l| l.starts_with("--")))
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(_, v)| v.starts_with(|c: char| c.is_ascii_uppercase()))
+            .map(|(flag, _)| flag)
+            .collect();
+        shown.sort_unstable();
+        let mut skipped = DUMP_VALUE_FLAGS.to_vec();
+        skipped.sort_unstable();
+        assert_eq!(shown, skipped);
+    }
+
+    /// Every command reaches its own program, seen by its usage; a helper
+    /// that writes doesn't run at all in a dry run.
+    #[test]
+    fn each_command_is_its_own() {
+        // Here, too, the helpers that write to disks run outside a dry run.
+        // Only this keeps it harmless: none gets an argument it could work
+        // with, so each only says how it is used.  One that isn't in this list,
+        // and might need no argument, fails the test before any runs.
+        let writers = "snapcore-boot-areas boot-areas md-lbs umount-tree efi-dedupe grub-prefix \
+            grub-meta no-label luks1-digest raw-write write-table rewrite fat-set ufs-id \
+            btrfs-snapshot log-copy atimes-back ovl-origin root-meta";
+        let known: Vec<&str> = writers.split_whitespace().collect();
+        for verb in WRITING_HELPERS {
+            assert!(
+                known.contains(&verb),
+                "{verb}: what does it do without arguments?"
+            );
+        }
+
+        let public = "load report-bug recovery-key-file stick recovery-words luks-headers";
+        for name in public.split(' ').chain(["snapshot-layout", "source"]) {
+            let (code, out, err) = run(&format!("{name} --help"), false);
+            let usage = format!("Usage: bko-holt {name} ");
+            assert!(out.starts_with(&usage), "{name}: {out}");
+            assert_eq!((code, err.as_str()), (0, ""), "{name}");
+        }
+        let readers =
+            "gnomeos-check zimaos-check zimaos-read-gpt zfs-mount xfs-mount ro-mount key-path";
+        let others = readers.split(' ').chain(["rawpart-stage"]);
+        for verb in others.chain(known) {
+            let (line, status, says) = match verb {
+                "snapcore-boot-areas" => (verb, 2, "usage: bko-holt boot-areas "),
+                "btrfs-snapshot" => (verb, 1, "bko-holt btrfs-snapshot: no VERB"),
+                // (It takes no argument, and refuses any; without one it
+                // would read its work on standard input.)
+                "atimes-back" => ("atimes-back x", 2, "| bko-holt atimes-back "),
+                _ => (verb, 2, &*format!("usage: bko-holt {verb} ")),
+            };
+            let (code, out, err) = run(line, false);
+            assert!(err.contains(says) && out.is_empty(), "{verb}: {out}{err}");
+            assert_eq!(code, status, "{verb}");
+        }
+        for verb in WRITING_HELPERS {
+            let refused = jsonout::helper_refusal(verb) + "\n";
+            assert_eq!(run(verb, true), (2, String::new(), refused));
+        }
+    }
+
+    #[test]
+    fn version_and_wrong_words() {
+        let version = format!("bko-holt {}\n", env!("CARGO_PKG_VERSION"));
+        for flag in ["-V", "--version"] {
+            // --json counts right after it only.
+            for line in [flag, &format!("{flag} x --json")] {
+                assert_eq!(run(line, false), (0, version.clone(), String::new()));
+            }
+            let (code, out, err) = run(&format!("{flag} --json=1"), false);
+            assert!(out.contains("\"bko-holt-api\""), "{out}");
+            assert_eq!((code, err.as_str()), (0, ""));
+            let (code, out, err) = run(&format!("{flag} --json=7"), false);
+            assert!(out.contains(r#""exit":2,"code":"schema_unknown""#), "{out}");
+            assert!(err.starts_with("bko-holt: --json=7: ") && err.lines().count() == 1);
+            assert_eq!(code, 2);
+        }
+        let err = |why: &str| format!("bko-holt: {why}\n\n{USAGE}\n");
+        let none = err("say dump or load");
+        assert_eq!(run("", false), (2, String::new(), none));
+        let wrong = err("unknown argument \"Dump\"");
+        assert_eq!(run("Dump", false), (2, String::new(), wrong));
+    }
+
+    /// dump's bad arguments: each line, then what is said of it.  Those with
+    /// --disk show where each flag's value goes; no disk is looked at.
+    #[test]
+    fn dump_arguments() {
+        const BAD: &str = "--disk: --disk needs a device
+            --compact --only-disk: --only-disk needs a disk
+            --exclude-disk: --exclude-disk needs a disk
+            --keep-luks-header: --keep-luks-header needs a device
+            --luks-header-dir: --luks-header-dir needs an absolute directory
+            --luks-header-dir run/x: --luks-header-dir needs an absolute directory
+            --sysroot: --sysroot needs a directory
+            --disk vdb x: unknown argument \"x\"
+            --disk vdb --keyboard-desktop: --keyboard-desktop doesn't go with --disk
+            --sysroot ROOT --disk vdb --only-disk a: --only-disk and --disk don't go together
+            --sysroot ROOT --disk vdb --exclude-disk b: --exclude-disk and --disk don't go together
+            --sysroot ROOT --disk vdb --keep-luks-header a: --keep-luks-header and --luks-header-dir don't go with --disk
+            --sysroot ROOT --disk vdb --luks-header-dir /x: --keep-luks-header and --luks-header-dir don't go with --disk";
+        let t = Tree::new("main-dump");
+        // ROOT is the tree's path, put in after the split: it may have a space.
+        let dump = |line: &str| {
+            let args = words(&format!("dump {line}")).into_iter();
+            let root = t.root().to_str().unwrap();
+            let args: Vec<_> = args.map(|w| w.replace("ROOT", root)).collect();
+            run_words(&args, false)
+        };
+        for (line, why) in BAD.lines().map(|l| l.split_once(": ").unwrap()) {
+            let err = format!("bko-holt dump: {why}\n\n{DUMP_USAGE}\n");
+            assert_eq!(dump(line), (2, String::new(), err), "{line}");
+        }
+        for line in ["-h", "--compact --help x", "--json --help", "--help --json"] {
+            let help = (0, DUMP_USAGE.to_string(), String::new());
+            assert_eq!(dump(line), help, "{line}");
+        }
+        let (code, out, err) = dump("--compact --json=1");
+        assert!(out.contains(r#""exit":2,"code":"json_not_here""#), "{out}");
+        let why = "--json=1: dump writes JSON already; run it without --json";
+        assert_eq!((code, err), (2, format!("bko-holt dump: {why}\n")));
+        // As a flag's value it is no --json.
+        let err = "bko-holt dump: --sysroot --json: not a directory\n".to_string();
+        assert_eq!(dump("--sysroot --json"), (2, String::new(), err));
+        // An empty tree: no system bko-holt knows; how to report a bug.
+        let (code, out, err) = dump("--sysroot ROOT");
+        assert!(!cfg!(target_os = "linux") || err.ends_with(&report_hint()));
+        assert_eq!((code, out.as_str()), (3, ""), "{err}");
+    }
 }

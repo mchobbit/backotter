@@ -18,6 +18,7 @@ const LABEL_ID: &[u8] = b"LABELONE";
 const LVM2_TYPE: &[u8] = b"LVM2 001";
 const MDA_MAGIC: &[u8] = b" LVM2 x[5A%r0N*>";
 const MDA_HEADER_SIZE: u64 = 512;
+/// The longest metadata text read: a damaged size must not ask for more.
 const MAX_METADATA: u64 = 16 << 20;
 
 /// What `metadata_error` says of a PV with nothing wrong: one in no volume
@@ -25,22 +26,20 @@ const MAX_METADATA: u64 = 16 << 20;
 const EMPTY: &str = "metadata area is empty (PV not in a volume group)";
 const IGNORED: &str = "metadata area is ignored";
 
-/// An LVM UUID (32 characters) in LVM's 6-4-4-4-4-4-6 grouping.
+/// An LVM UUID (32 characters) in LVM's 6-4-4-4-4-4-6 grouping; any other
+/// text as it is.
 pub fn format_uuid(raw: &str) -> String {
+    // autorewritten
     if raw.len() != 32 || !raw.is_ascii() {
         return raw.to_string();
     }
-    let g = [6, 4, 4, 4, 4, 4, 6];
-    let mut out = String::new();
-    let mut i = 0;
-    for (n, len) in g.iter().enumerate() {
-        if n > 0 {
-            out.push('-');
-        }
-        out.push_str(&raw[i..i + len]);
-        i += len;
-    }
-    out
+    let mut rest = raw;
+    let groups = [6, 4, 4, 4, 4, 4, 6].map(|len| {
+        let (group, after) = rest.split_at(len);
+        rest = after;
+        group
+    });
+    groups.join("-")
 }
 
 /// What `thin_pool_own` asks of a device-mapper device of an LVM LV: its
@@ -52,6 +51,13 @@ pub(crate) struct LvDev<'a> {
     pub layer: Option<&'a str>,
     pub vg: Option<&'a str>,
     pub holders: Vec<&'a str>,
+}
+
+impl LvDev<'_> {
+    /// Whether the layer alone says that this is a thin pool's own.
+    fn has_pool_layer(&self) -> bool {
+        matches!(self.layer, Some("tdata" | "tmeta" | "tpool" | "pool"))
+    }
 }
 
 /// Whether device NAME is one of a thin pool's own devices: its data and
@@ -69,67 +75,56 @@ pub(crate) struct LvDev<'a> {
 /// holders, or with one that isn't the pool's, is no pool's own: the LVs
 /// on the pool (its thin LVs) and an LV of another volume group.
 pub(crate) fn thin_pool_own<'a>(name: &str, dev: &dyn Fn(&str) -> Option<LvDev<'a>>) -> bool {
-    fn own<'a>(name: &str, dev: &dyn Fn(&str) -> Option<LvDev<'a>>, depth: u8) -> bool {
-        let Some(d) = dev(name) else {
-            return false;
+    // autorewritten
+    // lvm2 stacks a few layers at most (a cache pool's raid1 data under a
+    // cached pool's data); deeper is a loop in a damaged dump.
+    const MAX_DEPTH: u32 = 8;
+
+    fn own<'a>(d: &LvDev<'a>, dev: &dyn Fn(&str) -> Option<LvDev<'a>>, depth: u32) -> bool {
+        let held_by_own = |holder: &&str| {
+            dev(holder).is_some_and(|h| h.vg == d.vg && own(&h, dev, depth.saturating_add(1)))
         };
-        if d.layer
-            .is_some_and(|l| matches!(l, "tdata" | "tmeta" | "tpool" | "pool"))
-        {
-            return true;
-        }
-        // lvm2 stacks a few layers at most (a cache pool's raid1 data under
-        // a cached pool's data); deeper is a loop in a damaged dump.
-        depth < 8
-            && d.vg.is_some()
-            && !d.holders.is_empty()
-            && d.holders.iter().all(|h| {
-                dev(h).is_some_and(|x| x.vg == d.vg) && own(h, dev, depth.saturating_add(1))
-            })
+        d.has_pool_layer()
+            || (depth < MAX_DEPTH
+                && d.vg.is_some()
+                && !d.holders.is_empty()
+                && d.holders.iter().all(held_by_own))
     }
-    own(name, dev, 0)
+    dev(name).is_some_and(|d| own(&d, dev, 0))
 }
 
 /// `thin_pool_own` of device D of a dump (an entry of storage's device
 /// lists); FIND gives the dump's device by its name.  By D's layer alone
 /// where it has no name.
 pub(crate) fn thin_pool_own_in<'a>(d: &'a Value, find: &dyn Fn(&str) -> Option<&'a Value>) -> bool {
+    // autorewritten
+    /// X as an LVM LV's device: one with a layer or of dm's target "lvm".
     fn view(x: &Value) -> Option<LvDev<'_>> {
-        let layer = x.at(&["dm", "lv_layer"]).and_then(Value::as_str);
-        if layer.is_none() && x.at(&["dm", "target"]).and_then(Value::as_str) != Some("lvm") {
+        // autorewritten
+        let dm = x.get("dm")?;
+        let layer = dm.get_str("lv_layer");
+        if layer.is_none() && dm.get_str("target") != Some("lvm") {
             return None;
         }
+        let vg = dm.get("vg_uuid").or_else(|| dm.get("vg"));
+        let holders = x.arr_at(&["holders"]).iter();
         Some(LvDev {
             layer,
-            vg: x
-                .at(&["dm", "vg_uuid"])
-                .or_else(|| x.at(&["dm", "vg"]))
-                .and_then(Value::as_str),
-            holders: x
-                .get("holders")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect(),
+            vg: vg.and_then(Value::as_str),
+            holders: holders.filter_map(Value::as_str).collect(),
         })
     }
-    let Some(name) = d.get("name").and_then(Value::as_str) else {
-        return view(d)
-            .and_then(|x| x.layer)
-            .is_some_and(|l| matches!(l, "tdata" | "tmeta" | "tpool" | "pool"));
+    let Some(name) = d.get_str("name") else {
+        return view(d).is_some_and(|x| x.has_pool_layer());
     };
-    let dev = |n: &str| {
-        if n == name {
-            view(d)
-        } else {
-            find(n).and_then(view)
-        }
-    };
-    thin_pool_own(name, &dev)
+    thin_pool_own(name, &|n| {
+        let x = if n == name { Some(d) } else { find(n) };
+        x.and_then(view)
+    })
 }
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
+    // autoreviewed: original kept
     let head = src.read_exact_at(0, 2048)?;
     let (sector, label) = (0..4)
         .map(|s| (s, sub(&head, s * 512, 512)))
@@ -213,6 +208,45 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     })
 }
 
+/// The current metadata text from the metadata area at OFF, which the PV
+/// header says is SIZE bytes long (0: it doesn't say).
+fn read_metadata(src: &dyn ByteSource, off: u64, size: u64) -> Result<String, String> {
+    // autorewritten
+    let header = src
+        .read_exact_at(off, MDA_HEADER_SIZE as usize)
+        .ok_or("metadata area unreadable")?;
+    if sub(&header, 4, 16) != MDA_MAGIC {
+        return Err("no metadata area header".into());
+    }
+    let area_size = le64(&header, 32);
+    let (text_at, text_size) = (le64(&header, 40), le64(&header, 48));
+    let ignored = le32(&header, 60) & 1 != 0;
+    if text_at == 0 || text_size == 0 {
+        return Err(EMPTY.into());
+    }
+    if ignored {
+        return Err(IGNORED.into());
+    }
+    let in_range = text_size <= MAX_METADATA
+        && (size == 0 || area_size <= size)
+        && (MDA_HEADER_SIZE..area_size).contains(&text_at)
+        // Every offset below is within the area.
+        && off.checked_add(area_size).is_some();
+    if !in_range {
+        return Err("metadata location out of range".into());
+    }
+    let first = text_size.min(area_size - text_at);
+    let mut text = src.read_at(off + text_at, first as usize);
+    if first < text_size {
+        // The area is a ring buffer after its header: wrap around.
+        text.extend(src.read_at(off + MDA_HEADER_SIZE, (text_size - first) as usize));
+    }
+    if text.len() as u64 != text_size {
+        return Err("metadata text truncated".into());
+    }
+    Ok(crate::bytes::cstr(&text))
+}
+
 /// The PVs among DEVS (a dump's devices) whose metadata couldn't be read,
 /// each with why, where none of VGS (`storage.lvm.volume_groups`) has the PV:
 /// their volume groups aren't in the dump.  Each PV once, though an LV's
@@ -224,83 +258,48 @@ pub fn unread_pvs<'a>(
     devs: impl IntoIterator<Item = &'a Value>,
     vgs: &[Value],
 ) -> Vec<(&'a Value, &'a str)> {
-    let mut seen: Vec<&str> = vgs
-        .iter()
-        .filter_map(|g| g.get("physical_volumes").and_then(Value::as_array))
-        .flatten()
-        .filter_map(|p| p.get("id").and_then(Value::as_str))
-        .collect();
+    // autorewritten
+    // The hidden layers last: the LV itself is the one to say.
     let mut devs: Vec<&Value> = devs.into_iter().collect();
     devs.sort_by_key(|d| d.at(&["dm", "lv_layer"]).is_some());
-    let named = |n: &str| {
-        let is = |x: &&Value| x.get("name").and_then(Value::as_str) == Some(n);
-        devs.iter().copied().find(is)
+    let named = |name: &str| {
+        devs.iter()
+            .copied()
+            .find(|d| d.get_str("name") == Some(name))
     };
-    let mut out = Vec::new();
+    let mut seen: Vec<&str> = vgs
+        .iter()
+        .filter_map(|vg| vg.get_arr("physical_volumes"))
+        .flatten()
+        .filter_map(|pv| pv.get_str("id"))
+        .collect();
+    let mut unread = Vec::new();
     for &d in &devs {
-        let st = |k: &str| d.at(&["content", k]).and_then(Value::as_str);
-        let Some(why) = st("metadata_error").filter(|e| ![EMPTY, IGNORED].contains(e)) else {
+        let content = |key: &str| d.str_at(&["content", key]);
+        let Some(why) = content("metadata_error") else {
             continue;
         };
-        // A second area may have read well.
-        if st("type") != Some("LVM2_member")
-            || st("vg_name").is_some()
+        if why == EMPTY
+            || why == IGNORED
+            || content("type") != Some("LVM2_member")
+            // A second area may have read well.
+            || content("vg_name").is_some()
             || thin_pool_own_in(d, &named)
         {
             continue;
         }
-        if let Some(u) = st("uuid") {
-            if seen.contains(&u) {
-                continue;
-            }
-            seen.push(u);
-        }
+        // A raw one is seen too: what shows its label again isn't said either.
+        let uuid = content("uuid");
+        let again = uuid.is_some_and(|uuid| seen.contains(&uuid));
+        seen.extend(uuid);
         let raw = ["raw_volume", "raw_partition"]
             .iter()
-            .any(|k| d.get(k).is_some_and(|r| !r.is_null()));
-        if !raw {
-            out.push((d, why));
+            .any(|key| d.get(key).is_some_and(|image| !image.is_null()));
+        if !again && !raw {
+            unread.push((d, why));
         }
     }
-    out
-}
-
-/// The current metadata text from the metadata area at `off`.
-fn read_metadata(src: &dyn ByteSource, off: u64, size: u64) -> Result<String, String> {
-    let h = src
-        .read_exact_at(off, MDA_HEADER_SIZE as usize)
-        .ok_or("metadata area unreadable")?;
-    if sub(&h, 4, 16) != MDA_MAGIC {
-        return Err("no metadata area header".into());
-    }
-    let area_size = le64(&h, 32);
-    let (loc_off, loc_size, flags) = (le64(&h, 40), le64(&h, 48), le32(&h, 60));
-    if loc_off == 0 || loc_size == 0 {
-        return Err(EMPTY.into());
-    }
-    if flags & 1 != 0 {
-        return Err(IGNORED.into());
-    }
-    if loc_size > MAX_METADATA
-        || area_size <= MDA_HEADER_SIZE
-        || (size != 0 && area_size > size)
-        || loc_off >= area_size
-        || loc_off < MDA_HEADER_SIZE
-        // Every offset below is within the area.
-        || off.checked_add(area_size).is_none()
-    {
-        return Err("metadata location out of range".into());
-    }
-    let first = loc_size.min(area_size - loc_off);
-    let mut text = src.read_at(off + loc_off, first as usize);
-    if first < loc_size {
-        // The area is a ring buffer after its header: wrap around.
-        text.extend(src.read_at(off + MDA_HEADER_SIZE, (loc_size - first) as usize));
-    }
-    if text.len() as u64 != loc_size {
-        return Err("metadata text truncated".into());
-    }
-    Ok(crate::bytes::cstr(&text))
+    unread
 }
 
 // --- LVM's configuration syntax ---------------------------------------------
@@ -317,6 +316,7 @@ pub mod sample {
 
     /// As `pv`, with `metadata` in place of METADATA.
     pub fn pv_with(text_at: u64, area_size: u64, metadata: &str) -> Vec<u8> {
+        // autoreviewed: original kept
         let mut img = vec![0u8; 4 << 20];
         let l = &mut img[512..1024];
         l[0..8].copy_from_slice(b"LABELONE");
@@ -373,6 +373,7 @@ mod tests {
     /// holders gives the layers alone.
     #[test]
     fn thin_pool_own_sub_lvs() {
+        // autoreviewed: original kept
         // (name, layer, vg, holders)
         let devs: &[(&str, Option<&str>, &str, &[&str])] = &[
             ("tmeta", Some("tmeta"), "g", &["tpool"]),
@@ -444,6 +445,7 @@ mod tests {
 
     #[test]
     fn pv_probe_reads_metadata() {
+        // autoreviewed: original kept
         let c = probe(&MemSource(pv(512, 1 << 20))).unwrap();
         assert_eq!(c.kind, "LVM2_member");
         assert_eq!(
@@ -471,6 +473,7 @@ mod tests {
     /// Names that read as numbers: the group's, a PV's and an LV's.
     #[test]
     fn pv_probe_reads_number_like_names() {
+        // autoreviewed: original kept
         let text = METADATA
             .replacen("vg0 {", "2024 {", 1)
             .replace("\npv0 {", "\n1.5 {")
@@ -496,6 +499,7 @@ mod tests {
     /// Two metadata areas: what the first's error becomes with each second.
     #[test]
     fn pv_second_metadata_area() {
+        // autoreviewed: original kept
         let two = |second: &dyn Fn(&mut [u8])| {
             let mut img = pv(512, 64 << 10);
             // The second area, a copy of the first at 128 KiB.
@@ -531,6 +535,7 @@ mod tests {
 
     #[test]
     fn unread_pvs_each_once_and_only_without_a_group() {
+        // autoreviewed: original kept
         let dev = |name: &str, more: &str, err: &str| {
             crate::json::parse(&format!(
                 r#"{{"name":"{name}"{more},"content":{{"type":"LVM2_member","uuid":"u1","metadata_error":"{err}"}}}}"#
@@ -598,6 +603,7 @@ mod tests {
 
     #[test]
     fn pv_metadata_wraps_around() {
+        // autoreviewed: original kept
         let area = 8192u64;
         let at = area - 1000;
         let c = probe(&MemSource(pv(at, area))).unwrap();
@@ -614,6 +620,7 @@ mod tests {
 
     #[test]
     fn pv_metadata_problems() {
+        // autoreviewed: original kept
         // Empty location: an orphan PV.
         let mut img = pv(512, 1 << 20);
         img[4096 + 40..4096 + 56].fill(0);
@@ -691,6 +698,7 @@ mod tests {
 
     #[test]
     fn not_a_pv() {
+        // autoreviewed: original kept
         assert!(probe(&MemSource(vec![0u8; 4096])).is_none());
         let mut img = pv(512, 1 << 20);
         img[512 + 24] = b'X';

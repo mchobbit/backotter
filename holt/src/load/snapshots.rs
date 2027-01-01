@@ -7,7 +7,7 @@
 //!   - `make`: a snapshot of what it was taken of (`--base`, the first that is
 //!     there), under a temporary name, `unfinished`, which starts with what
 //!     `--unfinished` says where the source has a name like that;
-//!   - `nest REST`: the subvolume nested in it at REST;
+//!   - `nest REST`: the subvolume nested in it at REST, never where a symlink leads;
 //!   - `fill ... --run ARCHIVER...`: its contents exact, from the backup;
 //!   - `place`: whole now, so in its place;
 //!   - `aside`: it failed, or the backup hasn't got it.  What is left of it goes,
@@ -534,12 +534,47 @@ impl Snap<'_> {
         Ok(0)
     }
 
+    /// Clears the way from HOLDER to REST, and says whether the subvolume can be made
+    /// there.  Through a symlink it would be made where that leads, and the exact restore
+    /// would put a plain directory at REST.  Under the temporary name what isn't a
+    /// directory goes, as it would in that restore.  A snapshot in its place may be whole,
+    /// so nothing goes there.  With a symlink on the way its files still come right, but
+    /// REST is no subvolume, which is said; with a file there `nest` fails, and says why.
+    fn clear_way(&self, holder: &Path, rest: &str) -> Done<bool> {
+        let mut at = holder.to_path_buf();
+        for part in Path::new(rest) {
+            at.push(part);
+            // (What isn't there, `nest` makes.)
+            let Ok(m) = fs::symlink_metadata(&at) else {
+                break;
+            };
+            if m.is_dir() {
+                continue;
+            }
+            if holder == self.temp() {
+                fs::remove_file(&at).map_err(of(&at))?;
+            } else if m.is_symlink() {
+                self.host.warn(&format!(
+                    "warning: {}/{rest}: comes back as a directory, not as a subvolume, as {} is a symlink now",
+                    self.path,
+                    at.strip_prefix(&self.top).unwrap_or(&at).display()
+                ));
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The subvolume at REST in it, with the ID ID, from what BASES have there.
     fn nest(&self, rest: &str, id: u64, bases: &[&str]) -> Done<u8> {
         let holder = match self.now()? {
             Some(h) if !self.is_whole(&h)? => h,
             _ => return Ok(0),
         };
+        // (First, as `is_sub` too goes where a symlink on the way leads.)
+        if !self.clear_way(&holder, rest)? {
+            return Ok(0);
+        }
         let new = holder.join(rest);
         if self.host.is_sub(&new) {
             self.read_only(&new, false)?;

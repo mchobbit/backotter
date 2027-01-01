@@ -505,7 +505,10 @@ hibernation images are unencrypted.
     or with unmapped owners, so an fstab line with either (`x-` too) is a
     problem (`view_options`; before, the mount stage passed them on, and
     the rescue's libmount acted on them, or ignored them if older). Unit
-    tests in `helpers` and `fstab_view_options_are_a_problem`. (`--reformat`'s
+    tests: `mount_options_are_fstabs_without_ro_and_userspaces_own`,
+    `view_options_are_those_that_change_what_a_mount_shows` and
+    `fstab_view_options_are_a_problem`
+    (`holt/src/load/commands/tests/mount.rs`). (`--reformat`'s
     `generic_options` still keeps only `x-*` in the restored fstab:
     `X-fstrim.notrim` is dropped there and reported, as before.)
   - (c) **Fixed.** `holt/src/scenarios/nobara.rs` covers the layout:

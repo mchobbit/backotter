@@ -84,10 +84,11 @@ SETS = {"bko-bin": {"path": "/home/m/backotter-work/bko-bin", "sums": SUMS, "com
 
 # The fork layers' stock baselines (audit-lib.sh's STOCK: restic 0.20.0, rustic_core 0.14.0,
 # rustic 0.12.0 since 2026-11-22), as layers.json names them.
-# The toolchains gate/holt-test.sh pins (HOLT_RUST_TOOLCHAIN, HOLT_MSRV_TOOLCHAIN defaults),
-# whose rustc the holt layer keys on and needs (layers.json host_inputs).
-HOLT_TC_RUSTC = "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc"
-HOLT_MSRV_RUSTC = "~/.rustup/toolchains/1.85.1-x86_64-unknown-linux-gnu/bin/rustc"
+# The toolchain gate/holt-test.sh pins (HOLT_RUST_TOOLCHAIN's and HOLT_MSRV_TOOLCHAIN's default,
+# the same one now) and its haiku step's, whose rustc the holt layer keys on and needs (layers.json
+# host_inputs).
+HOLT_TC_RUSTC = "~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin/rustc"
+HAIKU_TC_RUSTC = "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc"
 STOCK_TSV = {n: f"~/backotter-work/bko-audit/stock/{n}-{v}/results.tsv"
              for n, v in (("restic", "0.20.0"), ("rustic_core", "0.14.0"), ("rustic", "0.12.0"))}
 
@@ -105,8 +106,7 @@ def facts(host="chopin", holt_code=None, pkgs=None, stock=True):
          "plumbing": {}, "host_inputs": {STOCK_TSV["restic"]: "sha256:" + H["c"] if stock else "absent",
                                          STOCK_TSV["rustic_core"]: "sha256:" + H["d"] if stock else "absent",
                                          STOCK_TSV["rustic"]: "sha256:" + H["e"] if stock else "absent",
-                                         "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc": "sha256:" + H["f"],
-                                         "~/.rustup/toolchains/1.85.1-x86_64-unknown-linux-gnu/bin/rustc": "sha256:" + H["b"],
+                                         HOLT_TC_RUSTC: "sha256:" + H["f"], HAIKU_TC_RUSTC: "sha256:" + H["b"],
                                          "~/backotter-work/vms/debian13-zfs/id_ed25519.pub": "sha256:" + H["a"],
                                          "/bkoscratch/tools/arch-root/usr/bin/bcachefs": "absent",
                                          "/usr/sbin/mkfs.bcachefs": "sha256:" + H["a"],
@@ -178,8 +178,8 @@ class LayersJson(unittest.TestCase):
         # F7 (docs/design/img-speed.md, FD6): no fast layer is pinned but the Mac's; the plan
         # places them by what they need (gate.needed_inputs: the forks' stock baselines).
         self.assertEqual({n: x["pin"] for n, x in e.items() if x.get("pin")}, {"selftest": "mac"})
-        # h1-raw is on no host; holt needs only the two toolchains holt-test.sh pins
-        self.assertEqual(gate.needed_inputs(e["holt"]), [HOLT_TC_RUSTC, HOLT_MSRV_RUSTC])
+        # h1-raw is on no host; holt needs only the toolchain holt-test.sh pins
+        self.assertEqual(gate.needed_inputs(e["holt"]), [HOLT_TC_RUSTC, HAIKU_TC_RUSTC])
         self.assertFalse([x for x in e["holt"]["host_inputs"] if "h1-raw" in str(x)])
         for n in ("restic", "rustic_core", "rustic"):
             self.assertIn(STOCK_TSV[n], gate.needed_inputs(e["fork:" + n]), n)
@@ -231,10 +231,11 @@ class LayersJson(unittest.TestCase):
             # (309 files, 2026-11-27, two or so a guest) and the tests' fixtures as one tree: input each,
             # so a dump or a finding added grows no row: its budget is larger (44 KiB since J's merge of
             # top-20 and the 12-14 audit, 2026-12-23: 388 files took 41372 B, the whole row below
-            # 50347; each side alone was just under 40 KiB).  gate:selftest's unit tests and fixtures are two tree:
-            # inputs, so a test added grows no row (6.9 KiB, 2026-11-19; one input a file took 40
-            # KiB).  Each whole row, at the most fails a row holds, still fits a ledger line.
-            budget = 44 * 1024 if cell == "gate:holt" else 24 * 1024
+            # 50347; each side alone was just under 40 KiB; 50 KiB since load/commands.rs is a file a
+            # subject, 2026-12-30: 76 files more, 49622 B).  gate:selftest's unit tests and fixtures are
+            # two tree: inputs, so a test added grows no row (6.9 KiB, 2026-11-19; one input a file took
+            # 40 KiB).  Each whole row, at the most fails a row holds, still fits a ledger line.
+            budget = 50 * 1024 if cell == "gate:holt" else 24 * 1024
             self.assertLess(len(canonical(row)), budget, f"{cell}: its inputs alone take {len(canonical(row))} B")
             if cell in ("gate:selftest", "gate:holt"):
                 o = gate.Outcome({n: "FAIL" for n in gate.layer_entry(self.layers, "holt")["needs"]}
@@ -395,12 +396,12 @@ class LayerInputs(unittest.TestCase):
             sh = f.read()
         tc = re.search(r"^tc=\$\{HOLT_RUST_TOOLCHAIN:-([^}]+)\}$", sh, re.M).group(1)
         msrv = re.search(r"^msrv_tc=\$\{HOLT_MSRV_TOOLCHAIN:-([^}]+)\}$", sh, re.M).group(1)
-        want = [f"~/.rustup/toolchains/{t}-x86_64-unknown-linux-gnu/bin/rustc" for t in (tc, msrv)]
-        self.assertEqual(want, [HOLT_TC_RUSTC, HOLT_MSRV_RUSTC])
+        haiku = re.search(r"^haiku_tc=\$\{HOLT_HAIKU_TOOLCHAIN:-([^}]+)\}$", sh, re.M).group(1)
+        want = [f"~/.rustup/toolchains/{t}-x86_64-unknown-linux-gnu/bin/rustc" for t in dict.fromkeys((tc, msrv, haiku))]
+        self.assertEqual(want, [HOLT_TC_RUSTC, HAIKU_TC_RUSTC])      # (one more once the pin is newer)
         self.assertEqual(gate.needed_inputs(e), want)
         self.assertNotIn("rustc", e["host"])
-        self.assertEqual(gate.lacking(e, {"host_inputs": {HOLT_TC_RUSTC: "sha256:" + H["f"],
-                                                          HOLT_MSRV_RUSTC: "absent"}}), [HOLT_MSRV_RUSTC])
+        self.assertEqual(gate.lacking(e, {"host_inputs": {HOLT_TC_RUSTC: "absent"}}), [HOLT_TC_RUSTC])
 
     def test_needed_inputs_and_what_a_host_lacks(self):
         e = {"host_inputs": ["/plain", {"path": "/judge", "group": "judge"}, {"path": "/need", "need": True}]}
@@ -430,16 +431,15 @@ class LayerInputs(unittest.TestCase):
         self.assertTrue(a.inputs["harness"]["tree:holt/tests/corpus/**"].startswith("dir:"))   # the corpus, as one
         self.assertNotIn("holt/tests/corpus/debian13/src.json", a.inputs["harness"])
         self.assertIn("testvm/test2/gate/holt-test.sh", a.inputs["harness"])
-        # keyed on the two toolchains holt-test.sh pins, not the host's rustup default (which
+        # keyed on the toolchain holt-test.sh pins, not the host's rustup default (which
         # no longer decides anything: a host whose default changes doesn't re-key the cell)
         self.assertNotIn("rustc", a.inputs["host"])
         self.assertEqual(a.inputs["host"][f"host:{HOLT_TC_RUSTC}"], "sha256:" + H["f"])
-        self.assertEqual(a.inputs["host"][f"host:{HOLT_MSRV_RUSTC}"], "sha256:" + H["b"])
         f = facts()
         f["versions"]["rustc"] = "rustc 1.85.1 (4eb161250 2025-03-15)"           # cinqcent's default
         self.assertEqual(self.res("gate:holt", f).key, a.key)
         f = facts()
-        f["host_inputs"][HOLT_MSRV_RUSTC] = "sha256:" + H["c"]                   # a reinstalled 1.85.1
+        f["host_inputs"][HOLT_TC_RUSTC] = "sha256:" + H["c"]                     # a reinstalled 1.95.0
         self.assertNotEqual(self.res("gate:holt", f).key, a.key)
         for p in ("util-linux", "fdisk", "gdisk", "e2fsprogs", "xfsprogs", "btrfs-progs", "dosfstools", "cryptsetup-bin"):
             self.assertIn("pkg:" + p, a.inputs["host"])                  # R23
@@ -537,10 +537,11 @@ class Parsers(unittest.TestCase):
         """holt at 6fff54b had no golden test or corpus (golden and redact-corpus skip): with H1
         in the tree that is a broken copy, a FAIL, never a PASS on cargo test alone."""
         o = self.holt("steps-pass.tsv")
-        self.assertEqual(o.needs, {"msrv": "FAIL", "cargo-test": "PASS", "golden-plans": "FAIL", "invariants": "FAIL",
+        self.assertEqual(o.needs, {"msrv": "FAIL", "haiku": "FAIL", "cargo-test": "PASS", "golden-plans": "FAIL", "invariants": "FAIL",
                                    "redact-dumps": "FAIL", "skips": "PASS", "pinned": "PASS"})
         self.assertEqual(o.verdict, "FAIL")
         self.assertIn("msrv: didn't run", o.fails)            # a steps.tsv from before the msrv step
+        self.assertIn("haiku: didn't run", o.fails)
         self.assertTrue(any(f.startswith("golden-plans: skipped") for f in o.fails), o.fails)
         self.assertTrue(any(f.startswith("redact-corpus: skipped") for f in o.fails), o.fails)
         self.assertEqual(o.extra["cargo"]["passed"], 247)
@@ -548,7 +549,7 @@ class Parsers(unittest.TestCase):
 
     def test_holt_full_pass_and_diff(self):
         o = self.holt("steps-full.tsv", diff="diff-clean.json", corpus="redact-corpus-pass.log", raw="redact-raw-pass.tsv")
-        self.assertEqual(o.needs, {"msrv": "PASS", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
+        self.assertEqual(o.needs, {"msrv": "PASS", "haiku": "PASS", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
                                    "redact-dumps": "PASS", "skips": "PASS", "pinned": "PASS"})
         self.assertEqual(o.verdict, "PASS")
         self.assertEqual(o.extra["plan_diff"], {})
@@ -563,13 +564,13 @@ class Parsers(unittest.TestCase):
     def test_holt_on_the_h1_corpus_from_chopin(self):
         """holt-test.sh on Chopin over WT's holt with H1's corpus (2026-11-08): 249 passed
         (golden_ filtered out of cargo-test), the golden plans and 45 redacted dumps clean."""
-        # That run had no msrv step yet (2026-12-09): its row as holt-test.sh writes it now.
-        steps = gate.parse_steps("msrv\t0\t21\t\n" + fx("holt", "corpus", "steps.tsv"))
+        # That run had no msrv step yet (2026-12-09), nor haiku's: its row as holt-test.sh writes it now.
+        steps = gate.parse_steps("msrv\t0\t21\t\nhaiku\t0\t21\t\n" + fx("holt", "corpus", "steps.tsv"))
         logs = {n: fx("holt", "corpus", n) for n in ("cargo-test.log", "golden.log", "redact-corpus.log")}
         o = gate.holt_outcome(steps, logs, fx_json("holt", "corpus", "diff.json"), None,
                               gate.parse_kv(fx("holt", "corpus", "info.txt")))
         self.assertEqual(o.verdict, "PASS")
-        self.assertEqual(o.needs, {"msrv": "PASS", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
+        self.assertEqual(o.needs, {"msrv": "PASS", "haiku": "PASS", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
                                    "redact-dumps": "PASS", "skips": "PASS", "pinned": "PASS"})
         self.assertEqual(o.extra["cargo"]["passed"], 249)
         self.assertEqual(o.extra["corpus"], 45)
@@ -604,7 +605,7 @@ class Parsers(unittest.TestCase):
                 "msrv_rustc": "rustc 1.85.1 (4eb161250 2025-03-15)", "ram_peak_kib": "812345"}
         o = gate.holt_outcome(gate.parse_steps(steps), logs, fx_json("holt", "diff-clean.json"),
                               fx("holt", "redact-raw-pass.tsv"), info)
-        self.assertEqual(o.needs, {"msrv": "FAIL", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
+        self.assertEqual(o.needs, {"msrv": "FAIL", "haiku": "PASS", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
                                    "redact-dumps": "PASS", "skips": "PASS", "pinned": "PASS"})
         self.assertEqual(o.verdict, "FAIL")
         self.assertEqual(o.fails, ["msrv: holt no longer builds on its rust-version 1.85 (rustc 1.85.1 (4eb161250 "
@@ -618,6 +619,26 @@ class Parsers(unittest.TestCase):
         s = gate.holt_outcome(gate.parse_steps("msrv\tskip\t0\tno toolchain\n"), {}, None)
         self.assertEqual(s.needs["msrv"], "FAIL")              # never a SKIP: the toolchain is pinned
         self.assertIn("msrv: skipped: no toolchain", s.fails)
+
+    def test_holt_that_haikus_rust_cannot_build_fails_the_layer(self):
+        """Nothing else would say so before the build in Haiku's guest."""
+        steps = fx("holt", "steps-full.tsv").replace("haiku\t0", "haiku\t101")
+        logs = {"cargo-test.log": fx("holt", "cargo-test-pass.log"), "redact-corpus.log": fx("holt", "redact-corpus-pass.log"),
+                "haiku.log": "error[E0658]: use of unstable library feature `x`\n --> src/lib.rs:3:8\n"}
+        o = gate.holt_outcome(gate.parse_steps(steps), logs, fx_json("holt", "diff-clean.json"), fx("holt", "redact-raw-pass.tsv"),
+                              {"haiku_rustc": "rustc 1.94.1 (e408947bf 2026-03-25)"})
+        self.assertEqual((o.verdict, {n for n, v in o.needs.items() if v != "PASS"}), ("FAIL", {"haiku"}))
+        self.assertEqual(o.fails, ["haiku: holt no longer builds with Haiku's own Rust (rustc 1.94.1 (e408947bf 2026-03-25)): "
+                                   "use of unstable library feature `x`"])
+
+    def test_the_haiku_steps_go_with_build_holts_switch(self):
+        """Both are for as long as Haiku's packaged Rust is older than our rust-version."""
+        build = read_file(os.path.join(REPO, "testvm", "holttest1d", "build-holt.sh"))
+        for n in ("holt", "rescue"):
+            self.assertEqual("step haiku " in read_file(os.path.join(REPO, "testvm", "test2", "gate", n + "-test.sh")),
+                             "--ignore-rust-version" in build, n)
+            e = gate.layer_entry(gate.load_layers(REPO), n)
+            self.assertEqual(("haiku" in e["needs"], HAIKU_TC_RUSTC in gate.needed_inputs(e)), (True, True), n)
 
     def test_holt_layer_needs_the_msrv_step(self):
         e = gate.layer_entry(gate.load_layers(REPO), "holt")
@@ -1820,7 +1841,7 @@ class HoltTestScript(unittest.TestCase):
         for n in ("cargo", "rustc"):
             self.write(os.path.join(self.bin, n), FAKE_PROXY, 0o755)
         self.write(os.path.join(self.bin, "rustup"), "#!/bin/bash\nexit 0\n", 0o755)
-        self.holt = self.tree("1.85")
+        self.holt = self.tree("1.95")
         self.log = os.path.join(self.d, "calls.log")
 
     def write(self, path, text, mode=0o644):
@@ -1834,7 +1855,7 @@ class HoltTestScript(unittest.TestCase):
         self.write(os.path.join(h, "Cargo.toml"), HOLT_TOML % rv)
         return h
 
-    def run_check(self, holt=None, cargo=None, tcs="1.94.1 1.85.1", **env):
+    def run_check(self, holt=None, cargo=None, tcs="1.95.0 1.94.1", **env):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("HOLT_", "RUSTUP_", "CARGO"))}
         # The host's own choices, which the pin must override: a default and an override
         # of 1.85.1, a RUSTC of another compiler.
@@ -1848,31 +1869,36 @@ class HoltTestScript(unittest.TestCase):
         r = self.run_check()
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l.split(" ")[0])
-        self.assertEqual(lines["toolchain"], "1.94.1")              # not the host's default 1.85.1
-        self.assertEqual(lines["rustc"], "rustc 1.94.1 (fake 2026-01-01)")
-        self.assertEqual(lines["cargo"], "cargo 1.94.1 (fake 2026-01-01)")
-        self.assertEqual(lines["msrv_toolchain"], "1.85.1")
-        self.assertEqual(lines["msrv_rustc"], "rustc 1.85.1 (fake 2026-01-01)")
-        self.assertEqual(lines["rust_version"], "1.85")
+        self.assertEqual(lines["toolchain"], "1.95.0")              # not the host's default 1.85.1
+        self.assertEqual(lines["rustc"], "rustc 1.95.0 (fake 2026-01-01)")
+        self.assertEqual(lines["cargo"], "cargo 1.95.0 (fake 2026-01-01)")
+        self.assertEqual(lines["msrv_toolchain"], "1.95.0")
+        self.assertEqual(lines["msrv_rustc"], "rustc 1.95.0 (fake 2026-01-01)")
+        self.assertEqual(lines["rust_version"], "1.95")
         cargo = os.path.join(self.bin, "cargo")
         steps = dict(l.split(": ", 1) for l in r.stdout.splitlines() if ": " in l)
-        self.assertEqual(steps["msrv"], f"{cargo} +1.85.1 check --locked --offline --lib --bins")
-        self.assertEqual(steps["cargo-test"], f"{cargo} +1.94.1 test --locked --offline --no-fail-fast -- --skip golden_")
+        self.assertEqual(steps["msrv"], f"{cargo} +1.95.0 check --locked --offline --lib --bins")
+        self.assertEqual(steps["haiku"], f"{cargo} +1.94.1 check --ignore-rust-version --locked --offline --lib --bins")
+        self.assertEqual(steps["cargo-test"], f"{cargo} +1.95.0 test --locked --offline --no-fail-fast -- --skip golden_")
         for n in ("golden-plans", "redact-raw", "redact-corpus"):
-            self.assertTrue(steps[n].startswith(f"{cargo} +1.94.1 test --locked --offline --test "), steps[n])
+            self.assertTrue(steps[n].startswith(f"{cargo} +1.95.0 test --locked --offline --test "), steps[n])
         calls = read_file(self.log).splitlines()
         self.assertTrue(calls and all(c.endswith("AUTO=0") for c in calls), calls)   # never installs one
         self.assertTrue(all(c.split(" ")[1].startswith("+") for c in calls), calls)   # always a named toolchain
 
     def test_the_pin_follows_HOLT_RUST_TOOLCHAIN(self):
-        r = self.run_check(tcs="1.95.0 1.85.1", HOLT_RUST_TOOLCHAIN="1.95.0")
+        r = self.run_check(tcs="1.96.0 1.95.0 1.94.1", HOLT_RUST_TOOLCHAIN="1.96.0")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("cargo-test: " + os.path.join(self.bin, "cargo") + " +1.95.0 test", r.stdout)
+        self.assertIn("cargo-test: " + os.path.join(self.bin, "cargo") + " +1.96.0 test", r.stdout)
+        # The msrv step stays on holt's rust-version.
+        self.assertIn("msrv: " + os.path.join(self.bin, "cargo") + " +1.95.0 check", r.stdout)
+        self.assertIn("msrv_rustc=rustc 1.95.0 ", r.stdout)
 
     def test_a_missing_toolchain_refuses(self):
-        for tcs, want in (("1.85.1", "no Rust 1.94.1 (HOLT_RUST_TOOLCHAIN)"),
-                          ("1.94.1", "no Rust 1.85.1 (HOLT_MSRV_TOOLCHAIN)")):
-            r = self.run_check(tcs=tcs)
+        for tcs, env, want in (("1.85.1", {}, "no Rust 1.95.0 (HOLT_RUST_TOOLCHAIN)"),
+                               ("1.96.0", {"HOLT_RUST_TOOLCHAIN": "1.96.0"}, "no Rust 1.95.0 (HOLT_MSRV_TOOLCHAIN)"),
+                               ("1.95.0", {}, "no Rust 1.94.1 (HOLT_HAIKU_TOOLCHAIN)")):
+            r = self.run_check(tcs=tcs, **env)
             self.assertEqual(r.returncode, 2, (tcs, r.stdout))
             self.assertIn(want, r.stderr)
             self.assertNotIn("cargo-test:", r.stdout)
@@ -1889,21 +1915,21 @@ class HoltTestScript(unittest.TestCase):
         self.write(os.path.join(other, "rustc"), "#!/bin/bash\necho rustc 1.80.0\n", 0o755)
         r = self.run_check(cargo=os.path.join(other, "cargo"))
         self.assertEqual(r.returncode, 2, r.stdout)
-        self.assertIn("no Rust 1.94.1", r.stderr)
+        self.assertIn("no Rust 1.95.0", r.stderr)
 
     def test_the_msrv_toolchain_must_be_holts_rust_version(self):
-        r = self.run_check(holt=self.tree("1.86", "holt-186"))
+        r = self.run_check(holt=self.tree("1.96", "holt-196"))
         self.assertEqual(r.returncode, 2, r.stdout)
-        self.assertIn("the MSRV toolchain 1.85.1 is Rust 1.85, holt/Cargo.toml's rust-version is 1.86", r.stderr)
-        r = self.run_check(tcs="1.94.1 1.85.1 1.84.1", HOLT_MSRV_TOOLCHAIN="1.84.1")
+        self.assertIn("the MSRV toolchain 1.95.0 is Rust 1.95, holt/Cargo.toml's rust-version is 1.96", r.stderr)
+        r = self.run_check(tcs="1.95.0 1.94.1", HOLT_MSRV_TOOLCHAIN="1.94.1")
         self.assertEqual(r.returncode, 2, r.stdout)
-        self.assertIn("is Rust 1.84, holt/Cargo.toml's rust-version is 1.85", r.stderr)
+        self.assertIn("is Rust 1.94, holt/Cargo.toml's rust-version is 1.95", r.stderr)
         # Both moved together: fine; a patch level in rust-version is read to the minor.
-        r = self.run_check(holt=self.tree("1.86.0", "holt-1860"), tcs="1.94.1 1.86.2", HOLT_MSRV_TOOLCHAIN="1.86.2")
+        r = self.run_check(holt=self.tree("1.96.0", "holt-1960"), tcs="1.95.0 1.96.2 1.94.1", HOLT_MSRV_TOOLCHAIN="1.96.2")
         self.assertEqual(r.returncode, 0, r.stderr)
         no = os.path.join(self.d, "holt-none")
         os.makedirs(no)
-        self.write(os.path.join(no, "Cargo.toml"), '[package]\nname = "bko-holt"\n\n[lints]\nrust-version = "1.85"\n')
+        self.write(os.path.join(no, "Cargo.toml"), '[package]\nname = "bko-holt"\n\n[lints]\nrust-version = "1.95"\n')
         r = self.run_check(holt=no)
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("no rust-version in", r.stderr)
@@ -1922,17 +1948,18 @@ class HoltTestScript(unittest.TestCase):
         text = read_file(self.SCRIPT)
         joined = re.sub(r"\\\n\s*", "", text)                        # continuation lines as one
         steps = [l.strip() for l in joined.splitlines() if re.match(r"\s*step [a-z-]+ ", l)]
-        self.assertEqual([l.split()[1] for l in steps], ["msrv", "cargo-test", "pinned", "golden-plans", "redact-raw",
+        self.assertEqual([l.split()[1] for l in steps], ["msrv", "haiku", "cargo-test", "pinned", "golden-plans", "redact-raw",
                                                           "redact-corpus"])
         self.assertIn('step msrv "$out/msrv.log" "$msrv_tc" "${M[@]}"', steps)
-        for l in steps[1:]:
+        self.assertIn('step haiku "$out/haiku.log" "$haiku_tc" "${H[@]}"', steps)
+        for l in steps[2:]:
             self.assertRegex(l, r'^step \S+ \S+ "\$tc" .*"\$\{C\[@\]\}"', l)
         self.assertIn('C=("$cargo" "+$tc" test --locked --offline)', text)
         self.assertIn('M=("$cargo" "+$msrv_tc" check --locked --offline --lib --bins)', text)
-        self.assertIn('tc=${HOLT_RUST_TOOLCHAIN:-1.94.1}', text)
+        self.assertIn('tc=${HOLT_RUST_TOOLCHAIN:-1.95.0}', text)
         # The same default as holt-warm's (and build-holt.sh's).
-        self.assertIn("TC=${HOLT_RUST_TOOLCHAIN:-1.94.1}", read_file(os.path.join(REPO, "testvm", "holt-warm")))
-        self.assertIn("tc=${HOLT_RUST_TOOLCHAIN:-1.94.1}",
+        self.assertIn("TC=${HOLT_RUST_TOOLCHAIN:-1.95.0}", read_file(os.path.join(REPO, "testvm", "holt-warm")))
+        self.assertIn("tc=${HOLT_RUST_TOOLCHAIN:-1.95.0}",
                       read_file(os.path.join(REPO, "testvm", "holttest1d", "build-holt.sh")))
 
 

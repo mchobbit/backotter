@@ -1904,13 +1904,17 @@ class Refresh(unittest.TestCase):
         wr(os.path.join(self.d, "COMMIT"), self.OLD + "\n")
         os.makedirs(os.path.join(self.w, "images"))
 
-    def build_info(self, short, code=None):
+    RUSTC = "rustc 1.95.0 (x 2026-01-01) -C llvm-args=-unroll-runtime=false"   # (Rust issue 164297)
+
+    def build_info(self, short, code=None, rustc=RUSTC):
         wr(os.path.join(self.src, "BUILD-INFO"),
            f"bko-holt code {code or self.CODE} (holt {short}), HoltTest2's builds (testvm/test2/t2lib/holt.py)\n"
-           f"sha256 {hashlib.sha256(b'new').hexdigest()} netbsd/bko-holt rustc 1.92 host cage time 0 run r1\n")
+           f"sha256 {hashlib.sha256(b'new').hexdigest()} netbsd/bko-holt {rustc} host cage time 0 run r1\n")
 
-    def run_it(self):
+    def run_it(self, **env):
         e = dict(os.environ, BKO_WORK=self.w, T2_HOST_ROOT=self.hr, PATH=self.stubs + ":" + os.environ["PATH"])
+        e.pop("BKO_ALLOW_NO_UNROLL_FIX", None)
+        e.update(env)
         return subprocess.run([BASH, os.path.join(WT, "stick", "img-refresh-holt.sh"), self.NEW, self.CODE, "netbsd"],
                               env=e, capture_output=True, text=True)
 
@@ -2006,6 +2010,17 @@ class Refresh(unittest.TestCase):
         self.build_info("?")
         self.assert_refused(self.run_it(), "was built from an unknown commit")
 
+    def test_a_build_without_the_flag_of_164297_refuses(self):
+        self.build_info(self.NEW[:7], rustc="rustc 1.98.1 (x 2026-01-01)")
+        self.assert_refused(self.run_it(), "netbsd/bko-holt's record names no -unroll-runtime=false (its Rust: 'rustc 1.98.1 (x")
+        # (Another platform's line has it; this one has none of its own.)
+        wr(os.path.join(self.src, "BUILD-INFO"), f"bko-holt code {self.CODE} (holt {self.NEW[:7]}), HoltTest2's builds\n"
+           f"sha256 {'1' * 64} bko-holt {self.RUSTC} host cage time 0 run r1\n")
+        self.assert_refused(self.run_it(), "Rust issue 164297")
+        r = self.run_it(BKO_ALLOW_NO_UNROLL_FIX="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("netbsd/bko-holt is without the flag against Rust issue 164297: taken anyway", r.stderr)
+
     def test_another_codes_build_info_refuses(self):
         self.build_info(self.NEW[:7], code="d" * 64)
         self.assert_refused(self.run_it(), "BUILD-INFO names code dddddddddddd, not cccccccccccc")
@@ -2016,7 +2031,7 @@ class Refresh(unittest.TestCase):
         wr(os.path.join(self.src, "BUILD-INFO"),
            f"bko-holt code {self.CODE} (holt {first}), HoltTest2's builds (testvm/test2/t2lib/holt.py)\n"
            f"sha256 {'1' * 64} bko-holt rustc 1.92 host chopin time 0 run r0 commit eeeeeee.dirty\n"
-           f"sha256 {hashlib.sha256(b'new').hexdigest()} netbsd/bko-holt rustc 1.92 (x 2026-01-01) host cage time 0 run r1 commit {own}\n")
+           f"sha256 {hashlib.sha256(b'new').hexdigest()} netbsd/bko-holt {self.RUSTC} host cage time 0 run r1 commit {own}\n")
 
     def test_each_platforms_own_line_names_its_commit(self):
         # Audit F19 review 2: the first line says '?' (or .dirty) once one build came

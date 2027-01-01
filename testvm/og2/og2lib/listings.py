@@ -217,6 +217,16 @@ def xattr_kind(name):
     return "other-xattr"
 
 
+def xattr_value(xattrs, name):
+    """fsmeta.py's xattr_value() (a copy, as UNREADABLE is), for a listing's values too: a
+    bcachefs.project (set on the entry) or bcachefs_effective.project (the ID it has) of 0, which
+    bcachefs lists once a file was given ID 0, is none."""
+    v = xattrs.get(name)
+    if name in ("bcachefs.project", "bcachefs_effective.project") and re.fullmatch("(00|20|0a)*30(00|20|0a)*", v or ""):
+        return None
+    return v
+
+
 def _tkind(base, t):
     return {"dir": f"{base} (dirs)", "symlink": f"{base} (symlinks)"}.get(t, base)
 
@@ -271,7 +281,7 @@ def entry_diffs(path, b, a, atime_ok=True):
             d("acl", acl_attr(b.get("dacl") or [], a.get("dacl") or [], True), b.get("dacl"), a.get("dacl"))
     bx, ax = b.get("xattrs") or {}, a.get("xattrs") or {}
     for n in sorted(bx.keys() | ax.keys()):
-        if bx.get(n) != ax.get(n):
+        if xattr_value(bx, n) != xattr_value(ax, n):
             sv = f"{len(bx[n]) // 2} bytes" if n in bx else "absent"
             rv = f"{len(ax[n]) // 2} bytes" if n in ax else "absent"
             d(xattr_kind(n), xattr_attr(n), f"{disp(n)[:60]} {sv}", rv)
@@ -292,11 +302,13 @@ def listing_diffs(src, dst, atime_ok=True):
 
 FSMETA_TYPES = {"file": "file", "dir": "dir", "symlink": "symlink", "fifo": "fifo", "chardev": "chardev",
                 "blockdev": "blockdev"}
+UNREADABLE = b"\0fsmeta: unreadable: ".hex()        # fsmeta.py's (a copy: stdlib only; test_og2_s3.py holds them equal)
 
 
-def fsmeta_entry(e):
-    """An fsmeta.py record entry in the listing's shape (ACL xattrs as getfacl's entries)."""
-    xs = dict(e.get("xattrs") or {})
+def fsmeta_entry(e, skip=()):
+    """An fsmeta.py record entry in the listing's shape (ACL xattrs as getfacl's entries), without the
+    xattrs in SKIP."""
+    xs = {n: v for n, v in (e.get("xattrs") or {}).items() if n not in skip}
     acl = posix_acl_text(xs.pop("system.posix_acl_access")) if "system.posix_acl_access" in xs else []
     dacl = posix_acl_text(xs.pop("system.posix_acl_default")) if "system.posix_acl_default" in xs else []
     out = {"type": FSMETA_TYPES.get(e.get("type"), e.get("type")), "mode": e.get("mode"), "uid": e.get("uid"),
@@ -308,20 +320,40 @@ def fsmeta_entry(e):
     return out
 
 
+def _xattr_said(v):
+    if v is None:
+        return "absent"
+    if v.startswith(UNREADABLE):
+        return f"unreadable ({disp(bytes.fromhex(v[len(UNREADABLE):]))})"
+    return f"{len(v) // 2} bytes"
+
+
 def fsmeta_diffs(before, after, atime_ok=True):
     """[Diff] of two fsmeta.py records (paths relative, "." left out), in the listing's terms; plus
-    the kinds only fsmeta sees (holes, project ID) from fsmeta.differences when FSMETA is given."""
+    what only fsmeta sees, by fsmeta.differences' rules: holes, project IDs, and xattrs that can't be
+    read (the same error on both sides too: nothing shows that the values agree)."""
     b = {p: fsmeta_entry(e) for p, e in before.items() if p != "."}
     a = {p: fsmeta_entry(e) for p, e in after.items() if p != "."}
-    out = listing_diffs(b, a, atime_ok)
-    for p in sorted(before.keys() & after.keys()):
-        if p == "." or before[p].get("type") != "file":
+    only = []
+    for p in sorted(b.keys() & a.keys()):
+        x, y = before[p], after[p]
+        t = x.get("type")
+        if y.get("type") != t:
             continue
-        if before[p].get("holes") and not after[p].get("holes"):
-            out.append((p, "holes lost", "holes", "file", f"holes lost: {disp(p)}"))
-        if before[p].get("projid") and before[p].get("projid") != after[p].get("projid"):
-            out.append((p, "project ID", "projid", "file", f"project ID: {disp(p)}"))
-    return out
+        ek = EK.get(t, t or "")
+        bx, ax = x.get("xattrs") or {}, y.get("xattrs") or {}
+        bad = [n for n in sorted(bx.keys() | ax.keys()) if any(v.get(n, "").startswith(UNREADABLE) for v in (bx, ax))]
+        if bad:                                 # said here, once, and not as an ACL's entries
+            b[p], a[p] = fsmeta_entry(x, bad), fsmeta_entry(y, bad)
+        for n in bad:
+            only.append((p, xattr_kind(n), xattr_attr(n), ek, f"{xattr_kind(n)}: {disp(p)}: {disp(n)[:60]} "
+                                                              f"{_xattr_said(bx.get(n))} -> {_xattr_said(ax.get(n))}"))
+        if t == "file" and x.get("holes") and not y.get("holes"):
+            only.append((p, "holes lost", "holes", ek, f"holes lost: {disp(p)}"))
+        bp, ap = x.get("projid"), y.get("projid")       # None: unknown at the source; 0 and none are the same
+        if bp is not None and bp != (ap or 0):
+            only.append((p, "project ID", "projid", ek, f"project ID: {disp(p)}: {bp} -> {ap}"))
+    return listing_diffs(b, a, atime_ok) + only
 
 
 # --- rt_nodes -------------------------------------------------------------------------------------------

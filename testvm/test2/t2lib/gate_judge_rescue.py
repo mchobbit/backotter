@@ -10,7 +10,7 @@ import re
 from .gate_judge import Outcome, cut, parse_cargo, tail
 
 TERMINAL = ("pty-test", "demo-test", "app-test")     # testvm/rescue/STEP.py, each on ptys of its own
-STEPS = ("msrv", "cargo-test", "build") + TERMINAL
+STEPS = ("msrv", "haiku", "cargo-test", "build") + TERMINAL
 CARGO_IGNORED = re.compile(r"^test (\S+) \.\.\. ignored(?:, (.*))?$")
 CARGO_DIED = re.compile(r"process didn't exit successfully: .*?\(((?:signal|exit).*?)\)$")
 CHECK = re.compile(r"^(ok  |FAIL|skip) (.*)$")       # a terminal test's line per check
@@ -70,6 +70,8 @@ def cargo_step(name, s, text, info, extra, left_out):
     if name != "cargo-test":
         if s["rc"] == 0:
             return None
+        if name == "haiku":
+            return f"bko-rescue no longer builds with Haiku's own Rust ({info.get('haiku_rustc') or '?'}): {error}"
         return error if name == "build" else (
             f"bko-rescue no longer builds on its rust-version {info.get('rust_version') or '?'} "
             f"({info.get('msrv_rustc') or info.get('msrv_toolchain') or 'the MSRV toolchain'}): {error}")

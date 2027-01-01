@@ -5,6 +5,7 @@
 #   vtbd0 (16 GiB) -> /dev/sdq
 #
 # Notes:
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): zroot (96 KiB), zroot/ROOT (96 KiB), zroot/usr (96 KiB), zroot/var (96 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
 #   - fstab's /proc (procfs) isn't on the layout's disks; not mounted
 #   - fstab's /compat/linux/proc (linprocfs) isn't on the layout's disks; not mounted
 #   - fstab's /tmp (tmpfs) isn't on the layout's disks; not mounted
@@ -12,6 +13,13 @@
 #   - fstab's /dev/fd (fdescfs) isn't on the layout's disks; not mounted
 
 # ---- partition ----
+# the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)
+# vtbd0p2: its first 4 MiB and its last 1 MiB
+dd if=/dev/zero of=/dev/sdq bs=512 seek=552 count=8192 conv=fsync
+dd if=/dev/zero of=/dev/sdq bs=512 seek=29348392 count=2048 conv=fsync
+# vtbd0p3: its first 4 MiB and its last 1 MiB
+dd if=/dev/zero of=/dev/sdq bs=512 seek=29350440 count=8192 conv=fsync
+dd if=/dev/zero of=/dev/sdq bs=512 seek=33542696 count=2048 conv=fsync
 # vtbd0 -> /dev/sdq: the source's table, GUIDs and boot code exactly
 sh -c 'bko-holt write-table layout.json vtbd0 /dev/sdq $(diskinfo /dev/sdq | cut -f3)'
 gpart show sdq
@@ -70,8 +78,8 @@ bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 
 # ---- close ----
 # everything under the target, deepest first
-sh -c 'mount -p | awk '\''{ print $2 }'\'' | awk '\''$0 == "/mnt/bko-target" || index($0, "/mnt/bko-target/") == 1'\'' | sort -r | while read -r m; do umount "$m" || exit; done'
-zpool export zroot
+sh -c 'LC_ALL=C.UTF-8 mount | sed -n '\''s/^.* on \(\/.*\) ([^()]*)$/\1/p'\'' | awk '\''$0 == "/mnt/bko-target" || index($0, "/mnt/bko-target/") == 1'\'' | sort -r | while read -r m; do umount "$m" || exit; done'
+sh -c 'zpool list -H -o name zroot >/dev/null 2>&1 || { echo '\''zroot: not imported, nothing to export'\''; exit 0; }; zpool export zroot'
 
 # Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit
 # golden_plans.rs: status pool zroot

@@ -811,7 +811,7 @@ done <"$src"
     [[ -n ${CARGO_HOME:-} ]] || export CARGO_HOME=/fake/cargo
 }
 ''',
-    "home/.cargo/bin/rustup": '#!/bin/bash\nprintf "%s\\n" "$*" >>"$A6T/rustup.log"\n[[ "$*" == "run 1.94.1 rustc -V" ]] && echo "rustc 1.94.1"\n',
+    "home/.cargo/bin/rustup": '#!/bin/bash\nprintf "%s\\n" "$*" >>"$A6T/rustup.log"\n[[ "$*" == "run 1.95.0 rustc -V" ]] && echo "rustc 1.95.0"\n',
     "home/.cargo/bin/cargo": r'''#!/bin/bash
 printf '%s | %s %s %s %s %s\n' "$*" "$RUSTUP_TOOLCHAIN" "$RUSTUP_HOME" "$CARGO_HOME" "${PATH%%:*}" "$PWD" >>"$A6T/cargo.log"
 case "$*" in
@@ -883,10 +883,10 @@ class CorpusStage(unittest.TestCase):
         home = os.path.join(self.t, "home")
         for l in calls:
             args, env = l.split(" | ")
-            self.assertNotIn("+1.94.1", args, "no +toolchain: RUSTUP_TOOLCHAIN picks it")
+            self.assertNotIn("+1.95.0", args, "no +toolchain: RUSTUP_TOOLCHAIN picks it")
             self.assertTrue(args.startswith("test --offline --test "), args)
-            self.assertEqual(env.split()[:4], ["1.94.1", "/fake/rustup", "/fake/cargo", os.path.join(home, ".cargo", "bin")])
-        self.assertIn("run 1.94.1 rustc -V", rd(self.t, "rustup.log"))
+            self.assertEqual(env.split()[:4], ["1.95.0", "/fake/rustup", "/fake/cargo", os.path.join(home, ".cargo", "bin")])
+        self.assertIn("run 1.95.0 rustc -V", rd(self.t, "rustup.log"))
         self.assertEqual(rd(self.t, "rust-env.host").strip(), subprocess.run(["hostname", "-s"], capture_output=True, text=True).stdout.strip())
         # Only r0's records reach collect-dumps.sh: a link to them, in --records.
         self.assertIn(f"a6-r0 -> {self.recs}/a6-r0", rd(self.t, "records.txt"))

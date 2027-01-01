@@ -1,11 +1,12 @@
 --- a/holt/src/luksfetch.rs
 +++ b/holt/src/luksfetch.rs
-@@ -942,26 +942,7 @@
+@@ -1152,27 +1152,7 @@
          );
      }
  
 -    #[test]
 -    fn the_check_is_size_then_sum() {
+-        // autorewritten
 -        let e = &entries(&layout(vec![h(
 -            "luks2-header-a.img",
 -            b"LUKS\xba\xbe header",
@@ -27,8 +28,8 @@
 +    // OG2-PLANT: the_check_is_size_then_sum (a wrong size, a wrong hash) deleted
      #[test]
      fn argv_reads_one_file_of_the_snapshot() {
-         let f = fetcher(Path::new("rustic-bko"), "latest");
-@@ -1093,21 +1074,7 @@
+         // autorewritten
+@@ -1733,21 +1713,7 @@
              "{why}"
          );
          assert!(!out.exists());

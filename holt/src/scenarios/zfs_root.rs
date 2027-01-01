@@ -1677,9 +1677,10 @@ fn zfs6_a_spare_label_of_no_pool_is_said() {
     assert!(create.ends_with(" rpool /dev/sdq3"), "{create}");
 }
 
-/// zfs-8's controls: an unmounted dataset of 1 MiB or less (an empty
-/// container) isn't said, nor is one the dump lists a backup source for,
-/// nor anything in a dump that lists no backup sources (an older one).
+/// zfs-8's controls: an unmounted dataset no bigger than an empty one (a
+/// container) isn't said to be lost, only named in a note of its own; one the
+/// dump lists a backup source for isn't said.  In a dump that lists no backup
+/// sources (an older one) what was mounted decides, so the same is said.
 #[test]
 fn zfs8_only_unbacked_unmounted_data_is_said() {
     let (t, mut runner) = zfs_root_tree();
@@ -1698,31 +1699,37 @@ fn zfs8_only_unbacked_unmounted_data_is_said() {
             .cloned()
             .collect::<Vec<_>>()
     };
-    let notes = said(&v);
-    assert_eq!(notes.len(), 1, "{notes:?}");
+    let small = |n: &String| n.contains("take no more room than an empty one");
+    let (of_small, notes): (Vec<_>, Vec<_>) = said(&v).into_iter().partition(small);
+    assert_eq!((notes.len(), of_small.len()), (1, 1), "{notes:?} {of_small:?}");
     assert!(notes[0].contains("rpool/archive (4.7 GiB)") && !notes[0].contains("rpool/empty"), "{notes:?}");
+    assert!(of_small[0].contains("rpool/empty (96 KiB)") && !of_small[0].contains("rpool/archive"), "{of_small:?}");
     // A source for it (a BE's, say): unsaid.
     let mut with = v.clone();
     with.at_mut(&["storage", "backup_sources"])
         .and_then(Value::as_array_mut)
         .unwrap()
         .push(crate::json::parse(r#"{"path": "/archive", "fstype": "zfs", "source": "rpool/archive"}"#).unwrap());
-    assert!(said(&with).is_empty(), "{:?}", said(&with));
-    // No backup sources in the dump: unsaid.
-    let mut old = v;
+    assert!(said(&with).iter().all(|n| small(n) && !n.contains("rpool/archive")), "{:?}", said(&with));
+    // No backup sources in the dump: the same is said.
+    let mut old = v.clone();
     if let Some(Value::Obj(st)) = old.at_mut(&["storage"]) {
         st.retain(|(k, _)| k != "backup_sources");
     }
-    assert!(said(&old).is_empty(), "{:?}", said(&old));
+    assert_eq!(said(&old), said(&v));
 }
 
 /// Audit 2026-12-14, r2fields-3: `zfs get all` leaves out userquota@,
 /// groupquota@ and projectquota@ (zfsprops(7)), and a delegation (`zfs
 /// allow`) is no property at all, so dump has to ask for each by itself.
 #[test]
-#[ignore = "r2fields-3: ZFS user/group quotas and delegations are not dumped"]
 fn audit_r2fields3_zfs_space_quotas_and_delegations_are_asked_for() {
     let (t, runner) = zfs_root_tree();
+    // (Any ZFS that has user quotas answers this one: the files' owners.)
+    let runner = runner.with(
+        "zfs userspace -H -p -n -t all -o type,name,quota,objquota,objused rpool",
+        "POSIX User\t0\t0\t0\t2\n",
+    );
     let calls = std::rc::Rc::clone(&runner.calls);
     let v = run(&t, true, runner);
     // Control: the zfs tools answered, and the datasets were read.

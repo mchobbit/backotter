@@ -1,32 +1,36 @@
 //! `bko-holt stick --boot-default ID [--boot-timeout N]` and `bko-holt
 //! stick --boot-default none` (docs/design/boot-menu.md, "Headless boxes"
 //! item 2, step B4): the stick's own boot default, for a box reached only
-//! over the network.  The Linux image's GRUB menu waits for a key; before
-//! it, GRUB loads `bko_default` and `bko_timeout` (and nothing else) from
-//! `backotter/boot.env` on the config partition, and takes the default only
-//! when it is one of the harmless entries (`BOOT_DEFAULTS`, the same list
-//! as make-img.sh's `regexp`), or one of their paths in the older menus
-//! (`BOOT_ALIASES`, the menu before Other Options, boot-menu.md's "Other
-//! Options and the low-RAM entries"; `LR3_PATHS`, the one with Advanced
-//! inside Other Options, "Automatic low-RAM mode"), which the menu takes as
-//! the same entries.  This writes that file, as GRUB's 1024-byte
-//! environment block, or removes it.
+//! over the network.
+//!
+//! The Linux image's GRUB menu waits for a key; before it, GRUB loads
+//! `bko_default` and `bko_timeout` from `backotter/boot.env` on the config
+//! partition, and takes the default only when it is one of the harmless
+//! entries (`BOOT_DEFAULTS`, the same list as make-img.sh's `regexp`), or
+//! one of their paths in the older menus, which the menu takes as the same
+//! entries: `BOOT_ALIASES`, the menu before Other Options (boot-menu.md's
+//! "Other Options and the low-RAM entries"), and `LR3_PATHS`, the one with
+//! Advanced inside Other Options ("Automatic low-RAM mode").
+//!
+//! This writes that file, as GRUB's 1024-byte environment block, or removes
+//! it.  Only those two names ever go in the file, and only an id of the
+//! lists (`parse_choice` sees to it), so the file can make a stick boot
+//! nothing that writes a disk.  What else it held, a `bko_menu` set by hand
+//! (boot-menu.md), is lost.
 //!
 //! The partition is found as `stick --json` finds it (the disk this system
 //! was started from, held to the two-stick guard) and checked to be the
 //! image's own (its size, FAT serial and label, and `backotter/` on it)
 //! off its device before it is mounted.  The copy in RAM never stands in:
-//! a stick that isn't there can't be written.  It is mounted as the backup
-//! tool mounts it to write system.json (stick-config.md, "How it writes":
-//! `flush,nosuid,nodev,noexec`) under `RUN_DIR`; the file is written as
-//! `boot.env.new`, synced, renamed into place and the directory synced;
-//! then the partition is unmounted, mounted again read-only, and the file
-//! read back (gone, for `none`).  Only those two names ever go in the
-//! file, and only an id of the list, so the file can make a stick boot
-//! nothing that writes a disk.  Linux only: the other platforms' images
-//! have their own loaders and menus.
+//! a stick that isn't there can't be written.
 //!
-//! A default is written only to a stick whose image reads the file
+//! It is mounted as the backup tool mounts it to write system.json
+//! (stick-config.md, "How it writes": `flush,nosuid,nodev,noexec`) under
+//! `RUN_DIR`; the file is written as `boot.env.new`, synced, renamed into
+//! place and the directory synced; then the partition is unmounted,
+//! mounted again read-only, and the file read back (gone, for `none`).
+//!
+//! A default is refused on a stick whose image doesn't read the file
 //! (`image_reads_boot_env`): an image from before the boot menu has a menu
 //! that never looks at it, and the stick would wait for a key after this
 //! said it boots by itself.  The id is written as given: a `BOOT_ALIASES`
@@ -34,17 +38,20 @@
 //! menu from Other Options on, a `BOOT_DEFAULTS` one only on the newest;
 //! so a path is refused on a stick whose menu, on /cdrom, is older than it
 //! (the refusal names the `BOOT_ALIASES` path to give instead).  `none` is
-//! never refused: removing a file no menu reads harms nothing.
+//! never refused for its menu: removing a file no menu reads harms nothing.
+//!
+//! Linux only: the other platforms' images have their own loaders and
+//! menus.
 
-use super::{DIR, Located, Marker, NotOk, check_identity, locate_linux, not_ok, read_marker};
+use super::{
+    DIR, Located, Marker, NotOk, check_identity, locate_linux, not_ok, read_marker,
+    two_sticks_linux,
+};
 use crate::bytes::OffsetSource;
 use crate::fatfs::Volume;
 use crate::json::{Obj, Value};
 use crate::load::jsonout::{self, ErrorCode};
 use crate::sys::{RUN_DIR, RoMountWords, Sys};
-
-/// The file, on the config partition.
-pub const BOOT_ENV: &str = "backotter/boot.env";
 
 /// The entries a stick may boot by itself, by their GRUB id paths
 /// (boot-menu.md, "Headless boxes" item 2, and "Automatic low-RAM mode"):
@@ -90,20 +97,10 @@ pub const LR3_PATHS: &[&str] = &[
 /// `LR3_PATHS` (the one every menu that reads the file takes), or None
 /// for an id that isn't one of them.
 pub fn alias_of(id: &str) -> Option<&'static str> {
-    let i = BOOT_DEFAULTS
-        .iter()
-        .position(|d| *d == id)
-        .or_else(|| LR3_PATHS.iter().position(|d| *d == id))?;
+    let place_in = |paths: &[&str]| paths.iter().position(|p| *p == id);
+    let i = place_in(BOOT_DEFAULTS).or_else(|| place_in(LR3_PATHS))?;
     BOOT_ALIASES.get(i).copied()
 }
-
-/// The start of make-img.sh's `regexp` of the harmless ids, in the newest
-/// menu: a menu with it takes `BOOT_DEFAULTS`' paths (and the older ones).
-pub const NEW_PATHS_REGEXP: &str = "if regexp '^other>(bko-rescue|";
-
-/// The same in a menu from Other Options (LR3) to the automatic low-RAM
-/// mode: a menu with it takes `LR3_PATHS` (and `BOOT_ALIASES`).
-pub const LR3_PATHS_REGEXP: &str = "if regexp '^other>advanced>(";
 
 /// `--boot-default`'s word for "remove the file".
 pub const NONE: &str = "none";
@@ -116,19 +113,6 @@ pub const TIMEOUT_DEFAULT: u32 = 10;
 /// The longest wait taken, in seconds (an hour).  The shortest is 1: the
 /// menu always shows, so a person at the screen can still pick another.
 pub const TIMEOUT_MAX: u32 = 3600;
-
-/// The api feature an image's marker lists in `holt_features` when its
-/// bko-holt has `stick --boot-default` (boot-menu.md's B4).
-pub const BOOT_FEATURE: &str = "stick_boot_default";
-
-/// The stick's own GRUB menu, on the ISO 9660 casper mounted at /cdrom:
-/// the one GRUB shows under BIOS and, through the EFI partition's grub.cfg
-/// that sources it, under UEFI (make-img.sh).
-pub const GRUB_CFG: &str = "/cdrom/boot/grub/grub.cfg";
-
-/// GRUB's environment block: its size and first line (grub-editenv's).
-pub const ENV_BLOCK_BYTES: usize = 1024;
-pub const ENV_HEADER: &str = "# GRUB Environment Block\n";
 
 /// What to do with `BOOT_ENV`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,13 +131,17 @@ pub enum BootChoice {
 /// `LR3_PATHS` (nor `none`), a timeout that isn't a whole number from 1 to
 /// `TIMEOUT_MAX`, or a timeout with `none`.
 pub fn parse_choice(id: &str, timeout: Option<&str>) -> Result<BootChoice, String> {
+    // autorewritten
     if id == NONE {
-        return match timeout {
-            Some(_) => Err("bko-holt stick: --boot-timeout goes with an entry to boot, not with --boot-default none".into()),
-            None => Ok(BootChoice::None),
-        };
+        if timeout.is_some() {
+            return Err("bko-holt stick: --boot-timeout goes with an entry to boot, not with --boot-default none".into());
+        }
+        return Ok(BootChoice::None);
     }
-    if !BOOT_DEFAULTS.contains(&id) && !BOOT_ALIASES.contains(&id) && !LR3_PATHS.contains(&id) {
+    let known = [BOOT_DEFAULTS, BOOT_ALIASES, LR3_PATHS]
+        .iter()
+        .any(|paths| paths.contains(&id));
+    if !known {
         return Err(format!(
             "bko-holt stick: --boot-default {id:?} isn't an entry a stick may boot by itself: one of {} (or their paths in the older menus, {}, or {}), or none",
             BOOT_DEFAULTS.join(", "),
@@ -163,13 +151,9 @@ pub fn parse_choice(id: &str, timeout: Option<&str>) -> Result<BootChoice, Strin
     }
     let timeout = match timeout {
         None => TIMEOUT_DEFAULT,
-        Some(t) => t
-            .parse::<u32>()
-            .ok()
-            .filter(|n| (1..=TIMEOUT_MAX).contains(n) && t.bytes().all(|b| b.is_ascii_digit()))
-            .ok_or_else(|| {
-                format!("bko-holt stick: --boot-timeout {t:?} isn't a whole number of seconds from 1 to {TIMEOUT_MAX}")
-            })?,
+        Some(t) => seconds(t).ok_or_else(|| {
+            format!("bko-holt stick: --boot-timeout {t:?} isn't a whole number of seconds from 1 to {TIMEOUT_MAX}")
+        })?,
     };
     Ok(BootChoice::Default {
         id: id.to_string(),
@@ -177,153 +161,31 @@ pub fn parse_choice(id: &str, timeout: Option<&str>) -> Result<BootChoice, Strin
     })
 }
 
+/// T as a wait the menu may have: digits only (`str::parse` would take
+/// "+5" too), from 1 to `TIMEOUT_MAX`.
+fn seconds(t: &str) -> Option<u32> {
+    if !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.parse().ok().filter(|n| (1..=TIMEOUT_MAX).contains(n))
+}
+
+/// The file, on the config partition.
+pub const BOOT_ENV: &str = "backotter/boot.env";
+
+/// GRUB's environment block: its size and first line (grub-editenv's).
+pub const ENV_BLOCK_BYTES: usize = 1024;
+pub const ENV_HEADER: &str = "# GRUB Environment Block\n";
+
 /// The file for ID and TIMEOUT: GRUB's environment block, its header,
 /// `bko_default=ID` and `bko_timeout=TIMEOUT` lines, padded with `#` to
 /// exactly `ENV_BLOCK_BYTES`.  No value needs GRUB's escapes (`\` and a
 /// newline): an id of `BOOT_DEFAULTS`, `BOOT_ALIASES` or `LR3_PATHS`, and digits.
 pub fn env_block(id: &str, timeout: u32) -> Vec<u8> {
-    let mut b = format!("{ENV_HEADER}bko_default={id}\nbko_timeout={timeout}\n").into_bytes();
-    debug_assert!(b.len() <= ENV_BLOCK_BYTES && !id.contains(['\\', '\n']));
-    b.resize(ENV_BLOCK_BYTES, b'#');
-    b
-}
-
-/// A refusal: its code, exit status and line.
-pub type Refusal = (ErrorCode, u8, String);
-
-fn config_not_ok(n: &NotOk) -> Refusal {
-    (
-        ErrorCode::ConfigNotOk,
-        1,
-        format!(
-            "bko-holt stick --boot-default: the stick's config partition is {}: {}; nothing was written",
-            n.state, n.why
-        ),
-    )
-}
-
-fn failed(line: String) -> Refusal {
-    (
-        ErrorCode::BootWriteFailed,
-        1,
-        format!("bko-holt stick --boot-default: {line}"),
-    )
-}
-
-/// The Linux stick's partition LOC is the image's config partition: the
-/// marker M's size, FAT serial and label, and `backotter/` on it, read off
-/// its device as `stick --json` reads it.
-fn check_partition(sys: &Sys, m: &Marker, loc: &Located) -> Result<(), NotOk> {
-    let (src, start) = loc.open(sys, None).ok_or_else(|| {
-        not_ok(
-            "unreadable",
-            format!("{} can't be opened for reading", loc.disk.path),
-        )
-    })?;
-    let part = OffsetSource {
-        inner: &src,
-        start,
-        len: loc.size,
-    };
-    let want = m.sectors.saturating_mul(512);
-    if loc.size != want {
-        return Err(not_ok(
-            "damaged",
-            format!(
-                "partition {} of {} is {} bytes, and the image made it {want}: the stick was repartitioned after it was written",
-                m.number, loc.node, loc.size
-            ),
-        ));
-    }
-    let vol = Volume::open(&part).map_err(|e| not_ok("damaged", format!("partition {} of {} isn't a FAT file system this can read ({e}): reformatted, or damaged", m.number, loc.node)))?;
-    check_identity(&vol, m).map_err(|e| {
-        not_ok(
-            "damaged",
-            format!(
-                "partition {} of {}: {e}: it was reformatted after the stick was written",
-                m.number, loc.node
-            ),
-        )
-    })?;
-    match vol.find(DIR) {
-        Ok(Some(e)) if e.dir => Ok(()),
-        Ok(_) => Err(not_ok(
-            "damaged",
-            format!("partition {} of {} has no {DIR}/", m.number, loc.node),
-        )),
-        Err(e) => Err(not_ok("damaged", format!("{DIR}/ can't be read: {e}"))),
-    }
-}
-
-/// Whether the image of the stick whose marker is M has a boot menu that
-/// reads `BOOT_ENV` and takes ID there, or why not (the refusal's words).
-///
-/// The signal, in this order:
-///   1. The menu itself, `GRUB_CFG`, when /cdrom has it: it reads the file
-///      when a line runs `load_env` on `backotter/boot.env` (make-img.sh's
-///      `BOOT_ENV_CFG`, since f8bba166).  This is the proof: it is what
-///      GRUB runs, whatever bko-holt the image carries; the marker only
-///      says which bko-holt that is, so it is the second-best word.  It
-///      takes a `BOOT_ALIASES` path whenever it reads the file, an
-///      `LR3_PATHS` one only with a regexp naming them or the newest
-///      (`LR3_PATHS_REGEXP`, `NEW_PATHS_REGEXP`), and a path of
-///      `BOOT_DEFAULTS` only with the newest; for an older menu the
-///      refusal names the `BOOT_ALIASES` path to give instead.
-///   2. When /cdrom has no menu: run from RAM (toram), casper's copy in RAM
-///      holds only `casper/*.squashfs` and `.disk/` (rescue-ram.md, R3b),
-///      and bko-holt has no ISO 9660 reader to look on the stick itself.
-///      Then the marker, which `.disk/` keeps: its `holt_features` must
-///      list `BOOT_FEATURE`.  The marker and the menu come from the same
-///      image build, and the feature landed (b02dd483) minutes after the
-///      menu began to read the file, so an image whose bko-holt lists it
-///      has a menu that reads it.  A marker that names no features is from
-///      before both.  Neither the image's version nor its build date says
-///      it as well: a version or date says when, not what the menu holds.
-///      No marker says which menu the image has either, so run from RAM a
-///      path of `BOOT_DEFAULTS` or `LR3_PATHS` is taken on the feature
-///      alone: on an image whose menu is older than the path, it would be
-///      ignored at boot (its `BOOT_ALIASES` path would not).
-fn image_reads_boot_env(sys: &Sys, m: &Marker, id: &str) -> Result<(), String> {
-    let newer = "write a newer image to the stick (docs/design/boot-menu.md)";
-    if let Some(cfg) = sys.read(GRUB_CFG) {
-        let reads = cfg.lines().any(|l| {
-            let l = l.trim_start();
-            l.starts_with("load_env ") && l.contains("/backotter/boot.env")
-        });
-        if !reads {
-            return Err(format!(
-                "this stick's boot menu ({GRUB_CFG}) doesn't read {BOOT_ENV}: its image is from before the boot menu could start an entry by itself, so the stick would still wait for a key; {newer}"
-            ));
-        }
-        let has = |p: &str| cfg.lines().any(|l| l.trim_start().starts_with(p));
-        let takes_new = has(NEW_PATHS_REGEXP);
-        let takes_lr3 = takes_new || has(LR3_PATHS_REGEXP);
-        let taken = if BOOT_DEFAULTS.contains(&id) {
-            takes_new
-        } else if LR3_PATHS.contains(&id) {
-            takes_lr3
-        } else {
-            true
-        };
-        return match alias_of(id) {
-            Some(old) if !taken && !takes_lr3 => Err(format!(
-                "this stick's boot menu ({GRUB_CFG}) is from before Other Options and doesn't know {id}, so the stick would still wait for a key; give its path in that menu, {old}, or {newer}"
-            )),
-            Some(old) if !taken => Err(format!(
-                "this stick's boot menu ({GRUB_CFG}) has Advanced inside Other Options and doesn't know {id}, so the stick would still wait for a key; give {old}, which every menu that reads {BOOT_ENV} takes, or {newer}"
-            )),
-            _ => Ok(()),
-        };
-    }
-    match &m.holt_features {
-        Some(f) if f.iter().any(|x| x == BOOT_FEATURE) => Ok(()),
-        Some(_) => Err(format!(
-            "this stick's image doesn't list {BOOT_FEATURE} among its bko-holt's features (its marker), so its boot menu is from before it read {BOOT_ENV} and the stick would still wait for a key; {newer}"
-        )),
-        None => Err(format!(
-            "this stick's image is from before images named their bko-holt's features (its marker names none), and so from before its boot menu read {BOOT_ENV}: the stick would still wait for a key; {newer}"
-        )),
-    }
+    let mut block = format!("{ENV_HEADER}bko_default={id}\nbko_timeout={timeout}\n").into_bytes();
+    debug_assert!(block.len() <= ENV_BLOCK_BYTES && !id.contains(['\\', '\n']));
+    block.resize(ENV_BLOCK_BYTES, b'#');
+    block
 }
 
 /// What `write_at` did.
@@ -337,13 +199,15 @@ enum Done {
 /// CHOICE carried out in the partition mounted at the real directory AT:
 /// what was done, and whether a boot.env was there before.
 fn write_at(at: &std::path::Path, choice: &BootChoice) -> Result<(Done, bool), String> {
+    // autorewritten
     let dir = at.join(DIR);
     if !dir.is_dir() {
         return Err(format!("{DIR}/ isn't on the mounted partition"));
     }
-    let path = dir.join("boot.env");
+    let path = at.join(BOOT_ENV);
     let tmp = dir.join("boot.env.new");
-    let was = std::fs::symlink_metadata(&path).is_ok();
+    // Not `exists`, which follows a link: one that leads nowhere is there too.
+    let was_there = std::fs::symlink_metadata(&path).is_ok();
     // A .new left by a write that stopped part way is never taken.
     let _ = std::fs::remove_file(&tmp);
     let done = match choice {
@@ -365,24 +229,185 @@ fn write_at(at: &std::path::Path, choice: &BootChoice) -> Result<(Done, bool), S
     std::fs::File::open(&dir)
         .and_then(|d| d.sync_all())
         .map_err(|e| format!("{DIR}/ can't be synced: {e}"))?;
-    Ok((done, was))
+    Ok((done, was_there))
 }
 
 /// Whether the partition mounted at AT holds what CHOICE wrote: the same
 /// bytes, or no file for `none`.
 fn read_back(at: &std::path::Path, choice: &BootChoice) -> Result<(), String> {
-    let path = at.join(BOOT_ENV);
-    match (choice, std::fs::read(&path)) {
-        (BootChoice::Default { id, timeout }, Ok(b)) if b == env_block(id, *timeout) => Ok(()),
-        (BootChoice::Default { .. }, Ok(_)) => Err(format!(
-            "{BOOT_ENV} read back isn't what was written: the stick may be failing"
+    // autorewritten
+    let found = std::fs::read(at.join(BOOT_ENV));
+    match choice {
+        BootChoice::Default { id, timeout } => match found {
+            Ok(b) if b == env_block(id, *timeout) => Ok(()),
+            Ok(_) => Err(format!(
+                "{BOOT_ENV} read back isn't what was written: the stick may be failing"
+            )),
+            Err(e) => Err(format!("{BOOT_ENV} can't be read back: {e}")),
+        },
+        // Only "not found" says it is gone: a file that can't be read is there.
+        BootChoice::None => match found {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(format!(
+                "{BOOT_ENV} is still there after it was removed: the stick may be failing"
+            )),
+        },
+    }
+}
+
+/// The start of make-img.sh's `regexp` of the harmless ids, in the newest
+/// menu: a menu with it takes `BOOT_DEFAULTS`' paths (and the older ones).
+pub const NEW_PATHS_REGEXP: &str = "if regexp '^other>(bko-rescue|";
+
+/// The same in a menu from Other Options (LR3) to the automatic low-RAM
+/// mode: a menu with it takes `LR3_PATHS` (and `BOOT_ALIASES`).
+pub const LR3_PATHS_REGEXP: &str = "if regexp '^other>advanced>(";
+
+/// The api feature an image's marker lists in `holt_features` when its
+/// bko-holt has `stick --boot-default` (boot-menu.md's B4).
+pub const BOOT_FEATURE: &str = "stick_boot_default";
+
+/// The stick's own GRUB menu, on the ISO 9660 casper mounted at /cdrom:
+/// the one GRUB shows under BIOS and, through the EFI partition's grub.cfg
+/// that sources it, under UEFI (make-img.sh).
+pub const GRUB_CFG: &str = "/cdrom/boot/grub/grub.cfg";
+
+/// The Linux stick's partition LOC is the image's config partition: the
+/// marker M's size, FAT serial and label, and `backotter/` on it, read off
+/// its device as `stick --json` reads it.
+fn check_partition(sys: &Sys, m: &Marker, loc: &Located) -> Result<(), NotOk> {
+    // autorewritten
+    let (src, start) = loc.open(sys, None).ok_or_else(|| {
+        not_ok(
+            "unreadable",
+            format!("{} can't be opened for reading", loc.disk.path),
+        )
+    })?;
+    let damaged = |why: String| not_ok("damaged", why);
+    let name = format!("partition {} of {}", m.number, loc.node);
+
+    let want = m.sectors.saturating_mul(512);
+    if loc.size != want {
+        return Err(damaged(format!(
+            "{name} is {} bytes, and the image made it {want}: the stick was repartitioned after it was written",
+            loc.size
+        )));
+    }
+    let part = OffsetSource {
+        inner: &src,
+        start,
+        len: loc.size,
+    };
+    let vol = Volume::open(&part).map_err(|e| {
+        damaged(format!(
+            "{name} isn't a FAT file system this can read ({e}): reformatted, or damaged"
+        ))
+    })?;
+    check_identity(&vol, m).map_err(|e| {
+        damaged(format!(
+            "{name}: {e}: it was reformatted after the stick was written"
+        ))
+    })?;
+    match vol.find(DIR) {
+        Ok(Some(e)) if e.dir => Ok(()),
+        Ok(_) => Err(damaged(format!("{name} has no {DIR}/"))),
+        Err(e) => Err(damaged(format!("{DIR}/ can't be read: {e}"))),
+    }
+}
+
+/// Whether the image of the stick whose marker is M has a boot menu that
+/// reads `BOOT_ENV` and takes ID there, or why not (the refusal's words).
+///
+/// The menu itself says, when /cdrom has it (`menu_takes`).  This is the
+/// proof: it is what GRUB runs, whatever bko-holt the image carries; the
+/// marker only says which bko-holt that is, so it is the second-best word
+/// (`marker_says_menu_reads`), for when /cdrom has no menu: run from RAM
+/// (toram), casper's copy in RAM holds only `casper/*.squashfs` and
+/// `.disk/` (rescue-ram.md, R3b), and bko-holt has no ISO 9660 reader to
+/// look on the stick itself.
+///
+/// The marker doesn't say which menu the image has, so run from RAM a path
+/// of `BOOT_DEFAULTS` or `LR3_PATHS` is taken on the feature alone: on an
+/// image whose menu is older than the path, it would be ignored at boot
+/// (its `BOOT_ALIASES` path would not).
+fn image_reads_boot_env(sys: &Sys, m: &Marker, id: &str) -> Result<(), String> {
+    match sys.read(GRUB_CFG) {
+        Some(menu) => menu_takes(&menu, id),
+        None => marker_says_menu_reads(m),
+    }
+}
+
+/// What to do about each refusal below.
+const NEWER_IMAGE: &str = "write a newer image to the stick (docs/design/boot-menu.md)";
+
+/// Whether MENU, the text of `GRUB_CFG`, reads `BOOT_ENV` and takes ID.
+///
+/// It reads the file when a line runs `load_env` on `backotter/boot.env`
+/// (make-img.sh's `BOOT_ENV_CFG`, since f8bba166).  It takes a
+/// `BOOT_ALIASES` path whenever it reads the file, an `LR3_PATHS` one only
+/// with a regexp naming them or the newest (`LR3_PATHS_REGEXP`,
+/// `NEW_PATHS_REGEXP`), and a path of `BOOT_DEFAULTS` only with the newest;
+/// for an older menu the refusal names the `BOOT_ALIASES` path to give
+/// instead.
+fn menu_takes(menu: &str, id: &str) -> Result<(), String> {
+    // autorewritten
+    let mut lines = menu.lines().map(str::trim_start);
+    if !lines.any(|l| l.starts_with("load_env ") && l.contains("/backotter/boot.env")) {
+        return Err(format!(
+            "this stick's boot menu ({GRUB_CFG}) doesn't read {BOOT_ENV}: its image is from before the boot menu could start an entry by itself, so the stick would still wait for a key; {NEWER_IMAGE}"
+        ));
+    }
+    // None: ID is a `BOOT_ALIASES` path itself (`parse_choice` lets no other
+    // id in), which every menu that reads the file takes.
+    let Some(alias) = alias_of(id) else {
+        return Ok(());
+    };
+    let has_line = |start: &str| menu.lines().any(|l| l.trim_start().starts_with(start));
+    if has_line(NEW_PATHS_REGEXP) {
+        return Ok(());
+    }
+    if !has_line(LR3_PATHS_REGEXP) {
+        return Err(format!(
+            "this stick's boot menu ({GRUB_CFG}) is from before Other Options and doesn't know {id}, so the stick would still wait for a key; give its path in that menu, {alias}, or {NEWER_IMAGE}"
+        ));
+    }
+    if LR3_PATHS.contains(&id) {
+        return Ok(());
+    }
+    Err(format!(
+        "this stick's boot menu ({GRUB_CFG}) has Advanced inside Other Options and doesn't know {id}, so the stick would still wait for a key; give {alias}, which every menu that reads {BOOT_ENV} takes, or {NEWER_IMAGE}"
+    ))
+}
+
+/// Whether M, the image's marker (which `.disk/` keeps in RAM too), says
+/// that its boot menu reads `BOOT_ENV`: `holt_features` lists
+/// `BOOT_FEATURE`.
+///
+/// The marker and the menu come from the same image build, and the feature
+/// landed (b02dd483) minutes after the menu began to read the file, so an
+/// image whose bko-holt lists it has a menu that reads it.  A marker that
+/// names no features is from before both.  Neither the image's version nor
+/// its build date says it as well: a version or date says when, not what
+/// the menu holds.
+fn marker_says_menu_reads(m: &Marker) -> Result<(), String> {
+    // autorewritten
+    match &m.holt_features {
+        Some(features) if features.iter().any(|f| f == BOOT_FEATURE) => Ok(()),
+        Some(_) => Err(format!(
+            "this stick's image doesn't list {BOOT_FEATURE} among its bko-holt's features (its marker), so its boot menu is from before it read {BOOT_ENV} and the stick would still wait for a key; {NEWER_IMAGE}"
         )),
-        (BootChoice::Default { .. }, Err(e)) => Err(format!("{BOOT_ENV} can't be read back: {e}")),
-        (BootChoice::None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        (BootChoice::None, _) => Err(format!(
-            "{BOOT_ENV} is still there after it was removed: the stick may be failing"
+        None => Err(format!(
+            "this stick's image is from before images named their bko-holt's features (its marker names none), and so from before its boot menu read {BOOT_ENV}: the stick would still wait for a key; {NEWER_IMAGE}"
         )),
     }
+}
+
+/// A refusal: its code, exit status and line.
+pub type Refusal = (ErrorCode, u8, String);
+
+/// The refusal CODE, exit status 1, its line saying WHY.
+fn refusal(code: ErrorCode, why: &str) -> Refusal {
+    (code, 1, format!("bko-holt stick --boot-default: {why}"))
 }
 
 /// The directory the partition is mounted at, under `RUN_DIR`.
@@ -406,6 +431,7 @@ pub const RO_OPTIONS: &str = "ro,nosuid,nodev,noexec";
 /// nothing mounted); the mount, the write or the read-back failed
 /// (`boot_write_failed`, exit 1).
 pub fn set(sys: &Sys, choice: &BootChoice) -> Result<Value, Refusal> {
+    // autorewritten
     if !sys.privileged {
         return Err((
             ErrorCode::NotRoot,
@@ -413,30 +439,79 @@ pub fn set(sys: &Sys, choice: &BootChoice) -> Result<Value, Refusal> {
             "bko-holt stick --boot-default: it mounts the stick's config partition to write it: run it as root".into(),
         ));
     }
-    let m = read_marker(sys, None).map_err(|n| config_not_ok(&n))?;
-    let loc = locate_linux(sys, &m).map_err(|n| config_not_ok(&n))?;
-    if let Some(n) = super::two_sticks_linux(sys, &loc) {
-        return Err(config_not_ok(&n));
+    let (m, loc, dev) = config_partition(sys).map_err(|n| {
+        let why = format!(
+            "the stick's config partition is {}: {}; nothing was written",
+            n.state, n.why
+        );
+        refusal(ErrorCode::ConfigNotOk, &why)
+    })?;
+    if let BootChoice::Default { id, .. } = choice {
+        image_reads_boot_env(sys, &m, id).map_err(|why| {
+            refusal(
+                ErrorCode::BootEnvUnread,
+                &format!("{why}; nothing was written"),
+            )
+        })?;
     }
-    check_partition(sys, &m, &loc).map_err(|n| config_not_ok(&n))?;
+    // The document has the warnings of the write and the read-back only.
+    let warned = sys.warnings().len();
+    let (done, was) = write_and_check(sys, &dev, choice)
+        .map_err(|why| refusal(ErrorCode::BootWriteFailed, &why))?;
+    let (id, timeout) = match choice {
+        BootChoice::Default { id, timeout } => (Some(id.as_str()), Some(*timeout)),
+        BootChoice::None => (None, None),
+    };
+    let done = match done {
+        Done::Written => "written",
+        Done::Removed => "removed",
+        Done::NotThere => "not_there",
+    };
+    let boot_disk = Obj::new()
+        .set("node", loc.node)
+        .set("found_by", loc.found_by)
+        .build();
+    Ok(jsonout::header("bko-holt-stick-boot")
+        .set("boot_disk", boot_disk)
+        .set("partition", m.number)
+        .set("dev", dev)
+        .set("path", BOOT_ENV)
+        .set("boot_default", id)
+        .set("boot_timeout", timeout)
+        .set("done", done)
+        .set("replaced", was)
+        .set("warnings", warnings_since(sys, warned))
+        .build())
+}
+
+/// The config partition of the stick this system was started from, checked
+/// to be the image's: the image's marker, where the partition is, and its
+/// own device.
+fn config_partition(sys: &Sys) -> Result<(Marker, Located, String), NotOk> {
+    // autorewritten
+    let m = read_marker(sys, None)?;
+    let loc = locate_linux(sys, &m)?;
+    if let Some(two) = two_sticks_linux(sys, &loc) {
+        return Err(two);
+    }
+    check_partition(sys, &m, &loc)?;
+    // `locate_linux` always names one.
     let Some(dev) = loc.dev.clone() else {
-        return Err(config_not_ok(&not_ok(
+        return Err(not_ok(
             "unreadable",
             format!(
                 "partition {} of {} has no device of its own",
                 m.number, loc.node
             ),
-        )));
+        ));
     };
-    if let BootChoice::Default { id, .. } = choice {
-        image_reads_boot_env(sys, &m, id).map_err(|why| {
-            (
-                ErrorCode::BootEnvUnread,
-                1,
-                format!("bko-holt stick --boot-default: {why}; nothing was written"),
-            )
-        })?;
-    }
+    Ok((m, loc, dev))
+}
+
+/// CHOICE carried out on the partition DEV, then looked at through a second,
+/// read-only mount: `write_at`'s answer, or what failed.
+fn write_and_check(sys: &Sys, dev: &str, choice: &BootChoice) -> Result<(Done, bool), String> {
+    // autorewritten
     let at = mount_dir();
     let words = |what: &str| RoMountWords {
         cant_make: format!("{at} can't be made for the {what} mount of {dev}"),
@@ -444,61 +519,35 @@ pub fn set(sys: &Sys, choice: &BootChoice) -> Result<Value, Refusal> {
         still_mounted: format!("{dev} is still mounted at {at}: `umount {at}`"),
     };
     let warned = sys.warnings().len();
-    let last_warning = |sys: &Sys| {
-        sys.warnings()
-            .get(warned..)
-            .and_then(|w| w.last().cloned())
+    // A mount that fails says why as a warning, but not where no command
+    // runs (`Sys::sysroot`), nor a second time in the same words.
+    let mount_error = || {
+        warnings_since(sys, warned)
+            .pop()
             .unwrap_or_else(|| "the mount failed".into())
     };
-    let (done, was) = sys
-        .with_mount("vfat", RW_OPTIONS, &dev, &at, &words("write"), |a| {
+    let done = sys
+        .with_mount("vfat", RW_OPTIONS, dev, &at, &words("write"), |a| {
             write_at(&sys.p(a), choice)
         })
-        .ok_or_else(|| failed(format!("{}; nothing was written", last_warning(sys))))?
-        .map_err(|e| failed(format!("{dev}: {e}")))?;
-    sys.with_ro_mount("vfat", RO_OPTIONS, &dev, &at, &words("read-back"), |a| {
+        .ok_or_else(|| format!("{}; nothing was written", mount_error()))?
+        .map_err(|e| format!("{dev}: {e}"))?;
+    sys.with_ro_mount("vfat", RO_OPTIONS, dev, &at, &words("read-back"), |a| {
         read_back(&sys.p(a), choice)
     })
-    .ok_or_else(|| {
-        failed(format!(
-            "{}, so what was written wasn't checked",
-            last_warning(sys)
-        ))
-    })?
-    .map_err(|e| failed(format!("{dev}: {e}")))?;
-    let (id, timeout) = match choice {
-        BootChoice::Default { id, timeout } => (Some(id.as_str()), Some(*timeout)),
-        BootChoice::None => (None, None),
-    };
-    let warnings: Vec<String> = sys.warnings().get(warned..).unwrap_or_default().to_vec();
-    Ok(jsonout::header("bko-holt-stick-boot")
-        .set(
-            "boot_disk",
-            Obj::new()
-                .set("node", loc.node.as_str())
-                .set("found_by", loc.found_by)
-                .build(),
-        )
-        .set("partition", m.number)
-        .set("dev", dev.as_str())
-        .set("path", BOOT_ENV)
-        .set("boot_default", id)
-        .set("boot_timeout", timeout)
-        .set(
-            "done",
-            match done {
-                Done::Written => "written",
-                Done::Removed => "removed",
-                Done::NotThere => "not_there",
-            },
-        )
-        .set("replaced", was)
-        .set("warnings", warnings)
-        .build())
+    .ok_or_else(|| format!("{}, so what was written wasn't checked", mount_error()))?
+    .map_err(|e| format!("{dev}: {e}"))?;
+    Ok(done)
+}
+
+/// What SYS warned of after its first BEFORE warnings.
+fn warnings_since(sys: &Sys, before: usize) -> Vec<String> {
+    sys.warnings().into_iter().skip(before).collect()
 }
 
 /// The line text mode prints on standard output for DOC, `set`'s.
 pub fn text(doc: &Value) -> String {
+    // autorewritten
     let dev = doc.get_str("dev").unwrap_or("?");
     match doc.get_str("done") {
         Some("written") => format!(
@@ -531,6 +580,7 @@ mod tests {
 
     #[test]
     fn choices() {
+        // autoreviewed: original kept
         assert_eq!(
             parse_choice("other>bko-rescue", None),
             Ok(default("other>bko-rescue", TIMEOUT_DEFAULT))
@@ -605,6 +655,7 @@ mod tests {
 
     #[test]
     fn aliases_pair_with_the_new_paths() {
+        // autoreviewed: original kept
         assert_eq!(BOOT_DEFAULTS.len(), BOOT_ALIASES.len());
         assert_eq!(BOOT_DEFAULTS.len(), LR3_PATHS.len());
         for ((new, old), lr3) in BOOT_DEFAULTS.iter().zip(BOOT_ALIASES).zip(LR3_PATHS) {
@@ -638,6 +689,7 @@ mod tests {
 
     #[test]
     fn the_file_is_grubs_environment_block() {
+        // autoreviewed: original kept
         let b = env_block("other>bko-rescue-serial", 15);
         assert_eq!(b.len(), 1024);
         let head =
@@ -658,6 +710,7 @@ mod tests {
         rw: bool,
         ro: bool,
     ) -> (Sys, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+        // autoreviewed: original kept
         let at = mount_dir();
         let mut r = FakeRunner::default().with(&format!("umount {at}"), "");
         if rw {
@@ -683,6 +736,7 @@ mod tests {
 
     #[test]
     fn writes_then_reads_back_then_removes() {
+        // autoreviewed: original kept
         let t = stick();
         let (sys, calls) = mounting(&t, true, true);
         let c = default("other>bko-rescue-serial", 20);
@@ -756,6 +810,7 @@ mod tests {
 
     #[test]
     fn refusals() {
+        // autoreviewed: original kept
         let c = default("other>bko-rescue", 10);
         // Not root.
         let t = stick();
@@ -817,6 +872,7 @@ mod tests {
 
     /// `marker(3)` with its holt_features line as LINE ("" drops it).
     fn marker_features(line: &str) -> String {
+        // autoreviewed: original kept
         marker(3)
             .lines()
             .map(|l| {
@@ -831,6 +887,7 @@ mod tests {
 
     #[test]
     fn a_stick_whose_menu_doesnt_read_boot_env_is_refused() {
+        // autoreviewed: original kept
         let c = default("other>bko-rescue", 10);
         let refused_for = |t: &Tree, c: &BootChoice, why: &str| {
             let (sys, calls) = mounting(t, true, true);
@@ -933,6 +990,7 @@ mod tests {
 
     #[test]
     fn read_back_catches_a_difference() {
+        // autoreviewed: original kept
         let t = Tree::new("stickboot");
         let d = t.p("/m");
         std::fs::create_dir_all(d.join("backotter")).unwrap();

@@ -15,7 +15,7 @@
 #               it is unpacked (and its minisign signature, by Zig's key, when
 #               minisign is installed); cargo-zigbuild: cargo install
 #               --locked --version =ZIGBUILD_VERSION (cargo checks crates.io's
-#               checksums), with rustup's BKO_RUST_TOOLCHAIN (default 1.94.1).
+#               checksums), with rustup's BKO_RUST_TOOLCHAIN (default 1.95.0).
 #               Nothing outside BKO_TOOLS but cargo's registry cache in
 #               CARGO_HOME; no sudo.  Installed already: nothing is done.
 #   --path      the two directories for PATH, zig's first, colon-separated
@@ -93,7 +93,7 @@ case ${1:-} in
         fi
         [[ $("$zdir/zig" version) == "$ZIG_VERSION" ]] || die "$zdir/zig isn't zig $ZIG_VERSION"
         if [[ $("$cdir/bin/cargo-zigbuild" --version 2>/dev/null || true) != "cargo-zigbuild $ZIGBUILD_VERSION" ]]; then
-            tc=${BKO_RUST_TOOLCHAIN:-1.94.1}
+            tc=${BKO_RUST_TOOLCHAIN:-1.95.0}
             PATH=$HOME/.cargo/bin:$PATH RUSTUP_TOOLCHAIN=$tc RUSTUP_AUTO_INSTALL=0 \
                 cargo install --locked --version "=$ZIGBUILD_VERSION" --root "$cdir" cargo-zigbuild ||
                 die "cargo install cargo-zigbuild $ZIGBUILD_VERSION failed (Rust $tc: BKO_RUST_TOOLCHAIN)"

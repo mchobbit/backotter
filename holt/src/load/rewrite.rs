@@ -1188,7 +1188,12 @@ fn boot_dirs(layout: &Value) -> Vec<String> {
 /// so it's in C's options).  Any other mount (/boot, /home) is mounted by
 /// the booted system, with the module from its /lib/modules.
 fn initrd_mounts(c: &Change) -> bool {
-    c.mount == "/" || c.mount == "/usr" || c.options.split(',').any(|o| o == "x-initrd.mount")
+    c.mount == "/" || c.mount == "/usr" || in_initrd(&c.options)
+}
+
+/// Whether an fstab entry's OPTIONS have the initrd mount it.
+pub(crate) fn in_initrd(options: &str) -> bool {
+    options.split(',').any(|o| o == "x-initrd.mount")
 }
 
 /// Whether an image's file NAME is kdump's crash kernel initramfs, Fedora's

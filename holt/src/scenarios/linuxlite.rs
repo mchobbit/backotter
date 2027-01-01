@@ -225,7 +225,7 @@ fn linuxlite_key_file_step_removes_the_temporary_key_under_sh() {
         .expect(&p.boot)
         .replace(&format!("{RUN_DIR}/keys/cryptdata"), &tmp)
         .replace("/root/disk-passphrase", &given);
-    // As in commands' a_key_file_key_step_removes_the_format_stages_temporary_key:
+    // As in commands' a_linked_key_files_key_step_removes_the_temporary_key:
     // the temporary key opens until removed; --key-file's key always,
     // unless BREAK=G; the key file once added; FAILADD=N: luksAddKey
     // exits N.

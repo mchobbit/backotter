@@ -2,7 +2,7 @@
 name = "bko-mondo"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 description = "Restore the files of a Mondo Rescue backup into a mounted tree"
 license = "GPL-3.0-or-later"
 publish = false
@@ -10,8 +10,8 @@ publish = false
 # the others are named below.  A test there makes sure that none is forgotten.
 autotests = false
 
-# No dependencies on purpose, as holt/'s: it builds offline with Debian's own
-# cargo, and every format it reads is parsed (and unit-tested) here.
+# No dependencies on purpose, as holt/'s: it builds offline with cargo
+# alone, and every format it reads is parsed (and unit-tested) here.
 [dependencies]
 
 [lib]
@@ -44,6 +44,10 @@ pedantic = { level = "warn", priority = -1 }
 must_use_candidate = "allow"
 module_name_repetitions = "allow"
 similar_names = "allow"
+# These two ask for what the floor has only had since it went from 1.85 to 1.95: let chains
+# for nested ifs, and is_multiple_of() for `n % 512 == 0`.  Both forms are fine here.
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"
 undocumented_unsafe_blocks = "warn"
 multiple_unsafe_ops_per_block = "warn"
 dbg_macro = "warn"

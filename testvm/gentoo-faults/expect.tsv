@@ -1,0 +1,47 @@
+# What table.py expects of each run.  Fault: its number (0: none, a plain run).
+# Sure: "sure", or "look again" where the fix wasn't written yet when this was.
+# 1 a stopped bootctl step loses /etc/kernel/entry-token; 3 a UKI without a size;
+# 4 two entries with one initrd; 5 an entry's version isn't its folder's name;
+# 6 an initramfs that is a symlink; 7 its xattrs; 8 a stopped ugrd leaves the
+# key file's copies; 9 the plan still says "untested on a booted restore".
+#case	side	guest	key	expected	fault	sure
+plain	fix	gentoo	result	PASS	0	sure
+plain	fix	gentoo-systemd	result	PASS	0	sure
+plain	fix	gentoo-btrfs	result	PASS	0	sure
+plain	fix	gentoo-luks	result	PASS	0	sure
+plain	fix	gentoo-ugrd	result	PASS	0	sure
+plain	fix	gentoo-sdboot	result	PASS	0	sure
+plain	fix	gentoo-uki	result	PASS	0	sure
+stop	base	gentoo-uki	sweep	>0	1	sure
+stop	base	gentoo-uki	stop-token	lost	1	sure
+stop	fix	gentoo-uki	sweep	0	1	sure
+stop	fix	gentoo-uki	stop-token	kept	1	sure
+stop	fix	gentoo-uki	result	PASS	1	sure
+stop	base	gentoo-uki	uki-no-size	refused	3	sure
+stop	fix	gentoo-uki	uki-no-size	said	3	sure
+two-entries	base	gentoo-sdboot	result	PASS	4	sure
+two-entries	base	gentoo-sdboot	dracut	2	4	sure
+two-entries	fix	gentoo-sdboot	result	PASS	4	sure
+two-entries	fix	gentoo-sdboot	dracut	1	4	sure
+version	base	gentoo-sdboot	result	PASS	5	sure
+version	base	gentoo-sdboot	dracut	0	5	sure
+version	fix	gentoo-sdboot	result	PASS	5	sure
+version	fix	gentoo-sdboot	dracut	1	5	sure
+link	base	gentoo-ugrd	result	FAIL in fs	6	sure
+link	base	gentoo-ugrd	link	file	6	sure
+link	base	gentoo-ugrd	ugrd	1	6	sure
+link	fix	gentoo-ugrd	result	PASS	6	sure
+link	fix	gentoo-ugrd	link	symlink	6	sure
+link	fix	gentoo-ugrd	ugrd	1	6	sure
+link	fix	gentoo-ugrd	target	remade	6	sure
+xattr	base	gentoo-ugrd	result	FAIL in fs	7	sure
+xattr	base	gentoo-ugrd	xattr	lost	7	sure
+xattr	base	gentoo-ugrd	ugrd	1	7	sure
+xattr	fix	gentoo-ugrd	result	PASS	7	sure
+xattr	fix	gentoo-ugrd	xattr	kept	7	sure
+xattr	fix	gentoo-ugrd	ugrd	1	7	sure
+stop	base	gentoo-ugrd	key-copies	>0	8	sure
+stop	fix	gentoo-ugrd	key-copies	0	8	sure
+stop	fix	gentoo-ugrd	result	PASS	8	sure
+link	base	gentoo-ugrd	note	present	9	sure
+plain	fix	gentoo-ugrd	note	absent	9	sure

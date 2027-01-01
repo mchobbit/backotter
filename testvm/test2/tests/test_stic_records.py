@@ -11,6 +11,8 @@ the verdict its Test2 cell gets.
 
 GentooCompression: gentoo-btrfs's LIMIT for how one file's data is stored, which hides nothing else.
 JudgePy: the judge.py's that read what inner.sh's comparison of the source after its backups left.
+CrashedJudge: the guests whose inner.sh ends with judge.py, which may crash or say nothing: a FAIL, not
+fewer needs.
 OwnDumps: void-musl, aerynos, haiku6 and openbsd8, which compare listings of their own.
 FaultLists: artix-dinit and artix-s6, whose guest keeps a list of its faults that check.sh fetches:
 one that didn't come back whole says nothing of the needs it doesn't name.  ArchLog: arch, whose
@@ -247,6 +249,10 @@ class JudgePy(unittest.TestCase):
     ARGV = dict({g: lambda l, top: [l, "btrfs", top] for g in ("aeon", "microos", "tumbleweed", "leap16")},
                 **{g: lambda l, top: [top, "btrfs"] for g in ("fedora44", "fedora44-uefi", "kinoite44")},
                 **{g: lambda l, top: [l] for g in ("rocky10", "rocky10-lvm")})
+    # ... and those of the others that load fsmeta.py.
+    LOADS = dict(ARGV, **{g: lambda l, top: [l] for g in (
+        "anduinos2", "biglinux", "garuda", "gentoo", "gentoo-btrfs", "gentoo-systemd", "pikaos4", "pikaos4-luks", "proxmox9", "proxmox9-mirror",
+        "truenas25", "uc24", "vanilla3", "void-zbm")})
 
     def judge(self, guest, files):
         """GUEST's judge.py, beside fsmeta.py as in the guest, on a log dir that holds FILES and no
@@ -272,6 +278,29 @@ class JudgePy(unittest.TestCase):
                 with self.subTest(g, body=body):
                     self.assertEqual(self.judge(g, {"src-after.cmp.json": body} if body else {})[self.ATIMES], want)
 
+    def test_judges_without_load_module(self):
+        """Python 3.15 (Kinoite 45's) has no loader.load_module(): each judge.py loads fsmeta.py without it, and
+        runs to its end on an empty log dir (kinoite45 runs kinoite44's, fedora44-arm64 fedora44-uefi's)."""
+        gone = ("import importlib.machinery, runpy, sys\n"
+                "for c in importlib.machinery.SourceFileLoader.__mro__:\n"
+                "    if 'load_module' in vars(c): del c.load_module\n"
+                "assert not hasattr(importlib.machinery.SourceFileLoader, 'load_module')\n"
+                "sys.argv = sys.argv[1:]\n"
+                "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        for g, argv in self.LOADS.items():
+            with self.subTest(g), tempfile.TemporaryDirectory() as d:
+                for p in (ST1 / g / "judge.py", TESTVM / "compare/fsmeta.py"):
+                    shutil.copy(p, d)
+                os.makedirs(os.path.join(d, "top/btrfs"))
+                r = subprocess.run([sys.executable, "-B", "-c", gone, os.path.join(d, "judge.py"), *argv(os.path.join(d, "top/btrfs"), os.path.join(d, "top"))],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertIn("FAIL", [st for st, _, _ in RS.parse_lines(r.stdout)])     # (it prints its needs last)
+
+    def test_nothing_calls_load_module(self):
+        for p in sorted(ST1.glob("*/*.py")) + sorted(ST1.glob("*/*.sh")):
+            self.assertNotIn(".load_module(", p.read_text(encoding="utf-8"), p)
+
     def test_btrfs_options_need_every_direction_s_listing(self):
         full = "nocow ---C--- -\ncompress-zstd -------- zstd\n"
         good = {f"{d}.btrfs": full for d in ("src", "rr", "uu", "ru", "ur")}
@@ -282,6 +311,158 @@ class JudgePy(unittest.TestCase):
                     self.assertEqual(st, want, detail)
                     if want == "FAIL":
                         self.assertTrue(detail.endswith(": rustic->rustic: no full listing; restic->rustic: no full listing"), detail)
+
+
+@unittest.skipUnless(BASH, "no bash 4.4 here")
+class CrashedJudge(unittest.TestCase):
+    """The check.sh and the end of the inner.sh of each guest whose needs a judge.py in the guest judges, where
+    that judge crashed or said nothing (p4t1 on kinoite45, 2026-12-28: three crashed judges, and a PASS).  The
+    guest is a stand-in: its programs run here, on a made-up judge.py that does what the test says for each file
+    system it is called for ("": a guest with one judge for all)."""
+    JUDGE = """import json, os, sys
+fs, here = (sys.argv[2:] or [""])[0], os.path.dirname(os.path.abspath(__file__))
+for d in sys.argv[1:2] + sys.argv[3:]: os.listdir(d)
+does, of = json.load(open(os.path.join(here, "does.json"))).get(fs, "ok"), f"[{fs}] " if fs else ""
+if does == "raise": raise AttributeError("no load_module")
+if does != "silent":
+    print(f"PASS {of}hard links: same")
+    print(f"{'FAIL' if does == 'fails' else 'LIMIT'} {of}birth times: gone")
+sys.exit(3 if does == "stops" else 0)
+"""
+    LIB = """vm_boot() { :; }
+vm_halt() { :; }
+vm_put() { :; }
+vm_ssh() {
+    case $1 in
+    "mkdir -p "* | "tar -C "*) ;;
+    "bash "*/inner.sh*) [[ -z ${INNER_SAID:-} ]] || echo "$INNER_SAID"; [[ -z ${INNER_RC:-} ]] || return "$INNER_RC"; bash "$IN_GUEST/end.sh" ;;
+    *) bash -c "$1" ;;
+    esac
+}
+"""
+    # This machine's own programs that a check mustn't run here (aeon packs its python3 for the guest).
+    TOOLS = {"qemu-img": ":", "ldd": ":", "sleep": ":", "timeout": 'shift; exec "$@"', "uname": "echo aarch64",
+             "tar": f'case $2 in /usr/lib | */ship | */ship/*) exit 0 ;; esac; exec {shutil.which("tar")} "$@"'}
+    # Each guest's file systems, in its judges' order, and whose inner.sh and judge.py it runs if not its own.
+    GUESTS = dict(dict.fromkeys(("anduinos2", "biglinux", "garuda", "gentoo", "gentoo-btrfs", "gentoo-systemd", "pikaos4", "pikaos4-luks", "proxmox9",
+                                 "proxmox9-mirror", "rocky10", "rocky10-lvm", "truenas25", "uc24", "vanilla3", "void-zbm"), ("",)),
+                  **dict.fromkeys(("aeon", "leap16", "microos"), ("btrfs", "vfat")), **dict.fromkeys(("fedora44", "tumbleweed"), ("btrfs", "ext4")),
+                  **dict.fromkeys(("fedora44-uefi", "fedora44-arm64"), ("btrfs", "xfs", "vfat")),
+                  **dict.fromkeys(("kinoite44", "kinoite45"), ("btrfs", "ext4", "vfat")))
+    OWNER = {"kinoite45": "kinoite44", "fedora44-arm64": "fedora44-uefi"}
+    # Those whose check.sh judges the passes that a timed-out inner.sh finished.
+    LATE = ("fedora44-uefi", "fedora44-arm64", "kinoite44", "kinoite45")
+
+    def end(self, guest):
+        """GUEST's inner.sh from its judges on, with what it set for them.  No more than that may run here: the rest
+        makes file systems and changes the guest it's in."""
+        inner = text(guest, "inner.sh")
+        at = re.search(r"^(?:judged\(\) \{|[^#\n]*python3 \$B/judge\.py )", inner, re.M).start()
+        end = "".join(re.findall(r"^(?:FSS=|trap ).*\n", inner[:at], re.M)) + inner[at:]
+        self.assertLess(end.count("\n"), 15, guest)
+        self.assertNotRegex(end, r"/dev/|/usr/|\b(?:mkfs|mount|umount|install|rm|dd|ln|chmod)\b", guest)
+        return end
+
+    def check(self, guest, does, need_filter="", inner_rc="", said="", done=()):
+        """([(status, need, detail)], exit status, rows_stic's verdict) of GUEST's check.sh.  INNER_RC: how inner.sh
+        ended before its judges, having SAID something or not, with the file systems DONE."""
+        with tempfile.TemporaryDirectory() as d:
+            root, owner = Path(d), self.OWNER.get(guest, guest)
+            here, bk, tools = root / "testvm/stictest1" / guest, root / "guest", root / "tools"
+            for p in (here, here.parent / owner, root / "testvm/compare", bk / "logs", tools, root / "bin"):
+                p.mkdir(parents=True, exist_ok=True)
+            for fs in self.GUESTS[guest]:
+                (bk / "logs" / fs).mkdir(exist_ok=True)
+                (bk / "logs" / fs / "status").write_text("done 0\n" if fs in done else "")
+            (bk / "judge.py").write_text(self.JUDGE)
+            (bk / "does.json").write_text(json.dumps(does))
+            (root / "testvm/vm-lib.sh").write_text(self.LIB)
+            (root / "testvm/compare/verdict.py").write_text("import json\nprint(json.dumps({'verdict': 'PASS'}))\n")
+            for n, body in self.TOOLS.items():
+                (tools / n).write_text(f"#!/bin/sh\n{body}\n")
+                (tools / n).chmod(0o755)
+
+            def moved(t):      # (and nothing here may signal this machine's own programs)
+                for old, new in (("/root/bk", bk), ("/var/lib/bko-stic", bk), ("/mnt/bkw/logs", bk / "logs"), ("/mnt/bko-ram", root / "ram"), ("pkill", "true")):
+                    t = t.replace(old, str(new))
+                return t
+            (bk / "end.sh").write_text(f"set -u\nB={bk} L={bk}/logs L0={bk}/logs LB={bk}/logs\n" + moved(self.end(owner)))
+            (here / "check.sh").write_text(moved(text(guest, "check.sh")))
+            env = {k: v for k, v in os.environ.items() if k not in ("STC_LOGS", "STC_SCRATCH_DIR", "FSS", "VM_PID")}
+            env.update(HOME=d, BKO_TESTVM=str(root / "testvm"), BKST_INNER="1", IN_GUEST=str(bk), INNER_RC=inner_rc, INNER_SAID=said,
+                       PATH=f"{tools}:{os.path.dirname(BASH)}:{os.environ['PATH']}")
+            r = subprocess.run([BASH, str(here / "check.sh"), str(root / "bin"), "1", "t", need_filter], env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+            logs, = (root / "backotter-work/stictest1" / guest / "logs").glob("t-*")
+            if inner_rc or not does:
+                self.assertIn(f"inner exit {inner_rc or 0}\n", (logs / "check.out").read_text(), r.stderr)
+            if not inner_rc:      # (what follows the judges still runs, whatever they did)
+                self.assertTrue((logs / self.GUESTS[guest][0] / "status").exists(), (logs / "tar.err").read_text())
+        lines = RS.parse_lines(r.stdout)
+        return lines, r.returncode, RS.judge(lines, r.returncode)[0]
+
+    def each(self, cases):
+        """CASES(guest, file systems) of every guest, [(check's arguments, what the test wants)], side by side:
+        [(guest, file systems, arguments, wanted, *what check() gave)]."""
+        runs = [(g, fss, how, want) for g, fss in self.GUESTS.items() for how, want in cases(g, fss)]
+        with ThreadPoolExecutor(os.cpu_count() or 4) as ex:
+            return [r + got for r, got in zip(runs, ex.map(lambda r: self.check(r[0], **r[2]), runs))]
+
+    def harness(self, lines):
+        """The file systems that a "FAIL harness" line says weren't judged, in order ("": the one judge)."""
+        return [m[1] or "" for st, need, detail in lines if (st, need) == ("FAIL", "harness")
+                for m in [re.match(r"(?:\[(\w+)\] )?(?:judge\.py |no result from )", detail)] if m]
+
+    def need(self, fs, name):
+        return f"[{fs}] {name}" if fs else name
+
+    def nonroot(self, fss):
+        return "PASS", self.need(fss[0], "non-root backup and restore (uid 4321)")
+
+    def test_judges_that_ran_keep_their_meaning(self):
+        def cases(g, fss):
+            for last, code, said in (("LIMIT", 0, "PASS"), ("FAIL", 1, "FAIL")):
+                needs = [(st, self.need(fs, n)) for fs in fss for st, n in (("PASS", "hard links"), (last if fs == fss[-1] else "LIMIT", "birth times"))]
+                yield {"does": {fss[-1]: "fails"} if code else {}}, (needs + [self.nonroot(fss)], code, said)
+        for g, fss, how, want, lines, code, said in self.each(cases):
+            with self.subTest(g, **how):
+                self.assertEqual(([x[:2] for x in lines], code, said), want)
+
+    def test_a_crashed_or_silent_judge_fails(self):
+        def cases(g, fss):
+            more = [{fss[1]: "raise"}, {fss[-1]: "silent"}] if len(fss) > 1 else []
+            for does in [dict.fromkeys(fss, "raise"), {fss[0]: "silent"}, {fss[0]: "stops"}] + more:
+                yield {"does": does}, list(does)
+        for g, fss, how, want, lines, code, said in self.each(cases):
+            with self.subTest(g, **how):
+                self.assertEqual((self.harness(lines), code, said), (want, 1, "HARNESS"), lines)
+                self.assertEqual(lines[-1][:2], self.nonroot(fss))
+
+    def test_a_need_filter(self):
+        def cases(g, fss):
+            hard, harness = [("PASS", self.need(fs, "hard links")) for fs in fss], ("FAIL", "harness")
+            yield {"does": {}, "need_filter": f"{fss[-1]}.*hard"}, (hard[-1:], 0)
+            yield {"does": {}, "need_filter": "no such need"}, ([harness], 1)      # ("no results")
+            yield {"does": {fss[-1]: "raise"}, "need_filter": "hard links"}, (hard[:-1] + [harness], 1)
+            yield {"does": {}, "inner_rc": "255", "need_filter": "uid 4321"}, ([harness] * len(fss) + [self.nonroot(fss)], 1)
+        for g, fss, how, want, lines, code, _ in self.each(cases):
+            with self.subTest(g, **how):
+                self.assertEqual(([x[:2] for x in lines], code), want)
+
+    def test_an_inner_sh_that_never_reached_its_judges(self):
+        """Gone with the connection (255), stopped by itself (2), or out of time (124), in some guests after its first
+        file system's pass, which is judged then."""
+        def cases(g, fss):
+            late = {"inner_rc": "124", "done": fss[:1]}
+            yield {"does": {}, "inner_rc": "255"}, (list(fss), False)
+            yield {"does": {}, "inner_rc": "2", "said": "FAIL harness: no work disk"}, (list(fss) if fss[0] else [], False)      # (one judge: that FAIL will do)
+            yield {"does": {}, **late}, (list(fss[1:]), True) if g in self.LATE else (list(fss), False)
+            if g in self.LATE:
+                yield {"does": {fss[0]: "raise"}, **late}, (list(fss), False)
+        for g, fss, how, (want, judged), lines, code, said in self.each(cases):
+            with self.subTest(g, **how):
+                self.assertEqual((self.harness(lines), code, said), (want, 1, "HARNESS"), lines)
+                self.assertEqual(("PASS", self.need(fss[0], "hard links"), "same") in lines, judged)
 
 
 @unittest.skipUnless(BASH, "no bash 4.4 here")

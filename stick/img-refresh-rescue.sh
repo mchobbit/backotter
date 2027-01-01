@@ -24,7 +24,10 @@
 # it says "abi: ok" and no "abi: FAIL"; build-holt.sh exits 3 otherwise).
 # And the build's own record, PLATFORM/bko-rescue.built, must name COMMIT and
 # the binary's sha256: COMMIT is compared with what was built, never taken on
-# trust.  bko-rescue's own tests must have passed at COMMIT too, in the
+# trust.  It must name the flag against Rust issue 164297 too
+# (docs/rust-fault-164297.md); BKO_ALLOW_NO_UNROLL_FIX=1 takes a build without
+# it, with a WARNING: the user's call alone.
+# bko-rescue's own tests must have passed at COMMIT too, in the
 # linux or linux-arm64 build there (its record's "tests=ok N") and failed in
 # neither, whichever PLATFORMs are asked for.  For production's set (below) a
 # build of another commit from the same sources counts as well.  So the builds
@@ -79,6 +82,14 @@ I=${BKO_IMG_DIR:-$W/images}
 SRC=${RESCUE_BUILD:-/bkoscratch/rescue-build/bin}
 DST=${RESCUE_BIN:-$W/rescue-bin}
 record() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }   # FILE KEY: a .built's value
+# flagged FILE RUST: FILE's build record names the flag against Rust issue 164297, or this refuses.
+flagged() {
+    [[ $2 != *-unroll-runtime=false* ]] || return 0
+    [[ ${BKO_ALLOW_NO_UNROLL_FIX:-} == 1 ]] ||
+        die "$1's record names no -unroll-runtime=false (its Rust: '${2:0:80}'): Rust issue 164297 can make it wrong" \
+            "(docs/rust-fault-164297.md): build it again (BKO_ALLOW_NO_UNROLL_FIX=1 takes it as it is: the user's call)"
+    echo "img-refresh-rescue: WARNING: $1 is without the flag against Rust issue 164297: taken anyway (BKO_ALLOW_NO_UNROLL_FIX=1)" >&2
+}
 tree="(build-holt.sh HOLT_CRATE=rescue) from: git archive $COMMIT rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue"
 same_dir() { local a b; a=$(stat -Lc %d:%i -- "$1" 2>/dev/null) && b=$(stat -Lc %d:%i -- "$2" 2>/dev/null) && [[ $a == "$b" ]]; }
 # is_dir A B: A and B are the same directory, by device and inode when A is there, else by path.
@@ -131,6 +142,7 @@ for p; do
     b=$f.built
     [[ -f $b ]] || die "no $b: nothing says which commit $f was built from: build $p again $tree"
     [[ $(record "$b" sha256) == "${sum[$p]}" ]] || die "$f isn't the binary its build recorded ($b): build $p again $tree"
+    flagged "$f" "$(record "$b" rust)"
     if [[ -n $code ]]; then   # its sources, by the digest build-holt.sh took of the tree it built
         is="" of=""
         again="build it from that commit's (git archive $COMMIT rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue, unpacked into an empty HOLT_SRC, then HOLT_CRATE=rescue build-holt.sh --reserved RUN $p: docs/design/rescue-tui.md, \"The first image round after this\", step 4) and run this again"

@@ -44,24 +44,28 @@ fn with_copy() -> Tree {
 }
 
 fn dump(t: &Tree) -> Value {
-    let runner = FakeRunner::default()
-        .with(
-            &format!(
-                "mount -t vfat -o ro,noexec,nodev,nosuid /dev/nvme2n1p1 {}/esp-nvme2n1p1",
-                crate::sys::RUN_DIR
-            ),
-            "",
-        )
-        .with(&format!("umount {}/esp-nvme2n1p1", crate::sys::RUN_DIR), "");
+    let copy = TreeEsp {
+        dev: "nvme2n1p1".into(),
+        path: format!("/run/bko-esp/{COPY_PU}"),
+        options: "ro,umask=0077,utf8".into(),
+        at: COPY_AT.into(),
+    };
+    dump_of(t, vec![copy])
+}
+
+/// T's dump, the ESP copies COPIES opened with it.
+fn dump_of(t: &Tree, copies: Vec<TreeEsp>) -> Value {
+    let mut runner = FakeRunner::default();
+    for TreeEsp { dev, .. } in &copies {
+        let at = format!("{}/esp-{dev}", crate::sys::RUN_DIR);
+        runner = runner
+            .with(&format!("mount -t vfat -o ro,noexec,nodev,nosuid /dev/{dev} {at}"), "")
+            .with(&format!("umount {at}"), "");
+    }
     let sys = Sys::new(t.root(), Box::new(runner), true).with_source(Some(SourceChroot {
         altroot: "/mnt/bko-src".into(),
         etc_upper: None,
-        tree_esps: vec![TreeEsp {
-            dev: "nvme2n1p1".into(),
-            path: format!("/run/bko-esp/{COPY_PU}"),
-            options: "ro,umask=0077,utf8".into(),
-            at: COPY_AT.into(),
-        }],
+        tree_esps: copies,
         ..Default::default()
     }));
     let os = crate::osrel::read(&sys);
@@ -186,6 +190,80 @@ fn load_fills_the_copy_and_takes_its_directories_away() {
         rm.contains("touch -r") && rm.contains("|| { rm -f \"$r\"; exit 1; }"),
         "{rm}"
     );
+}
+
+/// Two copies on cloned disks, with one PARTUUID, their volume IDs different
+/// or the same: where source open puts them, the dump lists both with their
+/// own files, and load mounts each place's files on the disk they are from.
+#[test]
+fn copies_with_one_partuuid_go_back_each_to_its_own_disk() {
+    use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
+    for volume in [0x1234_abcd, 0x5678_abcd] {
+        let t = uefi_shim();
+        let run = crate::sys::RUN_DIR;
+        let mut mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        let id = format!("{:04X}-{:04X}", volume >> 16, volume & 0xffff);
+        let copies = crate::source::tests::twin_esps(["5678-ABCD", &id]);
+        for (n, (copy, volume)) in copies.iter().zip([0x5678_abcd, volume]).enumerate() {
+            let mut img = vec![0u8; 48 * MIB];
+            write_gpt(
+                &mut img,
+                512,
+                &GptSpec {
+                    disk_guid: "6f1c2c3d-0000-4000-8000-00000000bbbb",
+                    parts: vec![(ESP, COPY_PU, 2048, 73727, 0, "")],
+                },
+            );
+            put(&mut img, 2048, &fat::sample::fat32(71680, volume, ""));
+            let TreeEsp { dev, at, .. } = copy;
+            let (disk, devno) = (&dev[..3], format!("252:{}", 16 * n + 17));
+            t.disk(disk, &format!("252:{}", 16 * n + 16), &img, 512)
+                .partition(disk, dev, &devno, 1, 2048, 71680, &img)
+                .file(&format!("/sys/block/{disk}/serial"), format!("QM00{}\n", n + 2))
+                .file(&format!("{run}/esp-{dev}/EFI/debian/shimx64.efi"), vec![1u8; 300]);
+            mi += &format!("{} 26 {devno} / {at} ro,relatime shared:13 - vfat /dev/{dev} ro\n", n + 44);
+        }
+        t.file(&format!("{run}/esp-vdc1/EFI/other/x.efi"), vec![3u8; 500])
+            .file("/proc/self/mountinfo", mi);
+        let [b, c] = [0, 1].map(|i| copies[i].path.clone());
+        let v = dump_of(&t, copies);
+        // A volume ID in a place is redacted as anywhere else.
+        let (redacted, _) = crate::redact::redact(&v);
+        assert!(!redacted.pretty().contains("-ABCD"), "{}", redacted.pretty());
+        let esps = arr(&v, &["boot", "esps"]);
+        let read: Vec<(&str, &str, usize)> = esps[1..]
+            .iter()
+            .map(|e| {
+                let files = arr(e, &["contents", "files"]).len();
+                (s(e, &["device"]), s(e, &["mounted_at"]), files)
+            })
+            .collect();
+        assert_eq!(read, [("vdb1", b.as_str(), 1), ("vdc1", c.as_str(), 2)]);
+        let layout = Layout::from_json(v).unwrap();
+        let Ok(Parsed::Run(opts)) = crate::load::parse_args(&["l.json".to_string()]) else {
+            unreachable!()
+        };
+        // (The disks the other way round: the place says which is which.)
+        let pairs = [("nvme1n1", "sda"), ("vdb", "sdc"), ("vdc", "sdb")];
+        let mapping = Mapping {
+            pairs: pairs.map(|(from, to)| (from.into(), to.into())).to_vec(),
+            ..Mapping::default()
+        };
+        let plan = commands::build(&layout, &opts, &mapping);
+        // (The fixture has no initramfs generator, which isn't at issue.)
+        let others = plan.problems.iter().filter(|p| !p.contains("initramfs"));
+        assert_eq!(others.count(), 0, "{:?}", plan.problems);
+        let line = |c: &commands::Cmd| c.argv.join(" ");
+        let mounts: Vec<String> = plan.stage(Stage::Mount).iter().map(line).collect();
+        let boot: Vec<String> = plan.stage(Stage::Boot).iter().map(line).collect();
+        for (dev, path) in [("/dev/sdc1", &b), ("/dev/sdb1", &c)] {
+            let at = format!("{}{path}", opts.target);
+            let on: Vec<&String> = mounts.iter().filter(|m| m.ends_with(&format!(" {at}")) && m.starts_with("mount ")).collect();
+            assert_eq!(on.len(), 1, "{mounts:#?}");
+            assert!(on[0].ends_with(&format!(" {dev} {at}")), "{mounts:#?}");
+            assert!(boot.contains(&format!("sh -c ! mountpoint -q {at} || umount {at}")), "{boot:#?}");
+        }
+    }
 }
 
 /// With only ESP copies in boot.esps (fstab's ESP missing, a degraded

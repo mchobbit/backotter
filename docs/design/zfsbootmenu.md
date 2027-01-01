@@ -178,7 +178,13 @@ gets a `fresh-install` snapshot.
       `org.zfsbootmenu:active` not `off`, or `mountpoint=legacy` with it
       `on`, as `zfsbootmenu(7)` says). For each BE: whether it is the
       bootfs, whether it is mounted, its `origin`, and the kernels and
-      initramfs files in its `/boot` (read from the BE's mount, below).
+      initramfs files in its `/boot`. The booted BE's (the dataset the
+      mount table has at `/`, or the one that `/` is an overlay of) are
+      read from the running `/boot`. Those of a BE mounted anywhere else
+      are read there, or where its child dataset for `/boot` is mounted.
+      Any other's are read from a private read-only mount (below). `read`
+      is false when the BE is locked or that mount couldn't be made; a
+      `/boot` that isn't there or can't be listed counts as empty.
 - **Inactive BEs become backup sources** (Decision 3). For each BE that
   isn't mounted, `storage.backup_sources` gets an entry at
   **`/run/bko-be/NAME`** (NAME the BE's last component), with a hint that

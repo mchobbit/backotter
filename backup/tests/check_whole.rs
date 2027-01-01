@@ -8,7 +8,9 @@
 //!
 //! A bad sector under an old data pack: damage, and `check --repair` takes
 //! the pack out; one more that can't be read for another reason: no repair;
-//! the newest backup's own packs lost: the repair works all the same; an
+//! the newest backup's own packs lost: the repair works all the same; the
+//! only backup's trees lost, and the repair stopped: the next finishes it;
+//! the index files lost: the repair makes them anew first; an
 //! index or snapshot file gone bad after this machine cached it: seen;
 //! nothing read back from memory; the next seventh of the old packs read
 //! by each good run; what `prune` goes by, the drive's;
@@ -25,7 +27,7 @@ use bko_backup::installid::InstallId;
 use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start, check};
 use bko_backup::rustic::local::{Drive, LocalDrive, PackRead};
-use bko_backup::rustic::{Cache, Repo, Rustic, TagChange};
+use bko_backup::rustic::{Cache, ReadData, Repo, Rustic, TagChange};
 use bko_backup::store::{Machine, Store};
 use bko_backup::tree::{Plan, Setup};
 use bko_holt::json::Value;
@@ -459,6 +461,22 @@ fn backed_up(t: &mut Test, n: &str, seed: u64) -> String {
         .unwrap()
 }
 
+/// One more backup made, forgotten and pruned: its packs are still there,
+/// and marked for deletion in the index.
+fn marked_pack(t: &mut Test) {
+    let r = rustic(t);
+    let kept = r.snapshots().unwrap();
+    let gone = backed_up(t, "gone", 17);
+    std::fs::remove_file(t.tree.join("srv/data/gone")).unwrap();
+    let mut ids: Vec<String> = r.snapshots().unwrap().into_iter().map(|s| s.id).collect();
+    ids.retain(|id| kept.iter().all(|k| k.id != *id));
+    r.forget(&ids).unwrap();
+    r.prune().unwrap();
+    assert!(pack_at(&t.repo, &gone).exists());
+    assert!(!packs(t, "Data").contains(&gone));
+    assert!(r.unindexed_packs().unwrap().is_empty());
+}
+
 /// Flips bytes in the middle of P.
 fn damage(p: &Path) {
     let mut b = std::fs::read(p).unwrap();
@@ -603,6 +621,81 @@ fn the_newest_backups_own_data() {
         let text = fails(&mut t, false, repair, Exit::Refused, "another_machine");
         assert!(text.contains(ID_A), "{text}");
     }
+}
+
+/// The only backup's tree pack damaged, and the mark left as by a repair
+/// stopped after its tags: every check of that backup stops at its missing
+/// root tree, and the next repair finishes all the same.
+#[test]
+fn a_stopped_repair_of_the_only_backup() {
+    let tmp = TempDir::new("bkob-stopped");
+    let Some(mut t) = machine(&tmp) else { return };
+    // The packs a prune marked are in no `list indexpacks`: no bar all the same.
+    marked_pack(&mut t);
+    let trees = packs(&t, "Tree");
+    for p in &trees {
+        damage(&pack_at(&t.repo, p));
+    }
+    fails(&mut t, true, false, Exit::Damaged, "damaged");
+    let left = mark(&t).unwrap();
+    check(&mut t, false, true).unwrap();
+    assert_eq!(mark(&t), None);
+    assert!(trees.iter().all(|p| taken_out(&t, p)));
+    // The one snapshot, and whether it is tagged.
+    let snaps = |t: &Test| -> Vec<(String, bool)> {
+        let all = rustic(t).snapshots().unwrap();
+        all.iter()
+            .map(|s| (s.id.clone(), s.has_tag("bko-damaged")))
+            .collect()
+    };
+    let before = snaps(&t);
+    assert!(matches!(before[..], [(_, true)]), "{before:?}");
+    let data = packs(&t, "Data");
+
+    private(&t.paths.state.join("damaged"), left.as_bytes());
+    stops(&mut t, Exit::Damaged, "damaged");
+    check(&mut t, false, true).unwrap();
+    assert_eq!(mark(&t), None);
+    assert!(rustic(&t).unindexed_packs().unwrap().is_empty());
+    assert_eq!((snaps(&t), packs(&t, "Data")), (before, data));
+    passes(&mut t);
+    check(&mut t, true, false).unwrap();
+}
+
+/// The index files lost and every pack there: one repair makes them anew,
+/// and no backup is tagged for what only the index had lost.
+#[test]
+fn a_repair_makes_lost_index_files_anew() {
+    let tmp = TempDir::new("bkob-noindex");
+    let Some(mut t) = machine(&tmp) else { return };
+    // Two backups: the policy forgets no unchecked one.
+    let r = rustic(&t);
+    let first = r.snapshots().unwrap()[0].id.clone();
+    r.tag(&first, &TagChange::Add(vec!["bko-unchecked".into()]))
+        .unwrap();
+    backed_up(&mut t, "b", 13);
+    marked_pack(&mut t);
+    let ids = || -> Vec<String> { r.snapshots().unwrap().into_iter().map(|s| s.id).collect() };
+    let files = || {
+        let mut packs = r.list_packs().unwrap();
+        packs.sort();
+        packs
+    };
+    let before = (ids(), files());
+    assert_eq!(before.0.len(), 2);
+    let index = t.repo.join("index");
+    std::fs::remove_dir_all(&index).unwrap();
+    std::fs::create_dir(&index).unwrap();
+    let id = r.cat_config().unwrap().id;
+    let left = format!(r#"{{"repository_id": "{id}", "packs": [], "found": "x"}}"#);
+    private(&t.paths.state.join("damaged"), left.as_bytes());
+    stops(&mut t, Exit::Damaged, "damaged");
+    check(&mut t, false, true).unwrap();
+    // The same IDs: no tag has changed.
+    assert_eq!((mark(&t), (ids(), files())), (None, before));
+    assert!(r.check(&ids(), ReadData::All).unwrap().passed);
+    check(&mut t, true, false).unwrap();
+    passes(&mut t);
 }
 
 /// QA 15: what the checks read is the drive's, never this machine's cache:

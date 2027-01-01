@@ -33,7 +33,7 @@ def probe_out(**over):
     """A host's probe output, green unless OVER replaces a section: name -> (rc, text) or None (left out)."""
     secs = {
         "toolchains": (0, "nightly-2026-10-31-x86_64-unknown-linux-gnu\n1.85-x86_64-unknown-linux-gnu\n"
-                          "1.94.1-x86_64-unknown-linux-gnu (active, default)\n"),
+                          "1.95.0-x86_64-unknown-linux-gnu (active, default)\n"),
         "comp-nightly": (0, "cargo-x86_64-unknown-linux-gnu\nllvm-tools-x86_64-unknown-linux-gnu\n"
                             "miri-x86_64-unknown-linux-gnu\nrust-src\nrustc-x86_64-unknown-linux-gnu\n"),
         "comp-stable": (0, "cargo-x86_64-unknown-linux-gnu\nrust-src\n"),
@@ -176,7 +176,7 @@ class Judge(og2test.Og2Case):
         self.assertEqual(len(rec["fails"]), 6)
 
     def test_missing_toolchains_and_vendor_dir(self):
-        st, _, _ = self.judge("clementi", None, toolchains=(0, "1.94.1-x86_64-unknown-linux-gnu\n"),
+        st, _, _ = self.judge("clementi", None, toolchains=(0, "1.95.0-x86_64-unknown-linux-gnu\n"),
                               **{"cargo-fuzz": (1, "no toolchain nightly-2026-10-31\n"),
                                  "fuzz-vendor": (1, "og2-fuzz: no /x/Cargo.lock\n"),
                                  "go": (1, "no $HOME/sdk/go1.26.10/bin/go\n")})

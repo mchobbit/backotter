@@ -117,20 +117,39 @@ def words(d):
 
 # ---- the drives and their names
 
+LEFT_OUT = re.compile(r"(.+) (?:is|are) on disks left out: not in the backup")
+QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|[^\s,"]+')
+
+
+def left_out(warning):
+    """The mount points in the dump's warning of mounts on disks left out
+    (report.rs's warn_left_out, since 2026-12-25; one with a space is quoted),
+    or [] for another warning."""
+    m = LEFT_OUT.fullmatch(str(warning))
+    return [re.sub(r"\\(.)", r"\1", s[1:-1]) if s[0] == '"' else s for s in QUOTED.findall(m[1])] if m else []
+
+
 def other_drives(both):
     """The backup drive, the stick, any other disk: the dump is of the internal
     disk alone (--only-disk), but its mounts are the running system's.  Only a
-    source in /dev that is no device of the dump."""
+    source in /dev that is no device of the dump.  And the dump's warning that
+    these are not in the backup, if it names no other mount (vanilla-3.0-20261117)."""
     out = []
     for d in both:
         own = set().union(*map(names, devices(d)))
         out.append([])
+        gone = set()
         for k in ("mounts", "backup_sources"):
             there = [m for m in rows(d, "storage", k) if m.get("device") is None
                      and str(m.get("source") or "").startswith("/dev/") and m["source"] not in own]
             if there:
                 d["storage"][k] = [m for m in d["storage"][k] if m not in there]
                 out[-1] += [f"{m['source']} at {m['target']}" for m in there if "target" in m]
+                gone |= {m.get("target", m.get("path")) for m in there}
+        said = [w for w in d.get("warnings") or [] if (at := left_out(w)) and gone.issuperset(at)]
+        if said:
+            d["warnings"] = [w for w in d["warnings"] if w not in said]
+            out[-1].append("the dump's warning of them")
     return sides(*out)
 
 
@@ -455,12 +474,47 @@ def grub_remade(both):
     return out
 
 
+def vitruvian_menu(both):
+    """VitruvianOS's installer writes GRUB's menu itself and boots it by a GRUB
+    image of its own (grub-mkstandalone).  load's update-grub, as the source's
+    own first kernel update would, makes the menu Debian's instead, with the
+    kernel's words from /etc/default/grub (debian-13-20261227-171420; the user
+    approved it for this system: docs/design/vitruvian.md).  Only where the
+    restored menu and the running kernel have just those words, and the source's
+    had none that they lack but the swap's resume=."""
+    src, dst = both
+    a, b = (get(d, "boot", "grub", "grub_cfg") or {} for d in both)
+    own = get(src, "boot", "grub", "default_grub") or {}
+    old, now = (str(x.get("default_linux") or "").split() for x in (a, b))
+    if own.get("GRUB_DISTRIBUTOR") != "Vitruvian" or old[:1] != [f"($root){now[0]}" if now else ""]:
+        return []
+    set_ = f"{own.get('GRUB_CMDLINE_LINUX') or ''} {own.get('GRUB_CMDLINE_LINUX_DEFAULT') or ''}".split()
+    resume = {f"resume=UUID={get(x, 'content', 'uuid')}" for x in devices(src) if get(x, "content", "type") == "swap"}
+    ran = [[re.sub(r"^BOOT_IMAGE=(\(hd[^)]*\))?", "", w) for w in words(d)] for d in both]
+    titles = [x.get("entries") or [""] for x in (a, b)]
+    if (now[1:] != [*old[1:2], "ro", *set_] or set(old[1:]) - set(now) - resume or ran != [[now[0], *old[1:]], now]
+            or a.get("default_initrd") != f"($root){b.get('default_initrd')}"
+            or titles[1] != [f"Vitruvian GNU/Linux, with Linux {now[0].partition('vmlinuz-')[2]}", *titles[0][1:]]):
+        return []
+    for k in ("entries", "modules", "default_linux", "default_initrd"):
+        b[k] = a.get(k)
+    dst["boot"]["cmdline"] = src["boot"]["cmdline"]
+    # (The image has no bli module, which tells systemd of GRUB and its ESP.)
+    li = [get(d, "boot", "efi", "loader_interface") or {} for d in both]
+    esps = {p.get("uuid") for x in rows(dst, "storage", "disks") for p in rows(x, "partitions") if str(p.get("type")).startswith("c12a7328-")}
+    if li[0].get("loader_info") is None and str(li[1].get("loader_info")).startswith("GRUB ") and li[1].get("loader_device_partuuid") in esps:
+        for k in ("loader_info", "loader_device_partuuid"):
+            li[1][k] = li[0].get(k)
+    return [" ".join(now)]
+
+
 # The fields bko-holt's dump gained since the oldest backup that is kept
 # (2026-11-16): the day, whether every dump since has it (wherever what it is
 # of is there; else only a dump with something to say), and the field, its
 # path without the numbers of lists' items.  A change of holt/src that adds
 # one adds it here, or a restore of any older backup has a difference.
-# Not here: judge.py's own (its NEW_FIELDS: a FAT's geometry, a pool's size;
+# Not here: judge.py's own (its NEW_FIELDS: a FAT's geometry, a pool's size,
+# how many files an unmounted ZFS dataset has;
 # and what it never compares), the firmware's (loader_variables, whatever the
 # source's age), and the sections of systems that no bko-holt before them
 # could back up (boot.steamos, boot.sysupdate, raw partitions).
@@ -488,11 +542,14 @@ ADDED = (
     ("2026-12-24", False, r"storage\.crypttab\.key_file_(resolved|regular)"),  # of a key file with a link on its path
     ("2026-12-24", False, r"storage\..+\.geli\.keyfile_links"),
     ("2026-12-24", True, r"tool\.features"),                                  # Linux's
+    ("2026-12-24", True, r"storage\.covered_by_recorded"),                    # true: it looked for hidden mounts
+    ("2026-12-24", True, r"boot\.package_db"),
     ("2026-12-24", False, r"storage\.disks\.partition_table\.(whole_disk|entries)"),  # of a FAT on the disk itself
     ("2026-12-24", False, r"storage\.disks\.boot_code\.code_b64"),           # of an MBR with nothing but its code
     ("2026-12-25", False, r"boot\.ostree\.update_initramfs_ostree"),
     ("2026-12-25", False, r"storage\..+\.content\.crypttab_key_file"),
     ("2026-12-27", True, r"storage\..+\.content\.orphan_file_blocks"),       # an ext4's, with that feature
+    ("2026-12-29", False, r"os\.distrib_id"),                                # where /etc/lsb-release has one
 )
 
 
@@ -588,6 +645,7 @@ RULES = (
     (random_swap, "a swap with a new random key at each boot"),
     (puppy_boot, "Puppy's own at each boot"),
     (grub_remade, "GRUB's files made again by load, with more"),
+    (vitruvian_menu, "VitruvianOS's own GRUB menu made Debian's by load"),
     (new_fields, "fields the source's older bko-holt didn't record"),
     (ufs_settings, "a UFS's settings, which the source's older bko-holt didn't record"),
     (kept_header, "the dump's warning about the LUKS2 header"),

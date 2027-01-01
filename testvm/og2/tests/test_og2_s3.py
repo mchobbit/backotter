@@ -4,6 +4,7 @@ and runs the tools as stand-ins), the three S3 wrapper plants found, their fork 
 regress/replay routing, og2-plant's per-OS coverage, the shell scripts' syntax, `og2 dispatch --dry`."""
 
 import io
+import itertools
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from og2lib import guestrt as GR
 from og2lib import hostrun as HR
 from og2lib import jobs as J
 from og2lib import listings as LS
+from og2lib import parity as P
 from og2lib import plants as PL
 from og2lib import props as PR
 from og2lib import regress as RG
@@ -93,13 +95,17 @@ def render_nodes(tree):
     return "\n".join(out) + "\n"
 
 
+UNREAD_NODES = 'a\ttype="file"\n"unread"\ttree=' + "c" * 64 + "\trepo=/root/og2/repos/r1\n"
+
+
 class FakeLayer:
     """No guest, no port, no mkfs, no go: each direction's out/ made from the tree; the restore runs
     the restorer (a wrapper plant's wrapper, made back over for this machine, or the stand-in tool),
     which copies the source's listing to DEST.og2-fake.list (the wrapper then edits it)."""
 
-    def __init__(self, status=0, inner_rc=0, mkfs_why=None, runner_rc=0):
+    def __init__(self, status=0, inner_rc=0, mkfs_why=None, runner_rc=0, unread=()):
         self.status, self.inner_rc, self.mkfs_why, self.runner_rc = status, inner_rc, mkfs_why, runner_rc
+        self.unread = unread                 # rt_nodes steps that fail, their listing cut after its first name
         self.runs, self.released = [], 0
 
     def claim_port(self):
@@ -168,9 +174,14 @@ class FakeLayer:
                 g.write(f.read())
             for n in ("src", "dst") + (("src2",) if b != r else ()):
                 with open(os.path.join(od, f"{n}.nodes"), "w", encoding="utf-8", errors="surrogateescape") as f:
-                    f.write(render_nodes(tree))
+                    f.write(UNREAD_NODES if f"nodes-{n}" in self.unread else render_nodes(tree))
+            nrc = {n: int(n in self.unread) for n in ("nodes-src", "nodes-src2", "nodes-dst")}
+            with open(os.path.join(od, "nodes.err"), "w") as f:
+                f.writelines(f"rt_nodes: can't read tree {n}\n" for n in nrc if nrc[n])
             with open(os.path.join(od, "rc.txt"), "w") as f:
-                f.write(f"plant 0\nbackup 0\nnodes-src 0\nrestore {rr.returncode}\nbackup3 0\nnodes-dst 0\n")
+                f.write(f"plant 0\nbackup 0\nnodes-src {nrc['nodes-src']}\n" +
+                        (f"backup2 0\nnodes-src2 {nrc['nodes-src2']}\n" if b != r else "") +
+                        f"restore {rr.returncode}\nbackup3 0\nnodes-dst {nrc['nodes-dst']}\n")
         return self.runner_rc
 
 
@@ -466,6 +477,97 @@ class ListingTest(S3Case):
         got = sorted((d[1], d[2]) for d in LS.fsmeta_diffs(b, a))
         self.assertEqual(got, [("acl", "mask"), ("holes lost", "holes"), ("user-xattr", "user.*")])
 
+    # fsmeta.py's rules of 433282cf3, by both judges: fsmeta_diffs is og2's own copy of them.
+
+    ACL = "02000000" "01000600ffffffff" "04000400ffffffff" "20000400ffffffff"
+    KINDS = {"selinux": "other-xattr", "capability": "other-xattr", "trusted-xattr": "other-xattr"}
+
+    def judged(self, b, a, kind="file"):
+        """fsmeta_diffs of one KIND entry with B's fields and its restore with A's; fsmeta.differences
+        must find the same kinds."""
+        e = {"type": kind, "mode": 0o644, "uid": 0, "gid": 0, "mtime": 1, "atime": 1, "xattrs": {}, "flags": 0}
+        if kind == "file":
+            e.update(size=3, sha256="x", holes=False, hole_blocks=0)
+        before, after = {"p": dict(e, **b)}, {"p": dict(e, **a)}
+        ds = LS.fsmeta_diffs(before, after)
+        self.assertEqual({d[1] for d in ds}, {self.KINDS.get(k, k) for k in P.fsmeta().differences(before, after)},
+                         (b, a, kind))
+        return ds
+
+    def test_fsmeta_project_ids(self):
+        for b, a, differs in ((0, 42, True), (42, 0, True), (42, None, True), (42, 43, True), (42, 42, False),
+                              (0, 0, False), (0, None, False), (None, 0, False), (None, 42, False)):
+            for kind, ek in (("file", "file"), ("dir", "dir")):
+                ds = self.judged({"projid": b}, {"projid": a}, kind)
+                self.assertEqual([d[:4] for d in ds], [("p", "project ID", "projid", ek)] if differs else [], (b, a, kind))
+        self.assertEqual(self.judged({}, {"projid": 42}), [])                  # an older record: unknown
+        self.assertEqual(len(self.judged({"projid": 42}, {})), 1)
+
+    def test_fsmeta_other_type_is_only_that(self):
+        f = {"type": "file", "holes": True, "hole_blocks": 1, "projid": 0}
+        d = {"type": "dir", "projid": 42}
+        self.assertEqual([x[1] for x in self.judged(f, d)], ["type"])
+
+    def test_fsmeta_unreadable_xattrs(self):
+        self.assertEqual(LS.UNREADABLE, P.fsmeta().UNREADABLE)
+        eio, eperm = (LS.UNREADABLE + x.hex() for x in (b"EIO", b"EPERM"))
+        for name, good, kind, attr in (("system.posix_acl_access", self.ACL, "acl", "system.posix_acl_access"),
+                                       ("system.posix_acl_default", self.ACL, "acl", "system.posix_acl_default"),
+                                       ("user.a", "31", "user-xattr", "user.*"),
+                                       ("security.selinux", "6c", "other-xattr", "security.selinux"),
+                                       ("(list)", None, "other-xattr", "(list)")):
+            said = "absent" if good is None else f"{len(good) // 2} bytes"
+            for b, a, text in ((eio, eio, "unreadable (EIO) -> unreadable (EIO)"),
+                               (eio, eperm, "unreadable (EIO) -> unreadable (EPERM)"),
+                               (eio, good, f"unreadable (EIO) -> {said}"), (good, eio, f"{said} -> unreadable (EIO)"),
+                               (eio, None, "unreadable (EIO) -> absent"), (None, eio, "absent -> unreadable (EIO)")):
+                ds = self.judged(*({"xattrs": {} if v is None else {name: v}} for v in (b, a)), kind="dir")
+                self.assertEqual(ds, [("p", kind, attr, "dir", f"{kind}: p: {name} {text}")])
+
+    def test_fsmeta_unreadable_beside_a_loss(self):
+        # An unreadable ACL doesn't hide what else the restore lost, nor the other ACL's own class.
+        b = {"system.posix_acl_access": LS.UNREADABLE + b"EIO".hex(), "system.posix_acl_default": self.ACL,
+             "user.a": "31"}
+        ds = self.judged({"xattrs": b}, {"xattrs": {"system.posix_acl_access": self.ACL}}, kind="dir")
+        self.assertEqual(sorted(d[1:3] for d in ds), [("acl", "default:user-obj"), ("acl", "system.posix_acl_access"),
+                                                      ("user-xattr", "user.*")])
+
+    def test_bcachefs_project_id_0_is_none(self):
+        # By fsmeta.py's records and by the guest's own listing (getfattr -m - names both as well).
+        names = ("bcachefs.project", "bcachefs_effective.project")
+        stat = "P ./p\nS regular file|0|0|644|1|3|0,0|1.0|1.0\n"
+        for name, (b, a, differs) in itertools.product(names, (
+                (None, "30", False), ("30", None, False), ("30", "300a", False), ("3432", "3432", False),
+                (None, "3432", True), ("3432", None, True), ("30", "3432", True), ("3432", "30", True),
+                ("3432", "3433", True))):
+            want = [("p", "other-xattr", name, "file")] if differs else []
+            ds = self.judged(*({"xattrs": {} if v is None else {name: v}} for v in (b, a)))
+            self.assertEqual([d[:4] for d in ds], want, (name, b, a))
+            src, dst = (LS.parse_listing(stat + (f"X {name}=0x{v}\n" if v else "")) for v in (b, a))
+            self.assertEqual([d[:4] for d in LS.listing_diffs(src, dst)], want, (name, b, a))
+        for v in (None, "", "30", "300a", "3000", "2030", "3030", "3432", "0a", "00", LS.UNREADABLE + b"EIO".hex()):
+            for n in names + ("user.project",):
+                xs = {} if v is None else {n: v}
+                self.assertEqual(LS.xattr_value(xs, n), P.fsmeta().xattr_value(xs, n), (n, v))
+
+    def test_fsmeta_only_diffs_make_sigs(self):
+        tree = C.generate(1, "linux-f2fs")
+        p = next(e["path"] for e in tree["entries"] if e["kind"] == "dir")
+        path = bytes.fromhex(p).decode("utf-8", "surrogateescape")
+        bad = {n: LS.UNREADABLE + b"EIO".hex() for n in ("(list)", "system.posix_acl_access")}
+        e = {"type": "dir", "mode": 0o755, "uid": 0, "gid": 0, "mtime": 1, "xattrs": bad, "projid": 0}
+        od = os.path.join(self.tmp, "od-fsmeta")
+        os.makedirs(od)
+        for x, rec in (("src", {path: e}), ("dst", {path: dict(e, projid=42)})):
+            with open(os.path.join(od, f"{x}.fsmeta.json"), "w") as f:
+                json.dump(rec, f)
+        raws = GR.raw_findings(GR.diffs_of("rustic-rustic", od, tree), tree, C.caps("linux-f2fs"), {"rustic": "v"},
+                               "artifacts/cases/1.case")
+        self.assertEqual(sorted((r["fields"]["fsmeta_kind"], r["fields"]["attr"], r["fields"]["entry_kind"]) for r in raws),
+                         [("acl", "system.posix_acl_access", "dir"), ("other-xattr", "(list)", "dir"),
+                          ("project ID", "projid", "dir")])
+        self.assertEqual(len({S.of(r)[2] for r in raws}), 3)
+
 
 # --- the job on a stand-in layer -----------------------------------------------------------------------
 
@@ -606,6 +708,35 @@ class RunnerTest(S3Case):
         rc, keep, raws, summ = self.run_job(job)
         self.assertEqual(rc, 3)
         self.assertIn("round", summ["why"])
+
+    def test_a_snapshot_not_listed_whole_is_harness(self):
+        for step, dirs in (("nodes-src", GR.DIRECTIONS), ("nodes-dst", GR.DIRECTIONS),
+                           ("nodes-src2", ("restic-rustic", "rustic-restic"))):
+            job = dict(self.job("freebsd15"), job=f"guest-{step}")
+            rc, keep, raws, summ = self.run_job(job, layer=FakeLayer(unread=(step,)))
+            self.assertEqual((rc, summ["verdict"], raws), (3, "HARNESS", []))      # no diff of half a listing
+            self.assertIn(f"{step} exit 1): rt_nodes: can't read tree {step}", summ["why"])
+            for d in GR.DIRECTIONS:
+                self.assertEqual(f"t0 {d}: " in summ["why"], d in dirs, (step, d))
+
+    def test_a_snapshot_not_listed_whole_keeps_the_findings(self):
+        name = "s3-freebsd-extattr"
+        keep = os.path.join(self.tmp, "keep-unread")
+        spec, job = self.wrapped(name, keep)
+        rc, keep, raws, summ = self.run_job(job, layer=FakeLayer(unread=("nodes-dst",)), keep=keep)
+        self.assertEqual((rc, summ["verdict"]), (3, "HARNESS"))
+        hits = PL.match(spec["expect"], raws)
+        self.assertTrue(hits)
+        # Replayed: a listing that isn't whole is no "pass"; a difference seen is still a "fail".
+        raw, sig = hits[0]
+        tree = os.path.join(self.tmp, "tree")
+        os.makedirs(os.path.join(tree, "testvm", "og2", "cases"))
+        with open(os.path.join(tree, "testvm", "og2", "cases", f"{sig}.case"), "w") as f:
+            json.dump(dict(read_json(os.path.join(keep, raw["input"])), sig=sig, expect="fail"), f)
+        for j, want in ((dict(self.job("freebsd15"), job="guest-u1"), "error"), (dict(job, job="guest-u2"), "fail")):
+            k = keep if want == "fail" else None
+            _, k, _, _ = self.run_job(j, layer=FakeLayer(unread=("nodes-dst",)), keep=k, tree=tree)
+            self.assertEqual([(r["sig"], r["result"]) for r in GR.replay_rows(k)], [(sig, want)])
 
     def test_planter_built_once_or_harness(self):
         job = self.job("freebsd15")

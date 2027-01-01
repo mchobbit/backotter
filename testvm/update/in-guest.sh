@@ -295,22 +295,49 @@ if [ "$(uname)" = Linux ] && [ -e /etc/gentoo-release ] && has emerge; then
     # allowlist or a USE flag (docs/design/gentoo.md, Risks).  Held back once:
     # what the second plan still builds outside the allowlist stops the update
     # too.
+    # --exclude keeps every newer version away, also one the binhost has: on
+    # 2026-12-31 it had glibc 2.44-r7 but no 2.44-r9 yet, and its new builds
+    # (portage 3.0.83-r3) needed 2.44-r7 or newer, so the second plan failed,
+    # "masked by: exclude option" (t2v-20261231T1624-089d, twice).  A held
+    # version the failed plan names so is then masked, that version alone, in
+    # HOLD_MASK until the update is done, in place of its --exclude; the plan
+    # is made a third time, and can take the build of the version before.
+    # cpv_name: CATEGORY/NAME of each CATEGORY/NAME-VERSION[-rN][:SLOT] line.
+    cpv_name() { sed -E 's/:.*//; s/-[0-9]+(\.[0-9]+)*[a-z]?(_(alpha|beta|pre|rc|p)[0-9]*)*(-r[0-9]+)?$//'; }
     HOLD_DAYS=3
+    HOLD_MASK=/etc/portage/package.mask/bko-hold
     hold=""
+    all_held=""
+    rm -f $HOLD_MASK
     while :; do
         plan=$(emerge -puDN $o $hold @world 2>/run/bko-plan.err) || {
+            if [ -n "$all_held" ] && [ ! -e $HOLD_MASK ]; then
+                hold=""; masked=""
+                for v in $all_held; do
+                    if awk -v v="$v::" '$1 == "-" && index($2, v) == 1 && /exclude option/ { f = 1 } END { exit !f }' /run/bko-plan.err; then
+                        masked="$masked $v"
+                    else
+                        hold="$hold --exclude=$(printf '%s\n' "$v" | cpv_name)"
+                    fi
+                done
+                if [ -n "$masked" ]; then
+                    mkdir -p "${HOLD_MASK%/*}" && printf '=%s\n' $masked >$HOLD_MASK || { rm -f /run/bko-plan.err $HOLD_MASK; exit 1; }
+                    say "held back, that version alone, as other builds need a newer one than installed:$masked"
+                    continue
+                fi
+            fi
+            rm -f $HOLD_MASK
             printf '%s\n' "$plan"; cat /run/bko-plan.err >&2; rm -f /run/bko-plan.err
             say "emerge -puDN @world failed"; exit 1
         }
         printf '%s\n' "$plan"; cat /run/bko-plan.err >&2
-        # CATEGORY/NAME of each "[ebuild" line: the version is the last
-        # -VERSION[-rN] of the name.
+        # CATEGORY/NAME of each "[ebuild" line.
         bad=$(printf '%s\n' "$plan" | sed -n 's/^\[ebuild[^]]*\] *\([^ ]*\).*/\1/p' |
-            sed -E 's/:.*//; s/-[0-9]+(\.[0-9]+)*[a-z]?(_(alpha|beta|pre|rc|p)[0-9]*)*(-r[0-9]+)?$//' |
+            cpv_name |
             grep -vxF "$(printf '%s\n' $SOURCE_OK)")
         [ -n "$bad" ] || break
         held=""
-        if [ -z "$hold" ]; then
+        if [ -z "$all_held" ]; then
             for p in $bad; do
                 # CATEGORY/NAME-VERSION of its line, when the line is an upgrade
                 v=$(printf '%s\n' "$plan" | awk -v p="$p" '
@@ -332,14 +359,16 @@ if [ "$(uname)" = Linux ] && [ -e /etc/gentoo-release ] && has emerge; then
                 hold="$hold --exclude=$p"; held="$held $v"
             done
         fi
-        [ -n "$held" ] || { rm -f /run/bko-plan.err; say "source builds outside the allowlist:" $bad; exit 1; }
+        all_held=$held
+        [ -n "$held" ] || { rm -f /run/bko-plan.err $HOLD_MASK; say "source builds outside the allowlist:" $bad; exit 1; }
         say "held back, no build for this guest on the binhost yet:$held"
     done
     rm -f /run/bko-plan.err
     # sys-boot/grub's COUNTER: Portage's merge counter, new on every merge of it.
     grubc() { cat /var/db/pkg/sys-boot/grub-[0-9]*/COUNTER 2>/dev/null; }
     grub_was=$(grubc)
-    emerge -uDNg $o $hold --quiet-build=y @world && emerge --depclean $o || exit 1
+    emerge -uDNg $o $hold --quiet-build=y @world && emerge --depclean $o || { rm -f $HOLD_MASK; exit 1; }
+    rm -f $HOLD_MASK
     # CONFIG_PROTECT's ._cfgNNNN_NAME files: a package's new default for a
     # config file the image changed (Portage replaces one the image left as
     # it was).  The image's file stays, as apt's --force-confold keeps it,
@@ -2216,8 +2245,19 @@ EOF
         # none installed, with a bare "System error" (t2v-20261225T0654-dcbb,
         # t2v-20261227T2020-69ee; UnicodeEncodeError under --debug, in a
         # chroot of the second run's overlay with no locale set).
+        sshd_was=$(cksum </usr/sbin/sshd)
         LC_ALL=C.UTF-8 eopkg up -y || exit 1
         eopkg dc || exit 1
+        # The sshd still running hands each new connection to the sshd-session
+        # just replaced, which needn't match it: after openssh 10.6 to 10.7
+        # every connection failed at once (status 255), so the reboot could
+        # not be asked for (t2v-20261231T1624-089d).  The new sshd takes over;
+        # this connection stays (the unit's KillMode=process).  First the
+        # reexec, for the reason given at Linux.moss: that upgrade moved
+        # systemd 261 to 262 too, and the old PID 1 could then start nothing.
+        if [ -d /run/systemd/system ] && [ "$(cksum </usr/sbin/sshd)" != "$sshd_was" ]; then
+            systemctl daemon-reexec && systemctl try-restart sshd.service || { say "sshd didn't restart"; exit 1; }
+        fi
     # t2-section: Linux.common
     elif has moss; then
         # t2-section: Linux.moss

@@ -192,7 +192,7 @@ class Btrfs(unittest.TestCase):
         table = lambda head: {n: int(b, 16) for b, n in re.findall(
             r"\((0x[0-9a-f]+), \"(\w+)\"\)", probe[probe.index(head):].split("];")[0])}
         bits = {"incompat_flags": table('(0x1, "mixed_backref")'), "compat_ro_flags": table('(0x1, "free_space_tree")')}
-        load = (holt / "load/commands.rs").read_text()
+        load = (holt / "load/commands/mkfs.rs").read_text()
         load = re.findall(r'\("(\w+)", "([\w-]+)"\)', load[load.index("const BTRFS_FEATURES"):].split("];")[0])
         self.assertEqual(len(load), 9)
         mine = {name: (w, bit) for w, bit, name in self.C.BTRFS_FEATURES}

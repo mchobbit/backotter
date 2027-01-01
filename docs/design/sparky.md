@@ -218,8 +218,13 @@ cryptodisk install and MocaccinoOS's are.
 
 **What is typed at the screen.** At each boot, the firmware starts GRUB from
 `\EFI\Sparky\`. If grub-install took the signed path, that is shim with
-Debian's signed GRUB, which reads `EFI/debian/grub.cfg` (securebootfix's
-copy). Otherwise it is an unsigned `grubx64.efi` with its config built in.
+Debian's signed GRUB, which reads the `grub.cfg` beside it,
+`EFI/Sparky/grub.cfg`. Only if that is missing does it read
+`EFI/debian/grub.cfg` (securebootfix's copy). This is GRUB 2.12's rule, seen
+by booting MX and antiX, antiX with the same package version as Sparky; Sparky
+itself wasn't tried without the file. GRUB 2.06 reads only the latter
+(docs/design/mx.md, "Which grub.cfg the signed GRUB reads"). Otherwise it is an
+unsigned `grubx64.efi` with its config built in.
 Either way, GRUB asks "Enter passphrase for ..." before Linux, because
 `/boot` is inside the LUKS1 volume. The person types the passphrase there,
 once. The initramfs then opens the same volume by itself: cryptroot reads
@@ -602,8 +607,8 @@ and `verify`, by hand (attended): `cycle` refuses family A.
   Harmless, but not known.
 - **Signed or unsigned GRUB.** Whether Debian's grub-install, with the
   signed packages present, installs shim plus signed GRUB (NVRAM to
-  `shimx64.efi`, `cryptomount` in `EFI/Sparky/grub.cfg`, signed GRUB then
-  reading `EFI/debian/grub.cfg`) or a plain `grubx64.efi` (NVRAM to
+  `shimx64.efi`, `cryptomount` in `EFI/Sparky/grub.cfg`, which the signed
+  GRUB then reads) or a plain `grubx64.efi` (NVRAM to
   `grubx64.efi`, `cryptomount` built in). The script accepts either and
   prints which.
 - **GRUB's prompt on the serial console** in the rehearsal (OVMF's console
@@ -1212,7 +1217,9 @@ verify, esp-before/after, restored-boot).
       systems and directories), `a_passed_over_entry_is_made_again`,
       `a_passed_over_entry_and_what_starts_this_system`,
       `a_passed_over_entry_that_did_not_start_the_source`,
-      `a_passed_over_entry_whose_system_is_not_in_the_backup`,
+      `an_entry_whose_menu_isnt_restored_comes_after_this_systems`,
+      `a_menu_that_may_be_lost_is_a_warning`,
+      `the_sources_order_stays_when_no_menu_is_lost`,
       `a_passed_over_entry_and_a_fallback_left_as_restored` (one ESP and
       two), `a_passed_over_entry_with_a_disk_not_mapped`,
       `a_passed_over_entry_and_a_reformat_elsewhere`,
@@ -1220,10 +1227,11 @@ verify, esp-before/after, restored-boot).
       entry first: started by its own entry, one outside `BootOrder`, a new
       one for GRUB with no shim, `--no-nvram`, a restored menu and an
       unknown first loader left alone),
-      `removable_copies_what_the_own_directory_has`,
-      `ubuntu_grub_fallback_when_the_entry_is_anothers`
-      (`holt/src/load/commands/tests.rs`; the last pinned `EFI/debian`
-      before), and the scenarios `tuxedo_started_from_another_systems_entry`
+      `ubuntu_started_from_debians_menu_keeps_debians_fallback` (which
+      pinned `EFI/debian` before)
+      (`holt/src/load/commands/tests/efistart.rs`),
+      `removable_copies_what_the_own_directory_has`
+      (`holt/src/load/commands/tests/grub.rs`), and the scenarios `tuxedo_started_from_another_systems_entry`
       and `sparky_started_from_another_directory`, and for this system's
       entry first `tuxedo_first_where_debians_entry_has_nothing_to_start`
       (`holt/src/scenarios/tuxedo.rs`: TUXEDO started by its own entry,
@@ -1249,9 +1257,9 @@ verify, esp-before/after, restored-boot).
     `sparky_no_nvram_unnamed_dir` (step 5 on the dump's own `same_as`:
     `GRUB_DISTRIBUTOR` by `lsb_release`, the installer's directory
     `EFI/sparkylinux`) and `sparky_no_nvram_debian_only`
-    (`holt/src/scenarios/sparky.rs`), and the unit test
-    `bootloader_id_of_several_esp_dirs`
-    (`holt/src/load/commands/tests.rs`: each step pinned, pearOS beside
+    (`holt/src/scenarios/sparky.rs`), and the unit
+    tests from `sparkys_directory_is_its_ids` on
+    (`holt/src/load/commands/tests/efidirs.rs`: each step pinned, pearOS beside
     `EFI/arch`, `efi_label`'s char-by-char mapping, Mint's `EFI/ubuntu`
     with and without the fallback copy, the note, the `--reformat`
     problem for a GRUB copy and not for a shim copy, a boot entry

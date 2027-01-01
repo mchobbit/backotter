@@ -10,13 +10,16 @@ qcow2 overlay.  This checkout's scripts, the console's too, go over the image's 
 the consoles start again.  --text: a BIOS boot on VGA text, 80x25; else UEFI and a graphical
 console.  Pictures (NAME.png) and texts (NAME.txt) land in WORK_DIR/shots.
 
-  first  the menu, a wrong key; a first backup: confirm, progress, PASS.  Meanwhile keys typed
-         ahead on tty1, and items 3, 4 and 6 on the serial console
-  second Enter alone at YES; a backup without /home: PARTIAL; the next one asks about /home, Enter
+  first  the menu, a wrong key; a first backup: confirm, progress, PASS.  Meanwhile
+         keys typed ahead on tty1, and items 3, 4 and 6 on the serial console
+  second YES typed ahead, and Enter alone at YES; a backup without /home: PARTIAL; the next one asks about /home, Enter
          alone there starts nothing; then PARTIAL again; Ctrl-C during a backup
   small  an 8 GiB stick: too little room, and what to leave out
-  full   the stick fills up during a backup
+  six    six disks, and an fstab with a disk that isn't there (nofail) and a network share: the
+         confirm screen, which needs pages at 80x25
+  full   the stick fills up during a backup; and a btrfs that is out of room for metadata alone
   pull   the stick is pulled out during a backup (booted from RAM)
+  end    the same right after the backup was checked and the stick unmounted
 
 "second" and "full" use the stick "first" left (WORK_DIR/first.qcow2, kept)."""
 import argparse
@@ -103,17 +106,29 @@ class Screen:
             self.type("menu\n")
             self.wait(CHOOSE)
 
+    def to_yes(self, name: str = "", timeout: float = 600) -> str:
+        """To the YES question, with Enter at each page before it (pictures NAME-1...): the text."""
+        n = 0
+        while True:
+            i, t = self.wait(r"^Type YES to start:\Z", r"^-- Enter: go on --\Z", timeout=timeout)
+            if i == 0:
+                return self.shot(name) if name else t
+            n += 1
+            if name:
+                self.shot(f"{name}-{n}")
+            self.type("\n")
+
     def old_password(self) -> None:
         self.wait(r"^The password of this PC's backups on the stick:", timeout=600)
         self.type(SB.PW + "\n")
 
 
-def boot(a, name: str, stick: str, internal: str):
+def boot(a, name: str, stick: str, internal: str, more: tuple[str, ...] = ()):
     usb = SB.usb("stick", stick)
     # A real stick's speed: a run on this host's RAM disk ends before a key is typed.
     usb[1] += ",throttling.bps-write=25000000,throttling.bps-read=80000000"
     # --text: a card Linux has no driver for, so that the console stays VGA text.
-    vm = SB.VM(a, name + a.sfx, [usb, SB.nvme(internal)], uefi=not a.text, serial=True,
+    vm = SB.VM(a, name + a.sfx, [usb, SB.nvme(internal), *more], uefi=not a.text, serial=True,
                extra=["-vga", "none", "-device", "ati-vga,model=rage128p"] if a.text else None)
     if not vm.wait_ssh():
         raise RuntimeError(f"{name}: no SSH")
@@ -139,8 +154,7 @@ def first(a, res, case: str) -> None:
         s.type(SB.PW + "\n")
         s.wait(r"^The same again:")
         s.type(SB.PW + "\n")
-        s.wait(r"^Type YES to start:")
-        t = s.shot("confirm" + a.sfx)
+        t = s.to_yes("confirm" + a.sfx)
         res.check(case, "How long it takes depends on the stick" in t and "BKOINTERNAL" in vm_log(vm), "the confirm screen")
         s.type("YES\n")
         s.wait(r"^  \d+% \(.* of .*\)", timeout=600)
@@ -185,7 +199,11 @@ def second(a, res, case: str) -> None:
         s.to_menu()
         s.type("5\n")
         s.old_password()
-        s.wait(r"^Type YES to start:", timeout=600)
+        s.type("YES\n")    # while the store is opened
+        ahead = "Type YES" not in s.text()
+        s.to_yes()
+        time.sleep(5)
+        res.check(case, ahead and s.text().endswith("Type YES to start:"), "YES typed ahead doesn't answer")
         s.type("\n")
         _, t = s.wait(r"^STOPPED: .*")
         s.wait(r"^Enter: menu")
@@ -196,8 +214,7 @@ def second(a, res, case: str) -> None:
         s.wait(r"[$#]$")
         s.type("clear; bko-stick-backup --exclude /home\n")
         s.old_password()
-        s.wait(r"^Type YES to start:", timeout=600)
-        s.shot("confirm-partial" + a.sfx)
+        s.to_yes("confirm-partial" + a.sfx)
         s.type("YES\n")
         partial(s, a, res, case, "partial")
         s.type("exit\n")
@@ -217,7 +234,7 @@ def second(a, res, case: str) -> None:
         s.old_password()
         s.wait(r"^Choose 1-3:", timeout=600)
         s.type("1\n")
-        _, t = s.wait(r"^Type YES to start:")
+        t = s.to_yes()
         res.check(case, "/home" in t, "the confirm screen names /home")
         s.type("YES\n")
         partial(s, a, res, case, "partial-again")
@@ -229,7 +246,7 @@ def second(a, res, case: str) -> None:
             s.old_password()
             s.wait(r"^Choose 1-3:", timeout=600)
             s.type("2\n")
-            s.wait(r"^Type YES to start:")
+            s.to_yes()
             s.type("YES\n")
             s.wait(r"^Saving this PC's files", timeout=300)
             s.key("ctrl", "c")
@@ -270,6 +287,42 @@ def small(a, res, case: str) -> None:
     res.check(case, SB.own_data(stick) == 0 and SB.own_data(internal) == 0, "nothing was written to the stick or the disk")
 
 
+def six(a, res, case: str) -> None:
+    stick, internal = SB.overlay(f"{a.work}/six.qcow2", a.base, "40G"), SB.overlay(f"{a.work}/six-internal.qcow2", a.guest)
+    more = []
+    for i in range(1, 6):
+        blank = f"{a.work}/six-internal-{i}.qcow2"
+        SB.qimg("create", "-q", "-f", "qcow2", blank, f"{i}G")
+        more.append(["-drive", f"if=none,id=more{i},format=qcow2,file={blank}", "-device", f"nvme,drive=more{i},serial=S7KHNJ0W10000{i}"])
+    vm, s = boot(a, "six", stick, internal, more)
+    try:
+        r = vm.root("set -e; for p in $(lsblk -rnpo NAME,FSTYPE | grep -E ' (ext4|xfs|btrfs)$' | cut -d ' ' -f 1); do mkdir -p /run/m; "
+                    "mount $p /run/m; f=$(ls /run/m/etc/fstab /run/m/@/etc/fstab 2>/dev/null | head -n 1); [ -z \"$f\" ] || { "
+                    "echo 'UUID=0f9d3c1e-aaaa-4bbb-8ccc-1234567890ab /mnt/pictures ext4 nofail 0 2' >>$f; "
+                    "echo 'nas:/export/films /mnt/films nfs defaults 0 0' >>$f; echo $f; }; umount /run/m; done", 120)
+        res.check(case, "fstab" in r.stdout, "the fstab has both lines")
+        s.to_menu()
+        s.type("5\n")
+        s.wait(r"^New password:", timeout=600)
+        s.type(SB.PW + "\n")
+        s.wait(r"^The same again:")
+        s.type(SB.PW + "\n")
+        t = s.to_yes("six-disks" + a.sfx)
+        seen = [d for d in range(6) if re.search(rf"^  /dev/nvme{d}n1 \(", t, re.M)]
+        res.check(case, len(seen) == 6 and "The stick: /dev/" in t and "Partition 4 will be added" in t,
+                  f"on the screen with the question: the disks {seen}, the stick and partition 4")
+        shots = [open(f"{a.shots}/{f}").read() for f in sorted(os.listdir(a.shots)) if f.startswith("six-disks" + a.sfx) and f.endswith(".txt")
+                 and (a.text or "80x25" not in f)]
+        every = re.sub(r"\s+", " ", " ".join(shots))
+        for want in ("/mnt/pictures", "/mnt/films"):
+            res.check(case, want in every, f"{want} is named")
+        s.type("\n")
+        s.wait(r"^STOPPED: YES wasn't typed")
+    finally:
+        vm.stop()
+    res.check(case, SB.own_data(stick) == 0, "nothing was written to the stick")
+
+
 def saving(s: Screen) -> None:
     s.to_menu()
     s.type("5\n")
@@ -278,7 +331,7 @@ def saving(s: Screen) -> None:
     if i == 1:
         s.wait(r"^The same again:")
         s.type(SB.PW + "\n")
-    s.wait(r"^Type YES to start:", timeout=600)
+    s.to_yes()
     s.type("YES\n")
     s.wait(r"^Saving this PC's files", timeout=300)
 
@@ -296,6 +349,15 @@ def full(a, res, case: str) -> None:
         s.wait(r"^Enter: ", timeout=300)
         s.shot("full" + a.sfx)
         res.check(case, i == 0, "a full stick is said as that")
+        # Many small files: the metadata fills up first, and df still shows room.
+        r = vm.root("cd /run && truncate -s 600M b.img && mkfs.btrfs -q b.img && mkdir -p b && mount -o loop,max_inline=2048 b.img b && "
+                    "head -c 300M /dev/urandom >b/big; sync; head -c 2000 /dev/urandom >one; i=0; while [ $i -lt 400000 ] && cp one b/$i 2>/dev/null; "
+                    "do i=$((i + 1)); done; rm b/big; sync; sleep 3; btrfs filesystem sync b; df -B1 --output=avail b | tail -n 1; "
+                    "btrfs filesystem usage -b b; BK=/run/b; eval \"$(sed -n '/^no_metadata_room()/,/^}/p' /usr/local/bin/bko-stick-backup)\"; "
+                    "no_metadata_room && echo FULL; umount b; rm b.img", 900)
+        SB.log(r.stdout + r.stderr)
+        room = re.match(r"\d+", r.stdout)
+        res.check(case, room is not None and int(room[0]) >= 16 << 20 and "\nFULL" in r.stdout, "no room for metadata, though df shows room")
     finally:
         vm.stop()
 
@@ -319,7 +381,33 @@ def pull(a, res, case: str) -> None:
         vm.console.close()
 
 
-CASES = {"first": first, "second": second, "small": small, "full": full, "pull": pull}
+def end(a, res, case: str) -> None:
+    """Pulled between the unmounting and the last word: 30 s are put in there, to have the time."""
+    stick, internal = SB.overlay(f"{a.work}/end.qcow2", a.base, "40G"), SB.overlay(f"{a.work}/end-internal.qcow2", a.guest)
+    SB.set_entry(a, stick, "other>bko-rescue-toram-serial")
+    vm, s = boot(a, "end", stick, internal)
+    try:
+        # (The first "sync" is the one in finish.)
+        r = vm.root("sed -i '0,/^    sync$/s//    touch \\/run\\/at-end; sleep 30; sync/' /usr/local/bin/bko-stick-backup; "
+                    "grep -c at-end /usr/local/bin/bko-stick-backup")
+        res.check(case, r.stdout.strip() == "1", "the wait is in")
+        saving(s)
+        until = time.monotonic() + 3600
+        while vm.root("[ -e /run/at-end ]").returncode and time.monotonic() < until:
+            time.sleep(2)
+        res.check(case, "stick-backup" not in vm.root("findmnt -rno TARGET -t btrfs").stdout, "the stick is unmounted")
+        vm.qmp("device_del", id="dev-stick")
+        i, t = s.wait(r"^RESULT: FAIL", r"^RESULT: (PASS|PARTIAL)", timeout=120)
+        s.wait(r"^Enter: ", timeout=60)
+        t = s.shot("pulled-at-the-end" + a.sfx)
+        res.check(case, i == 0 and "You can turn this PC off" not in t and "RESULT: PASS" not in t and "back up again" in re.sub(r"\s+", " ", t),
+                  "no PASS when the stick is gone at the very end")
+    finally:
+        vm.kill()
+        vm.console.close()
+
+
+CASES = {"first": first, "second": second, "small": small, "six": six, "full": full, "pull": pull, "end": end}
 
 
 def main() -> int:
@@ -334,8 +422,8 @@ def main() -> int:
     cases = a.cases.split(",")
     if bad := [c for c in cases if c not in CASES]:
         ap.error(f"no such case: {', '.join(bad)}")
-    if a.text and "pull" in cases:
-        cases.remove("pull")    # its GRUB entry is set by the EFI partition: UEFI only
+    if a.text:      # their GRUB entry is set by the EFI partition: UEFI only
+        cases = [c for c in cases if c not in ("pull", "end")]
     a.work = os.path.abspath(a.work)
     a.shots, a.sfx = f"{a.work}/shots", "-80x25" if a.text else ""
     os.makedirs(a.shots, exist_ok=True)
@@ -358,7 +446,7 @@ def main() -> int:
         except Exception as e:      # the next case all the same
             res.check(c, False, f"{type(e).__name__}: {e}")
         for f in os.listdir(a.work):
-            if f.startswith(f"{c}-internal") or c in ("small", "full", "pull") and f == f"{c}.qcow2":
+            if f.startswith(f"{c}-internal") or c in ("small", "six", "full", "pull", "end") and f == f"{c}.qcow2":
                 os.remove(f"{a.work}/{f}")
     bad = {c: f for c, f in res.fails.items() if f}
     for c in cases:

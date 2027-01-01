@@ -4524,7 +4524,9 @@ of both dumps first, by a rule each (`RULES`), saying which it used
 (`allowed: ...`): mounts of other drives, and the dump's warning that they
 aren't in the backup; a disk with another kernel name; the
 other testbed's names; the firmware's own `UEFI OS` entry, and on FreeBSD the
-stick's; what a systemd-boot left in the firmware (`LoaderSystemToken`,
+stick's; the source's own boot entry that the A100's firmware had parked
+(hidden, behind a `VenHw(99e275e7-...)` path) while other systems had the disk,
+if the same entry is there in use too; what a systemd-boot left in the firmware (`LoaderSystemToken`,
 `LoaderConfigTimeout`); a source that ran an older kernel or loader than the
 one it had installed; a ZFS vdev's other name; a swap with a random key;
 VitruvianOS's own GRUB menu, which load makes Debian's (approved for that system:

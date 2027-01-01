@@ -1006,6 +1006,7 @@
    "lane": "x13",
    "attended": false,
    "unlock": "drive",
+   "drive_key": "x13-disk-passphrase",
    "extra_checks": [
     "luks-uuid",
     "check-boot"
@@ -1051,6 +1052,7 @@
    "lane": "x13",
    "attended": false,
    "unlock": "own",
+   "drive_key": "x13-gnomeos-recovery-key",
    "extra_checks": [
     "luks-uuid",
     "check-boot"

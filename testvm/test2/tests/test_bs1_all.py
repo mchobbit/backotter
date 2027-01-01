@@ -772,6 +772,25 @@ class TestRun(Base):
         hold = [c["args"] for c in calls if c["step"] == "hold"]
         self.assertEqual(hold[-1], ["off"])
 
+    def test_drive_key(self):
+        rows = self.rows([lib("lib-d", "x13", "d-1", X13, unlock="drive", drive_key="x13-disk-passphrase"),
+                          lib("lib-o", "x13", "o-1", X13)], lanes=("x13",))
+        (self.keys / "x13-disk-passphrase").write_text("x")
+        self.start(rows)
+        self.assertIn("passed=2", self.wait_done())
+        labels = [c["args"] for c in self.calls("x13") if c["step"] == "drive-label"]
+        self.assertEqual(labels, [["own"], ["own", "x13-disk-passphrase"], ["own"], ["own"]])
+
+    def test_drive_key_checked(self):
+        for kw, says in (({"drive_key": "id_ed25519"}, "drive_key 'id_ed25519' isn't"),
+                         ({"drive_key": "x13-disk-passphrase", "unlock": "mybig512-label"}, "drive_key with unlock mybig512-label"),
+                         ({"drive_key": "x13-disk-passphrase"}, "x13-disk-passphrase (a row's drive_key")):
+            with self.subTest(kw=kw):
+                self.rows([lib("lib-d", "x13", "d-1", X13, **kw)], lanes=("x13",))
+                p = self.bs1all("check", "--rows", str(self.tmp / "rows.json"))
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(says, p.stdout + p.stderr)
+
     def test_bootstrap_row(self):
         rows = self.rows([boot("bs-k", "g3")], lanes=("g3",))
         self.rules([{"step": "where", "out": "WHERE=rescue\nRESCUE=192.0.2.8", "times": 1},

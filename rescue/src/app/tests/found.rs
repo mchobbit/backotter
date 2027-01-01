@@ -522,6 +522,16 @@ fn disks_the_scan_couldnt_look_in_are_named_when_nothing_is_found() {
 }
 
 #[test]
+fn a_stores_backups_under_two_names_say_which() {
+    let repos = vec![(format!("machines/{ID}/repo"), Some(fixture("rustic/shared/02-snapshots/stdout"))), ("machines/babbage-1/repo".into(), None)];
+    let mut t = scanning(scan_doc(None), repos);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let snap = ui.text("Which backup?", 0);
+    assert!(snap.contains("newest       a7f3c901") && snap.matches("  host name: babbage").count() == 2 && !snap.contains("host name: lovelace"), "{snap}");
+}
+
+#[test]
 fn a_typed_machine_folder_is_its_repository() {
     let mut t = tt("stick-missing", "shared");
     let mut ui = Shots::new(script(&[&start(), &[Reply::Text(format!("sftp://nas.local/srv/backotter/machines/{ID}/")), Reply::Quit]]));
@@ -580,6 +590,7 @@ fn an_old_sticks_folder_is_read_without_a_write() {
     let snap = ui.text("Which backup?", 0);
     assert!(snap.contains("thinkpad's backups, newest first:"), "{snap}");
     assert!(snap.contains(s::NONE_ROW), "{snap}");
+    assert!(!snap.contains("host name:"), "the stick's own isn't shown: {snap}");
     assert_eq!(t.app.snaps.iter().map(|x| x.unchecked()).collect::<Vec<_>>(), [true, false, false]);
     // Its layout: the one saved no later than the snapshot, copied into
     // the session; load names the snapshot ID:/mnt/bko-src.

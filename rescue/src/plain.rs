@@ -550,7 +550,9 @@ impl<L: Line> Plain<L> {
         self.say(text)?;
         let mut s = String::new();
         for (i, r) in rows.iter().enumerate() {
-            s.push_str(&format!("  {}) {}\n", i + 1, self.shown(r)));
+            // A row's further lines under its first.
+            let lines: Vec<String> = r.lines().iter().map(|l| self.shown(l)).collect();
+            s.push_str(&format!("  {}) {}\n", i + 1, lines.join("\n     ")));
         }
         self.out(&s)?;
         self.say(after)?;

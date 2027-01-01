@@ -1919,9 +1919,9 @@ holt_schema.py over the scenarios.  No holt change.
   choices as its transcript does, and the kept password is `p` there; a
   variant the stick hasn't offers its base layout (the line's wording is
   `strings::offer_base`, a default: the mock's names dead keys only).
-  Snapshot still filters by hostname alone: no backup carries an install
-  ID tag to filter by (rescue-screens.md's "and its install ID tag" needs
-  the backup tool to write one first).
+  Snapshot filters by hostname only where the stick has no ID of the
+  repository, or after Which machine? (rescue-screens.md, "4. Snapshot"):
+  no backup carries an install ID tag to filter by.
 
 ## What RT12 part 1 found
 
@@ -2058,8 +2058,11 @@ mount that refuses every mount).
     among its candidates, and a plan with nothing to confirm.
   - No Advanced once a shrink or grow is agreed (bko-holt refuses
     `--reformat` with `--fit`; a fit agreed later drops the
-    choice), nor on Go on.  So the mock's fullest Review (a shrink and
-    XFS) can't happen: its golden has the shrink without XFS.
+    choice, and the overview says so once), nor on Go on.  Disks' plans
+    that judge the sizes (the overview's, and the second one with the fit)
+    leave the choice out: bko-holt knows no size of a filesystem of a new
+    type, and would refuse every fit.  So the mock's fullest Review (a
+    shrink and XFS) can't happen: its golden has the shrink without XFS.
   - status's `next` must be a stage of `plan::STAGES`; status is read
     with `STATUS_MAX` (64 KiB).
   - The mocks' words: the decision's "the system partition (/)", the

@@ -871,9 +871,25 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   shown as "02:00 UTC+01:00".  The last line names what is used: "Times
   are lovelace's offset from UTC, as each backup recorded it" in the
   third case.  Open question 6 is on these fallbacks.
-- Fed by `rustic-bko snapshots --json`, filtered to the machine's
-  hostname (and its install ID tag), or to the hostname picked on "Which
-  machine?".  Tags such as `weekly` are shown.  A backup the backup tool
+- Fed by `rustic-bko snapshots --json`.  For a machine picked on the
+  stick whose `repository_id` was there and matched, every backup in the
+  repository is listed: it is the machine's own (bko-backup keeps one per
+  machine), and a renamed machine has backups under two host names.  A
+  backup made under another host name than the stick's says so on a second
+  line ("host name: ada"), and a line under the list says what that means.
+  A store's machine has every backup listed too, with that second line
+  where the names are mixed.
+- Where the stick has no ID of the repository, it may hold other
+  machines' backups too, so the list is filtered to the machine's
+  hostname; after "Which machine?", to the one picked.  A line under the
+  list then says how many backups aren't shown and under which host names
+  (three named, then how many more).  If one of those is newer than all
+  that are shown, the line says so, no row is tagged "newest", and "The
+  newest is usually the one you want" isn't said.  For a machine picked on
+  the stick, the line also says how to reach them: go back and type the
+  address, which leads to "Which machine?".  "No backups" names them too.
+  (Code review of 2026-12-31, issue 50.)
+- Tags such as `weekly` are shown.  A backup the backup tool
   tagged `bko-unchecked` (its check after the backup failed; holt-json.md's
   open question 22) shows "unchecked" there instead, before "newest", and
   a line under the list says what it means.  One that lacks something

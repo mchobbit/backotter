@@ -1637,6 +1637,7 @@ impl App {
             return;
         }
         self.secrets_wiped = true;
+        self.keys_used |= !self.keys.is_empty();
         self.keys.clear();
         self.password = None;
         self.ssh_key = None;
@@ -1802,7 +1803,7 @@ impl App {
             head.push_str(&s::snapshots_missing(missing, self.secrets_wiped));
             head.push_str("\n\n");
         }
-        if !self.keys.is_empty() {
+        if self.keys_used || !self.keys.is_empty() {
             head.push_str(s::DONE_PASSPHRASE);
             head.push_str("\n\n");
         }

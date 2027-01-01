@@ -1014,6 +1014,7 @@ def test_restore_wiped_try_again():
     d.keys("Right", "Enter")
     d.wait("lovelace is restored", 40)
     check(not r.says("Passphrase 1 of 1"), "wiped: nothing asked again")
+    check(r.says("At the next start, type the passphrase you chose for the disks."), "wiped: the passphrase line")
     d.signal(signal.SIGTERM)
     r.finish(143)
     ls = r.calls()

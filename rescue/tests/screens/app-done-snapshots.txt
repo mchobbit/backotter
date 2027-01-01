@@ -6,14 +6,13 @@
   │   [x] Copy your files back      [x] Make it bootable                     │  
   │   [x] Finish                                       in 0 s                │  
   │                                                                          │  
-  │ There were 4 warnings (Warnings shows more):                             │  
-  │   - @snapshots/7/snapshot: failed: the pack 3f0a is damaged; what could  │  
-  │     be restored is in .bko-holt-unfinished-271; deleted beside it, so    │  
-  │     that snapper doesn't list it: /.snapshots/7/info.xml                 │  
+  │ There were 4 warnings.  Warnings shows them.                             │  
   │                                                                          │  
   │ The system itself is complete.  2 btrfs snapshots weren't restored       │  
   │ completely, but the backup still has them: Try again, before a restart,  │  
   │ restores them, and asks for the backup's password again.                 │  
+  │                                                                          │  
+  │ At the next start, type the passphrase you chose for the disks.          │  
   │                                                                          │  
   │ The log is on the stick, in lovelace's folder.                           │  
   │                                                                          │  
@@ -21,6 +20,7 @@
   │                                                                          │  
   │  < Restart >   < Warnings >   < Try again >   < Shell >   < Power off >  │  
   └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
  Tab: buttons | Enter: press | s: shell | w: warnings                           
 
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -43,10 +43,10 @@ bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
-bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbdddddddddddddddddDDDDDDDDDDDDdddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbssssssssssssssssssssssssssb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 D 0;1;7;30;47
 b 0;37;44
@@ -60,14 +60,13 @@ s 0;40
   |   [x] Copy your files back      [x] Make it bootable                     |  
   |   [x] Finish                                       in 0 s                |  
   |                                                                          |  
-  | There were 4 warnings (Warnings shows more):                             |  
-  |   - @snapshots/7/snapshot: failed: the pack 3f0a is damaged; what could  |  
-  |     be restored is in .bko-holt-unfinished-271; deleted beside it, so    |  
-  |     that snapper doesn't list it: /.snapshots/7/info.xml                 |  
+  | There were 4 warnings.  Warnings shows them.                             |  
   |                                                                          |  
   | The system itself is complete.  2 btrfs snapshots weren't restored       |  
   | completely, but the backup still has them: Try again, before a restart,  |  
   | restores them, and asks for the backup's password again.                 |  
+  |                                                                          |  
+  | At the next start, type the passphrase you chose for the disks.          |  
   |                                                                          |  
   | The log is on the stick, in lovelace's folder.                           |  
   |                                                                          |  
@@ -75,4 +74,5 @@ s 0;40
   |                                                                          |  
   |  < Restart >   < Warnings >   < Try again >   < Shell >   < Power off >  |  
   +--------------------------------------------------------------------------+  
+                                                                                
  Tab: buttons | Enter: press | s: shell | w: warnings                           

@@ -1268,6 +1268,10 @@ fn a_stick_with_no_settings_types_a_location() {
     assert_eq!(t.app.step, Step::Location);
     let snap = ui.text("Which backup?", 0);
     assert!(snap.contains("babbage's backups, newest first:") && snap.contains("21 Nov 2026 03:00 UTC-05:00"), "{snap}");
+    // lovelace's, which Which machine? listed, are newer.
+    let flat = ui.flat("Which backup?", 0);
+    assert!(flat.contains("2 backups under other host names aren't shown: lovelace.  The newest of them is newer") && !snap.contains("newest       "), "{flat}");
+    assert!(!flat.contains("type the address"), "Back leads to them: {flat}");
     ui.golden("Where is the backup?", 0, "location-missing");
     ui.golden("Which machine?", 0, "which");
 }
@@ -5512,6 +5516,9 @@ fn the_secrets_go_at_keys_done_and_try_again_passes_none() {
     // Review's passphrase screen only: nothing asked again.
     assert_eq!(ui.titles().iter().filter(|x| x.starts_with("Passphrase")).count(), 1, "{:?}", ui.titles());
     assert!(ui.titles().iter().any(|x| x == "lovelace is restored"), "{:?}", ui.titles());
+    // The passphrase is wiped, but the next start still asks for it.
+    let end = ui.flat("lovelace is restored", 0);
+    assert!(end.contains(s::DONE_PASSPHRASE), "{end}");
     let seen = t.seen.borrow();
     assert!(seen.loads.ends_with(&["30-status".to_string(), "31-plan".into(), "32-boot".into(), "33-close".into()]), "{:?}", seen.loads);
     let runs: Vec<&str> = seen.started.iter().map(|(l, _, _)| l.as_str()).collect();
@@ -5527,6 +5534,10 @@ fn the_secrets_go_at_keys_done_and_try_again_passes_none() {
             assert!(!r.contains(w), "{w}: {r}");
         }
     }
+    drop(seen);
+    // Another backup's disks may have none.
+    t.app.forget_disks();
+    assert!(!t.app.keys_used);
 }
 
 #[test]
@@ -6751,6 +6762,81 @@ fn an_unchecked_backup_is_marked_and_never_planned_from_the_sticks() {
     let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
     t.app.run(&mut ui);
     assert!(!ui.flat("Which backup?", 0).contains("unchecked"));
+}
+
+/// lovelace's backups, the I-th made under the host name NAME.
+fn snapshots_named(named: &[(usize, &str)]) -> Vec<u8> {
+    use crate::json::Value;
+    let mut v = crate::json::parse(&String::from_utf8(fixture("rustic/lovelace/02-snapshots/stdout")).unwrap()).unwrap();
+    let snaps = v.at_mut(&["0", "snapshots"]).and_then(Value::as_array_mut).unwrap();
+    for (i, name) in named {
+        snaps[*i].put("hostname", Value::Str((*name).into()));
+    }
+    (v.pretty() + "\n").into_bytes()
+}
+
+#[test]
+fn a_renamed_machines_backups_are_all_listed() {
+    // Renamed while the stick wasn't in: the stick says lovelace, the two
+    // newest backups ada.  The repository is the one the stick names, so
+    // they are listed, each with its name, and the newest is the newest.
+    let app = || t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_named(&[(0, "ada"), (1, "ada")])));
+    let mut t = app();
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Pick(0), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let snap = ui.text("Which backup?", 0);
+    assert!(snap.contains("(*) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   newest       a7f3c901"), "{snap}");
+    assert_eq!(snap.matches("  host name: ada").count(), 2, "{snap}");
+    assert!(snap.contains("( ) 20 Nov 2026 02:00 UTC+01:00"), "{snap}");
+    let flat = ui.flat("Which backup?", 0);
+    assert!(flat.contains("\"host name\": that backup was made under that name, not lovelace.") && flat.contains(s::NEWEST_USUAL.trim()) && !flat.contains("aren't shown"), "{flat}");
+    assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("a7f3c901"));
+    ui.golden("Which backup?", 0, "snapshot-host-names");
+    // Plain mode: the name on a line of its own too, the numbers as ever.
+    let mut t = app();
+    let mut pl = Plain::new(FakeLine::typed("1\ncorrect horse\n2\n"), Lines::Utf8);
+    t.app.run(&mut pl);
+    let out = pl.into_line().out;
+    assert!(out.contains("a7f3c901\n       host name: ada\n  2) 21 Nov 2026"), "{out}");
+    assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("3be04d2a"));
+    // Every one under the new name: still listed.
+    let all: Vec<(usize, &str)> = (0..14).map(|i| (i, "ada")).collect();
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_named(&all)));
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert!(ui.text("Which backup?", 0).contains("host name: ada"), "{:?}", ui.titles());
+}
+
+#[test]
+fn backups_not_shown_are_counted_and_named() {
+    // The stick has no ID of the repository, so it may hold other machines'
+    // backups: lovelace's alone, and a line on the others.
+    let shown = |named: &[(usize, &str)], title: &str| {
+        let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+            f.stick = Some(stick_with(r#""repository_id":"fb1e7ec987523d2c""#, r#""repository_id":null"#));
+            f.snapshots = Some(snapshots_named(named));
+        });
+        let mut ui = Shots::new(script(&[&start(), &[Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        (ui.text(title, 0), ui.flat(title, 0))
+    };
+    let (text, flat) = shown(&[(0, "ada"), (1, "babbage"), (4, "ada")], "Which backup?");
+    assert!(!text.contains("a7f3c901") && !text.contains("3be04d2a") && !text.contains("host name:"), "{text}");
+    assert!(text.contains("(*) 20 Nov 2026 02:00 UTC+01:00    60.9 GB                d1185e77"), "not called the newest: {text}");
+    assert!(flat.contains("3 backups under other host names aren't shown: ada and babbage.  The newest of them is newer than any here.  To choose one of them, go back and type the address."), "{flat}");
+    assert!(!flat.contains("The newest is usually"), "{flat}");
+    // An older one: the newest shown is the newest.
+    let (text, flat) = shown(&[(2, "")], "Which backup?");
+    assert!(text.contains("newest       a7f3c901"), "{text}");
+    assert!(flat.contains("1 backup under another host name isn't shown: (no name).  To choose it, go back and type the address.") && !flat.contains("newer than any") && flat.contains("The newest is usually"), "{flat}");
+    // One newer.
+    let (_, flat) = shown(&[(0, "ada")], "Which backup?");
+    assert!(flat.contains("isn't shown: ada.  It is newer than any here.  To choose it, go back"), "{flat}");
+    // None of lovelace's: whose they are.
+    let all: Vec<(usize, &str)> = (0..14).map(|i| (i, "ada")).collect();
+    let (_, flat) = shown(&all, s::NO_SNAPSHOTS_TITLE);
+    assert!(flat.contains("These backups hold none of lovelace.") && flat.contains("14 backups under other host names aren't shown: ada."), "{flat}");
 }
 
 /// lovelace's backups, the first KEEP of them, the newest tagged

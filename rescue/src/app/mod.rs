@@ -307,6 +307,9 @@ pub struct App {
     /// Install without an entry: boot and close) pass none of them, nor
     /// `--repo`.  A password typed again ends it.
     pub(crate) secrets_wiped: bool,
+    /// That wipe took passphrases typed for the disks, so Done still says
+    /// that the next start asks for them.
+    pub(crate) keys_used: bool,
     /// Another session's run.json, which this one's took the place of: put
     /// back when this restore ended (`restore_ended`).
     pub(crate) other_run: Option<Vec<u8>>,
@@ -327,6 +330,9 @@ pub struct App {
     pub(crate) tries: u32,
     pub(crate) recovery_note: Option<String>,
     pub(crate) snaps: Vec<Snap>,
+    /// The stick names the repository they are in, and it is that one
+    /// (`IdCheck::Matches`): the chosen machine's own.
+    pub(crate) repo_matches: bool,
     pub(crate) unread: usize,
     pub snap: Option<String>,
     /// What the last program said, for Raw output.
@@ -518,6 +524,7 @@ impl App {
             ssh_key_typed: String::new(),
             rest_login: None,
             secrets_wiped: false,
+            keys_used: false,
             other_run: None,
             key_retry: None,
             need_keys: Vec::new(),
@@ -528,6 +535,7 @@ impl App {
             tries: 0,
             recovery_note: None,
             snaps: Vec::new(),
+            repo_matches: false,
             unread: 0,
             snap: None,
             raw: Vec::new(),
@@ -965,6 +973,7 @@ impl App {
         for (_, _, p) in self.keys.drain(..) {
             sys::wipe_file(&p);
         }
+        self.keys_used = false;
         // Another snapshot's headers and layout may differ: found again.
         self.forget_headers();
         self.forget_layout();
@@ -1717,7 +1726,9 @@ impl App {
         // Never a silent switch: an ID the stick has that can't be
         // checked stops here as a mismatch does.
         let id = repo::config_id(&out.stdout);
-        match repo::id_check(t.repository_id.as_deref(), id.as_deref()) {
+        let check = repo::id_check(t.repository_id.as_deref(), id.as_deref());
+        self.repo_matches = check == repo::IdCheck::Matches;
+        match check {
             repo::IdCheck::NoneKept | repo::IdCheck::Matches => {}
             repo::IdCheck::Differs => return self.problem(ui, Problem::repo(Code::IdMismatch, t, None)),
             repo::IdCheck::CantCheck => return self.problem(ui, Problem::repo(Code::IdMismatch, t, Some(s::id_unchecked(t.name.as_str())))),
@@ -2283,19 +2294,38 @@ impl App {
 
     fn snapshot(&mut self, ui: &mut dyn Ui) -> Go {
         let (name, host, zone) = match self.chosen() {
-            Some(m) => (m.name(), m.hostname.clone(), self.zone_of(m)),
+            // DECISION(backups-of-other-host-names): a repository the stick names by its ID is this
+            // machine's own, and every backup in it is listed, whatever host name it was made
+            // under. One the stick has no ID of may hold other machines' too, and is filtered.
+            // Alternative: filter always. Default, not asked.
+            Some(m) => (m.name(), m.hostname.clone().filter(|_| !self.repo_matches), self.zone_of(m)),
             // A store's machine: its own repository, every backup in it.
             None => (self.host.as_deref().map_or_else(|| o("this machine"), |h| Clean::line(h, cap::HOSTNAME)), self.host.clone().filter(|_| self.store.is_none()), Zone::Offset),
         };
-        let list: Vec<Snap> = self.snaps.iter().filter(|x| host.as_ref().is_none_or(|h| &x.hostname == h)).cloned().collect();
+        let (list, hidden): (Vec<Snap>, Vec<Snap>) = self.snaps.iter().cloned().partition(|x| host.as_ref().is_none_or(|h| &x.hostname == h));
+        // Those not shown are counted and named, never dropped in silence.
+        let hidden_names: Vec<String> = hostnames(&hidden).iter().map(|(h, _)| shown_host(h).as_str().to_string()).collect();
         if list.is_empty() {
-            let mut m = Message::new(Chrome::ours(s::SCR_SNAPSHOT, s::NO_SNAPSHOTS_TITLE), o(&s::no_snapshots(name.as_str())));
+            let mut text = s::no_snapshots(name.as_str());
+            if !hidden.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(&s::other_hosts(hidden.len(), &hidden_names, false, false));
+            }
+            let mut m = Message::new(Chrome::ours(s::SCR_SNAPSHOT, s::NO_SNAPSHOTS_TITLE), o(&text));
             m.buttons = vec![Button::back(), Button::shell()];
             return match ui.message(&m) {
                 Answer::Ok(()) => Go::Back,
                 a => Go::of(a),
             };
         }
+        // Both are newest first.
+        let hidden_newer = hidden.first().is_some_and(|x| x.time > list[0].time);
+        // The rows that say their host name: on a machine chosen on the
+        // stick, each that isn't the stick's; else only where the names
+        // are mixed (an old stick's backups all carry the stick's own).
+        let own = self.chosen().map_or_else(|| self.host.clone(), |m| m.hostname.clone());
+        let say_hosts = self.chosen().is_some() || hostnames(&list).len() > 1;
+        let other_host = |x: &Snap| say_hosts && own.as_ref() != Some(&x.hostname);
         let times: Vec<String> = list.iter().map(|x| zone.show(x.time, x.offset)).collect();
         let tw = times.iter().map(String::len).max().unwrap_or(0).max(21) + 4;
         // The newest unchecked: a first row that chooses nothing takes the
@@ -2314,13 +2344,14 @@ impl App {
                 s::UNCHECKED.to_string()
             } else if let Some(m) = x.mark() {
                 m.to_string()
-            } else if i == 0 {
+            } else if i == 0 && !hidden_newer {
                 s::NEWEST.to_string()
             } else {
                 x.tags.join(",")
             };
             let tag = Clean::line(&tag, 12);
-            o(&format!("{t:<tw$}{size:>7}   {:<13}", tag.as_str())).join("", &x.short_id())
+            let row = o(&format!("{t:<tw$}{size:>7}   {:<13}", tag.as_str())).join("", &x.short_id());
+            if other_host(x) { row.join(s::ROW_HOST, &shown_host(&x.hostname)) } else { row }
         }));
         let mut r = Radio::new(Chrome::ours(s::SCR_SNAPSHOT, s::SNAPSHOT_TITLE), o(&s::snapshots_of(name.as_str())), items, Some(0));
         if none_row == 1 {
@@ -2340,7 +2371,20 @@ impl App {
             }
             _ => s::zone_offsets(name.as_str()),
         };
-        after.push_str(if none_row == 1 { s::NEWEST_UNCHECKED } else { s::NEWEST_USUAL });
+        if none_row == 1 {
+            after.push_str(s::NEWEST_UNCHECKED);
+        } else if !hidden_newer {
+            after.push_str(s::NEWEST_USUAL);
+        }
+        if !hidden.is_empty() {
+            after.push('\n');
+            // After Which machine?, Back leads to them.
+            after.push_str(&s::other_hosts(hidden.len(), &hidden_names, hidden_newer, self.chosen().is_some()));
+        }
+        if list.iter().any(other_host) {
+            after.push('\n');
+            after.push_str(&s::row_host_after(name.as_str()));
+        }
         if list.iter().any(Snap::unchecked) {
             after.push('\n');
             after.push_str(s::UNCHECKED_AFTER);
@@ -2887,6 +2931,11 @@ pub fn hostnames(snaps: &[Snap]) -> Vec<(String, usize)> {
         *count.entry(&x.hostname).or_default() += 1;
     }
     order.into_iter().map(|h| (h.to_string(), count[h])).collect()
+}
+
+/// A backup's host name as a screen shows it.
+fn shown_host(h: &str) -> Clean {
+    if h.is_empty() { o(s::NO_NAME) } else { Clean::line(h, cap::HOSTNAME) }
 }
 
 /// A run's standard error, a line each, cleaned, for Raw output.

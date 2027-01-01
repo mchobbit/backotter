@@ -518,9 +518,12 @@ impl App {
         if let Some((fit, decided)) = fit {
             self.fit.push((src.to_string(), fit, decided));
             // bko-holt refuses --reformat with --fit (a new type
-            // has no figures to resize from): Advanced's choice goes, and
-            // Review doesn't offer it again.
-            self.reformat.clear();
+            // has no figures to resize from): Advanced's choice goes, which
+            // the overview says, and Review doesn't offer it again.
+            if !self.reformat.is_empty() {
+                self.reformat.clear();
+                self.disks_notice = Some(s::ADVANCED_DROPPED.to_string());
+            }
         }
         // A yes to erase a target was for the disks chosen then.
         self.accept_empty.retain(|dev| !dev.starts_with("/dev/"));
@@ -570,7 +573,10 @@ impl App {
         // The LUKS2 headers the layout kept, from the backup, before the
         // first plan (holt-json.md's open question 12).
         self.header_dir(ui)?;
-        let l = self.full_load(Stage::Plan, true).ok_or(Go::Back)?;
+        let mut l = self.full_load(Stage::Plan, true).ok_or(Go::Back)?;
+        // The sizes are judged as backed up: bko-holt knows none of a
+        // filesystem of a new type, and would refuse every fit.
+        l.reformat.clear();
         let p = self.plan_run(ui, &l, s::PLANNING)?;
         // The question names the old disks from it.
         self.plan = Some(p.clone());
@@ -1073,6 +1079,8 @@ impl App {
         l.erase.push(c.arg());
         l.fit.retain(|(old, _)| old != src);
         l.fit.push((src.to_string(), fit));
+        // Taking the fit drops it (`map_to`).
+        l.reformat.clear();
         let p = self.plan_run(ui, &l, s::PLANNING_FIT)?;
         let refused = p
             .problems_in(plan::DISK_CODES)
@@ -2725,6 +2733,44 @@ mod tests {
         assert_eq!(app.accept_empty, ["vg/lv", "sda1"]);
         assert_eq!(app.accept_empty_boot.len(), 1);
         assert!(app.reformat.is_empty(), "never with a fit");
+    }
+
+    /// bko-holt knows no size of a filesystem of a new type, and would
+    /// refuse every fit: Advanced's choice isn't in the plans that judge the
+    /// sizes, only in the one for the disks chosen.
+    #[test]
+    fn a_filesystem_chosen_in_advanced_doesnt_judge_the_sizes() {
+        let mut t = Test::new("advanced");
+        let ext4 = || vec![("/".to_string(), "ext4".to_string())];
+        t.app.reformat = ext4();
+        let doc = || plan_of(NOWHERE, 480, SMALLER, "");
+        let answers = [Answer::Ok(0), Answer::Ok(0), Answer::Quit];
+        t.disks([doc(), doc()], answers);
+        let ran = t.ran.borrow().clone();
+        assert!(ran.len() == 2 && ran[1].contains("--fit sda=5"), "{ran:?}");
+        assert!(!ran.iter().any(|l| l.contains("--reformat")), "{ran:?}");
+        assert_eq!(t.app.reformat, ext4(), "no fit taken: kept");
+
+        // OK with no fit: it is in the plan for the disks chosen.
+        let found = plan_of(BY_SERIAL, 500, SAME, "");
+        let good = plan_of(BY_MAP, 500, SAME, "");
+        let docs = [found, good, STATUS.into(), STATUS.into()];
+        t.disks(docs, [Answer::Button(B_DONE)]);
+        let ran = t.ran.borrow().clone();
+        assert!(!ran[2].contains("--reformat"), "{ran:?}");
+        assert!(ran[3].contains("--reformat /=ext4"), "{ran:?}");
+
+        // A fit taken drops it, and the overview says so, once.
+        t.app.map.clear();
+        let answers = [Answer::Ok(0), Answer::Ok(0), Answer::Button(B_SHRINK)];
+        t.disks([doc(), doc()], answers);
+        on_sdb(&t.app, Some((Fit::Pct(5), false)));
+        assert!(t.app.reformat.is_empty());
+        for said in [Some(s::ADVANCED_DROPPED), None] {
+            let (_, user) = t.disks([plan_of(BY_MAP, 480, SAME, "")], [Answer::Quit]);
+            let notice = user.menus[0].notice.as_ref().map(Clean::as_str);
+            assert_eq!(notice, said);
+        }
     }
 
     #[test]

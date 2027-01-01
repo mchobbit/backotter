@@ -2246,10 +2246,11 @@ fn w3_a_step_that_ended_well_says_all_of_it() {
     ] {
         assert_eq!(says(whole, code, show), None);
     }
+    // It read more than we had counted.
     let f = Far { of: None, ..f };
     assert_eq!(
         says(f, Some(0), Show::Tree(&[])),
-        all("  990 B read so far")
+        all("  100% (990 B of 990 B)")
     );
 }
 

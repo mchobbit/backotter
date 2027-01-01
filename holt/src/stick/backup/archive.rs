@@ -247,14 +247,10 @@ impl Far {
         // (3: a backup that lacks files.)
         let tree = matches!(show, super::Show::Tree(_));
         (code == Some(0) || tree && code == Some(3)).then_some(Self {
-            // How much the PC's tree has is our own count, and files change.
-            // A check has rustic-bko's: short of it, it isn't made to look
-            // whole.
-            of: if tree {
-                self.of.map(|_| self.done)
-            } else {
-                self.of
-            },
+            // How much the PC's tree has is our own count, which rustic-bko's
+            // may pass.  A check has rustic-bko's: short of it, it isn't made
+            // to look whole.
+            of: if tree { Some(self.done) } else { self.of },
             left: None,
             ..self
         })

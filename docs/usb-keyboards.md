@@ -9,7 +9,7 @@ boot menu, GRUB, a disk passphrase prompt.
 |---|---|---|---|
 | x13 | `root@x13keyboard.local` | `x13keyboard` | works; typed a real passphrase (KaOS) |
 | a100 | `root@a100keyboard.local` | `a100keyboard` | works (`usbkbd check`); not tried at a passphrase prompt |
-| g3 | `root@g3keyboard.local` | `g3keyboard` | **the PC doesn't accept it**: needs another cable or USB port |
+| g3 | `root@g3keyboard.local` | `g3keyboard` | works (`usbkbd check`), since it got another connection, through a hub; not tried at a passphrase prompt |
 
 Use the names, not IP addresses, which can change.  The Pis of a100 and g3
 changed names that day, so a label on the dongle may be wrong.
@@ -88,6 +88,9 @@ Its limits:
 - It types as on a US keyboard, in plain ASCII.  A PC set to another layout shows
   other characters.
 - It sends keys only.  It can't read the screen, and it isn't a mouse.
+- Switch the PC off before you move any of its USB plugs.  A PC that runs from
+  its rescue stick breaks if the stick drops out for a moment (a100 and g3,
+  2027-01-01).
 - The Pi takes 30 to 40 s to start.  One that is powered by the PC starts when
   the PC gets power, so it can miss a short boot menu after a cold start.
 - Anyone with root on a Pi can type on its PC.

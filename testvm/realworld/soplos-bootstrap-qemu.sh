@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# NOT REHEARSED: this rehearsal itself has never run (no Soplos image was
-# downloaded; soplos-bootstrap.sh's header).
+# REHEARSED: which layouts passed, with which image and when, is in
+# soplos-bootstrap.sh's header.
 #
 # Rehearse soplos-bootstrap.sh in QEMU: the rescue stick installs Soplos
 # Linux onto a blank disk with Soplos's own installer, then that disk starts
@@ -196,7 +196,7 @@ vm_off backotter 'sudo -n systemctl poweroff'
 
 # boot NAME: the disk alone, and what must hold each time it starts.
 boot() {
-    local t0=$SECONDS root=${P}$ROOTN f=$W/$1-facts.txt
+    local t0=$SECONDS root=${P}$ROOTN f=$W/$1-facts.txt bad
     echo "== $1: the disk alone"
     vm "$1"
     if ! wait_ssh root 600; then
@@ -210,7 +210,13 @@ boot() {
              findmnt -R /; swapon --show; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTTYPE,UUID; sfdisk -d '"$DISK"'; bootctl status --no-pager;
              find /boot -type f ! -path "*/grub/*" | sort; dpkg-query -W "grub-*" shim-signed systemd-boot limine limine-soplos avahi-daemon' >"$f" 2>&1 || true
     check "the boot finished: $(cat "$W/$1-state.txt")" grep -qxE 'running|degraded' "$W/$1-state.txt"
-    check "no unit failed: $(tr '\n' ' ' <"$W/$1-failed.txt")" test ! -s "$W/$1-failed.txt"
+    # These two fail on every machine but VirtualBox's, by the image itself: it
+    # has the Guest Additions 7.2.10 in /opt, in no package, with both units
+    # enabled, and no headers of its kernel (2027.01, seen 2027-01-01: "Kernel
+    # headers not found for target kernel 7.4.0-soplos-v1", then "unable to load
+    # vboxguest kernel module"; "VirtualBox Additions module not loaded!").
+    bad=$(grep -vE '^vboxadd(-service)?\.service ' "$W/$1-failed.txt" | tr '\n' ' ' || true)
+    check "no unit failed but the image's two of VirtualBox: $bad" test -z "$bad"
     check "os-release says ID=soplos; hostname $HOST" on root "grep -qx ID=soplos /usr/lib/os-release && test \$(cat /proc/sys/kernel/hostname) = $HOST"
     # GRUB puts GRUB_CMDLINE_LINUX_DEFAULT ("quiet splash") after them.
     check "the kernel's words have the serial console" on root 'grep -qE "console=tty0 console=ttyS0,115200n8( .*)?$" /proc/cmdline'

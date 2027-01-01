@@ -111,9 +111,11 @@ class Arguments(unittest.TestCase):
             for never in ("https://", "http://", "wget", "curl -"):
                 self.assertNotIn(never, text)
 
-    def test_the_headers_say_not_rehearsed(self):
-        for text in (TEXT, QTEXT, MAKE.read_text()):
-            self.assertTrue(text.splitlines()[1].startswith("# NOT REHEARSED"))
+    def test_the_headers_say_what_was_rehearsed(self):
+        for text in (TEXT, QTEXT):
+            self.assertTrue(text.splitlines()[1].startswith("# REHEARSED"))
+        self.assertIn("# Never run on a real machine.", TEXT)
+        self.assertTrue(MAKE.read_text().splitlines()[1].startswith("# NOT REHEARSED"))
 
 
 class Layouts(Base):
@@ -390,6 +392,15 @@ class Order(unittest.TestCase):
         for tool in (r"^\s*wipefs\b", r"^\s*sfdisk\b", r"^\s*mkfs", r"luksFormat (?!--type)", r"\bof=", r"blkdiscard"):
             self.assertNotRegex(CODE.replace("' luksFormat '", ""), re.compile(tool, re.M))
 
+    def test_its_mounts_are_in_a_namespace_of_its_own(self):
+        # Before the first mount, or the rescue's polkitd gets a copy of it.
+        ns = CODE.index('exec unshare --mount --propagation private bash "$0" "$@"')
+        self.assertLess(ns, CODE.index("\nfind_disk\nrefuse_disk\n"))
+        self.assertLess(ns, CODE.index("\nmount -t tmpfs"))
+        # And the end asks the kernel, which knows every namespace.
+        self.assertLess(CODE.index("teardown || die"), CODE.index('blockdev --rereadpt "$DISK"'))
+        self.assertLess(CODE.index('die "something still holds $DISK"'), CODE.index("echo BKO-SOPLOS-INSTALL-OK"))
+
     def test_apt_says_yes(self):
         for line in re.findall(r"apt-get .*install", CODE):
             self.assertIn("apt-get -y", line)
@@ -457,6 +468,18 @@ class Rehearsal(unittest.TestCase):
                     r = subprocess.run([BASH, "-c", script], capture_output=True, text=True,
                                        env=dict(os.environ, W=t, SAID=said, RC=str(rc), WORDS=w))
                 self.assertEqual((r.returncode, r.stdout.split(), r.stderr), (0, [want, "refused:", "a", "case"], ""), (w, rc, said))
+
+    def test_only_the_two_virtualbox_units_may_fail(self):
+        line = re.search(r"^ *(bad=\$\(grep .*)$", QTEXT, re.M).group(1)
+        two = "vboxadd-service.service loaded failed failed x\nvboxadd.service         loaded failed failed x\n"
+        for text, want in (("", ""), (two, ""), (two + "ssh.service loaded failed failed x\n", "ssh.service loaded failed failed x "),
+                           ("vboxadd-other.service loaded failed\n", "vboxadd-other.service loaded failed "),
+                           ("vboxaddXservice loaded\n", "vboxaddXservice loaded ")):
+            with tempfile.TemporaryDirectory() as t:
+                Path(t, "first-failed.txt").write_text(text)
+                r = subprocess.run([BASH, "-c", 'set -euo pipefail\n' + line + '\nprintf %s "$bad"', "_", "first"],
+                                   capture_output=True, text=True, env=dict(os.environ, W=t))
+            self.assertEqual((r.returncode, r.stdout), (0, want), text)
 
     def test_serial_console_words(self):
         # GRUB's own default words come after them; the other loaders end with them.

@@ -1,8 +1,10 @@
 #!/bin/bash
-# NOT REHEARSED.  Written on 2026-12-28 from the source of Soplos Linux
+# REHEARSED in QEMU only (soplos-bootstrap-qemu.sh), on 2027-01-01, with
+# soplos-linux-tyron-2027.01.iso (sha256 653e55bd7186...), and only these:
+#   grub uefi PLAIN
+# Never run on a real machine.  Written from the source of Soplos Linux
 # Installer 3.0.1-6 (github.com/SoplosLinux/soplos-linux-installer, commit
-# 95c06396); no Soplos image was ever downloaded.  Don't run it on a real
-# machine before soplos-bootstrap-qemu.sh has passed with the same image.
+# 95c06396), which is the version in that image.
 #
 # Install Soplos Linux on a real machine from another running Linux (the
 # BackOtter rescue stick), as its own installer does "Erase disk" with its
@@ -49,7 +51,7 @@
 # what it finds on every ESP of the machine, so Limine's menu may list the
 # stick.
 #
-# To check with the 2027.01 image, before anything here is trusted:
+# To check with each new image, before anything here is trusted:
 #   - the installer's version, and that its plan and its messages are still the
 #     ones read here (INSTALLER_VERSION stops the run if not)
 #   - the squashfs is live/filesystem.squashfs, with VERSION_CODENAME in its
@@ -287,6 +289,15 @@ case $MODE in PLAIN|LUKS) ;; *) die "the last word is PLAIN or LUKS, not \"$MODE
     die "SOPLOS_ISO_NAME, SOPLOS_ISO_BYTES and SOPLOS_ISO_SHA256 must say which image this is; there is no default"
 [[ ${ISO##*/} == "$ISO_NAME" ]] || die "the image is ${ISO##*/}, not $ISO_NAME"
 [[ $EUID -eq 0 ]] || die "run it as root"
+# A mount namespace of its own, as in deepin-bootstrap.sh.  The helper binds
+# this system's /run on the new root's, so PackageKit's apt hook there (apt.conf.d/
+# 20packagekit) reaches this system's D-Bus, which starts its packagekit and
+# polkit.  polkitd's sandbox is a copy of the mounts that systemd sees: were
+# ours among them, it would hold the image and the new disk until it stops.
+if [[ ${BKO_SOPLOS_NS:-} != 1 ]]; then
+    command -v unshare >/dev/null || die "this system has no unshare"
+    BKO_SOPLOS_NS=1 exec unshare --mount --propagation private bash "$0" "$@"
+fi
 FIRMWARE=bios
 if [[ -d /sys/firmware/efi ]]; then
     FIRMWARE=uefi
@@ -317,13 +328,30 @@ sum=$(sha256sum "$ISO" | awk '{ print $1 }')
 # --- The live system: the image's squashfs under a tmpfs, chrooted into -----------------
 # $W is a private tmpfs: nothing mounted below it reaches other mount namespaces.
 OPENED=no
+# holders: what keeps $W busy: its mounts, the processes in them, and the other
+# mount namespaces that have a copy.
+holders() {
+    local p l n own
+    own=$(readlink /proc/self/ns/mnt)
+    grep -o " ${W}[ /].*" "$MOUNTINFO" | sed 's/^/  mounted:/'
+    for p in /proc/[0-9]*; do
+        for l in "$p"/{root,cwd,exe} "$p"/fd/*; do
+            n=$(readlink "$l" 2>/dev/null) || continue
+            [[ $n != "$W"/* ]] || echo "  ${p#/proc/} ($(cat "$p/comm" 2>/dev/null)): ${l#"$p"/} is $n"
+        done
+        ! grep -q " $W/" "$p/maps" 2>/dev/null || echo "  ${p#/proc/} ($(cat "$p/comm" 2>/dev/null)): maps a file there"
+        n=$(readlink "$p/ns/mnt" 2>/dev/null) || continue
+        [[ $n == "$own" ]] || ! grep -q " $W/" "$p/mountinfo" 2>/dev/null || echo "  ${p#/proc/} ($(cat "$p/comm" 2>/dev/null)): its own mount namespace has a copy"
+    done
+    losetup -a | sed 's/^/  loop: /'
+}
 teardown() {
     local _
     for _ in 1 2 3 4 5; do
         findmnt -rn "$W" >/dev/null || break
         umount -R "$W" 2>/dev/null || sleep 1
     done
-    ! findmnt -rn "$W" >/dev/null || { echo "soplos-bootstrap: $W is busy; left mounted" >&2; return 1; }
+    ! findmnt -rn "$W" >/dev/null || { { echo "soplos-bootstrap: $W is busy:"; umount -R "$W"; holders; } >&2; return 1; }
     rmdir "$W" 2>/dev/null || true
     [[ $OPENED == no || ! -e /dev/mapper/soplos-root ]] || cryptsetup close soplos-root
 }
@@ -472,7 +500,7 @@ leaks=$(grep -rlaF -f "$W/tester-password" "$T/etc" "$T/boot" "$T/var/log" 2>/de
 # What the design's section 8 asks of a real install.
 step "facts"
 lsblk -o NAME,START,SIZE,FSTYPE,FSVER,LABEL,PARTTYPE,UUID "$DISK"
-for f in etc/os-release etc/fstab etc/crypttab etc/kernel/cmdline etc/kernel/entry-token etc/limine-soplos/install.conf; do
+for f in usr/lib/os-release etc/fstab etc/crypttab etc/kernel/cmdline etc/kernel/entry-token etc/limine-soplos/install.conf; do
     [[ ! -e $T/$f ]] || sed "s|^|  /$f: |" "$T/$f"
 done
 ls "$T/lib/modules" | sed 's/^/  kernel: /'
@@ -488,4 +516,8 @@ sync
 trap - EXIT
 teardown || die "the new system couldn't be unmounted"
 [[ ! -e /dev/mapper/soplos-root ]] || die "/dev/mapper/soplos-root is still open"
+# No mount namespace at all holds the new disk: the kernel takes its table again
+# only then.  (More than once: udev can still be reading it.)
+for _ in 1 2 3 4 5; do udevadm settle; rc=0; blockdev --rereadpt "$DISK" 2>/dev/null || rc=$?; ((rc)) || break; sleep 1; done
+((rc == 0)) || die "something still holds $DISK"
 echo BKO-SOPLOS-INSTALL-OK

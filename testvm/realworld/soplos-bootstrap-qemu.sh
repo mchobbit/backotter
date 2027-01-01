@@ -22,8 +22,7 @@
 #   restart  the same again
 #
 # With LUKS, console-boot.py types the passphrase at a prompt on the serial
-# console, where the console= words should bring it.  Unproved: if Plymouth
-# keeps it on the screen, use omarchy/type-luks-passphrase.py instead.
+# console, where the console= words bring it.
 #
 # make-soplos.sh's mode: SOPLOS_GUEST=1 gives the disk virtio instead of NVMe,
 # takes the random password off the disk into keys/tester-password, and stops

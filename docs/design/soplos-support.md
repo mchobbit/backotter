@@ -1,8 +1,9 @@
 # Soplos Linux: how bko-holt will support it
 
-2026-12-28. **Steps 1 to 4 of section 9 are built: dump, load and their tests,
-which run on made-up trees. Nothing has been tested on a real Soplos**: no image is
-downloaded before 2027.01, and no installed Soplos has been seen. The study is
+2027-01-01. **Steps 1 to 4 of section 9 are built: dump, load and their tests,
+which run on made-up trees. No dump or load has run on a real Soplos.** The
+2027.01 image was installed in QEMU in six layouts; section 8 says what that
+settled. The study is
 `docs/design/soplos.md`. The user decided to support all three boot loaders of
 Soplos. This file says what the code does; where the first plan was different,
 section 3 says so under "Changed while building".
@@ -413,6 +414,29 @@ disk to an NVMe disk**: only a renewed host-only image should start there.
 | 12 | The anti-cheat setup adds no other loader file that `settle` mistakes (we haven't read its script) | teach `settle` that file, or refuse it by name |
 
 An install by Calamares can't be settled with the 2027.01 image (decision 4).
+
+### Seen on 2027-01-01
+
+`soplos-bootstrap-qemu.sh` installed `soplos-linux-tyron-2027.01.iso` with its own
+installer, and each disk then started twice by itself: GRUB on UEFI (plain and LUKS2),
+GRUB on BIOS (plain), systemd-boot on UEFI (LUKS2), Limine on UEFI (LUKS2) and
+Limine on BIOS (plain, GPT).
+
+| # | Result |
+|---|---|
+| 1 | Holds. Installer 3.0.1-6, with the commands that the script expects |
+| 2 | Holds: `grub-pc-bin` and `grub-efi-amd64-bin` 2.14-5. On both firmwares `grub-pc` is installed and `grub-efi-amd64` is removed (`rc`) |
+| 3 | Holds: the entry names `/tyron/K/initrd`. `initrd.img-K` lies beside it, unused, and equals `/boot`'s; `initrd` doesn't |
+| 6 | Holds by reading: the MBR starts `eb 3c 90 "LIMINE"` and has none of the words that `identify` looks for |
+| 7 | In part: the installer's own `limine-install` worked on GPT, in a chroot on the rescue stick. MBR wasn't tried |
+| 8 | Holds. `Linux Boot Manager` names `\EFI\systemd\systemd-bootx64.efi`; `Soplos Linux Tyron (Limine)` names `\EFI\tyron\BOOTX64.EFI`. Each comes first. systemd 262 also makes `Fallback Linux Boot Manager` for `\EFI\systemd\systemd-boot-fallbackx64.efi`, a file that isn't there |
+| 9 | Holds. GRUB is the signed one, behind shim. With no `EFI/debian` on the ESP it finds its menu: `grub-install` writes `EFI/tyron/grub.cfg` |
+| 11 | Not seen: no layout has a hibernation swap |
+
+Also new: `/etc/os-release` is an **absolute** link to `/usr/lib/os-release`. With LUKS2,
+crypttab names the random-key swap by `PARTUUID`. Limine on UEFI is also in
+`EFI/BOOT`, with its own copy of `limine.conf`. Two units of VirtualBox's Guest
+Additions fail on any other machine: the image has them without the kernel's headers.
 
 ## 9. Steps
 

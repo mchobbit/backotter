@@ -401,6 +401,42 @@ class Order(unittest.TestCase):
         self.assertLess(CODE.index("teardown || die"), CODE.index('blockdev --rereadpt "$DISK"'))
         self.assertLess(CODE.index('die "something still holds $DISK"'), CODE.index("echo BKO-SOPLOS-INSTALL-OK"))
 
+    def test_no_pid_namespace(self):
+        # systemd takes one for a container: bootctl then takes the ext4 /boot
+        # for the loader's partition, and makes no boot entry.
+        self.assertNotIn("--pid", CODE)
+        # So "udevadm settle" is told to wait in the chroot, in the live root only.
+        self.assertIn('SYSTEMD_IGNORE_CHROOT=1 exec /usr/bin/udevadm.bko "$@"', CODE)
+        self.assertEqual(CODE.count("SYSTEMD_IGNORE_CHROOT"), 1)
+        self.assertNotIn('"$T/usr/bin/udevadm', CODE)
+        # And what the installer leaves running is stopped, also when this script is.
+        self.assertRegex(CODE, r"(?m)^trap 'set \+e; \(stop_left\); teardown' EXIT$")
+        for f in ("session", "in_target"):
+            self.assertRegex(CODE, rf"(?m)^{f}\(\) {{ contained chroot ")
+
+    def test_what_is_left_running_is_stopped_by_its_namespace(self):
+        # A fake readlink: sleep's PID is in the namespace, no other is.
+        with tempfile.TemporaryDirectory() as t:
+            Path(t, "ns").write_text("mnt:[7]\n")
+            r = bash(f"""W={t}
+die() {{ echo "died: $*"; exit 1; }}
+in_ns() {{ [[ $1 == 'mnt:[7]' ]] || echo wrong; ! kill -0 "$P" 2>/dev/null || echo "$P"; }}
+readlink() {{ echo 'mnt:[1]'; }}
+exec 3>&1
+""" + vit.function("stop_left", TEXT) + """
+sleep 60 & P=$!; disown
+stop_left
+! kill -0 "$P" 2>/dev/null && echo gone
+[[ ! -e $W/ns ]] && echo forgotten
+stop_left && echo nothing
+readlink() { echo 'mnt:[7]'; }; echo 'mnt:[7]' >"$W/ns"; stop_left
+""")
+        said = r.stdout.splitlines()
+        self.assertIn("left running, now stopped (TERM):", said[0])
+        self.assertIn("sleep 60", said[0])
+        self.assertEqual(said[1:4], ["gone", "forgotten", "nothing"], r)
+        self.assertIn("died: that wasn't a mount namespace of its own", said[4])
+
     def test_apt_says_yes(self):
         for line in re.findall(r"apt-get .*install", CODE):
             self.assertIn("apt-get -y", line)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# NOT REHEARSED: no Soplos image was ever downloaded, so this has never run
-# (realworld/soplos-bootstrap.sh's header says what to check first).
+# NOT REHEARSED: this has never run.  The two scripts that it uses have
+# (realworld/soplos-bootstrap.sh's header says with what).
 #
 # Build a private Soplos Linux test guest (docs/design/soplos-support.md,
 # section 7), installed on the farm's virtio disk by Soplos's own installer,

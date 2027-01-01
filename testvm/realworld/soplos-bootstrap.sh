@@ -1,7 +1,8 @@
 #!/bin/bash
 # REHEARSED in QEMU only (soplos-bootstrap-qemu.sh), on 2027-01-01, with
 # soplos-linux-tyron-2027.01.iso (sha256 653e55bd7186...), and only these:
-#   grub uefi PLAIN, grub uefi LUKS
+#   grub uefi PLAIN, grub uefi LUKS, grub bios PLAIN, systemd-boot uefi LUKS,
+#   limine uefi LUKS, limine bios PLAIN
 # Never run on a real machine.  Written from the source of Soplos Linux
 # Installer 3.0.1-6 (github.com/SoplosLinux/soplos-linux-installer, commit
 # 95c06396), which is the version in that image.
@@ -35,9 +36,11 @@
 # eraseLayout).  First with --dry-run, whose list of commands is compared with
 # what is expected; only then does the helper erase the disk.
 #
-# The helper runs in mount and PID namespaces of its own: in a plain chroot,
-# "udevadm settle" doesn't wait (as in vitruvian-bootstrap.sh, "The
-# namespaces").
+# The helper runs in a mount namespace of its own, but not in a PID namespace:
+# systemd takes that for a container, and bootctl and kernel-install then take
+# the ext4 /boot for the boot loader's partition and make no boot entry, so
+# the disk wouldn't start (seen 2027-01-01).  In a plain chroot "udevadm
+# settle" doesn't wait; the live root's udevadm is told not to mind (below).
 #
 # Then, for BackShot1 only: openssh-server (if the image has none), root by key
 # only, the fixed host key, and the kernel's console on the serial port too.
@@ -49,7 +52,7 @@
 # rescue's; mode "minimal", so the image's own kernel stays (one for every
 # x86-64 processor) and no driver or update is installed.  limine-update adds
 # what it finds on every ESP of the machine, so Limine's menu may list the
-# stick.
+# stick (in the rehearsals it didn't).
 #
 # To check with each new image, before anything here is trusted:
 #   - the installer's version, and that its plan and its messages are still the
@@ -311,7 +314,7 @@ if [[ $MODE == LUKS ]]; then
     [[ -s $KEY ]] || die "no $KEY"
     check_passphrase "$KEY"
 fi
-for t in lsblk findmnt blkid blockdev udevadm sha256sum chroot losetup cryptsetup unshare awk paste stat; do
+for t in lsblk findmnt blkid blockdev udevadm sha256sum chroot losetup cryptsetup unshare awk paste stat ps; do
     command -v $t >/dev/null || die "this system has no $t"
 done
 grep -qw squashfs /proc/filesystems || modprobe squashfs 2>/dev/null || true
@@ -357,7 +360,31 @@ teardown() {
 }
 [[ ! -e $W ]] || die "$W exists: another run, or a failed one (umount -R $W; rmdir $W)"
 mkdir -m 700 "$W"
-trap 'set +e; teardown' EXIT
+# in_ns NS: the processes in the mount namespace NS.
+in_ns() {
+    local p
+    for p in /proc/[0-9]*; do [[ $(readlink "$p/ns/mnt" 2>/dev/null) != "$1" ]] || echo "${p#/proc/}"; done
+}
+# stop_left: stops what the last "contained" (below) left running: every process
+# in its mount namespace, and so none of this system's.
+exec 3>&2       # for its words, where stderr is a log
+stop_left() {
+    local ns left s
+    [[ -e $W/ns ]] || return 0
+    ns=$(cat "$W/ns")
+    [[ $ns == mnt:* && $ns != "$(readlink /proc/self/ns/mnt)" ]] || die "that wasn't a mount namespace of its own: $ns"
+    for s in TERM TERM KILL KILL none; do
+        left=$(in_ns "$ns")
+        [[ -n $left ]] || { rm "$W/ns"; return 0; }
+        left=$(paste -sd ' ' - <<<"$left")
+        [[ $s != none ]] || die "still running: $left"
+        echo "left running, now stopped ($s): $(ps -o pid=,args= -p "${left// /,}" | paste -sd ';' -)" >&3
+        # shellcheck disable=SC2086
+        kill -s "$s" $left 2>/dev/null || true
+        sleep 1
+    done
+}
+trap 'set +e; (stop_left); teardown' EXIT
 mount -t tmpfs -o size=2G,mode=0700 bko-soplos "$W"
 mount --make-private "$W"
 mkdir -p "$W"/{iso,lower,upper,work,live,target}
@@ -386,11 +413,24 @@ mount -t tmpfs -o mode=1777 tmp "$L/tmp"
 echo "$CODENAME" >"$L/etc/soplos-edition"
 rm -f "$L/etc/resolv.conf"
 cat /etc/resolv.conf >"$L/etc/resolv.conf"
+# The live root's udevadm only, for the helper's "udevadm settle": on a Soplos
+# stick it waits for udev, since nothing is a chroot there.  (In the overlay:
+# the new root gets the image's own.)
+mv "$L/usr/bin/udevadm" "$L/usr/bin/udevadm.bko"
+printf '#!/bin/sh\nSYSTEMD_IGNORE_CHROOT=1 exec /usr/bin/udevadm.bko "$@"\n' >"$L/usr/bin/udevadm"
+chmod 755 "$L/usr/bin/udevadm"
 ENV=(PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C DEBIAN_FRONTEND=noninteractive)
 live() { chroot "$L" /usr/bin/env -i "${ENV[@]}" "$@"; }
-# session CMD...: CMD as PID 1 of its own PID namespace, with its own mounts.
-session() { live /usr/bin/unshare --mount --pid --fork --kill-child --mount-proc "$@"; }
-for t in "$INSTALLER" unshare lsblk sfdisk wipefs udevadm cryptsetup unsquashfs mkfs.fat mkfs.ext4 mkfs.btrfs btrfs mkswap blkid; do
+# contained CMD...: CMD with mounts of its own, and then stop_left.
+contained() {
+    local rc=0
+    unshare --mount --propagation private sh -c 'readlink /proc/self/ns/mnt >"$0" && exec "$@"' "$W/ns" "$@" 3>&- || rc=$?
+    stop_left
+    return "$rc"
+}
+# session CMD...: CMD in the live root, contained.
+session() { contained chroot "$L" /usr/bin/env -i "${ENV[@]}" "$@"; }
+for t in "$INSTALLER" lsblk sfdisk wipefs udevadm cryptsetup unsquashfs mkfs.fat mkfs.ext4 mkfs.btrfs btrfs mkswap blkid; do
     live sh -c "command -v $t" >/dev/null || die "the live root has no $t"
 done
 out=$(session /bin/sh -c 'udevadm settle --timeout=30; echo "exit $?"' 2>&1) || true
@@ -453,8 +493,7 @@ mount --rbind /dev "$T/dev"; mount --make-rslave "$T/dev"
 mount -t proc proc "$T/proc"
 mount --rbind /sys "$T/sys"; mount --make-rslave "$T/sys"
 mount -t tmpfs -o mode=0755 run "$T/run"
-# In a PID namespace, so nothing it starts outlives it.
-in_target() { unshare --pid --fork --kill-child chroot "$T" /usr/bin/env -i "${ENV[@]}" "$@" </dev/null; }
+in_target() { contained chroot "$T" /usr/bin/env -i "${ENV[@]}" "$@" </dev/null; }
 
 if ! in_target sh -c 'command -v sshd' >/dev/null; then
     echo "installing openssh-server: the image has none"

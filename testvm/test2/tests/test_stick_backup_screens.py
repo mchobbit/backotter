@@ -98,7 +98,7 @@ class Split(stacks.LibBase):
 @unittest.skipUnless(BASH, "needs bash")
 class Base(stacks.LibBase):
     FNS = ("left_text", "vol_size", "gaps_words", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
-           "restore_whys", "excl_text", "listed", "show_confirm", "confirm_again", "confirm_main", "confirm_screen", "holt_kept", "choose", "why_in", "failed_words", "far_run", "time_words",
+           "restore_whys", "excl_text", "listed", "rows_of", "show_confirm", "confirm_again", "confirm_main", "confirm_screen", "holt_kept", "choose", "why_in", "failed_words", "far_run", "time_words",
            "how_long", "reopen", "part_held", "unconfirmed", "excl_bytes", "stopped", "stop_traps",
            "stick_gone", "stick_full", "no_metadata_room", "log_end", "log_to_ram", "why_fail", "result_lines", "finish")
     STATE = f"""PLAIN=yes ENDS=$$ OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=() LEFT_EMPTY=()
@@ -601,6 +601,42 @@ whole "${EXCL[@]}"; confirm_screen | to_screen""").replace("what is in ", ""))
         # A dry run asks nothing at its end.
         out = self.tty(self.ASK, state=self.SIX + "DRY=yes")
         self.assertEqual((out.count("go on"), out.count("Its disks,")), (1, 1), out)
+
+    def test_a_password_typed_ahead_is_none(self):
+        # Before the question, between two tries, and a passphrase.
+        for ask in ('read_password "A: " a; sleep 0.3; read_password "B: " b', 'ask_passphrase A $RUN/a 0; sleep 0.3; ask_passphrase B $RUN/b 1; a=$(<$RUN/a) b=$(<$RUN/b)'):
+            out = self.tty(f'sleep 0.5; {ask}; echo "GOT [$a] [$b]"; stty -a', typed="\nearly\n hal",
+                           keys=[("A: ", " on e\nbetween\n\nhalf"), ("B: ", "two\n")])
+            self.assertIn("GOT [ on e] [two]\n", out)
+            self.assertNotIn("between", out)
+            self.assertRegex(out, r"(?<!-)\becho\b")
+        # Piped: as it comes.
+        self.assertIn("GOT [x ] [y]", self.go('read_password "A: " a; read_password "B: " b; echo "GOT [$a] [$b]"', stdin="x \ny\n").stdout)
+
+    def test_the_echo_is_off_before_the_question_and_comes_back(self):
+        echo = "stty -a | grep -o -- '-*echo ' | sed 's/^/ECHO: /'"
+        out = self.tty(f'drop_typed() {{ {echo}; }}\nread_password "A: " a; {echo}', keys=[("A: ", "x\n")])
+        self.assertEqual(re.findall(r"ECHO: (\S+)", out), ["-echo", "echo"])
+        self.assertLess(out.index("-echo"), out.index("A: "))
+        # No answer (Ctrl-D), and Ctrl-C, here and in bko-stick-restore.
+        for key, drop in ("\x04", ""), ("\x03", ""), ("\x03", "drop_typed() { echo WAITS; read -rs -t 3 -N 99 typed; }\n"):
+            out = self.tty(f"e() {{ {echo}; }}; trap e EXIT; die() {{ exit 1; }}; trap 'echo_on; exit 1' INT\n{drop}read_password 'A: ' a",
+                           keys=[("WAITS" if drop else "A: ", key)])
+            self.assertIn("ECHO: echo", out)
+        self.assertIn("echo_on\n", function(TEXT, "stopped"))
+        self.assertIn("""trap 'echo_on; die "interrupted during: $STEP"' INT TERM HUP""", (SCRIPT.parent / "bko-stick-restore").read_text())
+
+    def test_a_page_counts_the_rows_of_the_screen(self):
+        # Paths that nothing can fold, each over several rows.
+        paths = " ".join("/" + c * 300 for c in "abcdefgh")
+        out = self.tty(self.ASK, state=self.SIX.replace("NEVER=(a b c d e f g h)", f"NEVER=({paths})"), keys=[("Type YES to start: ", "no\n")])
+        for page in out[:out.index("Type YES")].split("-- Enter: go on --"):
+            self.assertLessEqual(sum(max(1, -(-len(l) // 80)) for l in page.strip("\n").split("\n")), 24)
+        for c in "abcdefgh":
+            self.assertIn(c * 300, out)
+        # One that is few lines, and still too high.
+        out = self.tty(self.ASK, state=f"STICK=sdb DRY=no NEVER=(/{'x' * 700})", rows=25, keys=[("Type YES to start: ", "no\n")])
+        self.assertIn("go on", out)
 
     def test_keys_typed_ahead_answer_nothing(self):
         out = self.tty("sleep 0.5; " + self.ASK + "\necho WENT ON", rows=40, state="STICK=sdb DRY=no", typed="YES\nYES\nYE",

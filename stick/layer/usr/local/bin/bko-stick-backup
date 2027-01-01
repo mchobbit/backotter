@@ -877,6 +877,15 @@ listed() {
     printf '  %s\n' "$@"
 }
 
+# rows_of COLS LINE...: how many rows of the screen they take: one that
+# nothing could fold (a long path) goes on in the next row.
+rows_of() {
+    local l n=0 cols=$1
+    shift
+    for l in "$@"; do n=$((n + (${#l} > cols ? (${#l} + cols - 1) / cols : 1))); done
+    echo "$n"
+}
+
 # show_confirm: confirm_screen on the screen and in the log.  Where it is
 # higher than the terminal it stops at each page, and the disks and the stick
 # come once more at the end: what the YES is about stands above it.
@@ -886,16 +895,16 @@ show_confirm() {
     printf '%s\n' "$text" | to_log
     { read -r rows cols < <(term_size); } 3>&1
     mapfile -t lines < <(printf '%s\n' "$text" | fold_to "$cols")
-    if [[ ! -t 0 || ! -t 1 || $rows -lt 10 || ${#lines[@]} -lt $rows ]]; then
+    if [[ ! -t 0 || ! -t 1 || $rows -lt 10 || $(rows_of "$cols" "${lines[@]}") -lt $rows ]]; then
         printf '%s\n' "$text" | to_screen
         return
     fi
     n=${#lines[@]}
     while [[ $at -lt $n ]]; do
         # (To the last blank line of a page, if that isn't a short one.)
-        end=$((at + rows - 2))
-        [[ $end -lt $n ]] || end=$n
-        for ((i = end; end < n && i > at + rows / 2; i--)); do
+        end=$((at + 1))
+        while [[ $end -lt $n && $(rows_of "$cols" "${lines[@]:at:end + 1 - at}") -le $((rows - 2)) ]]; do end=$((end + 1)); done
+        for ((i = end; end < n && i > at + (end - at) / 2; i--)); do
             [[ -n ${lines[i]} ]] || { end=$i; break; }
         done
         printf '%s\n' "${lines[@]:at:end - at}"
@@ -907,7 +916,7 @@ show_confirm() {
     for short in no yes; do
         text=$(confirm_again "$short")
         mapfile -t lines < <(printf '%s\n' "$text" | fold_to "$cols")
-        [[ ${#lines[@]} -ge $rows ]] || break
+        [[ $(rows_of "$cols" "${lines[@]}") -ge $rows ]] || break
     done
     printf '%s\n' "${lines[@]}"
 }
@@ -1408,7 +1417,7 @@ stopped() {
     local who="a signal ($1)"
     trap '' INT TERM HUP
     [[ $1 != INT ]] || who="you (Ctrl-C)"
-    [[ ! -t 0 ]] || stty echo 2>/dev/null
+    echo_on
     tell
     tell "Stopping..."
     say "interrupted during: $STEP"

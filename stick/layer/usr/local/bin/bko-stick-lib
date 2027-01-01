@@ -491,12 +491,26 @@ keyboard_note() {
     fi
 }
 
-read_password() {   # read_password PROMPT VAR: as typed, spaces and all
-    local v
-    IFS= read -r -s -p "$1" v || die "no password given"
+# ask_hidden PROMPT VAR: an answer that doesn't show, as typed, spaces and all;
+# false at the end of the input.  On a terminal the echo goes off first, then
+# what was typed ahead is dropped, and only then comes the question: an early
+# Enter is no empty answer, and an early word no password that nobody saw go
+# in.  (Ctrl-C: whoever traps it calls echo_on.  A read that changes the terminal
+# by itself would put it back after that, without echo: so no -s, and the
+# other one in a shell of its own.)
+ask_hidden() {
+    local v rc=0
+    [[ ! -t 0 ]] || stty -echo 2>/dev/null
+    (drop_typed)
+    IFS= read -r -p "$1" v || rc=1
+    echo_on
+    [[ $rc -eq 0 ]] || return 1
     echo >&2
     printf -v "$2" '%s' "$v"
 }
+echo_on() { [[ ! -t 0 ]] || stty echo 2>/dev/null; }
+
+read_password() { ask_hidden "$1" "$2" || die "no password given"; }   # read_password PROMPT VAR
 
 # disk_words DEV: how the user tells a disk apart, for "unplug ...".
 disk_words() {
@@ -1726,8 +1740,7 @@ ask_passphrase() {
     [[ $3 -eq 0 ]] || warn "That passphrase doesn't open $1 (try $(($3 + 1)) of 3 next)."
     warn "$what is locked: the passphrase this machine asks for when it starts opens it, read-only.  It stays in RAM, for this run only."
     keyboard_note
-    IFS= read -r -s -p "Passphrase for $1: " pp || die "no passphrase was given for $1; nothing was backed up"
-    echo >&2
+    ask_hidden "Passphrase for $1: " pp || die "no passphrase was given for $1; nothing was backed up"
     [[ -n $pp ]] || die "no passphrase was given for $1; nothing was backed up"
     (umask 077 && printf '%s' "$pp" >"$2") || die "can't write $2"
     unset pp

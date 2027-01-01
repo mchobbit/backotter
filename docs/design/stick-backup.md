@@ -196,8 +196,11 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
   where it doesn't say; never within the name of a device, a path or a command
   to type.  The log, a file and a pipe get them whole.
 - **Keys typed ahead answer no question**: on a terminal they are dropped
-  before the YES and before each numbered or y/Enter question.  Answers that
-  come through a pipe count as before.
+  before the YES and before each numbered or y/Enter question.  Before a
+  password or passphrase the echo goes off first, so that one typed early
+  neither counts nor shows from then on; it comes back on after the answer,
+  and after Ctrl-C.  The same between tries, and for the backup's password in
+  bko-stick-restore.  Answers that come through a pipe count as before.
 - **How long it takes.** Before the backup it writes 64 MiB to partition 4,
   each MiB flushed (`bko-store write-speed`), and says the speed, how much
   there is to save at most, and how long that takes; under 10 MB a second it

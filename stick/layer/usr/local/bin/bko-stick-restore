@@ -1926,7 +1926,7 @@ stick_lock bko-stick-restore 1
 mkdir -p -m 700 "$HERE" "$WORK"
 rm -f "$PWF"        # a killed run's
 trap finish EXIT
-trap 'die "interrupted during: $STEP"' INT TERM HUP
+trap 'echo_on; die "interrupted during: $STEP"' INT TERM HUP
 LOG=$WORK/run.log
 : >"$LOG" || die "can't write $LOG"
 # rustic-bko's empty profile (holt-json.md, open question 5's open point,

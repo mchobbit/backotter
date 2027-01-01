@@ -10,10 +10,12 @@ qcow2 overlay.  This checkout's scripts, the console's too, go over the image's 
 the consoles start again.  --text: a BIOS boot on VGA text, 80x25; else UEFI and a graphical
 console.  Pictures (NAME.png) and texts (NAME.txt) land in WORK_DIR/shots.
 
-  first  the menu, a wrong key; a first backup: confirm, progress, PASS.  Meanwhile
-         keys typed ahead on tty1, and items 3, 4 and 6 on the serial console
-  second YES typed ahead, and Enter alone at YES; a backup without /home: PARTIAL; the next one asks about /home, Enter
-         alone there starts nothing; then PARTIAL again; Ctrl-C during a backup
+  first  the menu, a wrong key; a first backup: keys typed ahead of the password, confirm,
+         progress, PASS.  Meanwhile keys typed ahead on tty1, and items 3, 4 and 6 on the
+         serial console
+  second YES typed ahead, and Enter alone at YES; a backup without /home: PARTIAL; the next one
+         asks about /home, Enter alone there starts nothing; then PARTIAL again; Ctrl-C during a
+         backup
   small  an 8 GiB stick: too little room, and what to leave out
   six    six disks, and an fstab with a disk that isn't there (nofail) and a network share: the
          confirm screen, which needs pages at 80x25
@@ -150,11 +152,15 @@ def first(a, res, case: str) -> None:
         vm.expect(SB.MENU, timeout=120)
         res.check(case, re.search(r"^  \w+: 10\.0\.2\.15\r?$", vm.since(at), re.M) is not None, "the address, as on the FreeBSD stick")
         s.type("5\n")
+        s.wait(r"^Looking at the stick")
+        s.type("\nearly\n")      # no password: "second" opens the backups with PW
+        ahead = "New password" not in s.text()
         s.wait(r"^New password:", timeout=600)
         s.type(SB.PW + "\n")
         s.wait(r"^The same again:")
         s.type(SB.PW + "\n")
         t = s.to_yes("confirm" + a.sfx)
+        res.check(case, ahead and "aren't the same" not in t, "keys typed ahead are no password")
         res.check(case, "How long it takes depends on the stick" in t and "BKOINTERNAL" in vm_log(vm), "the confirm screen")
         s.type("YES\n")
         s.wait(r"^  \d+% \(.* of .*\)", timeout=600)

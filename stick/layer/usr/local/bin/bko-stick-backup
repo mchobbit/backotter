@@ -1285,9 +1285,8 @@ far_run() {
     for a in "$@"; do
         if [[ $a == --no-progress ]]; then cmd+=(--json-progress --progress-interval 1s); else cmd+=("$a"); fi
     done
-    [[ $total != - ]] || total=
     say "\$ ${cmd[*]}"
-    { "${cmd[@]}" 2>&1 | "$STOREPY" progress "$RUN/log/$name.log" $total 3>&4 | to_log; RUN_RC=${PIPESTATUS[0]}; } 4>&1
+    { "$STOREPY" progress "$RUN/log/$name.log" "$total" "${cmd[@]}" 3>&4 2>&1 | to_log; RUN_RC=${PIPESTATUS[0]}; } 4>&1
     say "  exit $RUN_RC after $((SECONDS - t0)) s"
     return "$RUN_RC"
 }

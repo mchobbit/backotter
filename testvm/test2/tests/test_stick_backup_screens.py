@@ -561,6 +561,37 @@ exit 3
         self.assertIn("RC=3\n", r.stdout)
         self.assertIn("ARGS --no-progress backup\n", (self.t / "work" / "run.log").read_text())
 
+    def test_an_error_isnt_split_by_a_line_of_progress(self):
+        # Two writes to the errors, and a line of output between them, as rustic-bko's threads do.
+        exe(self.t / "bin" / "rustic-bko", """#!/usr/bin/env python3
+import os, sys, time
+err = b'{"message_type":"error","error":{"message":"bad"},"during":"archival","item":"/x"}\\n'
+for cut in (1, 20, len(err) - 1):
+    os.write(2, err[:cut]); time.sleep(0.05)
+    os.write(1, b'{"message_type":"status","total_bytes":100,"bytes_done":50}\\n'); time.sleep(0.05)
+    os.write(2, err[cut:])
+os.write(1, b"no newline at its end")
+""")
+        (self.t / "run" / "log").mkdir()
+        r = self.go('FAR=yes; far_run backup - rustic-bko --no-progress backup; echo "RC=$?"; far_run backup - nowhere --no-progress; echo "RC=$?"')
+        self.assertIn("RC=0\n", r.stdout)
+        self.assertIn("RC=127\n", r.stdout)
+        self.assertEqual((self.t / "run" / "log" / "backup.log").read_text(), "[WARN] - error: archival /x: bad\n" * 3)
+        log = (self.t / "work" / "run.log").read_text()
+        self.assertEqual(log.count("error: archival /x: bad\n"), 3)
+        self.assertNotIn("message_type", log)
+        self.assertIn("no newline at its end\n", log)
+
+    def test_ctrl_c_ends_the_command_that_progress_runs(self):
+        exe(self.t / "bin" / "rustic-bko", "#!/bin/bash\necho started >>$SEEN; sleep 30; echo NOT ENDED >>$SEEN\n")
+        (self.t / "run" / "log").mkdir()
+        script = self.go(f"""export SEEN={self.t}/seen; set -m; FAR=yes
+far_run backup - rustic-bko --no-progress & p=$!
+for i in $(seq 100); do [[ -s $SEEN ]] && break; sleep 0.1; done; kill -INT -- -$p; wait $p; echo "ENDED $SECONDS" """).stdout
+        self.assertLess(int(script.split("ENDED ")[1].split()[0]), 20)
+        self.assertEqual((self.t / "seen").read_text(), "started\n")
+        self.assertIn("exit 130 after", (self.t / "work" / "run.log").read_text())
+
     def test_how_long(self):
         for speed, snap, want in ((100 << 20, "", "The stick writes 100 MiB a second: saving up to 10.0 GiB takes about 2 minutes.  "
                                    "Then all of it is read back, which takes more time.\n"),

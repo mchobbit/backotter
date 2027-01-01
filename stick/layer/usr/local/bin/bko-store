@@ -69,13 +69,15 @@ Commands (each reads and writes only what it names; none writes a disk but
   raw-stored FILE tree SNAPSHOTS ID | raw-stored FILE image PATH BYTES ROOM
       keep in FILE (raw-stored.tsv) what this run stored whole, for the next
       run's raw-room
-  progress ERRLOG [TOTAL]
-      filters rustic-bko's output under --json-progress (stdin): how far it is
-      goes to file descriptor 3 (a terminal: one line, written over; else a
-      line a minute), all but that to stdout, for the log.  The errors, which
+  progress ERRLOG TOTAL|- CMD...
+      runs CMD, rustic-bko with --json-progress, and ends with its exit status:
+      how far it is goes to file descriptor 3 (a terminal: one line, written
+      over; else a line a minute), all else that it writes to stdout, for the
+      log.  Its output and its errors are read apart, so that a line of the one
+      never splits one of the other.  The errors, which
       rustic-bko doesn't write to its own log then, are added to ERRLOG, a
       line each: its form without --json-progress, but with the cause alone.  TOTAL: how many bytes there are,
-      where rustic-bko can't tell.  It ends with its input, never by Ctrl-C.
+      where rustic-bko can't tell.  Ctrl-C ends CMD, and this only then.
   write-speed DIR
       the bytes a second that DIR's filesystem takes: 64 MiB of random bytes,
       each MiB on the disk before the next (less when it is nearly full), in
@@ -137,6 +139,7 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import signal
 import stat
 import subprocess
@@ -815,10 +818,46 @@ def far_words(st, total):
                                     "" if left is None or done == of else ", about %s left" % time_words(left))
 
 
-def progress(errlog, total, src=None, log=None, screen=None, clock=time.monotonic):
-    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+def run_lines(cmd, ended):
+    """The lines that CMD writes, its errors' and its output's apart, each whole;
+    ENDED gets its exit status."""
+    def own_signals():
+        for s in STOPS:
+            signal.signal(s, signal.SIG_DFL)
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=own_signals)
+    except OSError as e:
+        ended.append(127)
+        yield ("%s: %s\n" % (cmd[0], e.strerror)).encode()
+        return
+    with selectors.DefaultSelector() as sel:
+        rest = {}
+        for f in (p.stdout, p.stderr):
+            rest[f] = b""
+            sel.register(f, selectors.EVENT_READ)
+        while rest:
+            for key, _ in sel.select():
+                f = key.fileobj
+                data = os.read(f.fileno(), 1 << 16)
+                *whole, rest[f] = (rest[f] + data).split(b"\n")
+                for line in whole:
+                    yield line + b"\n"
+                if not data:
+                    if rest[f]:
+                        yield rest[f]
+                    sel.unregister(f)
+                    del rest[f]
+    rc = p.wait()
+    ended.append(rc if rc >= 0 else 128 - rc)
+
+
+STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def progress(errlog, total, src, log=None, screen=None, clock=time.monotonic):
+    for s in STOPS:
         signal.signal(s, signal.SIG_IGN)
-    src, log = src or sys.stdin.buffer, log or sys.stdout.buffer
+    log = log or sys.stdout.buffer
     if screen is None:
         try:
             screen = os.fdopen(3, "w")
@@ -1460,8 +1499,10 @@ def main(argv):
     elif cmd == "raw-stored" and ((len(rest) == 4 and rest[1] == "tree") or
                                   (len(rest) == 5 and rest[1] == "image" and (rest[3] + rest[4]).isdigit())):
         raw_stored(*rest)
-    elif cmd == "progress" and (len(rest) == 1 or len(rest) == 2 and rest[1].isdigit()):
-        return progress(rest[0], int(rest[1]) if len(rest) == 2 else None)
+    elif cmd == "progress" and len(rest) > 2 and (rest[1] == "-" or rest[1].isdigit()):
+        ended = []
+        progress(rest[0], None if rest[1] == "-" else int(rest[1]), run_lines(rest[2:], ended))
+        return ended[0]
     elif cmd == "write-speed" and len(rest) == 1:
         try:
             print(write_speed(rest[0]))

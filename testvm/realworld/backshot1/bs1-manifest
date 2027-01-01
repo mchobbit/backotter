@@ -1768,6 +1768,13 @@ def logical(rel, ostree=None, abroot=None, steamos=False, puppy=(), deepin=None)
 #     system works those bytes out (deepin_power), and they count only while
 #     each file they come from is the baseline's (deepin_power_known);
 #   - DEEPIN_SECRET: lastore's apt token, another at each boot;
+#   - DEEPIN_INDEX: the file manager's index of file names, a Lucene one
+#     (deepin-anything-index), names its last commit's file segments_N, and the
+#     next commit writes segments_N+1 and removes it.  Gone only with a later
+#     one there (deepin_index_ok).  A backup of a running desktop has the
+#     index's .filename_index_running, which the program takes at its next
+#     start for a crash, and brings the whole index up to date
+#     (deepin-25-20261214-140342, x13, 2027-01-01);
 #   - boot/grub/grubenv, GRUB's; boot/immutable/lock, deepin-immutable-ctl's
 #     empty lock file (its time);
 #   - overlayfs's own <EXT>/{usr,etc,opt,var}-work/work, made again at each
@@ -1796,6 +1803,7 @@ DEEPIN_POWER = tuple(f"tlp.d/30_deepin-power-control_{m}.conf" for m in DEEPIN_M
 DEEPIN_POWER_SRC = "share/deepin-power-control"     # under /usr: configs/*.conf and rules/*.yaml
 DEEPIN_POWER_CONDITIONS = 10                        # more of them aren't tried: 2^10 files a mode
 DEEPIN_SECRET = "apt/apt.conf.d/99lastore-token.conf"
+DEEPIN_INDEX = re.compile(r"(home/[^/]+/\.local/share/deepin/dde-file-manager/filename-index/segments_)([0-9a-z]+)")
 # chattr(1)'s flags: the others (ext4's extents, inline data and the like)
 # are how the filesystem stores a file.
 DEEPIN_FLAGS = 0x13C0FF
@@ -2154,9 +2162,20 @@ def deepin_power_ok(label, rel, old, new, deepin):
     return any(r[3] == b[3] and r[5] == b[5] and stat.S_ISREG(int(r[0], 8)) for p, r in old.items() if p.endswith("/" + name))
 
 
+def deepin_index_ok(label, rel, old, new, deepin):
+    """Whether REL is gone as the file manager's index has a later commit
+    (DEEPIN_INDEX): a file of the same owner whose number, in base 36, is higher."""
+    m = DEEPIN_INDEX.fullmatch(deepin_logical(rel, deepin))
+    if label != "missing" or not m or not stat.S_ISREG(int(old[rel][0], 8)):
+        return False
+    top = rel[:-len(m[2])]
+    return any(p.startswith(top) and re.fullmatch("[0-9a-z]+", p[len(top):]) and int(p[len(top):], 36) > int(m[2], 36)
+               and stat.S_ISREG(int(r[0], 8)) and r[1:3] == old[rel][1:3] for p, r in new.items())
+
+
 def deepin_ok(label, rel, old, new, deepin):
     """Whether LABEL's difference at REL is a boot's on deepin (above)."""
-    if deepin_power_ok(label, rel, old, new, deepin):
+    if deepin_power_ok(label, rel, old, new, deepin) or deepin_index_ok(label, rel, old, new, deepin):
         return True
     if re.fullmatch(re.escape(f"persistent/overlay/data/{deepin.get('ext')}/") + r"(usr|etc|opt|var)-work/work(/.*)?", rel):
         return True

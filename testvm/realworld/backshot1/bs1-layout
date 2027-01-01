@@ -653,6 +653,28 @@ def initramfs_conf_d(both):
     return [x for k in ("modules", "compress") if src.get(k) and dst.get(k) for x in drop(both, "boot", "initramfs", k)]
 
 
+KEYMAP_WAS = re.compile(r"initramfs\.conf KEYMAP=[^\s,]+( \(.*)?")
+KEYMAP_IS = re.compile(r"conf-hooks\.d/\S+ KEYMAP=[yY](, but (?:console-setup isn't installed|/etc/default/keyboard names no layout))?( \(.*)?")
+
+
+def initramfs_keymap(both):
+    """Which file gives the start-up prompt of initramfs-tools its keymap: a
+    bko-holt from before 2026-12-23 (20ecd5f46) didn't read the packages'
+    conf-hooks.d, whose KEYMAP=y overrules initramfs.conf's n, and so said US
+    (deepin-25-20261214-140342, x13, 2027-01-01).  Only the reason, and "US for
+    want of a map" where console-setup does make one; the prompt's layout stays
+    judge.py's.  What the files hold is bs1-verify's file comparison's to check."""
+    src, dst = (get(d, "keyboard", "boot_prompt") or {} for d in both)
+    was, now = KEYMAP_WAS.fullmatch(str(src.get("why"))), KEYMAP_IS.fullmatch(str(dst.get("why")))
+    if (not was or not now or was[1] != now[2] or not src.get("builder") == dst.get("builder") == "initramfs-tools"
+            or dump_age(both)[0] > "2026-12-24"):
+        return []
+    out = drop(both, "keyboard", "boot_prompt", "why")
+    if not now[1] and src.get("us_fallback") is True and dst.get("us_fallback") is False:
+        out += drop(both, "keyboard", "boot_prompt", "us_fallback")
+    return out
+
+
 def new_fields(both):
     """A field of ADDED that the source's dump is too old to have: it has none
     anywhere, and either every dump since that day has one, or it was made by
@@ -794,6 +816,7 @@ RULES = (
     (vitruvian_menu, "VitruvianOS's own GRUB menu made Debian's by load"),
     (key_file_cost, "the cost of a key file's LUKS key slot, which the source's older bko-holt didn't record as its"),
     (initramfs_conf_d, "initramfs-tools' settings, of which the source's older bko-holt read initramfs.conf alone"),
+    (initramfs_keymap, "the start-up prompt's keymap, for which the source's older bko-holt didn't read conf-hooks.d"),
     (new_fields, "fields the source's older bko-holt didn't record"),
     (ufs_settings, "a UFS's settings, which the source's older bko-holt didn't record"),
     (kept_header, "the dump's warning about the LUKS2 header"),

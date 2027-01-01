@@ -57,6 +57,9 @@ saved is checked, but what it names is missing; 1 FAIL, or it stopped before
 it wrote anything, which it says; 2 a wrong option, or it can't run here now.
 ";
 
+/// The last run's log, in memory.
+const LOG: &str = "/var/run/bko-holt/stick-backup.log";
+
 /// The command line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools, reason = "one for each option")]
@@ -962,9 +965,11 @@ impl Run<'_> {
                 f.os
             ),
         ];
+        // (A blank line before each part.)
         let mut list = |head: &str, l: Vec<String>| {
             if !l.is_empty() {
-                t.push(head.into());
+                t.push(String::new());
+                t.extend((!head.is_empty()).then(|| head.to_string()));
                 t.extend(l.into_iter().map(|l| format!("  {l}")));
             }
         };
@@ -1067,7 +1072,7 @@ impl Run<'_> {
         list("Noted about the disks:", few);
         list("Notes:", strings(&f.source, "notes"));
         t.push("======================================================================".into());
-        for l in t.iter().filter(|l| !l.is_empty()) {
+        for l in &t {
             self.pc.say(l);
         }
         for w in more {
@@ -1733,11 +1738,23 @@ impl Run<'_> {
             );
         }
         t.extend(self.warnings.iter().map(|w| format!("WARNING: {w}.")));
+        t.extend(self.where_log());
         if matches!(end, End::Pass | End::Partial) {
             t.extend(self.notes.iter().cloned());
             t.push("You can turn this PC off now, and then take the stick out.".into());
         }
         t
+    }
+
+    /// Where the log of a run that wrote is.  The one in memory has all of it
+    /// too, and is the only one when the stick is gone or got no folder for it.
+    fn where_log(&self) -> Option<String> {
+        let on_stick = self.logs.as_ref().filter(|_| !self.pc.stick_gone());
+        let on_stick = on_stick.and_then(|d| d.strip_prefix(self.pc.top()).ok().map(Path::display));
+        self.wrote.then(|| match on_stick {
+            Some(d) => format!("Logs: {d} on the stick's {NAME} partition."),
+            None => format!("Logs: {LOG} (in memory: gone at shutdown)."),
+        })
     }
 
     fn result(&mut self, end: &End) {

@@ -46,8 +46,10 @@ How sure each statement is:
 4. The confirm screen names the disks and says what happens to partition 4.
    Type `YES`.  Until here nothing has been written.
 5. The backup runs, then the read-back check.
-6. The result is `PASS`, `PARTIAL` or `FAIL`.  After PASS, Enter powers the
-   PC off; `r` reboots, `m` opens the menu.
+6. The result is `PASS`, `PARTIAL` or `FAIL`, and one line says where the
+   run's log is: in the run's folder on partition 4, or in memory when the
+   stick is gone.  A run that wrote nothing has no such line.  After PASS,
+   Enter powers the PC off; `r` reboots, `m` opens the menu.
 
 ### Restoring
 

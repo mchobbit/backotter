@@ -1,6 +1,6 @@
 //! `Pc` on `FreeBSD`'s rescue stick.
 
-use super::{End, Opts, Pc, R, Ran, Show, Stick, archive, room, run};
+use super::{End, LOG, Opts, Pc, R, Ran, Show, Stick, archive, room, run};
 use crate::json::Value;
 use crate::other::Family;
 use crate::source::host::{Host, RealHost};
@@ -20,8 +20,6 @@ use std::time::{Duration, Instant};
 /// password, mode 0600, and goes at the end; a killed run's at the next start.
 const WORK: &str = "/var/run/bko-holt/stick-backup";
 const LOCK: &str = "/var/run/bko-holt/stick-backup.lock";
-/// The last run's log, for a run that wrote nothing to the stick.
-const LOG: &str = "/var/run/bko-holt/stick-backup.log";
 const RUSTIC: &str = "/usr/local/bin/rustic-bko";
 /// The most of a command's output kept in memory.
 const MOST: usize = 64 << 20;

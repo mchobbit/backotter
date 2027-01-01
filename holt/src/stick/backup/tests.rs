@@ -1916,6 +1916,90 @@ fn w3_a_backup_that_is_marked_counts() {
     assert!(l.said("Don't rely"));
 }
 
+/// A run that wrote says where its log is; one that didn't has none to name.
+#[test]
+fn a_run_that_wrote_says_where_its_log_is() {
+    let logs = |l: &Lab| -> Vec<String> {
+        let said = l.did.iter().filter(|d| d.starts_with("say Logs: "));
+        said.map(|d| d["say Logs: ".len()..].to_string()).collect()
+    };
+    let on_stick = |l: &Lab, end: &End| {
+        let said = logs(l);
+        let [t] = &said[..] else {
+            panic!("{end:?}: {said:?}")
+        };
+        let at = t.strip_suffix(" on the stick's BKOBACKUP partition.");
+        let at = at.unwrap_or_else(|| panic!("{end:?}: {t}"));
+        assert!(at.starts_with(&format!("backotter/machines/{ID}/logs/")));
+        let log = std::fs::read_to_string(l.top.p(&format!("/{at}/backup.log"))).unwrap();
+        assert!(log.contains(&format!("Logs: {at}")) && log.contains("RESULT: "));
+    };
+    let mut l = Lab::new("logs-pass");
+    assert_eq!(l.go(&[]), End::Pass);
+    on_stick(&l, &End::Pass);
+    let last = l.did.iter().rposition(|d| d.starts_with("say ")).unwrap();
+    assert!(l.did[last].contains("You can turn this PC off now"));
+    let mut l = Lab::second("logs-fail");
+    l.ends.push(("backup", ran(1, "", "error: no")));
+    let end = l.go(&[]);
+    assert!(matches!(end, End::Fail(_)));
+    on_stick(&l, &end);
+    // The stick is gone, or failed before it had a folder for the log.
+    let memory = ["/var/run/bko-holt/stick-backup.log (in memory: gone at shutdown)."];
+    let mut l = Lab::second("logs-gone");
+    l.ends.push(("backup", ran(1, "", "Device not configured")));
+    l.gone = true;
+    assert!(matches!(l.go(&[]), End::Fail(_)));
+    assert_eq!(logs(&l), memory);
+    let mut l = Lab::new("logs-early");
+    l.fails.push(("carry_out", "no".into()));
+    assert!(matches!(l.go(&[]), End::Fail(_)));
+    assert_eq!(logs(&l), memory);
+    // Nothing was written.
+    let mut l = Lab::new("logs-dry");
+    assert_eq!(l.go(&["--dry-run"]), End::Dry);
+    assert_eq!(logs(&l), [""; 0]);
+    let mut l = Lab::new("logs-no");
+    l.answers = [Some("no".into())].into();
+    assert!(matches!(l.go(&[]), End::Refused(_)));
+    assert_eq!(logs(&l), [""; 0]);
+}
+
+/// The confirm screen's parts are apart, and each begins with its headline.
+#[test]
+fn the_confirm_screen_has_a_blank_line_between_its_parts() {
+    let mut l = Lab::new("blank");
+    l.source = with(
+        source(),
+        "unmounted",
+        r#"{"kind": "swap", "name": "ada0p2", "why": "swap: nothing to back up", "partial": false}"#,
+    );
+    assert_eq!(l.go(&["--exclude", "/data"]), End::Partial);
+    let from = l.at("say ==================== Back up").unwrap();
+    let to = from
+        + l.did[from..]
+            .iter()
+            .position(|d| d.starts_with("ask Type YES"))
+            .unwrap();
+    assert_eq!(l.did[from - 1], "say ");
+    let screen: Vec<&str> = l.did[from..to].iter().map(|d| &d[4..]).collect();
+    // (A part is a headline and what is in from the edge, or only the latter.)
+    for (i, t) in screen.iter().enumerate() {
+        assert!(!(t.is_empty() && screen[i - 1].is_empty()), "{screen:#?}");
+        let head = !t.is_empty() && !t.starts_with([' ', '=']) && !t.starts_with("This PC: ");
+        assert!(!head || screen[i - 1].is_empty(), "{t}: {screen:#?}");
+    }
+    let blank = screen.iter().filter(|t| t.is_empty()).count();
+    assert!(blank >= 5, "{screen:#?}");
+    for t in [
+        "  Partition 4 will be added",
+        "  This is this PC's first backup on this stick.",
+    ] {
+        let i = screen.iter().position(|s| *s == t).unwrap();
+        assert_eq!(screen[i - 1], "");
+    }
+}
+
 /// What the drive has in its own memory is written before the person is told
 /// to take it out.
 #[test]

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# REHEARSED: on 2027-01-01, on Copland, it built grub uefi PLAIN and grub uefi
-# LUKS with soplos-linux-tyron-2027.01.iso (sha256 653e55bd7186...).
+# REHEARSED: on 2027-01-01, on Copland, it built all six guests below with
+# soplos-linux-tyron-2027.01.iso (sha256 653e55bd7186...), each in some 4 to 7
+# minutes.  No restore of them has run yet.
 #
 # Build a private Soplos Linux test guest (docs/design/soplos-support.md,
 # section 7), installed on the farm's virtio disk by Soplos's own installer,

@@ -394,7 +394,8 @@ Unit tests, in the files they test:
 Six guests are enough, since LUKS2 changes no boot file: GRUB on UEFI (plain and
 LUKS2), GRUB on BIOS (plain), systemd-boot on UEFI (LUKS2), Limine on UEFI (LUKS2)
 and Limine on BIOS (plain). At least one restore per loader goes **from a virtio
-disk to an NVMe disk**: only a renewed host-only image should start there.
+disk to an NVMe disk** (ht1.sh's `HT_TARGET_BUS=nvme`): only a renewed host-only
+image should start there.
 
 ## 8. Assumptions to settle on a real install
 
@@ -438,6 +439,65 @@ crypttab names the random-key swap by `PARTUUID`. Limine on UEFI is also in
 `EFI/BOOT`, with its own copy of `limine.conf`. Two units of VirtualBox's Guest
 Additions fail on any other machine: the image has them without the kernel's headers.
 
+The six private guests were built that day by `make-soplos.sh`, on Copland. Some were
+also started on an NVMe disk, every write thrown away:
+
+- As installed, none starts there: GRUB (plain), systemd-boot and Limine (both LUKS2)
+  were tried on UEFI, and dracut never finds the root disk. So the installer's images
+  are host-only, and a restore to NVMe tests row 5.
+- With `nvme` added to the image, GRUB's two UEFI guests start. bko-holt's dumps on
+  both disk types then have no difference, by `judge.py` with `cmp-bus.py`.
+- With LUKS2 the swap has a random key, so its UUID is new at each start. `judge.py`
+  now says so and doesn't compare it.
+
+### How to run step 7 on the six guests
+
+The guests are on Chopin, in `/bkoscratch/soplos-wt/guests` (the originals are on
+Copland, in the same folder). The small hosts' RAM disks are too small for these runs.
+First on the Mac, when `os/soplos` has the merged code:
+
+```
+cd ~/git/backotter-os-soplos && rsync -a --delete --exclude target holt testvm stick m@chopin.local:backotter-work/soplos-wt/
+```
+
+Then on Chopin, as `m`. This builds the branch's bko-holt:
+
+```
+cd ~/backotter-work; W=/bkoscratch/soplos-wt; S=$HOME/backotter-work/soplos-wt
+mkdir -p /mnt/bko-ram/soplos-build $W/tools
+WEAR_TAG=soplos:build ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/soplos-build HOLT_SRC=$S/holt HOLT_OUT=$W/tools HOLT_LOGS=$W/holt-logs $S/testvm/holttest1d/build-holt.sh linux
+rm -rf /mnt/bko-ram/soplos-build
+```
+
+And this runs the tests, one after the other: six from virtio to virtio (`sop1`),
+then one for each loader from virtio to NVMe (`sop1n`):
+
+```
+ht() {  # RUN GUEST [HT_TARGET_BUS=nvme]
+    local r=$1 g=$2; shift 2
+    env WEAR_TAG=ht1:$r:$g HT_PORT=2694 HT_NO_T2_ROW=1 HT_GUEST_DIR=$W/guests/$g HT_HOLT=$W/tools/bko-holt "$@" \
+        ./cmp-run.sh --reserve 16 4 sudo -E $S/testvm/holttest1d/ht1.sh $g $r >$W/$r-$g.log 2>&1
+    echo "$r $g: exit $?"
+}
+ht sop1 soplos-grub-uefi-plain
+ht sop1 soplos-grub-uefi-luks
+ht sop1 soplos-grub-bios-plain
+ht sop1 soplos-systemd-boot-uefi-luks
+ht sop1 soplos-limine-uefi-luks
+ht sop1 soplos-limine-bios-plain
+ht sop1n soplos-grub-uefi-luks HT_TARGET_BUS=nvme
+ht sop1n soplos-systemd-boot-uefi-luks HT_TARGET_BUS=nvme
+ht sop1n soplos-limine-uefi-luks HT_TARGET_BUS=nvme
+```
+
+- **Passphrases:** nothing to type. ht1.sh reads `console-passphrase` in the guest's
+  folder, types it at each start and gives it to load as a key file.
+- **Results:** `/bkoscratch/holttest1d/RUN/GUEST/`. `report.txt` ends with `RESULT:`;
+  `logs/fsjudge.txt` and `logs/fsmeta-compare.txt` compare the files, `logs/judge.txt`
+  the two dumps. The user approves these.
+- **BIOS guests** have no NVMe run: SeaBIOS can't read such a disk here. Each loader
+  has a UEFI guest.
+
 ## 9. Steps
 
 ### Can be done now, without an image (1 to 4 are done)
@@ -454,7 +514,8 @@ Additions fail on any other machine: the image has them without the kernel's hea
 ### Needs the 2027.01 image
 
 6. Ask for the image. Rehearse in QEMU, settle section 8, and correct this file.
-7. The six guests: HoltTest, the fsmeta/judge comparison and the user's approval.
+7. The six guests (built): HoltTest, the fsmeta/judge comparison and the user's
+   approval. The commands are at the end of section 8.
 8. BackShot1 on a testbed the user names; then the `bs1-all` row and a memory note.
 
 ## 10. Decisions for the user

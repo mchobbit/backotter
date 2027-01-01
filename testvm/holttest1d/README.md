@@ -2514,13 +2514,17 @@ as root, no RAM disk) says why in its `.out` file only: its log,
   `HT_RAM=1`, so a job waits for its room rather than run on disk, and only
   one job of ours waits in the ledger's line at a time; one that has waited
   30 minutes gets a warning in the runner's log, every 30 minutes, but
-  keeps its place.  Guests whose D is `BIG_GIB` (13) or more run one at a
+  keeps its place (mode `overflow`, below, can move it to the SSD).  Guests whose D is `BIG_GIB` (13) or more run one at a
   time per host.  `HT_RAM=0` on the runner reserves nothing and works on
   /bkoscratch.  On a host whose `scratch_mode` is `overflow` (the six test
   hosts since 2026-11-23) a line takes a RAM slot when one is free and its D
   fits the RAM disk now, else an SSD slot (`cmp-run.sh --reserve-ssd D M`,
   on /bkoscratch), else it stays in the todo; the slots replace the big
-  guests' turns there (testvm/HOSTS.md, "Slots").
+  guests' turns there (testvm/HOSTS.md, "Slots").  A job that has waited
+  `LINEWAIT_MIN` (30) minutes for the RAM disk there, and would get an SSD
+  slot now, leaves the ledger's line and goes back on top of the todo, to be
+  started on the SSD (no failure, no `done` row); `+img` and `+rescue` lines
+  never do.
 - **Ports.** The queue hands out 2600-2689 on every host (below each host's
   guest-slot range, testvm/HOSTS.md), and by-hand runs take 2690-2699;
   BASEPORT is always 2600 (the runner refuses another).  A

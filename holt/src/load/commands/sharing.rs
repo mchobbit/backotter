@@ -671,9 +671,10 @@ impl<'a> Builder<'a> {
         all
     }
 
-    /// Whether the plan makes snapshots after boot.
-    pub(super) fn has_snapshots_stage(&self) -> bool {
-        self.opts.repo.is_some() && !self.sharing_late().is_empty()
+    /// Whether some snapshots are only made after boot.  (Also where this run has no --repo:
+    /// boot needs none, and may be run by itself.)
+    pub(super) fn has_late_snapshots(&self) -> bool {
+        !self.sharing_late().is_empty()
     }
 
     /// Each btrfs's snapshots that the system starts without: its UUID, their paths and

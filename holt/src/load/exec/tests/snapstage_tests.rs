@@ -232,6 +232,39 @@ fn a_closed_container_is_opened_first() {
     assert!(!err.contains("boot stage hasn't ended"), "{err}");
 }
 
+/// Without --repo a run names no backup, so the list counts as this one's, whatever path
+/// it has; and the row says so.
+#[test]
+fn status_without_the_repository() {
+    let mut r = Restore::new("stage-no-repo", chain());
+    r.lay = known(chain());
+    let status = |r: &Restore, more: &[&str]| {
+        let o = opts_of(&[&["--map", "vda=vdb", "--only", "status", "--json"], more].concat());
+        crate::json::parse(&status::json_run(&r.lay, &o, &r.s).1).unwrap()
+    };
+    let list = list("1a2b3c4d:/mnt/src", true, &["@s/1"]);
+    let its = ["--repo", "/srv/r", "--password-file", "/k/pw", "--snapshot", "1a2b3c4d:/mnt/src"];
+    r.copied();
+    assert_eq!(r.load(&["--only", "boot"]).0, EXIT_OK);
+    r.has("/dev/vdb3", Some(&list));
+    for (mounts, want) in [(MOUNTS, "snapshots close"), ("", "mount snapshots close")] {
+        r.t.file(MOUNTINFO, mounts);
+        let v = status(&r, &[]);
+        assert_eq!((states(&v), goes_on(&v)), ("done done partly".into(), want.into()), "{}", v.compact());
+    }
+    r.restart();
+    for more in [&[][..], &its] {
+        let v = status(&r, more);
+        assert_eq!(goes_on(&v), "open mount snapshots close", "{}", v.compact());
+        let why = row(&v, "snapshots").1;
+        let is_unsure = why.ends_with("; whether they are of this backup isn't known: no --repo to ask");
+        assert_eq!(is_unsure, more.is_empty(), "{why}");
+    }
+    // With it, another path is another backup.
+    let v = status(&r, &[&its[..5], &["1a2b3c4d"]].concat());
+    assert!(goes_on(&v).is_empty() && row(&v, "snapshots").1.contains("another backup"), "{}", v.compact());
+}
+
 /// Of a system that is complete, `--through close` makes the snapshots only.
 #[test]
 fn only_the_snapshots_are_made() {

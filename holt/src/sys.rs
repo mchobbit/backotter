@@ -2790,6 +2790,21 @@ pub fn send_signal(pid: i32, sig: i32) -> bool {
     unsafe { kill(pid, sig) == 0 }
 }
 
+/// The process that calls this is killed once the thread that started it ends, also where
+/// it is stopped then.  For a child about to exec: async-signal-safe.
+#[cfg(target_os = "linux")]
+pub fn die_with_parent() {
+    // SAFETY: prctl(2) has this signature in every Linux libc.
+    unsafe extern "C" {
+        fn prctl(option: std::os::raw::c_int, ...) -> std::os::raw::c_int;
+    }
+    const PR_SET_PDEATHSIG: std::os::raw::c_int = 1;
+    // SAFETY: PR_SET_PDEATHSIG takes a signal's number and touches no memory.
+    unsafe {
+        prctl(PR_SET_PDEATHSIG, std::os::raw::c_ulong::from(SIGKILL.unsigned_abs()));
+    }
+}
+
 /// Whether process PID is alive: kill(PID, 0) succeeds, or fails only for
 /// want of permission.
 pub fn process_alive(pid: u32) -> bool {

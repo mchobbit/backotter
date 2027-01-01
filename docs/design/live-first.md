@@ -143,7 +143,7 @@ Then once, for the whole stage: zero the secrets. If nothing is missing: the mar
   (exec.rs:1989-1992), and the restore row says "Partly: opened here" (status.rs:1401-1417). `resume.stages` leaves both out as well, in both of its ways (status.rs:2090-2109, 2384-2401; the second takes every stage from `next` on).
 - **The list can't be read while its container is closed.** `resume.stages` is then `["open"]` alone, with `ask_again: true`: the caller runs `open`, asks status again and takes the stages from that answer (D 362-364).
   A caller that doesn't know this stops after `open`; it never restores over a system in use.
-- A list of another backup: no Go on. If the ID can't be asked, status takes it as the same and says so; the stage itself asks before it writes (`id_now` must ask for `snapshots` too, snapid.rs:78-93).
+- A list of another backup: no Go on. If the ID can't be asked, or there is no `--repo`, status takes it as the same and says so; the stage itself asks before it writes (`id_now` must ask for `snapshots` too, snapid.rs:78-93).
 - The mark of the missing ones says of each whether this stage named it. The next run of the stage drops those, and keeps what the restore stage named: a live one without the ID that fstab goes by stops the start, however well this stage goes.
 - **Which advice at the end.** "Now or later" only if the lists say `booted`. Else: make them before the restart, as load would restore over the system after it. That the system is complete is known by `boot.done`, or after a restart by the lists, which are read before close shuts their container.
 - `own_files` in status: the list's place in the restored tree, where the top level is mounted in it (KDE Linux). The three comparing scripts leave it out.
@@ -180,10 +180,11 @@ Kept as the user decided on 2026-12-25 (D 375). Details:
 - **Boot menu, only with grub-btrfs** (built in slice 8; slice 6 is dropped). Nothing runs in the restored system after boot. Instead, boot leaves the backup's own list of snapshots, `grub-btrfs.cfg`, as it is.
   Where the plan has late snapshots and the restored system has the package grub-btrfs (or BigLinux's grub-btrfs-timeshift), boot makes `/run/bko-holt/grub-btrfs` first, and its menu step gets
   `GRUB_BTRFS_GBTRFS_DIRNAME=/run/bko-holt/grub-btrfs`. grub-btrfs then writes its list there. Without late snapshots the step is as before.
+  It is the same where boot runs by itself without `--repo` (`--only boot`, as `ht1.sh`, bko-rescue's Try again and a restore by hand have it): until 2027-01-01 that run lacked the variable, and grub-btrfs deleted Garuda's list.
 - Why: with the late ones not made yet, grub-btrfs would delete the backup's list, or write one without them. And grub.cfg itself doesn't change with the snapshots: on the images of Garuda and BigLinux it was the same with and without them (tried by hand, 2026-12-31).
 - So the menu keeps the source's dates; a list made anew had the day of the restore for each.
 - Not Tumbleweed or AnduinOS: openSUSE's snapshot menus come from the backup (D 224), and docs/design/anduinos.md names no grub-btrfs.
-- Limits. An entry of a late snapshot that is missing doesn't start, until grub-btrfs next makes its list. A system that sets the variable in `/etc/default/grub-btrfs/config` goes by its own value, and grub-btrfs 4.11 doesn't know the variable: both make the list anew, as before.
+- Limits. An entry of a late snapshot that is missing doesn't start, until grub-btrfs next makes its list. That goes for all of them after a restore by hand that never makes the late ones. A system that sets the variable in `/etc/default/grub-btrfs/config` goes by its own value, and grub-btrfs 4.11 doesn't know the variable: both make the list anew, as before.
   If the backup has no `grub-btrfs.cfg`, the restored system has none until grub-btrfs next runs. The machine starts without that file, and with an empty one (read in the sources; only "missing" was seen on real starts).
 - Corrected: to write into the old grub.cfg isn't special to GRUB 2.12. All versions looked at (2.06 to 2.16) do that.
 
@@ -226,16 +227,17 @@ The user's decision stands: go on, keep some space free, skip what would use it,
 - *What goes by an ID.* A late snapshot that a line of fstab (`noauto`, `nofail`) or a boot entry mounts by its ID, or a mounted one that needs its ID for another reason, is made before the newest, in the source's order. So it keeps its ID, and so do the live ones. Otherwise the line would find nothing to mount; or the snapshot would be filled in place, which could cost a live one its ID.
 - *What each is made from.* The next newer one of its family; the newest from the live subvolume, or its nearest live relative. One that has a live copy is made from that copy. So two that were next to each other on the source still share.
 - *The IDs.* The newest keeps its ID if it can. The older ones get the IDs after it, as an ID can't be lower than one given before. The plan has a note for each.
-- *The names before the erase* are an estimate. The dump counts a file that several snapshots share for the oldest of them; newest first, it comes with the newest, or with the next one that finds room. So the sum is about the same, but not each one's part. The warning therefore names each one that may be missing by the most that it can take, never one as surely missing. Where one family holds all the snapshots, those are usually all of them. Exact names need a second measurement in the dump, newest first.
+- *The names before the erase* are an estimate. The dump counts a file that several snapshots share for the oldest of them; newest first, it comes with the newest, or with the next one that finds room. So the sum is about the same, but not each one's part. The warning therefore names each one that may be missing by the most that it can take, also where one before it that it would be made from finds no room, and never one as surely missing. Where one family holds all the snapshots, those are usually all of them. Exact names need a second measurement in the dump, newest first.
 - Where not all were measured and the source had more in use than fits, or there are no figures, it says that it isn't known which will be missing. Where the live system leaves less than what stays free, it names them all.
 - *Those filled in place* still come before the others, as others may be made from them; the newest of them first.
 
 **How the reserve is watched** (slice 9; `Room` and `watched` in load/snapshots.rs). The plan has the figure: `fill` of a late snapshot has `--keep-free BYTES`. A live one has none, as it must be made.
 - At least 256 MiB stay free while a late one is written, or a tenth of a btrfs under 2.5 GiB, also where the reserve is less: a source with nothing free gave a reserve of 0, and so no watch. With less than about 200 MiB the watch comes too late (the table below). A source with less than 512 MiB free can so lose a snapshot that would just have fitted.
-- Of a btrfs on a whole disk, or with one among its devices, the target's size counts.
+- Of a btrfs on a whole disk, or with one among its devices, the target's size counts. LUKS or an md array on whole disks that are bigger here counts as so much bigger.
 - *Too little is left* if `statvfs` has less than the reserve; or if it has less than half of it once what is written but not on the disk yet is taken off (`bytes_may_use` and `bytes_reserved` of the data, in /sys/fs/btrfs/UUID/allocation).
 - If so, the archiver is paused (SIGSTOP), what is written is brought to the disk, and load looks again: data that compresses takes less than the counters say. With enough room then, it goes on.
 - Otherwise the archiver is killed, the step ends with 29, the snapshot is deleted, and the next is tried.
+- If the step itself is ended (load passes a SIGTERM on to it alone), the kernel kills the archiver with it, also while it is paused.
 - When the archiver has ended well, load syncs and looks once more: with less than the reserve free, the snapshot doesn't count as whole.
 - Where /sys has no such counters (a btrfs that keeps data and metadata together), `statvfs` alone counts.
 

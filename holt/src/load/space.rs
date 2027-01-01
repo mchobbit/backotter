@@ -393,9 +393,14 @@ impl Builder<'_> {
         }
         let targets = &self.names.mapping.target_bytes;
         let whole = |d: &str| targets.iter().find(|(src, _)| src == d).map(|t| t.1);
-        let all = devices
-            .iter()
-            .map(|d| self.made_bytes(d).or_else(|| whole(d)));
+        let all = devices.iter().map(|d| {
+            // (LUKS or an md array on whole disks is as big as those make it.)
+            if self.layout.slaves(d).is_empty() {
+                self.made_bytes(d).or_else(|| whole(d))
+            } else {
+                self.bytes_here(d, 0)
+            }
+        });
         let raw: u64 = sum(all)?;
         let n = devices.len() as u64;
         // As it is made, which isn't always as it was: of a mirror with a dead
@@ -615,8 +620,11 @@ impl Builder<'_> {
                 out.late.push((*path).clone());
             }
             let base = plan.get(path).map(|s| &s.base);
+            // (With the newest first, one before it that isn't live may have found no room:
+            // then it is made from what that would have been.)
+            let may_lack = |b: &String| is_short && !is_live && !live.contains(b);
             let others = std::iter::successors(made_from(path), |b| made_from(b))
-                .take_while(|b| Some(*b) != base)
+                .take_while(|b| Some(*b) != base || may_lack(b))
                 .map_while(|b| all.iter().find(|(p, _)| *p == b));
             // (A damaged dump may have a ring of them.)
             let others: Vec<&Made<'_>> = others.take(all.len()).collect();
@@ -1299,12 +1307,14 @@ mod tests {
     use super::*;
 
     /// Three snapshots, and files of 1, 4 and 9 that some of them have: with the newest
-    /// first, one that finds no room is named, whatever they share.  The dump counted a
+    /// first, or one before it, one that finds no room is named, whatever they share.  The dump counted a
     /// file for the first that has it and isn't made from one that does.
     #[test]
     fn those_that_find_no_room_are_named() {
         let files = [1u64, 4, 9];
-        for (n, room) in (0..512).flat_map(|n| (0..20).map(move |room| (n, room))) {
+        let orders = [[2, 1, 0], [0, 2, 1], [1, 2, 0]];
+        let all = (0..512).flat_map(|n| (0..20).map(move |room| (n, room)));
+        for ((n, room), order) in all.flat_map(|x| orders.map(|order| (x, order))) {
             let has = |s: usize, f: usize| s < 3 && n >> (3 * f + s) & 1 == 1;
             // What S takes, made from BASE.
             let takes = |s: usize, base: usize| -> u64 {
@@ -1312,7 +1322,7 @@ mod tests {
                 its.map(|f| files[f]).sum()
             };
             let adds = [0, 1, 2].map(|s| takes(s, s.wrapping_sub(1)));
-            let all = [2, 1, 0].map(|s| {
+            let all = order.map(|s| {
                 let (own, most) = (adds[s], adds[..=s].iter().sum());
                 Snapshot {
                     path: s.to_string(),
@@ -1325,7 +1335,7 @@ mod tests {
             });
             let said = missing(&all, room);
             let (mut left, mut base) = (room, usize::MAX);
-            for (s, x) in [2, 1, 0].into_iter().zip(&all) {
+            for (s, x) in order.into_iter().zip(&all) {
                 if takes(s, base) <= left {
                     left -= takes(s, base);
                     base = s;

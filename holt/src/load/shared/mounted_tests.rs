@@ -1862,6 +1862,57 @@ fn an_archiver_waits_until_the_room_is_known() {
     }
 }
 
+/// Set, to where its archiver writes its PID, in `a_helper_that_ends`'s process.
+#[cfg(target_os = "linux")]
+const HELPER: &str = "BKO_HOLT_TEST_HELPER";
+
+/// The step's process, which gets load's SIGTERM while its archiver waits.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_that_ends() {
+    let Some(pid) = std::env::var_os(HELPER) else {
+        return;
+    };
+    let mut c = std::process::Command::new("sh");
+    c.args(["-c", "echo $$ >\"$0\"; exec sleep 60"]).arg(&pid);
+    let _ = snapshots::watched(&mut c, &|syncs| {
+        if syncs {
+            let own = i32::try_from(std::process::id()).unwrap();
+            crate::sys::send_signal(own, crate::sys::SIGTERM);
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+        Ok(std::fs::read_to_string(&pid).is_ok_and(|p| p.ends_with('\n')))
+    });
+    unreachable!("the signal ends it");
+}
+
+/// Load stops the step's process alone: an archiver that waits doesn't stay behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_archiver_stays_when_its_step_is_stopped() {
+    use std::os::unix::process::ExitStatusExt;
+    let b = Bench::new("stays");
+    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+    let name = "load::shared::mounted_tests::a_helper_that_ends";
+    c.args(["--exact", name]).env(HELPER, b.path("pid"));
+    // (Not its output: an archiver that stayed would hold that open.)
+    let null = std::process::Stdio::null;
+    let ended = c.stdout(null()).stderr(null()).status().unwrap();
+    assert_eq!(ended.signal(), Some(crate::sys::SIGTERM));
+    let pid = b.read("pid").trim().to_string();
+    let stat = format!("/proc/{pid}/stat");
+    // (It may be there as a zombie until its new parent has waited for it.)
+    let is_gone = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::read_to_string(&stat).map_or(true, |s| s.contains(") Z "))
+    });
+    let now = std::fs::read_to_string(&stat);
+    if !is_gone {
+        crate::sys::send_signal(pid.parse().unwrap(), crate::sys::SIGKILL);
+    }
+    assert!(is_gone, "{now:?}");
+}
+
 /// The archiver runs a second time, cloning nothing, as a wrong file may have
 /// been cloned: not one that compares what it clones, which its help says, nor
 /// after one that failed.

@@ -125,7 +125,7 @@ impl Builder<'_> {
     /// snapshots by one without those that are still to be made.
     fn keeps_snapshot_menu(&self) -> bool {
         let has = |p: &str| self.layout.str_at(&["boot", "packages", p]).is_some();
-        (has("grub-btrfs") || has("grub-btrfs-timeshift")) && self.has_snapshots_stage()
+        (has("grub-btrfs") || has("grub-btrfs-timeshift")) && self.has_late_snapshots()
     }
 
     fn os_is_one_of(&self, ids: &[&str]) -> bool {

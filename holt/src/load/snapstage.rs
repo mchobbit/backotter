@@ -97,7 +97,12 @@ impl Seen {
                     continue;
                 }
             };
-            match snapid::same(&list.backup, opts, sys) {
+            // (Without --repo, OPTS name no backup: `status::other_onto`.)
+            let is_same = match &opts.repo {
+                Some(_) => snapid::same(&list.backup, opts, sys),
+                None => Same::Unknown("no --repo to ask".into()),
+            };
+            match is_same {
                 Same::Yes => {}
                 Same::No => out.other = Some(list.backup.clone()),
                 Same::Unknown(why) => out.unsure = Some(why),

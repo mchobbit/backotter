@@ -451,6 +451,22 @@ fn garuda_guest() {
         .expect(&bt);
     assert!(rebuild < install && install < off && off < cfg, "{bt}");
     assert_eq!(bt.matches("grub-install").count(), 1, "{bt}");
+    // Run by itself, without --repo, it keeps the backup's menu too.
+    let Ok(Parsed::Run(o)) =
+        crate::load::parse_args(&["l.json", "--only", "boot"].map(str::to_string))
+    else {
+        unreachable!()
+    };
+    let alone = commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        },
+    );
+    let alone = alone.stage(Stage::Boot).iter().map(commands::Cmd::shell);
+    assert!(alone.collect::<String>() == bt, "another stage by itself");
     assert!(
         !bt.contains("efibootmgr")
             && !bt.contains("mkinitcpio")

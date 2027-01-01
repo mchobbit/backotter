@@ -195,9 +195,21 @@ impl Room {
 pub(crate) type IsLow<'a> = &'a dyn Fn(bool) -> Result<bool, String>;
 
 /// Runs C: its exit status, as a shell has it; None: `IS_LOW` said so, and it was killed.
+/// It is killed too if this process ends first: load passes a SIGTERM on to this one
+/// alone, and nobody would wake an archiver that waits.
 pub(crate) fn watched(c: &mut Command, is_low: IsLow<'_>) -> Result<Option<u8>, String> {
     let name = c.get_program().to_string_lossy().into_owned();
     let wrong = |e| format!("{name}: {e}");
+    // SAFETY: between fork and exec it only calls prctl(2), which takes no lock and no
+    // memory of this process's.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        c.pre_exec(|| {
+            crate::sys::die_with_parent();
+            Ok(())
+        });
+    }
     let mut child = c.spawn().map_err(wrong)?;
     let pid = i32::try_from(child.id()).unwrap_or(0);
     let send = |signal| pid > 0 && crate::sys::send_signal(pid, signal);

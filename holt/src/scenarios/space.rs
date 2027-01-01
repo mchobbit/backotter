@@ -790,6 +790,81 @@ fn some_space_stays_free_on_a_whole_disk() {
     assert_eq!(keep(&two, 20 * GIB), Some((size + 20 * GIB) / 10));
 }
 
+/// A btrfs on a whole disk and on LUKS on another: each counts by its own target's size.
+#[test]
+fn whole_disks_count_by_their_targets_in_luks_too() {
+    let mut v = text(
+        &corpus_dump("pikaos4-luks"),
+        &[(r#""devices":["dm-0"]"#, r#""devices":["vdc","dm-0"]"#)],
+    );
+    let dm = v.at_mut(&["storage", "dm_devices", "0"]).unwrap();
+    dm.put("slaves", vec!["vdd".to_string()]);
+    let mapped = dm.get_u64("size_bytes").unwrap();
+    let mut its = dm.get("content").unwrap().clone();
+    its.at_mut(&["device"]).unwrap().put("devid", 2u64);
+    let disks = v.at_mut(&["storage", "disks"]).unwrap();
+    let disks = disks.as_array_mut().unwrap();
+    let parts = disks[0].get_mut("partitions").unwrap();
+    let luks = parts.as_array_mut().unwrap().pop().unwrap();
+    let old = disks[0].get_u64("size_bytes").unwrap();
+    for (name, content) in [("vdc", &its), ("vdd", luks.get("content").unwrap())] {
+        let mut disk = disks[0].clone();
+        disk.put("name", name);
+        disk.put("partitions", Value::Arr(vec![]));
+        disk.put("partition_table", Value::Null);
+        disk.put("content", content.clone());
+        disks.push(disk);
+    }
+    let most = |need: u64| {
+        let mut v = v.clone();
+        live(&mut v, need, need, need);
+        let to = vec![("vdc".into(), 10 * GIB), ("vdd".into(), 100 * GIB)];
+        let b = built_on(&v, &[], to);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        b.space.first().map(|d| d.most)
+    };
+    // (LUKS's header is as big as it was.)
+    assert_eq!(most(200 * GIB), Some(10 * GIB + mapped + (100 * GIB - old)));
+    assert_eq!(most(60 * GIB), None);
+}
+
+/// With the newest first, one that something goes by the ID of is made before those.  If
+/// it finds no room, the newest must write itself what the two share.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_made_first_for_its_id_may_be_missing_for_the_newest() {
+    use crate::load::shared::mounted_tests::layout;
+    for (line, want) in [
+        (None, ["@s/3", "@s/2", "@s/1"]),
+        (Some("subvolid=258,noauto"), ["@s/1", "@s/3", "@s/2"]),
+    ] {
+        let mut lines = vec![("/home", "subvol=@home")];
+        lines.extend(line.map(|l| ("/mnt/old", l)));
+        let v = layout(
+            &[
+                (257, "@home", 0, false),
+                (258, "@s/1", 257, true),
+                (259, "@s/2", 258, true),
+                (260, "@s/3", 259, true),
+            ],
+            &[("/home", "@home"), ("/mnt/top", "")],
+            &lines,
+        );
+        // (A tenth stays free, and the metadata.)
+        let left = size(&v) / 10 * 9 - 200 * MIB;
+        let subs = [
+            ("@s/1", false, 5 * GIB, 5 * GIB, 5 * GIB),
+            ("@s/2", false, 5 * GIB, 0, 0),
+            ("@s/3", false, 5 * GIB, 0, 0),
+        ];
+        let b = built(&held(v, left - GIB, 0, &subs), &REPO);
+        assert_eq!(order(&b), want);
+        let n = notes(&b, NoteCode::SnapshotsMayNotFit);
+        assert_eq!(named(&n[0]), want, "{n:?}");
+        assert_eq!(n[0].text.matches("(up to 5 GiB)").count(), 3, "{n:?}");
+    }
+}
+
 /// What the dump took a live snapshot to be made from may be made after it here: then
 /// that one's files are its own to write, but no more than it holds.
 #[cfg(target_os = "linux")]

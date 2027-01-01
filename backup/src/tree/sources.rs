@@ -12,7 +12,7 @@
 //!   `--only-disk` keeps every source whose device it can't place;
 //!   `others.rs` judges those disks.
 
-use super::{Entry, Hint, Origin, Refusals, components, path_ok};
+use super::{Entry, Hint, Origin, Refusals, components, fs_shown, path_ok, printable};
 use bko_holt::json::Value;
 use bko_holt::load::commands::{Taken, label_taken};
 use bko_holt::load::layout::Layout;
@@ -51,7 +51,7 @@ pub fn parse(layout: &Value) -> Result<Vec<Source>, String> {
     for (i, entry) in list.iter().enumerate() {
         let source = one(entry).map_err(|e| format!("storage.backup_sources[{i}]: {e}"))?;
         if !seen.insert(source.path.clone()) {
-            let path = source.path;
+            let path = printable(&source.path);
             return Err(format!("storage.backup_sources: {path} is there twice"));
         }
         sources.push(source);
@@ -84,22 +84,25 @@ fn one(entry: &Value) -> Result<Source, String> {
     if !path_ok(&path) {
         return Err(format!("path {path:?} isn't a plain absolute path"));
     }
+    let shown = printable(&path);
     let from = maybe_text(entry, "from")?;
     if let Some(from) = &from
         && !path_ok(from)
     {
-        return Err(format!("{path}: from {from:?} isn't a plain absolute path"));
+        return Err(format!(
+            "{shown}: from {from:?} isn't a plain absolute path"
+        ));
     }
     let device = maybe_text(entry, "device")?;
     if device.as_ref().is_some_and(|d| d.contains('/')) {
-        return Err(format!("{path}: device {device:?} isn't a kernel name"));
+        return Err(format!("{shown}: device {device:?} isn't a kernel name"));
     }
     let fstype = text(entry, "fstype")?;
     let source = text(entry, "source")?;
     let subvol = maybe_text(entry, "subvol")?;
     let hint = match entry.get("mount") {
         None | Some(Value::Null) => None,
-        Some(m) => Some(hint(m).map_err(|e| format!("{path}: its mount hint: {e}"))?),
+        Some(m) => Some(hint(m).map_err(|e| format!("{shown}: its mount hint: {e}"))?),
     };
     Ok(Source {
         path,
@@ -362,16 +365,19 @@ pub fn select(
     let mut said = Vec::new();
     for s in sources {
         let (path, fstype, source) = (&s.path, &s.fstype, &s.source);
+        let what = fs_shown(path, fstype, source);
         if fstype == "raw" {
             r.add(
                 "raw_source",
                 format!(
-                    "{path}: a raw partition or volume ({source}), which this bko-backup doesn't back up (a system with them is refused in v1)"
+                    "{}: a raw partition or volume ({}), which this bko-backup doesn't back up (a system with them is refused in v1)",
+                    printable(path),
+                    printable(source)
                 ),
             );
         } else if !on_recorded(s, pools) {
             said.push(format!(
-                "{path} ({fstype} {source}) isn't on the recorded disks: not in the backup"
+                "{what} isn't on the recorded disks: not in the backup"
             ));
         } else if let Some(origin) = origin(s) {
             entries.push(Entry {
@@ -386,7 +392,7 @@ pub fn select(
             r.add(
                 "unhinted",
                 format!(
-                    "{path} ({fstype} {source}): the running system doesn't mount it and the dump says no way to mount it for the backup, so a restore would make it empty"
+                    "{what}: the running system doesn't mount it and the dump says no way to mount it for the backup, so a restore would make it empty"
                 ),
             );
         }
@@ -889,6 +895,40 @@ mod tests {
             };
             assert_eq!(on_recorded(&s, &pools), want, "{s:?}");
         }
+    }
+
+    /// Any user can mount a FUSE file system on a directory of any name: no
+    /// line is forged by it, and no escape sequence reaches a terminal.
+    #[test]
+    fn said_without_control_characters() {
+        let odd = "/home/u/\x1b[2J\nbko-backup: checked";
+        let shown = r"/home/u/\u{1b}[2J\nbko-backup: checked";
+        let fuse = Source {
+            from: Some(odd.into()),
+            ..source(odd, "fuse.\x1b", "u@h:\r\u{9b}")
+        };
+        let plain = source(r"/caf\u{e9} \x1b é", "fuse.sshfs", "u@h:");
+        let raw = source("/r\n", "raw", "/dev/\n");
+        let unhinted = Source {
+            device: Some("vda1".into()),
+            ..source("/u\n", "ext4", "/dev/\n")
+        };
+        let mut r = Refusals::default();
+        let (_, said) = select(&[fuse, plain, raw, unhinted], &names(&[]), &mut r);
+        let isnt = "isn't on the recorded disks: not in the backup";
+        let want = [
+            format!(r"{shown} (fuse.\u{{1b}} u@h:\r\u{{9b}}) {isnt}"),
+            format!(r"/caf\u{{e9}} \x1b é (fuse.sshfs u@h:) {isnt}"),
+        ];
+        assert_eq!(said, want);
+        let texts: Vec<&str> = r.list.iter().map(|(_, text)| &**text).collect();
+        assert!(texts[0].starts_with(r"/r\n: a raw partition or volume (/dev/\n)"));
+        assert!(texts[1].starts_with(r"/u\n (ext4 /dev/\n): the running"));
+        let twice = r#"{"path": "/a\n", "fstype": "ext4", "source": "x"}"#;
+        let why = read(&format!("{twice}, {twice}")).unwrap_err();
+        assert_eq!(why, r"storage.backup_sources: /a\n is there twice");
+        let why = refused(r#"{"path": "/a\n", "fstype": "ext4", "source": "x", "from": "b"}"#);
+        assert_eq!(why, r#"/a\n: from "b" isn't a plain absolute path"#);
     }
 
     #[test]

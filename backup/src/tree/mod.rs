@@ -43,6 +43,7 @@ pub mod prepare;
 use crate::config::{Config, LeftOut, LeftOutId, Target};
 use crate::exit::{Exit, Stop};
 use bko_holt::json::Value;
+use std::borrow::Cow;
 
 /// Where the tree is built, in the tool's namespace.
 pub const TREE_DIR: &str = "/run/bko-backup/tree";
@@ -458,7 +459,7 @@ fn drop_left_out(
     let (dropped, kept): (Vec<Entry>, _) = std::mem::take(entries).into_iter().partition(left_out);
     *entries = kept;
     for e in &dropped {
-        let what = format!("{} ({} {})", e.path, e.fstype, e.source);
+        let what = fs_shown(&e.path, &e.fstype, &e.source);
         if out.in_use(&e.path) {
             r.add(
                 "uncovered",
@@ -489,6 +490,31 @@ pub fn path_ok(p: &str) -> bool {
 /// P then names nothing, or something else.
 pub fn exact(p: &str) -> bool {
     !p.contains(char::REPLACEMENT_CHARACTER)
+}
+
+/// S as it is said, where it has a path, a mount's source or type, or a
+/// label: each control character is written out (`\n`, `\u{1b}`), the rest as
+/// it is.  Any user can mount a FUSE file system on a directory of any name:
+/// a new line in it would forge a line of the log, an escape sequence act on
+/// root's terminal.
+pub fn printable(s: &str) -> Cow<'_, str> {
+    if !s.contains(char::is_control) {
+        return s.into();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
+}
+
+/// How a file system is said: `PATH (FSTYPE SOURCE)`, `printable`.
+pub fn fs_shown(path: &str, fstype: &str, source: &str) -> String {
+    printable(&format!("{path} ({fstype} {source})")).into_owned()
 }
 
 /// P's components (none for `/`).
@@ -2723,6 +2749,23 @@ pub(crate) mod tests {
         l.put("warnings", of.map(Value::from).to_vec());
         assert_eq!(restorable::warnings(&l), ["x"]);
         assert_eq!(plan(&l, &NONE).unwrap().said, ["x"]);
+    }
+
+    /// Nor does a warning, or a left-out file system's path, bring a control
+    /// character into what is said.
+    #[test]
+    fn said_without_control_characters() {
+        let mut l = with_parts("debian13-4kn", &[part(21, DATA, &fs("ext4", "x-1"), "")]);
+        mounted(&mut l, "vda21", "ext4", "/a\\n\\u001b");
+        let of = ["/b\nbko-backup: checked\x1b is hidden"];
+        l.put("warnings", of.map(Value::from).to_vec());
+        let out = left([by_uuid("x-1")]);
+        let said = plan(&l, &leaving_out(&out)).unwrap().said;
+        let want = [
+            r"/a\n\u{1b} (ext4 /dev/vda21): left out by setup: not in the backup, and a restore doesn't bring it back",
+            r"/b\nbko-backup: checked\u{1b} is hidden",
+        ];
+        assert_eq!(said, want);
     }
 
     /// A file system mounted at a path that isn't UTF-8 (U+FFFD in the

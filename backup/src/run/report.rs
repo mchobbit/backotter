@@ -63,10 +63,12 @@ impl Report {
 
     /// Says LINE on standard error and, with the time, in the log.  A text
     /// of several lines is said line by line.  A write that fails is let
-    /// go: the run matters more than what it says.
+    /// go: the run matters more than what it says.  A control character in it
+    /// (a tool's words may have any) is said as a space.
     pub fn say(&mut self, line: &str) {
         // autorewritten
         for one in line.lines() {
+            let one = one.replace(char::is_control, " ");
             crate::api::write_stderr(&format!("bko-backup: {one}\n"));
             if let Some(log) = &mut self.log_file {
                 // Made whole first, so that it is one write: threads that
@@ -466,7 +468,7 @@ mod tests {
             r.log_to(socket.into(), dir.clone());
             assert_eq!(r.log, Some(dir));
             r.say("");
-            r.say("one\n\n  two \r\nthree\rstill {three}\r");
+            r.say("one\n\n  two \r\nthree\r\x1b[2Jstill {three}\u{9b}");
             assert!(r.said.is_empty());
             // A dry run is logged as any other.
             r.dry_run = true;
@@ -539,7 +541,7 @@ mod tests {
                 "one",
                 "",
                 "  two ",
-                "three\rstill {three}\r",
+                "three  [2Jstill {three} ",
                 "kept",
                 "a",
                 "b",

@@ -43,7 +43,7 @@
 //! entry gives it (`way_out`); what the system needs (`needed`) has none.
 
 use super::sources::{LabelPool, label_pools, labels_taken, layout_pools, pool_of};
-use super::{Entry, Hint, Origin, Refusals, Setup, blank, exact, path_ok};
+use super::{Entry, Hint, Origin, Refusals, Setup, blank, exact, path_ok, printable};
 use crate::config::{LeftOut, LeftOutId};
 use bko_holt::json::Value;
 use bko_holt::load::commands::Taken;
@@ -503,7 +503,7 @@ fn needed(layout: &Value) -> BTreeMap<String, String> {
             if let (Some(dev), Some(path)) = (e.get_str(dev), e.get_str(path))
                 && system_mount(path)
             {
-                need(dev, format!("the system has it at {path}"));
+                need(dev, format!("the system has it at {}", printable(path)));
             }
         }
     }
@@ -604,7 +604,7 @@ pub fn unlike(l: &LeftOut, d: &Dev) -> Option<String> {
     let why = match (&d.needed, &d.fstab) {
         (Some(why), _) if !seen_at.is_some_and(system_mount) => why.clone(),
         (None, Some(at)) if partition.is_some() && seen_at != Some(at) => {
-            format!("fstab has it at {at}")
+            format!("fstab has it at {}", printable(at))
         }
         _ => return None,
     };
@@ -812,7 +812,7 @@ fn same_uuid(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// How a device is said: `vdb1 (ext4, UUID ..., label "data")`, or one that
+/// How a device is said, `printable`: `vdb1 (ext4, UUID ..., label "data")`, or one that
 /// holds nothing recognised: `vda3 (Microsoft basic data, 300 GiB)`.
 ///
 /// A device-mapper device or ZFS volume has its link too (`dm-2
@@ -826,7 +826,7 @@ pub fn shown(d: &Dev) -> String {
     parts.push(what.unwrap_or("?").to_string());
     parts.extend(d.uuid.as_ref().map(|u| format!("UUID {u}")));
     parts.extend(d.label.as_ref().map(|l| format!("label {l:?}")));
-    format!("{} ({})", d.name, parts.join(", "))
+    printable(&format!("{} ({})", d.name, parts.join(", "))).into_owned()
 }
 
 /// Whether A and B are two devices of one btrfs or bcachefs: the same type
@@ -1058,8 +1058,9 @@ impl<'a> Judge<'a> {
             && let Some(p) = hidden_at(d, self.devs, self.entries)
         {
             let why = format!(
-                "{} is mounted at {p}, under another file system mounted there, so its files aren't in the backup and a restore would make it empty",
-                shown(d)
+                "{} is mounted at {}, under another file system mounted there, so its files aren't in the backup and a restore would make it empty",
+                shown(d),
+                printable(&p)
             );
             self.refuse(d, why, "unmount the one on top or mount it elsewhere");
         }
@@ -1235,7 +1236,7 @@ pub fn pools(
         if p.taken.as_ref().is_some_and(is_refused) || pool_or_name_imported && !named {
             continue;
         }
-        let what = format!("ZFS pool {} (on {})", p.name, p.on.join(", "));
+        let what = format!("ZFS pool {} (on {})", printable(&p.name), p.on.join(", "));
         let on_left_out = !p.on.is_empty() && p.on.iter().all(|d| left_out.contains(d));
         if on_left_out || named || setup.left_out_dataset(&p.name) {
             said.push(format!(
@@ -1270,7 +1271,7 @@ fn pool_way_out(layout: &Value, p: LabelPool) -> Result<LeftOut, String> {
     let lines = layout.arr_at(&["storage", "fstab"]).iter().filter(of_pool);
     let mut mount_points = lines.filter_map(|line| line.get_str("file"));
     if let Some(at) = mount_points.find(|at| system_mount(at)) {
-        return Err(format!("the system has it at {at}"));
+        return Err(format!("the system has it at {}", printable(at)));
     }
     let LabelPool { name, guid, .. } = p;
     let id = if guid.is_empty() {
@@ -1299,8 +1300,10 @@ pub fn named(entries: &[Entry], devs: &[Dev], r: &mut Refusals) {
         r.uncovered(
             "uncovered",
             format!(
-                "{} ({}): its mount point {path} isn't UTF-8, which the layout can't name, so a restore would put its files elsewhere",
-                e.source, e.fstype
+                "{} ({}): its mount point {} isn't UTF-8, which the layout can't name, so a restore would put its files elsewhere",
+                printable(&e.source),
+                e.fstype,
+                printable(path)
             ),
             "mount it at another path",
             way_out,
@@ -1332,7 +1335,7 @@ fn device_way_out(e: &Entry, rest: &[Entry], devs: &[Dev]) -> Result<LeftOut, St
     };
     let same_fs = |x: &Dev| x.name == d.name || same_fs_other_device(x, d);
     match rest.iter().find(|o| dev_of(o).is_some_and(same_fs)) {
-        Some(o) => Err(format!("it is in the backup at {} too", o.path)),
+        Some(o) => Err(format!("it is in the backup at {} too", printable(&o.path))),
         None => way_out(d, devs),
     }
 }
@@ -1365,6 +1368,7 @@ pub fn subvolumes(layout: &Value, setup: &Setup<'_>, said: &mut Vec<String>, r: 
             if reached(v) || not_judged(path, subvols) {
                 continue;
             }
+            let path = printable(path);
             let id = v
                 .get_u64("id")
                 .map_or_else(String::new, |n| format!(" (ID {n})"));
@@ -1585,6 +1589,8 @@ pub fn zfs(
         if entries.iter().any(|e| reads(e, name)) {
             continue;
         }
+        // (ZFS lets no dataset's name have a control character.)
+        let place = printable(mountpoint);
         if setup.left_out_dataset(name) {
             if !dropped.contains(name) {
                 // (`none` or `legacy` by itself would say nothing.)
@@ -1594,7 +1600,7 @@ pub fn zfs(
                     "mountpoint="
                 };
                 said.push(format!(
-                    "ZFS dataset {name} ({setting}{mountpoint}): left out by setup: a restore makes it empty"
+                    "ZFS dataset {name} ({setting}{place}): left out by setup: a restore makes it empty"
                 ));
             }
         } else if let Some(why) = d.unplaced() {
@@ -1603,7 +1609,7 @@ pub fn zfs(
             refused.push((d, refusal));
         } else {
             said.push(format!(
-                "ZFS dataset {name} isn't mounted (canmount=on): backed up at its mount point {mountpoint}"
+                "ZFS dataset {name} isn't mounted (canmount=on): backed up at its mount point {place}"
             ));
             added.push(read_for_the_run(d));
         }
@@ -1659,6 +1665,7 @@ fn unreadable<'a>(d: &Dataset, mut entries: impl Iterator<Item = &'a Entry>) -> 
         canmount,
         ..
     } = d;
+    let place = printable(mountpoint);
     if !d.placed() {
         // It is mounted: `zfs` only says the others (`unplaced`).
         return Some(Unreadable {
@@ -1674,7 +1681,7 @@ fn unreadable<'a>(d: &Dataset, mut entries: impl Iterator<Item = &'a Entry>) -> 
         return Some(Unreadable {
             code: "zfs_key",
             why: format!(
-                "ZFS dataset {name} ({mountpoint}) is encrypted and its key isn't loaded, so it can't be read"
+                "ZFS dataset {name} ({place}) is encrypted and its key isn't loaded, so it can't be read"
             ),
             todo: "load its key (zfs load-key) and mount it before the run",
         });
@@ -1692,7 +1699,7 @@ fn unreadable<'a>(d: &Dataset, mut entries: impl Iterator<Item = &'a Entry>) -> 
         return Some(Unreadable {
             code: "zfs_unmounted",
             why: format!(
-                "ZFS dataset {name} (canmount={canmount}, mountpoint {mountpoint}) isn't mounted, and a restore wouldn't mount it to put its files back (bko-holt load mounts the noauto datasets the dump saw mounted, only)"
+                "ZFS dataset {name} (canmount={canmount}, mountpoint {place}) isn't mounted, and a restore wouldn't mount it to put its files back (bko-holt load mounts the noauto datasets the dump saw mounted, only)"
             ),
             todo: "mount it before the run",
         });
@@ -1701,8 +1708,9 @@ fn unreadable<'a>(d: &Dataset, mut entries: impl Iterator<Item = &'a Entry>) -> 
     Some(Unreadable {
         code: "zfs_unmounted",
         why: format!(
-            "ZFS dataset {name} isn't mounted, and its mount point {mountpoint} holds {} ({}) already",
-            there.source, there.fstype
+            "ZFS dataset {name} isn't mounted, and its mount point {place} holds {} ({}) already",
+            printable(&there.source),
+            there.fstype
         ),
         todo: "set its mountpoint",
     })
@@ -1766,7 +1774,7 @@ fn dataset_way_out(name: &str, at: Option<&str>, entries: &[Entry]) -> Result<Le
     if let Some(at) = at.filter(|at| system_mount(at))
         && !entries.iter().any(|e| e.path == at)
     {
-        return Err(format!("the system has it at {at}"));
+        return Err(format!("the system has it at {}", printable(at)));
     }
     let is_under = |ds: &str| ds.strip_prefix(name).is_some_and(|x| x.starts_with('/'));
     let mut in_tree = entries.iter().filter(|e| e.fstype == "zfs");
@@ -3899,6 +3907,54 @@ mod tests {
     fn the_tree_keeps_its_order_when_nothing_is_added() {
         let tree = [entry("/b", None), entry("/a", None)];
         assert_eq!(zfs_judged(&[], &tree, &[]).0, tree);
+    }
+
+    /// Each path, `/N` and an escape sequence or a new line, is said with it
+    /// written out.
+    #[test]
+    fn said_without_control_characters() {
+        let sets = [
+            ds("z/a", "/1\n", "on"),
+            locked(ds("z/b", "/2\x1b", "on")),
+            ds("z/c", "/3\n", "noauto"),
+            ds("z/e", "/t", "on"),
+            ds("z/f", "/4\n", "on"),
+        ];
+        let under = with(entry("/t", None), |e| e.source = "/5\n".into());
+        let (_, mut said, r) = zfs_judged(&sets, &[under], &[dataset("z/f")]);
+        said.extend(r.list.into_iter().map(|(_, text)| text));
+
+        let hidden = mounted(fs("a", "ext4"), &["/6\n\u{fffd}"]);
+        let linked = with(fs("dm-0", "ext4"), |d| {
+            d.links = list(&["/dev/mapper//7\n"]);
+        });
+        let odd = with(entry("/8\n\u{fffd}", None), |e| e.source = "/9\n".into());
+        let l = layout(
+            r#""btrfs": [{"uuid": "b-1", "subvolumes": [{"path": "/10\n", "properties": null}]}]"#,
+        );
+        let (_, r) = judged(|said, r| {
+            filesystems(&[hidden, linked], &[], &setup(&[]), said, r);
+            named(&[odd], &[], r);
+            subvolumes(&l, &setup(&[]), said, r);
+        });
+        said.extend(r.list.into_iter().map(|(_, text)| text));
+
+        let all = said.join("|");
+        assert!(!all.contains(char::is_control), "{all:?}");
+        for shown in [
+            r"/1\n",
+            r"/2\u{1b}",
+            r"/3\n",
+            r"/4\n",
+            r"/5\n",
+            r"/6\n",
+            r"/7\n",
+            r"/8\n",
+            r"/9\n",
+            r"10\n",
+        ] {
+            assert!(all.contains(shown), "{shown}: {all}");
+        }
     }
 
     #[test]

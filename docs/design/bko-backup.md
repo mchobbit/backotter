@@ -3116,8 +3116,17 @@ tests/tree_root.rs).*  Where this spec left it open:
   link or device in it is refused), a read-only tmpfs over it in the
   tree, those directories made again in it, and the source directory's
   own metadata and each copied one's put on them with load's
-  `rootmeta::apply`.  (BB5's QEMU proof: void-zbm-enc's inactive boot
+  `rootmeta::apply`.  The directories of a file system are staged as soon
+  as it is in the tree, the highest first, before anything is mounted
+  under it: a stage made later would hide what is mounted there, and take
+  its files for the directory's.  Each copied directory is held from then
+  on, so its metadata goes on it and not on what is mounted on it.  (BB5's QEMU proof: void-zbm-enc's inactive boot
   environment was refused while an empty directory was.)
+- Any user can mount a FUSE file system on a directory of any name.  So
+  where the tree's lines and refusals name a path, a mount's source or
+  type, or a label, its control characters are written out (`\n`,
+  `\u{1b}`; `tree::printable`), and the run says any other control
+  character as a space (`Report::say`).
 - A live source must be its file system's root (a btrfs subvolume's own),
   else refused: a bind of one directory would be backed up as the whole.
   Each bind is checked in the mount table (device, root, read-only).

@@ -20,8 +20,8 @@
 //!
 //! Pure: the machine's facts are gathered by `facts.rs`.
 
-use super::Setup;
 use super::sources::pool_of;
+use super::{Setup, fs_shown, printable};
 use bko_holt::mounts::{FstabEntry, Mount};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -109,7 +109,8 @@ impl Facts {
             .collect()
     }
 
-    /// Disk D with what is known of it: `sda (MODEL, 1 TiB, serial S)`.
+    /// Disk D with what is known of it: `sda (MODEL, 1 TiB, serial S)`,
+    /// `printable`.
     fn disk_shown(&self, d: &str) -> String {
         // autorewritten
         let Some(disk) = self.disks.get(d) else {
@@ -124,7 +125,7 @@ impl Facts {
         if known.is_empty() {
             d.to_string()
         } else {
-            format!("{d} ({})", known.join(", "))
+            printable(&format!("{d} ({})", known.join(", "))).into_owned()
         }
     }
 }
@@ -160,7 +161,7 @@ struct Judge<'a> {
 }
 
 impl Judge<'_> {
-    /// WHAT, a file system of FSTYPE from SOURCE on block devices DEVS.
+    /// WHAT (`printable`), a file system of FSTYPE from SOURCE on block devices DEVS.
     fn judge(&mut self, what: &str, fstype: &str, source: &str, devs: &[String]) {
         // autorewritten
         if devs.is_empty() || self.is_target(devs) {
@@ -176,7 +177,7 @@ impl Judge<'_> {
 
         // Of a pool some of whose disks are recorded, the pool is judged, not
         // each of its datasets.
-        let pool = format!("ZFS pool {}", pool_of(source));
+        let pool = format!("ZFS pool {}", printable(pool_of(source)));
         let (what, key) = match fstype {
             "zfs" if in_part => (pool.as_str(), pool.clone()),
             "zfs" => (what, source.to_string()),
@@ -302,12 +303,12 @@ pub fn check(
     for m in &facts.mounts {
         if bko_holt::mounts::is_layout_mount(m) && !is_own_mount(m) {
             let devs = mount_devices(facts, m);
-            let what = format!("{} ({} {})", m.target, m.fstype, m.source);
+            let what = fs_shown(&m.target, &m.fstype, &m.source);
             j.judge(&what, &m.fstype, &m.source, &devs);
         }
     }
     for (e, devs) in &waited {
-        let what = format!("fstab's {} ({} {})", e.file, e.vfstype, e.spec);
+        let what = format!("fstab's {}", fs_shown(&e.file, &e.vfstype, &e.spec));
         j.judge(&what, &e.vfstype, &e.spec, devs);
     }
     (j.said, j.refused)
@@ -546,6 +547,25 @@ mod tests {
             let line = format!("/srv (xfs /dev/vdb1) is on {shown}, {NEW}");
             assert_lines(&check_with(&["vda"], &[], None, &f), &[], &[line]);
         }
+    }
+
+    #[test]
+    fn said_without_control_characters() {
+        let mut f = machine();
+        let disk = f.disks.get_mut("sdu").unwrap();
+        (disk.model, disk.serial) = (Some("M\x1b".into()), Some("S\n".into()));
+        for dev in ["/dev/\x1b", "/dev/\n"] {
+            f.resolve.insert(dev.into(), "sdu1".into());
+        }
+        f.mounts = vec![mount("/mnt/\x1b[2J\nx", "ext4", "/dev/\x1b")];
+        let on = r"on sdu (M\u{1b}, serial S\n)";
+        let line = format!(r"/mnt/\u{{1b}}[2J\nx (ext4 /dev/\u{{1b}}) {on} {REMOVABLE}");
+        assert_lines(&check_with(&["vda"], &[], None, &f), &[line], &[]);
+        f.mounts.clear();
+        // (fstab makes it internal.)
+        f.fstab = vec![fstab("/dev/\n", "/a\n", "ext4", "defaults")];
+        let line = format!(r"fstab's /a\n (ext4 /dev/\n) is {on}, {NEW}");
+        assert_lines(&check_with(&["vda"], &[], None, &f), &[], &[line]);
     }
 
     #[test]

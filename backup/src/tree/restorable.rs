@@ -11,7 +11,7 @@
 use super::coverage::{self, Dev};
 use super::sources::labels_taken;
 use super::stored::stored;
-use super::{Refusals, Setup};
+use super::{Refusals, Setup, printable};
 use crate::config::LeftOut;
 use bko_holt::json::Value;
 use bko_holt::load::codes::{Problem, ProblemCode};
@@ -41,12 +41,13 @@ pub const ASKED: &str = "load_asks";
 const MOVE: &str = "move its files to a file system it can make";
 
 /// What the dump warns of, but for the mounts on disks that aren't recorded:
-/// `others::check` says each of those, with its disk.
+/// `others::check` says each of those, with its disk.  Each is one line
+/// (`printable`), whatever mount points it names.
 pub fn warnings(layout: &Value) -> Vec<String> {
     let all = layout.arr_at(&["warnings"]).iter();
     all.filter_map(Value::as_str)
         .filter(|w| !warns_of_disks_left_out(w))
-        .map(str::to_string)
+        .map(|w| printable(w).into_owned())
         .collect()
 }
 
@@ -114,8 +115,8 @@ fn unrecognised(r: &mut Refusals, p: &Problem, devs: &[Dev], left_out: &BTreeSet
     }
     let why = format!(
         "bko-holt doesn't recognise the file system on {name} ({} at {}), so it can't make it again",
-        p.str_field("type").unwrap_or("?"),
-        p.str_field("mount").unwrap_or("?")
+        printable(p.str_field("type").unwrap_or("?")),
+        printable(p.str_field("mount").unwrap_or("?"))
     );
     let way_out = coverage::way_out(d, devs);
     r.uncovered("load_refuses", refused_for(&why), MOVE, way_out);

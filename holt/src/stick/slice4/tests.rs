@@ -806,7 +806,8 @@ fn a_store_can_be_read_again_from_the_stick() {
     assert_eq!((store.at(), store.stick().node()), (AT, "da0"));
     std::fs::write(lab.tree.p(AT).join("a"), "a").unwrap();
     let n = lab.calls("umount /mnt/bko-stick");
-    store.reopen(&lab.sys()).unwrap();
+    store.take_off(&lab.sys()).unwrap();
+    store.put_on(&lab.sys()).unwrap();
     assert_eq!(lab.calls("umount /mnt/bko-stick"), n + 1);
     assert_eq!(std::fs::read(lab.tree.p(AT).join("a")).unwrap(), b"a");
     store.close(&lab.sys()).unwrap();
@@ -1445,7 +1446,8 @@ fn a_swapped_or_silent_stick_is_not_called_damaged() {
     let lab = Lab::new(16);
     let store = lab.open(false).unwrap();
     lab.st.borrow_mut().broken = true;
-    let e = store.reopen(&lab.sys()).unwrap_err();
+    store.take_off(&lab.sys()).unwrap();
+    let e = store.put_on(&lab.sys()).unwrap_err();
     assert!(
         e.why.contains("is damaged") && !e.why.contains("othing was"),
         "{e:?}"

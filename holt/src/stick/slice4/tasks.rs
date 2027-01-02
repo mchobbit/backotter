@@ -235,14 +235,22 @@ impl Store {
         &self.stick
     }
 
-    /// Unmounted, and mounted again: what is read then comes from the stick,
-    /// not from memory.
+    /// Unmounted, until `put_on`: what is read then comes from the stick, not
+    /// from memory.
     ///
     /// # Errors
     ///
-    /// When it can't be unmounted, checked or mounted.
-    pub fn reopen(&self, sys: &Sys) -> Result<(), Failed> {
-        umount(sys, AT).or_else(failed)?;
+    /// When it stays mounted.
+    pub fn take_off(&self, sys: &Sys) -> Result<(), Failed> {
+        umount(sys, AT).or_else(failed)
+    }
+
+    /// Mounted again.
+    ///
+    /// # Errors
+    ///
+    /// When it can't be checked or mounted.
+    pub fn put_on(&self, sys: &Sys) -> Result<(), Failed> {
         self.stick.mount(sys, &self.sector0)
     }
 

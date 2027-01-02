@@ -833,10 +833,45 @@ only warns.  So its warnings are read as well: that one is a file missing by
 name, those known to mean nothing are passed over, and any other makes the
 backup PARTIAL in its own words.
 
-After the last unmount the stick is told to write out what it has in its own
-memory (`DIOCGFLUSH` on slice 4).  FreeBSD does that by itself only when the
-whole disk is closed, and the stick's own system still runs from it.  Then it
-says that the PC can be turned off.
+**The stick's own memory.**  A stick may say that it has data that is only in
+its own memory.  So the stick is told to write that out (SCSI's SYNCHRONIZE
+CACHE) twice: after the files are saved and partition 4 is unmounted, before
+the read-back; and after the last unmount.  FreeBSD does it by itself only when
+the whole disk is closed, and the stick's own system still runs from it.
+
+What the answers mean (`camcontrol cmd`, which asks once; the kernel's own
+flush asks again after an error, and passes on only the last answer):
+
+| The stick's answer | What the run does |
+|---|---|
+| done | goes on |
+| it has no such command (ILLEGAL REQUEST, asc 20 or 24) | waits 10 seconds and goes on |
+| it was reset, is busy or not ready, gave up the command, or no answer | asks again, five times in all; then FAIL |
+| any other error, one of an earlier command too | FAIL at once.  It isn't asked again: a stick may say only once that it lost data |
+
+FreeBSD gives the answer "no such command" itself for a stick that failed this
+command when it was plugged in.  A disk that isn't a SCSI one (an SD card in
+its own reader) is asked through the kernel (`DIOCGFLUSH`).
+
+What this guarantees:
+
+- A backup is marked as checked, and named in `restorable.json`, only after the
+  stick said that it has written out all of the backup, and after all of it was
+  read back.  For a stick without that command: after 10 seconds, and the
+  read-back.
+- PASS and PARTIAL also mean that the stick said so again after the mark, or
+  that the screen says that this stick can't confirm it.
+- After a FAIL at the last of the two, the mark may be on the stick or not.
+  Where it is, it is true.
+
+What it doesn't:
+
+- It takes the stick's word.  A stick that says "done" and hasn't, or that
+  answers the read-back from its own memory, isn't found out.
+- An error that the stick reports to an ordinary read or write goes to the
+  kernel, which may try again and say nothing.  Before the read-back, that
+  finds what was lost.  After it, only the mark, the texts and the log are
+  written.
 
 **The command** (`bko-holt stick-backup`; `bko-stick-backup` on the stick):
 
@@ -1126,12 +1161,14 @@ each is the choice that protects the data best.
   warning.  When the stick can't be unmounted, it is a FAIL.  So it is when
   the stick is pulled out after that, put back or not, before it has said that
   it has written out its own memory, or when it gives an error then: what was
-  written last may not be on it.  A run that failed already says that too, and
+  written last may not be on it.  The screen says to put it back in only when
+  it is out; after an error, to try again, and to use another stick if it
+  happens again.  A run that failed already says that too, and
   then no longer that "the backup itself is good".  The Linux stick does the
   same with the branch `feat/linux-stick-screens` (`9ae761ff9`); without it, it
   ends with PASS and a warning.  A stick that has no such command is no FAIL:
-  the program waits 10 seconds before the result and before it turns the PC
-  off, and then says so in one line, not as a warning, in the Linux stick's
+  the program waits 10 seconds before the read-back, and again before the
+  result and before it turns the PC off, and then says so in one line, not as a warning, in the Linux stick's
   words.
 - **D20.** The stick's speed is measured with a 64 MiB file, right after the
   `YES`; the first write to partition 4 but for making it.
@@ -1301,7 +1338,7 @@ disks, and that nothing of the PC is left open.
 | `two` | a UFS PC and a ZFS PC on one stick; an external disk | two stores; the disk is listed and unchanged |
 | `stops` | INT, KILL, TERM and HUP, 8 times at 4 points | the next run is good each time; all 9 finished backups whole |
 | `pull` | the stick pulled out while files are saved | FAIL, and why, is on the screen; both PCs' finished backups whole; the next run is good |
-| `letgo` | once the result is known and the stick unmounted: it gives an error when it is told to write out its own memory; and it is pulled out at that moment | FAIL, and why, exit status 1, nothing about turning the PC off; the next run is good |
+| `letgo` | the stick is told to write out its own memory: a medium error, said once, before the read-back, and after the mark; it gives up the command each time; it is pulled out at the end; it has no such command | FAIL, and why, exit status 1, nothing about turning the PC off, and no read-back after the first; the next run is good.  Without the command: two waits, PASS |
 
 | System (`full`) | Stick starts by | Restored disk boots by |
 |---|---|---|

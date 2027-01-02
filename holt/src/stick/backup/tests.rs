@@ -55,6 +55,8 @@ struct Lab {
     /// What is typed doesn't show.
     quiet: bool,
     stop_by: &'static str,
+    /// The stick is unmounted.
+    off: bool,
     /// The stick is pulled out once this is done.
     pulled_after: Option<&'static str>,
     /// What may be refused or fail, by the call's name.
@@ -141,6 +143,7 @@ impl Lab {
             typed_in: Vec::new(),
             quiet: false,
             stop_by: "SIGINT",
+            off: true,
             pulled_after: None,
             fails: Vec::new(),
             stop_in: None,
@@ -385,7 +388,7 @@ impl Pc for Lab {
     }
     fn wait(&mut self, secs: u64) {
         self.did.push(format!("wait {secs}"));
-        self.gone |= self.pulled_after == Some("wait");
+        self.gone |= self.pulled_after == Some("wait2") && !self.mounted;
     }
     fn now(&self) -> u64 {
         1_798_000_000 + self.made
@@ -445,21 +448,29 @@ impl Pc for Lab {
         self.mounted = true;
         Ok(())
     }
-    fn reopen(&mut self) -> R<()> {
-        self.call("reopen")
+    fn take_off(&mut self) -> R<()> {
+        self.off = true;
+        self.call("take_off")
+    }
+    fn put_on(&mut self) -> R<()> {
+        self.off = false;
+        self.call("put_on")
     }
     fn free(&mut self) -> Option<Free> {
         Some(self.free)
     }
     fn close_stick(&mut self) -> R<()> {
-        self.mounted = false;
+        (self.mounted, self.off) = (false, true);
         self.gone |= self.pulled_after == Some("close_stick");
         self.call("close_stick")
     }
     fn flush(&mut self) -> R<bool> {
-        assert!(!self.mounted);
+        assert!(self.off);
+        // ("flush": each one; the first is the one before the read-back.)
+        let which = if self.mounted { "flush1" } else { "flush2" };
         let r = self.call("flush");
-        self.gone |= self.pulled_after == Some("flush")
+        let r = r.and(self.call(which));
+        self.gone |= [Some("flush"), Some(which)].contains(&self.pulled_after)
             || r.as_ref().is_err_and(|e| e.contains("not configured"));
         match r {
             Err(e) if e == "can't" => Ok(false),
@@ -643,7 +654,9 @@ fn w3_the_check_reads_the_stick_not_memory() {
     assert_eq!(l.go(&[]), End::Pass);
     let order = [
         "rustic backup",
-        "reopen",
+        "take_off",
+        "flush1",
+        "put_on",
         "rustic check",
         "rustic dump",
         "read_back",
@@ -651,8 +664,8 @@ fn w3_the_check_reads_the_stick_not_memory() {
     ];
     let at: Vec<usize> = order.iter().map(|w| l.at(w).unwrap()).collect();
     assert!(at.is_sorted(), "{at:?}");
-    assert!(l.did[at[2]].contains("check --read-data"));
-    assert!(l.did[at[5]].contains("tag --remove bko-unchecked"));
+    assert!(l.did[at[4]].contains("check --read-data"));
+    assert!(l.did[at[7]].contains("tag --remove bko-unchecked"));
 }
 
 #[test]
@@ -669,7 +682,14 @@ fn w3_a_failed_read_back_is_a_fail_and_stays_unchecked() {
         assert!(l.machine("backups.txt").unwrap().contains("unchecked"));
         assert!(l.restorable().is_none());
     }
-    for call in ["reopen", "read_back", "carry_out", "speed", "root_meta"] {
+    for call in [
+        "take_off",
+        "put_on",
+        "read_back",
+        "carry_out",
+        "speed",
+        "root_meta",
+    ] {
         let mut l = Lab::new("w3bad2");
         l.fails.push((call, format!("{call} broke")));
         l.failed(&format!("{call} broke"));
@@ -1969,7 +1989,9 @@ fn w6_n1_a_stop_at_any_point_closes_everything() {
         "speed",
         "cat",
         "backup",
-        "reopen",
+        "take_off",
+        "flush1",
+        "put_on",
         "check",
         "dump",
         "read_back",
@@ -2022,19 +2044,18 @@ fn w3_a_backup_that_is_marked_counts() {
     // But not where the stick hasn't confirmed the mark: an error, or it is
     // pulled out, or it can't say.
     let out = "And then the stick was taken out before it said that it has all that was written to it.  Put it back in, start the PC from it, and back up again.";
-    let error = "And then the stick didn't say that it has all that was written to it (Input/output error (os error 5)).  Put it back in, start the PC from it, and back up again.";
+    let error = "And then the stick didn't say that it has all that was written to it (medium error).  Try again, and use another stick if it happens again.";
     for (pulled, fails, why) in [
-        (None, Some("Input/output error (os error 5)"), error),
-        (Some("flush"), None, out),
+        (None, Some("medium error"), error),
+        (Some("flush2"), None, out),
         (Some("close_stick"), None, out),
-        (None, Some("can't"), ""),
     ] {
         let mut l = Lab::second("w3texts2");
         let p = l.top.p("/restorable.json");
         std::fs::remove_file(&p).unwrap();
         std::fs::create_dir(&p).unwrap();
         l.pulled_after = pulled;
-        l.fails.extend(fails.map(|e| ("flush", e.to_string())));
+        l.fails.extend(fails.map(|e| ("flush2", e.to_string())));
         assert!(matches!(l.go(&[]), End::Fail(_)));
         assert!(
             !l.said("is good") && !l.said("marked as checked"),
@@ -2045,6 +2066,19 @@ fn w3_a_backup_that_is_marked_counts() {
         assert!(l.said(why) && l.log.contains(why), "{:#?}", l.did);
         assert!(l.at("wait").is_none());
     }
+    // One that can't say gets its time, and no word that the backup is good.
+    let mut l = Lab::second("w3texts3");
+    let p = l.top.p("/restorable.json");
+    std::fs::remove_file(&p).unwrap();
+    std::fs::create_dir(&p).unwrap();
+    l.fails.push(("flush", "can't".into()));
+    assert!(matches!(l.go(&[]), End::Fail(_)));
+    assert!(l.said(
+        "RESULT: FAIL, after the backup was read back and marked as checked.  What failed: "
+    ));
+    assert!(
+        !l.said("is good") && !l.log.contains("is good") && l.said("This run waited 10 seconds")
+    );
     // Nor while the stick can't be let go.
     l.fails.push(("close_stick", "busy".into()));
     (l.answers, l.secrets) = ([Some("YES".into())].into(), [Some(PW.into())].into());
@@ -2143,7 +2177,7 @@ fn the_confirm_screen_has_a_blank_line_between_its_parts() {
 fn w3_the_stick_writes_out_its_own_memory() {
     let mut l = Lab::new("w3flush");
     assert_eq!(l.go(&[]), End::Pass);
-    let (off, flush) = (l.at("close_stick").unwrap(), l.at("flush").unwrap());
+    let (off, flush) = (l.at("close_stick").unwrap(), l.at("flush2").unwrap());
     assert!(off < flush && flush < l.at("say You can turn this PC off now").unwrap());
     let mut l = Lab::new("w3flush2");
     // A stick that can't: no warning, and one plain line.
@@ -2158,11 +2192,19 @@ fn w3_the_stick_writes_out_its_own_memory() {
     assert_eq!(n, 2, "{:#?}", l.did);
     // The program waits, before the result; then it says only what is true.
     let at = |w: &str| l.at(w).unwrap();
+    // (Before the read-back too.)
+    let waits: Vec<usize> = (0..l.did.len())
+        .filter(|i| l.did[*i] == "wait 10")
+        .collect();
+    assert!(
+        matches!(waits[..], [a, _] if at("flush1") < a && a < at("put_on")),
+        "{waits:?}"
+    );
     assert!(
         at("say This stick can't confirm that it has everything: waiting 10 seconds for it.")
-            < at("wait 10")
+            < waits[1]
     );
-    assert!(at("wait 10") < at("say RESULT: PASS"));
+    assert!(waits[1] < at("say RESULT: PASS"));
     assert!(
         at("say RESULT: PASS")
             < at(
@@ -2173,7 +2215,7 @@ fn w3_the_stick_writes_out_its_own_memory() {
     // Pulled out while it waits.
     let mut l = Lab::new("w3flush5");
     l.fails.push(("flush", "can't".into()));
-    l.pulled_after = Some("wait");
+    l.pulled_after = Some("wait2");
     assert!(matches!(l.go(&[]), End::Fail(_)));
     assert!(l.said("the stick was taken out before") && !l.said("turn this PC off"));
     // One that can tells at once.
@@ -2182,7 +2224,32 @@ fn w3_the_stick_writes_out_its_own_memory() {
     let mut l = Lab::new("w3flush3");
     l.fails.push(("close_stick", "Device busy".into()));
     assert!(matches!(l.go(&[]), End::Fail(_)));
-    assert_eq!(l.at("flush"), None);
+    assert_eq!(l.at("flush2"), None);
+}
+
+/// Before the read-back: nothing is read back, marked or named as restorable
+/// that the stick hasn't confirmed; a good answer at the end changes nothing.
+#[test]
+fn w3_only_what_the_stick_confirmed_is_checked_and_marked() {
+    let why = "the stick didn't say that it has all that was written to it (medium error)";
+    for (verb, twice) in [("flush1", false), ("flush", true)] {
+        let mut l = Lab::new("w3early");
+        l.fails.push((verb, "medium error".into()));
+        assert_eq!(l.go(&[]).code(), 1);
+        let want = format!(
+            "say RESULT: FAIL.  Don't rely on this backup: {why}.  Try again, and use another stick if it happens again."
+        );
+        assert!(l.did.contains(&want), "{twice}: {:#?}", l.did);
+        assert!(l.at("rustic check").is_none() && l.at("put_on").is_some());
+        assert!(l.tags().contains(&"bko-unchecked".to_string()));
+        assert!(l.restorable().is_none() && !l.said("Put it back in"));
+    }
+    let mut l = Lab::new("w3early2");
+    l.pulled_after = Some("flush1");
+    l.fails.push(("flush1", "no answer".into()));
+    assert_eq!(l.go(&[]).code(), 1);
+    assert!(l.said("the stick isn't there any more") && !l.said("another stick"));
+    assert!(l.at("rustic check").is_none());
 }
 
 /// Keys or data without a config: backups may be in it.
@@ -2579,22 +2646,21 @@ fn w1_once_more_fits_with_many_disks_and_long_names() {
 #[test]
 fn w3_no_pass_for_a_stick_that_isnt_there_at_the_end() {
     let out = "the stick was taken out before it said that it has all that was written to it";
-    let error = "the stick didn't say that it has all that was written to it (Input/output error (os error 5))";
+    let out = &format!("{out}.  Put it back in, start the PC from it, and back up again.");
+    let error = "the stick didn't say that it has all that was written to it (medium error).  Try again, and use another stick if it happens again.";
     for (pulled, fails, why) in [
-        (Some("close_stick"), None, out),
-        (Some("flush"), None, out),
+        (Some("close_stick"), None, out.as_str()),
+        (Some("flush2"), None, out),
         (None, Some("Device not configured (os error 6)"), out),
-        (None, Some("Input/output error (os error 5)"), error),
+        (None, Some("medium error"), error),
     ] {
         for args in [&[][..], &["--exclude", "/data"]] {
             let mut l = Lab::new("w3end");
             l.pulled_after = pulled;
-            l.fails.extend(fails.map(|e| ("flush", e.to_string())));
+            l.fails.extend(fails.map(|e| ("flush2", e.to_string())));
             let end = l.go(args);
             assert_eq!(end.code(), 1, "{end:?}");
-            let want = format!(
-                "say RESULT: FAIL.  Don't rely on this backup: {why}.  Put it back in, start the PC from it, and back up again."
-            );
+            let want = format!("say RESULT: FAIL.  Don't rely on this backup: {why}");
             assert!(l.did.contains(&want), "{:#?}", l.did);
             for no in [
                 "RESULT: PASS",

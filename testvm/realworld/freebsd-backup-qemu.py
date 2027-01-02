@@ -719,20 +719,33 @@ def case_pull(b: Bench) -> None:
         v.poweroff()
 
 
+NOT_SAID = "the stick didn't say that it has all that was written to it"
+TAKEN = "the stick was taken out before it said that it has all that was written to it"
+AGAIN = "Try again, and use another stick if it happens again"
+
+
 def case_letgo(b: Bench) -> None:
-    """The result is known and the stick unmounted: it gives an error when it is told to write out its own memory; and it
-    is pulled out at that moment (QEMU stops the PC at the error, until the stick is out)."""
-    conf = b.work / "letgo.blkdebug"
-    conf.write_text('[inject-error]\nevent = "flush_to_disk"\nerrno = "5"\nonce = "off"\n')
-    for name, why in (("error", "the stick didn't say that it has all that was written to it (Input/output error (os error 5))"),
-                      ("pulled", "the stick was taken out before it said that it has all that was written to it")):
+    """The stick is told to write out its own memory, before the read-back and at the end.  It gives an error each time;
+    it says once that it lost data, the first time or the second; it is pulled out at the second (QEMU stops the PC at
+    the error, until the stick is out)."""
+    second = '[set-state]\nevent = "flush_to_disk"\nstate = "1"\nnew_state = "2"\n[inject-error]\nstate = "2"\n'
+    rule = 'event = "flush_to_disk"\nerrno = "%d"\nonce = "%s"\n'
+    # (QEMU's answers on a USB stick: EIO is ABORTED COMMAND, ENODATA is MEDIUM ERROR.)
+    for name, conf, why in (
+            ("error", "[inject-error]\n" + rule % (5, "off"), NOT_SAID + " (aborted command asc:0,6"),
+            ("medium1", "[inject-error]\n" + rule % (61, "on"), NOT_SAID + " (medium error asc:"),
+            ("medium2", second + rule % (61, "on"), NOT_SAID + " (medium error asc:"),
+            ("pulled", second + rule % (5, "off"), TAKEN)):
         pc, s = b.planted("freebsd15-ufs", f"letgo-{name}"), b.stick(f"letgo-{name}")
+        f = b.work / f"letgo-{name}.blkdebug"
+        f.write_text(conf)
         policy = ",werror=stop" if name == "pulled" else ""
-        with b.vm(s, [pc], stick_opts=f",file=blkdebug:{conf}:{s}{policy}") as v:
+        with b.vm(s, [pc], stick_opts=f",file=blkdebug:{f}:{s}{policy}") as v:
             t = Talk(v)
             for _ in range(2):
                 t.answer(ASK, PW)
             t.answer(YES, "YES")
+            said = ""
             if name == "pulled":
                 said = t.wait("Reading back what a restore needs", 900)
                 for _ in range(600):
@@ -746,10 +759,14 @@ def case_letgo(b: Bench) -> None:
                 time.sleep(1)
                 v.qmp("cont")
             rc, out = t.end(900)
+            said += out
             print(name, rc, tail(out, 1200), flush=True)
             check(rc == 1, f"{name}: exit status {rc}")
-            check(f"RESULT: FAIL.  Don't rely on this backup: {why}.  Put it back in, start the PC from it, and back up again." in out, name)
+            check(f"RESULT: FAIL.  Don't rely on this backup: {why}" in out, name)
+            check(("Put it back in, start the PC from it, and back up again." in out) == (name == "pulled"), name)
+            check((AGAIN in out) == (name != "pulled"), name)
             check("PASS" not in out and "turn this PC off" not in out and "WARNING" not in out, name)
+            check(("Reading back what a restore needs" in said) == (name in ("medium2", "pulled")), f"{name}: the read-back")
             unwritten(v)
             v.cut()
         with b.vm(s, [pc]) as v:    # Put back, and started again.
@@ -758,6 +775,26 @@ def case_letgo(b: Bench) -> None:
             closed(v)
             restic_reads(v)
             v.poweroff()
+        for p in (pc, s):
+            p.unlink()
+
+
+def case_mute(b: Bench) -> None:
+    """A stick without the command, as FreeBSD takes one that failed it when it was plugged in."""
+    pc, s = b.planted("freebsd15-ufs", "mute"), b.stick("mute")
+    with b.vm(s, [pc]) as v:
+        v.ok("mount -u -o rw / && echo 'hw.usb.quirk.0=\"0x46f4 0x0001 0x0000 0xffff UQ_MSC_NO_SYNC_CACHE\"' >>/boot/loader.conf && sync && mount -u -o ro /")
+        v.poweroff()
+    with b.vm(s, [pc]) as v:
+        rc, out = backup(v)
+        print(rc, tail(out, 1500), flush=True)
+        log = v.run("grep 'own memory' /var/run/bko-holt/stick-backup.log")[1]
+        check(rc == 0 and "RESULT: PASS" in out, f"{rc}")
+        check(log.count("can't be told to write out its own memory") == 2, log)
+        at = [out.index(x) for x in ("it has everything: waiting 10 seconds for it.", "RESULT: PASS", "This run waited 10 seconds for it at the end.")]
+        check(at == sorted(at) and "WARNING" not in out, f"{at}")
+        closed(v)
+        v.poweroff()
 
 
 def case_stops(b: Bench) -> None:

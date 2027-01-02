@@ -228,16 +228,87 @@ fn gone(f: &std::fs::File) -> bool {
     read.is_err_and(|e| e.raw_os_error() == Some(ENXIO))
 }
 
-/// The slice DEV told to write out what it has in its own memory: true when
-/// it has, false when it can't be told so.  (UFS doesn't, nor does da(4)
-/// while the system still runs from the same stick.)  It is opened for
-/// writing, as the kernel wants for this, and nothing is written to it.
+/// What a SCSI disk (a USB stick is one) says to one SYNCHRONIZE CACHE.
+#[derive(Debug, PartialEq)]
+enum Said {
+    /// It has written out its own memory.
+    Done,
+    /// It has no such command, or none of this form: for sure.
+    NoCommand,
+    /// An error of its own.  It may have lost data, and may say so only once:
+    /// it isn't asked again.
+    Error(String),
+    /// What may pass: it was reset, is busy or not ready, or gave up this
+    /// command.  Or no answer.
+    Passing(String),
+}
+
+/// `camcontrol cmd -v`'s exit status and words: "SCSI sense: [Deferred error:
+/// ]MEDIUM ERROR asc:c,0 (Write error)".
+fn said(ran: Option<(i32, String)>) -> Said {
+    let (code, text) = match ran {
+        Some((0, _)) => return Said::Done,
+        Some(r) => r,
+        None => return Said::Passing("no answer".into()),
+    };
+    let sense = text.lines().find_map(|l| l.split_once("SCSI sense: "));
+    let Some((_, sense)) = sense else {
+        let status = text.lines().find_map(|l| l.split_once(" status: "));
+        let why = status.map_or_else(|| format!("no answer, {code}"), |(_, s)| s.trim().into());
+        return Said::Passing(why.to_lowercase());
+    };
+    // (Of an earlier command: what that one wrote is lost.)
+    let now = sense.strip_prefix("Deferred error: ");
+    let deferred = now.is_some();
+    let (key, rest) = now
+        .unwrap_or(sense)
+        .split_once(" asc:")
+        .unwrap_or((sense, ""));
+    let asc = rest.split(',').next().unwrap_or_default();
+    let why = sense.trim().replacen(key, &key.to_lowercase(), 1);
+    let why = why.replacen("Deferred error", "an earlier command", 1);
+    match key {
+        "RECOVERED ERROR" => Said::Done,
+        "ILLEGAL REQUEST" if !deferred && ["20", "24"].contains(&asc) => Said::NoCommand,
+        "NO SENSE" | "NOT READY" | "UNIT ATTENTION" | "ABORTED COMMAND" if !deferred => {
+            Said::Passing(why)
+        }
+        _ => Said::Error(why),
+    }
+}
+
+/// ASK until it gives a sure answer, five times at most, and not once GONE.
+fn flush_scsi(
+    mut ask: impl FnMut() -> Said,
+    gone: impl Fn() -> bool,
+    log: &mut dyn FnMut(&str),
+) -> R<bool> {
+    let mut last = String::new();
+    for _ in 0..5 {
+        match ask() {
+            Said::Done => return Ok(true),
+            Said::NoCommand => return Ok(false),
+            Said::Error(e) => return Err(e),
+            Said::Passing(e) => last = e,
+        }
+        log(&format!("the stick is asked again: {last}"));
+        if gone() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(if cfg!(test) { 1 } else { 1000 }));
+    }
+    Err(last)
+}
+
+/// The slice DEV of a disk that isn't a SCSI one, told by the kernel to write
+/// out what it has in its own memory: true when it has, false when it can't be
+/// told so.  It is opened for writing, as the kernel wants for this, and
+/// nothing is written to it.
 #[cfg(target_os = "freebsd")]
 fn flush(dev: &str) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
     /// sys/disk.h: `_IO('d', 135)`.
     const DIOCGFLUSH: std::ffi::c_ulong = 0x2000_6487;
-    const EINVAL: i32 = 22;
     const EOPNOTSUPP: i32 = 45;
     unsafe extern "C" {
         fn ioctl(fd: i32, what: std::ffi::c_ulong, ...) -> i32;
@@ -249,8 +320,7 @@ fn flush(dev: &str) -> std::io::Result<bool> {
     }
     let e = std::io::Error::last_os_error();
     match e.raw_os_error() {
-        // (EINVAL: the stick says that it has no such command.)
-        Some(EOPNOTSUPP | EINVAL) => Ok(false),
+        Some(EOPNOTSUPP) => Ok(false),
         _ => Err(e),
     }
 }
@@ -319,6 +389,13 @@ fn dies_with_us(c: &mut Command) {
 fn dies_with_us(_: &mut Command) {}
 
 impl Real {
+    /// The disk, kept open from before the first unmount: `stick_gone` asks it.
+    fn hold_stick(&mut self) {
+        if let (None, Some(d)) = (&self.held, &self.disk) {
+            self.held = std::fs::File::open(format!("/dev/{d}")).ok();
+        }
+    }
+
     /// No core dump of it, or of what it runs, can hold the password.
     fn new(work: PathBuf, log_file: PathBuf, rustic: PathBuf) -> Self {
         sys::no_core_dumps();
@@ -652,9 +729,15 @@ impl Pc for Real {
         Ok(())
     }
 
-    fn reopen(&mut self) -> R<()> {
+    fn take_off(&mut self) -> R<()> {
+        self.hold_stick();
         let s = self.store.as_ref().ok_or("the stick isn't open")?;
-        s.reopen(&self.sys).map_err(|e| e.why)
+        s.take_off(&self.sys).map_err(|e| e.why)
+    }
+
+    fn put_on(&mut self) -> R<()> {
+        let s = self.store.as_ref().ok_or("the stick isn't open")?;
+        s.put_on(&self.sys).map_err(|e| e.why)
     }
 
     fn free(&mut self) -> Option<Free> {
@@ -662,9 +745,7 @@ impl Pc for Real {
     }
 
     fn close_stick(&mut self) -> R<()> {
-        if let Some(d) = &self.disk {
-            self.held = std::fs::File::open(format!("/dev/{d}")).ok();
-        }
+        self.hold_stick();
         match self.store.take() {
             Some(s) => s.close(&self.sys).map_err(|e| e.why),
             None => Ok(()),
@@ -672,8 +753,26 @@ impl Pc for Real {
     }
 
     fn flush(&mut self) -> R<bool> {
-        let Some(d) = &self.disk else { return Ok(true) };
-        let done = flush(&format!("/dev/{d}s4"));
+        let Some(d) = self.disk.clone() else {
+            return Ok(true);
+        };
+        // (The kernel's own flush asks a stick again that says it lost data,
+        // and then passes on the next, good answer.  camcontrol asks once.)
+        let done = if d
+            .strip_prefix("da")
+            .is_some_and(|n| n.parse::<u32>().is_ok())
+        {
+            let a = ["cmd", &d, "-v", "-t", "60", "-c", "35 0 0 0 0 0 0 0 0 0"];
+            let mut lines = Vec::new();
+            let ask = || said(self.sys.run_said("camcontrol", &a, Duration::from_secs(90)));
+            let done = flush_scsi(ask, || self.stick_gone(), &mut |l| {
+                lines.push(l.to_string())
+            });
+            lines.iter().for_each(|l| self.log(l));
+            done
+        } else {
+            flush(&format!("/dev/{d}s4")).map_err(|e| e.to_string())
+        };
         match &done {
             Ok(true) => self.log("the stick has written out its own memory"),
             Ok(false) => self.log("the stick can't be told to write out its own memory"),
@@ -688,7 +787,7 @@ impl Pc for Real {
                 }
             }
         }
-        done.map_err(|e| e.to_string())
+        done
     }
 
     fn stick_gone(&self) -> bool {
@@ -1013,5 +1112,98 @@ mod tests {
         ] {
             assert_eq!(is_console(n), yes, "{n}");
         }
+    }
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::*;
+
+    fn sense(s: &str) -> Said {
+        said(Some((
+            1,
+            format!(
+                "camcontrol: error sending command\n(pass2:umass-sim0:0:0:0): SYNCHRONIZE CACHE(10). CDB: 35 00 00 00 00 00 00 00 00 00 \n(pass2:umass-sim0:0:0:0): CAM status: SCSI Status Error\n(pass2:umass-sim0:0:0:0): SCSI status: Check Condition\n(pass2:umass-sim0:0:0:0): SCSI sense: {s}\n"
+            ),
+        )))
+    }
+
+    const RESET: &str = "UNIT ATTENTION asc:29,0 (Power on, reset, or bus device reset occurred)";
+    const MEDIUM: &str = "MEDIUM ERROR asc:c,0 (Write error)";
+
+    #[test]
+    fn only_a_sure_answer_means_no_such_command() {
+        assert_eq!(said(Some((0, String::new()))), Said::Done);
+        assert_eq!(sense("RECOVERED ERROR asc:c,1 (Write error)"), Said::Done);
+        for s in [
+            "ILLEGAL REQUEST asc:20,0 (Invalid command operation code)",
+            "ILLEGAL REQUEST asc:24,0 (Invalid field in CDB)",
+        ] {
+            assert_eq!(sense(s), Said::NoCommand);
+            assert!(matches!(
+                sense(&format!("Deferred error: {s}")),
+                Said::Error(_)
+            ));
+        }
+        for s in [
+            MEDIUM,
+            "HARDWARE ERROR asc:44,0 (Internal target failure)",
+            "DATA PROTECT asc:27,0 (Write protected)",
+            "ILLEGAL REQUEST asc:21,0 (Logical block address out of range)",
+            "Deferred error: UNIT ATTENTION asc:29,0 (Power on)",
+            "something new",
+        ] {
+            assert!(matches!(sense(s), Said::Error(_)), "{s}");
+        }
+        assert_eq!(
+            sense(MEDIUM),
+            Said::Error("medium error asc:c,0 (Write error)".into())
+        );
+        assert_eq!(
+            sense(&format!("Deferred error: {MEDIUM}")),
+            Said::Error("an earlier command: medium error asc:c,0 (Write error)".into())
+        );
+        for s in [
+            RESET,
+            "NOT READY asc:4,1 (x)",
+            "ABORTED COMMAND asc:0,6 (x)",
+        ] {
+            assert!(matches!(sense(s), Said::Passing(_)), "{s}");
+        }
+        assert_eq!(said(None), Said::Passing("no answer".into()));
+        let busy = "(pass2:umass-sim0:0:0:0): CAM status: Command timeout\n";
+        assert_eq!(
+            said(Some((1, busy.into()))),
+            Said::Passing("command timeout".into())
+        );
+    }
+
+    /// What ANSWERS come to (the last one again and again), and how often it asked.
+    fn flushed(answers: &[&str], gone: bool) -> (R<bool>, usize) {
+        let mut n = 0;
+        let ask = || {
+            n += 1;
+            match answers[(n - 1).min(answers.len() - 1)] {
+                "" => Said::Done,
+                s => sense(s),
+            }
+        };
+        let r = flush_scsi(ask, || gone, &mut |_| {});
+        (r, n)
+    }
+
+    #[test]
+    fn a_good_answer_never_wipes_out_an_error() {
+        assert_eq!(flushed(&[""], false), (Ok(true), 1));
+        let (r, n) = flushed(&[MEDIUM, ""], false);
+        assert!(r.is_err() && n == 1);
+        let (r, n) = flushed(&[RESET, MEDIUM, ""], false);
+        assert!(r.unwrap_err().starts_with("medium error") && n == 2);
+        // What passes is asked again, five times in all.
+        assert_eq!(flushed(&[RESET, RESET, ""], false), (Ok(true), 3));
+        let (r, n) = flushed(&[RESET], false);
+        assert!(r.unwrap_err().starts_with("unit attention") && n == 5);
+        let (r, n) = flushed(&[RESET, ""], true);
+        assert!(r.is_err() && n == 1);
     }
 }

@@ -274,14 +274,18 @@ trait Pc {
     fn look_ends(&mut self) -> Result<(), String>;
     /// The first write: partition 4 made or taken over, and mounted.
     fn carry_out(&mut self) -> Result<(), String>;
-    /// Unmounted and mounted again.
-    fn reopen(&mut self) -> Result<(), String>;
+    /// Unmounted, until `put_on`.
+    fn take_off(&mut self) -> Result<(), String>;
+    fn put_on(&mut self) -> Result<(), String>;
     fn free(&mut self) -> Option<Free>;
     fn close_stick(&mut self) -> Result<(), String>;
-    /// After it: what the stick has still in its own memory, written.  False:
-    /// it is no fault of the backup that the stick can't be told to.
+    /// While it is unmounted: what the stick has still in its own memory,
+    /// written.  False: the stick says for sure that it has no command for
+    /// it, which is no fault of the backup.  Any other answer is an error, and
+    /// so is one that a later good answer follows: a stick that lost data may
+    /// say so only once.
     fn flush(&mut self) -> Result<bool, String>;
-    /// Whether the stick was pulled out; put back since `close_stick` or not.
+    /// Whether the stick was pulled out; put back since `take_off` or not.
     fn stick_gone(&self) -> bool;
     /// Where partition 4 is mounted.
     fn top(&self) -> PathBuf;
@@ -305,6 +309,7 @@ trait Pc {
 
 /// How long a stick that can't say when it has written everything gets for it.
 const WAIT_S: u64 = 10;
+const NOT_SAID: &str = "the stick didn't say that it has all that was written to it";
 
 // ---- how it ends -----------------------------------------------------------
 
@@ -481,6 +486,8 @@ struct Run<'a> {
     notes: Vec<String>,
     /// The result says already that the stick was pulled out.
     told_gone: bool,
+    /// The stick says that it can't write out its own memory when told to.
+    mute: bool,
 }
 
 /// The whole run on PC: everything is closed when it returns.
@@ -498,6 +505,7 @@ fn run(pc: &mut dyn Pc, o: &Opts) -> End {
         warnings: Vec::new(),
         notes: Vec::new(),
         told_gone: false,
+        mute: false,
     };
     let end = r
         .before()
@@ -1629,7 +1637,21 @@ impl Run<'_> {
     /// The read-back: from the stick, not from memory (W3).
     fn check(&mut self, repo: &Path, first: &str, json: &str) -> R<()> {
         self.pc.say("Checking the backup: taking the stick's partition off and on again, so that everything is read from the stick");
-        self.pc.reopen()?;
+        self.pc.take_off()?;
+        // Only what the stick has confirmed is read back, and marked after it.
+        let flushed = self.pc.flush();
+        if flushed == Ok(false) {
+            // (Time to write it: the check then reads less from its memory.)
+            self.mute = true;
+            self.pc.wait(WAIT_S);
+        }
+        // (For the log too, where it failed.)
+        let on = self.pc.put_on();
+        if on.is_err() {
+            self.logs = None;
+        }
+        flushed.map_err(|e| format!("{NOT_SAID} ({e}).  {}", self.advice()))?;
+        on?;
         self.go_on()?;
         let a = words("--json-progress --progress-interval 5s check --read-data");
         let ran = self.pc.rustic(repo, &a, Show::Yes);
@@ -1829,13 +1851,15 @@ impl Run<'_> {
             return end;
         }
         let good = matches!(end, End::Pass | End::Partial);
+        let was = self.mute;
         let flushed = self.pc.flush();
+        self.mute = flushed == Ok(false);
         let mut error = String::new();
         if let Err(e) = &flushed {
             self.pc.log(&format!("the stick's own memory: {e}"));
             error = format!(" ({e})");
         }
-        if flushed == Ok(false) && good && !self.pc.stick_gone() {
+        if self.mute && (good || self.marked) && !self.pc.stick_gone() {
             self.pc.say(&format!("This stick can't confirm that it has everything: waiting {WAIT_S} seconds for it."));
             self.pc.wait(WAIT_S);
         }
@@ -1843,31 +1867,46 @@ impl Run<'_> {
             error.clear();
             "the stick was taken out before it said that it has all that was written to it"
         } else if flushed.is_err() {
-            "the stick didn't say that it has all that was written to it"
+            NOT_SAID
         } else {
-            if flushed == Ok(false) {
-                // (Nor has it confirmed the mark, where something failed after that.)
-                self.marked = false;
+            if self.mute && (good || self.marked) {
                 self.notes.push(format!("This stick can't confirm that it has everything.  This run waited {WAIT_S} seconds for it at the end."));
+            }
+            if self.mute != was {
+                self.result_again(&end);
             }
             return end;
         };
         self.marked = false;
-        let why =
-            format!("{why}{error}.  Put it back in, start the PC from it, and back up again");
+        let why = format!("{why}{error}.  {}", self.advice());
         let end = End::Fail(match end {
+            // (It did say so before the read-back.)
+            End::Fail(w) if w.starts_with(NOT_SAID) && why.starts_with(NOT_SAID) => w,
             // (A command to type stays a line of its own.)
             End::Fail(w) if w.contains('\n') => format!("{w}\nAnd then {why}."),
             End::Fail(w) => format!("{}.  And then {why}", bare(&w)),
             _ => why,
         });
-        // (The log has the other result until here, and the one on the stick
-        // keeps it: the one in memory is named.)
+        self.result_again(&end);
+        end
+    }
+
+    /// (The log has the other result until here, and the one on the stick
+    /// keeps it: the one in memory is named.)
+    fn result_again(&mut self, end: &End) {
         self.logs = None;
-        for l in self.result_lines(&end) {
+        for l in self.result_lines(end) {
             self.pc.log(&l);
         }
-        end
+    }
+
+    /// What to do about a stick that didn't confirm what it was given.
+    fn advice(&self) -> &'static str {
+        if self.pc.stick_gone() {
+            "Put it back in, start the PC from it, and back up again"
+        } else {
+            "Try again, and use another stick if it happens again"
+        }
     }
 
     fn result_lines(&self, end: &End) -> Vec<String> {
@@ -1894,6 +1933,10 @@ impl Run<'_> {
             End::Refused(w) => {
                 t.extend(said(w, &|w| format!("STOPPED: {w}.")));
                 t.push("Nothing was written: the stick and this PC's disks are as they were.".into());
+            }
+            End::Fail(w) if self.marked && self.mute => {
+                t.push(format!("RESULT: FAIL, after the backup was read back and marked as checked.  What failed: {}.", bare(w)));
+                t.push("Nothing was written to this PC's disks.".into());
             }
             End::Fail(w) if self.marked => {
                 t.push(format!("RESULT: FAIL, but the backup itself is good: it was read back from the stick, and is marked as checked.  What failed after it: {}.", bare(w)));
@@ -1924,8 +1967,8 @@ impl Run<'_> {
         }
         t.extend(self.warnings.iter().map(|w| format!("WARNING: {w}.")));
         t.extend(self.where_log());
+        t.extend(self.notes.iter().cloned());
         if matches!(end, End::Pass | End::Partial) {
-            t.extend(self.notes.iter().cloned());
             t.push("You can turn this PC off now, and then take the stick out.".into());
         }
         t

@@ -436,7 +436,8 @@ def grub_boot(both):
             out.append("vt.handoff=7 only on the " + ("source" if has[0] else "restored system"))
         for d in both:
             c = d["boot"]["cmdline"] = walk(d["boot"]["cmdline"], lambda s: re.sub(r"(^|\bBOOT_IMAGE=)\(hd\d+,", r"\1(hd*,", s))
-            c["words"] = [w for w in words(d) if w != "vt.handoff=7"]
+            # (The last word keeps an older dump's newline: judge.py's cmdline_newline goes by it.)
+            c["words"] = [w for w in c.get("words") or [] if str(w).strip() != "vt.handoff=7"]
             c["raw"] = str(c.get("raw")).replace(" vt.handoff=7", "")
     for k in ("boot_success", "boot_indeterminate"):
         out += drop(both, "boot", "grub", "grubenv", k)

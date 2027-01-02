@@ -507,6 +507,31 @@ class Boots(Compare):
         src["boot"]["grub"]["grubenv"]["saved_entry"] = "1"
         self.differs(src, dst, "boot.grub.grubenv.saved_entry")
 
+    def test_an_older_dumps_last_word(self):
+        """Before 2026-12-20 the last word kept /proc/cmdline's newline, and a bare
+        one (`ro`) wasn't picked into storage (ubuntu-24.04-20261116-133442)."""
+        line = "BOOT_IMAGE=/boot/vmlinuz-6.8.0-149-generic root=UUID=x ro"
+
+        def ran(line, old=False):
+            w = line.split()
+            storage = {k: v for k, _, v in (x.partition("=") for x in (w[:-1] if old else w)) if k in ("BOOT_IMAGE", "root", "ro", "rw")}
+            return {"raw": line, "words": w[:-1] + [w[-1] + "\n"] if old else w, "storage": storage}
+
+        def both(old, new):
+            src, dst = pair("ubuntu24-uefi")
+            src["boot"]["cmdline"], dst["boot"]["cmdline"] = old, new
+            return src, dst
+        self.assertNotIn("ro", ran(line, old=True)["storage"])
+        self.assertIn("filled in from the other dump: source boot.cmdline.storage.ro", self.same(*both(ran(line, old=True), ran(line))))
+        self.same(*both(ran(line, old=True), ran(line + " vt.handoff=7")), "GRUB's words for one boot: vt.handoff=7 only on the restored system")
+        # Another word is a difference, and so is a field missing with no newline to explain it.
+        self.differs(*both(ran(line, old=True), ran(line[:-2] + "rw")), "boot.cmdline.")
+        self.differs(*both(ran(line, old=True), ran(line[:-3])), "boot.cmdline.")
+        new = ran(line)
+        del new["storage"]["ro"]
+        self.differs(*both(new, ran(line)), "boot.cmdline.storage.ro")
+        self.differs(*both(ran(line, old=True), new | {"storage": {**new["storage"], "ro": "x"}}), "boot.cmdline.storage.ro")
+
     def test_a_swaps_priority(self):
         for p, q, same in ((-2, -1, True), (100, -1, False), (-2, 5, False), (10, 20, False)):
             src, dst = pair("ubuntu24-uefi")

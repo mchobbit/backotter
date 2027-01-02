@@ -99,7 +99,7 @@ class Split(stacks.LibBase):
 class Base(stacks.LibBase):
     FNS = ("left_text", "vol_size", "gaps_words", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
            "restore_whys", "excl_text", "listed", "rows_of", "show_confirm", "confirm_again", "confirm_main", "confirm_screen", "holt_kept", "choose", "why_in", "failed_words", "far_run", "time_words",
-           "how_long", "reopen", "part_held", "unconfirmed", "excl_bytes", "stopped", "stop_traps",
+           "how_long", "reopen", "release_store_mounts", "mount_p4", "part_held", "unconfirmed", "excl_bytes", "stopped", "stop_traps",
            "stick_gone", "stick_full", "no_metadata_room", "log_end", "log_to_ram", "why_fail", "result_lines", "finish")
     STATE = f"""PLAIN=yes ENDS=$$ OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=() LEFT_EMPTY=()
 SNAP_ID= SNAP_CHECKED=no PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=BKOBACKUP
@@ -780,6 +780,53 @@ for i in 1 2; do echo '{"message_type":"status","total_bytes":104857600,"bytes_d
             os.close(main)
             self.assertEqual(r.returncode, 143 if code == "kill" else code)
             self.assertIn(want, out.split("\r")[-2 if out.endswith("\r\n") else -1], out)
+
+    # Partition 4 to be mounted read-write, while the consoles look for backups.
+    MOUNTS = """P4=/dev/sdb4 BK={t}/bk PARTNO=4 WROTE=yes; trap finish EXIT; echo 0 >{t}/n; : >{t}/calls
+sleep() {{ echo "sleep" >>{t}/calls; [[ ! -e {t}/ends ]] || rm -f {t}/scan {t}/ends; }}
+findmnt() {{ [[ -e {t}/scan ]] && echo /run/bko-store/tty1/sdb4; }}
+umount() {{ echo "umount $*" >>{t}/calls; [[ -e {t}/busy ]] && {{ echo "target is busy"; return 32; }}; rm -f {t}/scan; }}
+part_held() {{ [[ -e {t}/scan || -e {t}/held ]]; }}
+mount() {{
+    echo "mount $*" >>{t}/calls; local n=$(<{t}/n); echo $((n + 1)) >{t}/n
+    [[ ! -e {t}/again ]] || {{ rm {t}/again; : >{t}/scan; }}       # a look that came in between
+    [[ ! -e {t}/scan && ! -e {t}/held && ! -e {t}/broken ]] || {{ echo "wrong fs type, bad option"; return 32; }}
+}}
+"""
+
+    def mount_p4(self, *there):
+        for x in "scan", "again", "busy", "ends", "held", "broken":
+            (self.t / x).unlink(missing_ok=True)
+        for x in there:
+            (self.t / x).touch()
+        r = self.go(self.MOUNTS.format(t=self.t) + "mount_p4; echo MOUNTED")
+        return r.stdout, (self.t / "calls").read_text().splitlines()
+
+    def test_a_consoles_look_for_backups_is_waited_for(self):
+        rw, off = "mount -t btrfs -o noatime /dev/sdb4 %s/bk" % self.t, "umount /run/bko-store/tty1/sdb4"
+        for there, calls in (((), [rw]), (("scan",), [off, rw]), (("again",), [rw, "sleep", off, rw]),
+                             # It still reads there, and ends.
+                             (("scan", "busy", "ends"), [off, "sleep", off, rw])):
+            out, got = self.mount_p4(*there)
+            self.assertIn("MOUNTED", out)
+            self.assertEqual(got, calls)
+        # Not for ever, and then it says what is the matter.
+        out, got = self.mount_p4("scan", "busy")
+        out = " ".join(out.split())
+        self.assertIn("/dev/sdb4 is in use at /run/bko-store/tty1/sdb4, where a look for backups mounted it: close what uses it", out)
+        self.assertEqual((got.count(off), got.count("sleep"), rw in got), (10, 9, False))
+
+    def test_another_holder_of_partition_4_is_left_alone(self):
+        out, got = self.mount_p4("held")
+        self.assertIn("the stick's partition 4 can't be mounted to write to it: another program or shell has it mounted or open.", " ".join(out.split()))
+        self.assertFalse([x for x in got if x.startswith("umount")])
+        self.assertLessEqual(got.count("sleep"), 5)
+        # A mount that fails for a reason of its own: mount's.
+        out, got = self.mount_p4("broken")
+        self.assertIn("mount failed (exit 32): wrong fs type, bad option", " ".join(out.split()))
+        self.assertLessEqual(got.count("sleep"), 2)
+        self.assertEqual(TEXT.count("    mount_p4\n"), 3, "after mkfs, at the start of the writes, and for the check")
+        self.assertEqual(TEXT.count('mount -t btrfs -o noatime "$P4" "$BK"'), 2, "in mount_p4 alone")
 
     def test_an_error_isnt_split_by_a_line_of_progress(self):
         # Two writes to the errors, and a line of output between them, as rustic-bko's threads do.

@@ -218,6 +218,12 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
   files it couldn't read) ends at `100% (6.5 GiB of 6.5 GiB)`, as how much
   there was to read was only counted before; one that failed or was stopped
   stays at the last line it had.  The check ends with its own count.
+- **Partition 4 is wanted by others too**: at the stick's start each console
+  looks for backups, and mounts partition 4 read-only for that.  The run takes
+  such a mount under `/run/bko-store` off, waits up to 10 seconds for one that
+  is still being read, and tries its own mount up to five times, a second
+  apart.  Any other holder is left alone.  Then it stops, and says that the
+  partition is in use, and where it is mounted if a console has it.
 - **A run that wrote nothing** ends `STOPPED: why.` and "Nothing was written",
   not `RESULT: FAIL`; its exit status is still 1.
 - **`RESULT: FAIL.`** is kept for a run that wrote to the stick, and says

@@ -295,15 +295,20 @@ raw_room() {
 # unmounted first.  An ext, XFS or F2FS there is mounted through a loop
 # device (bko-store's RO_OPTS), which holds the UUID the installed system's
 # fstab names, so one of the internal disks' is let go of too.  Any other
-# mount of DEV is left as it is.
+# mount of DEV is left as it is.  A look that still reads there (the consoles'
+# at the stick's start) gets 10 s to end.
 release_store_mounts() {
-    local t
+    local t i
     while read -r t; do
         t=$(printf '%b' "$t")
         [[ $t == /run/bko-store/* ]] || continue
         say "$1 is mounted at $t (bko-rescue's look for backups): unmounting it first"
-        umount "$t" 2>&1 | to_log
-        ! findmnt -rn --mountpoint "$t" >/dev/null || die "$1 is in use at $t: close what uses it (bko-rescue?), then run this again"
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            umount "$t" 2>&1 | to_log
+            findmnt -rn --mountpoint "$t" >/dev/null || break
+            [[ $i -lt 10 ]] || die "$1 is in use at $t, where a look for backups mounted it: close what uses it (bko-rescue, or a shell on another console), then run this again"
+            sleep 1
+        done
         rmdir "$t" 2>/dev/null
     done < <(for t in "$1" $(losetup -nO NAME -j "$1" 2>/dev/null); do findmnt -rno TARGET --source "$t" 2>/dev/null; done)
 }
@@ -1390,6 +1395,22 @@ except OSError as e:
 sys.exit(1)' "$1"
 }
 
+# mount_p4: partition 4, read-write.  Since this run let go of it, a console's
+# look for backups may have mounted it read-only, and then this mount fails:
+# that one is taken off and the mount tried again, for some seconds.  Nobody
+# else's mount is touched.
+mount_p4() {
+    local i
+    for i in 1 2 3 4 5; do
+        [[ $i -eq 1 ]] || sleep 1
+        release_store_mounts "$P4"
+        ! run mount -t btrfs -o noatime "$P4" "$BK" || return 0
+        [[ $i -lt 3 ]] || part_held "$P4" || break
+    done
+    ! part_held "$P4" || die "the stick's partition $PARTNO can't be mounted to write to it: another program or shell has it mounted or open.  Close that, or start the stick again, and try again"
+    die "$(failed_words mount -t btrfs -o noatime "$P4" "$BK")"
+}
+
 # reopen: partition 4 off and on again, so that what follows is read from the
 # stick, not from this PC's memory.  The log is in RAM meanwhile.
 reopen() {
@@ -1400,12 +1421,13 @@ reopen() {
     run umount "$BK" || die "the stick's partition $PARTNO can't be taken off: a program or a shell uses it"
     release_mnt "$BK"
     for i in 1 2 3 4 5 6 7 8 9 10 11; do
+        release_store_mounts "$P4"
         part_held "$P4" || break
         [[ $i -lt 11 ]] || die "a program still holds the stick's partition $PARTNO, so the check could read this PC's memory and not the stick.  Start the stick again, and try again"
         sleep 0.5
     done
     run blockdev --flushbufs "/dev/$STICK" || die "this PC's memory of the stick can't be emptied, so the check could read that and not the stick"
-    must mount -t btrfs -o noatime "$P4" "$BK"
+    mount_p4
     [[ $(json_get "$BK/$MARK" stick_id) == "$STICK_ID" ]] || die "$P4 changed under us"
     cp "$LOG" "$on" || die "can't write the log to the stick"
     LOG=$on ON_STICK=yes
@@ -2379,13 +2401,13 @@ if [[ $NEW_PART == yes || $HALF == nofs ]]; then
     WROTE=yes
     must mkfs.btrfs "${mkfs_opts[@]}" "$P4"
     udevadm settle
-    must mount -t btrfs -o noatime "$P4" "$BK"
+    mount_p4
     make_ours
 else
     step "mounting partition $PARTNO" "Mounting partition $PARTNO"
     must umount "$BK"
     WROTE=yes
-    must mount -t btrfs -o noatime "$P4" "$BK"
+    mount_p4
     if [[ $HALF == empty ]]; then
         [[ -z $(ls -A "$BK") ]] || die "$P4 changed under us"
         make_ours

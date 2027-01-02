@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q49 of docs/design/stick-backup.md.
+"""Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q50 of docs/design/stick-backup.md.
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
                             [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed [--keep-max GIB]]
@@ -207,6 +207,8 @@ opens them read-only on the stick again:
       written; with --leave-out PARTIAL; restored as Q40's are, it is there again, empty
   Q49 a ZFS dataset that fstab mounts something over: void-zbm with one at /boot/efi/data,
       below the EFI partition (HIDDEN_SET): PARTIAL for it alone (not restored)
+  Q50 openSUSE's @ with one more file than its installer leaves there: leap16 (Q35 and Q40:
+      PASS as it is, @ named as no fault): PARTIAL for it (not restored)
   Q43r Q43's backup restored as Q40's are (rt_restore, on a 64 GiB stick, rt-stick0),
       onto blank disks of the guest's and a blank second disk of the same size and serial:
       each rawvg LV (RAW_HASH: sha256, size) as the preparing boot hashed it on the
@@ -258,7 +260,7 @@ GiB, in Q10 (2026-12-06), so run it under `cmp-run.sh --reserve 17 8`
 (docs/design/stick-backup.md, "RAM disk").  A run of only the cases that use
 neither (each base is made only for the cases that use it) needs less:
 Q21,Q22 peaked at 10.0 GiB and Q23,Q24 at 2.9 GiB (2026-12-06).  The stacks
-cases (Q5, Q35-Q49) hold one guest's files at a time, and in Q40 and Q41 one
+cases (Q5, Q35-Q50) hold one guest's files at a time, and in Q40 and Q41 one
 backup and one restore of it at most: a restore's disks go when it ends, a
 backup's after its last restore (N5).  Each guest's peak is logged when it
 ends ("WORK_DIR's peak since the mark").  Measured with the bases and nothing
@@ -561,12 +563,12 @@ Q40_PEAK_GIB = {
 # holds Q43's (Q44's) backup and its restore at once, Q42's 10.0 (the same guest's backup
 # and restore) and the two 512 MiB second disks; Q45 8.5: Q40's ubuntu26-zfs and its
 # volume's 64 MiB; Q46 7.0: Q40's void-zbm-enc; Q47 7.1, Q48 6.5:
-# Q40's fedora44 and rocky10-lvm with a little more; Q49 5.0: a guess; Q21,Q22 10.0
+# Q40's fedora44 and rocky10-lvm with a little more; Q49 5.0: a guess; Q50 5.0: Q35's leap16; Q21,Q22 10.0
 # and Q23,Q24 2.9 (2026-12-06).  Any other case: a full run's 15.3 (in Q10, 2026-12-06), the
 # figure the full run's `--reserve 17 8` came from.
 CASE_PEAK_GIB = {"Q5": 6.0, "Q35": 6.0, "Q36": 4.4, "Q37": 4.4, "Q38": 4.4, "Q39": 4.4, "Q41": 13.8,
                  "Q42": 10.0, "Q43": 7.0, "Q44": 7.0, "Q43r": 10.5, "Q44r": 10.5, "Q45": 8.5, "Q46": 7.0,
-                 "Q47": 7.1, "Q48": 6.5, "Q49": 5.0,
+                 "Q47": 7.1, "Q48": 6.5, "Q49": 5.0, "Q50": 5.0,
                  "Q21": 10.0, "Q22": 10.0, "Q23": 2.9, "Q24": 2.9}
 OTHER_PEAK_GIB = 15.3
 # Cases of several parts (guests, or Q41's drops) that free each part as it ends: with
@@ -1093,7 +1095,7 @@ def main() -> int:
     ap.add_argument("--old-img", help="an image from before the two-stick fix (no live-media=), for Q17")
     ap.add_argument("--holt", help="a bko-holt for the stick, in place of the image's")
     ap.add_argument("--vms", default=os.path.join(os.path.expanduser("~"), "backotter-work", "vms"),
-                    help="the guests' directories, for Q35-Q38 and Q40-Q49 (default ~/backotter-work/vms)")
+                    help="the guests' directories, for Q35-Q38 and Q40-Q50 (default ~/backotter-work/vms)")
     ap.add_argument("--stack-guests", help="Q35's guests, comma-separated (default: every one in STACKS)")
     ap.add_argument("--roundtrip-guests", help="Q40's guests, comma-separated (default: every one in ROUNDTRIP)")
     ap.add_argument("--save-repos", help="after each PASS or PARTIAL of Q5 and Q35-Q37, copy the machine folder "
@@ -1268,7 +1270,7 @@ def main() -> int:
         q5(a, res)
         jan.done(("Q5",), "q5-*.qcow2")
     for c, fn in (("Q35", q35), ("Q36", q36), ("Q37", q37), ("Q38", q38), ("Q39", q39), ("Q40", q40), ("Q41", q41),
-                  ("Q42", q42), ("Q45", q45), ("Q46", q46), ("Q47", q47), ("Q48", q48), ("Q49", q49)):
+                  ("Q42", q42), ("Q45", q45), ("Q46", q46), ("Q47", q47), ("Q48", q48), ("Q49", q49), ("Q50", q50)):
         if case(c):
             fn(a, res)
             jan.done((c,), f"{c.lower()}-*.qcow2", f"{c.lower()}-*.raw", f"{c.lower()}-*.fd")
@@ -2948,11 +2950,13 @@ STACKS = (("ubuntu26-luks", ()), ("alpine324-luks", ()), ("rocky10-lvm", ()), ("
           ("vanilla3", ("abroot_init",)), ("solus49", ("esp_cbm",)), ("proxmox9", ("esp_copy",)),
           (GPTAUTO_GUEST, ("esp_gpt_auto",)))
 STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42", "Q43", "Q44", "Q45", "Q46", "Q47",
-               "Q48", "Q49")
-# Those of STACKS with what no backup has, a ZFS volume's content, ABRoot's other root or a
-# btrfs subvolume that nothing mounts (openSUSE's installer leaves a file of snapper's in @):
-# theirs is PARTIAL (the user, 2027-01-02).
-LACKING_GUESTS = ("proxmox9", "vanilla3", "leap16")
+               "Q48", "Q49", "Q50")
+# Those of STACKS with what no backup has, a ZFS volume's content or ABRoot's other root: theirs
+# is PARTIAL (the user, 2027-01-02).
+LACKING_GUESTS = ("proxmox9", "vanilla3")
+# Those in whose @, which nothing mounts, the installer left a file of snapper's: no fault
+# (the user, 2027-01-02).
+OPENSUSE = ("leap16", "tumbleweed")
 _SPIKE = None
 
 
@@ -3456,7 +3460,11 @@ def q35(a: argparse.Namespace, res: Results) -> None:
     want = dict(STACKS)
     for g in (a.stack_guests.split(",") if a.stack_guests else [g for g, _ in STACKS]):
         m = JANITOR.mark("Q35")
-        stack_run(a, res, "Q35", g, want_extra=want.get(g, ()), expect="PARTIAL" if g in LACKING_GUESTS else "PASS")
+        facts, out = stack_run(a, res, "Q35", g, want_extra=want.get(g, ()), expect="PARTIAL" if g in LACKING_GUESTS else "PASS")
+        if g in OPENSUSE:
+            res.check("Q35", re.search(r"^Never saved, and that is no fault:\n(  .*\n)*  @ \(subvolume\): this PC doesn't mount it: it holds only "
+                                       r"etc/snapper/configs/root, and the running system has its own copy of that file\n", out, re.M) is not None
+                      and not lack_tags(facts), f"{g}: @ is named as no fault, and not tagged ({lack_tags(facts)})")
         JANITOR.done(("Q35",), f"q35-{g}-*.qcow2", since=m)
 
 
@@ -4864,6 +4872,29 @@ def q49(a: argparse.Namespace, res: Results) -> None:
               f"{g}: the confirm screen names the dataset, and it alone")
     res.check(case, re.search(r"but it lacks:" + lack, out) is not None, f"{g}: the result names it")
     res.check(case, lack_tags(facts) == [f"excluded:{ds}"], f"{g}: tagged {lack_tags(facts)}")
+
+
+# Q50: one more file in @, beside snapper's.
+ONE_MORE = r"""set -e
+udevadm settle
+mkdir -p /run/q50
+mount -o subvolid=5 "$(blkid -t TYPE=btrfs -o device | head -n 1)" /run/q50
+echo more >/run/q50/@/etc/snapper/more
+umount /run/q50
+echo "one more in"
+"""
+
+
+def q50(a: argparse.Namespace, res: Results) -> None:
+    """Q50: leap16 with one more file in @ (ONE_MORE): the backup is PARTIAL for it alone."""
+    case, g = "Q50", "leap16"
+    facts, out = stack_run(a, res, case, g, expect="PARTIAL", stick_base=rt_stick0(a),
+                           prep=lambda b: prep_boot(a, res, case, g, b, ONE_MORE, "one more in", cut=False))
+    lack = r"\n  the btrfs subvolume @: this PC doesn't mount it: its files aren't saved, and a restore makes it again, empty\n"
+    res.check(case, re.search(r"NOT saved, so this backup will be PARTIAL:" + lack + r"\n", out) is not None,
+              f"{g}: the confirm screen names @, and it alone")
+    res.check(case, re.search(r"but it lacks:" + lack, out) is not None, f"{g}: the result names it")
+    res.check(case, lack_tags(facts) == ["excluded:@"], f"{g}: tagged {lack_tags(facts)}")
 
 
 # Q43, Q44: a volume group on the second disk, BKOS1D9, that nothing of the guest's knows.

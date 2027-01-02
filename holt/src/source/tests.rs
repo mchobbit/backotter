@@ -654,15 +654,16 @@ impl Host for Fake {
     /// (A name of `content` that ends in a slash is an empty directory.)
     fn has_files(&self, path: &str, except: &[String]) -> Option<bool> {
         let path = &as_mounted(path);
-        if self.unlisted(path) || self.closed.contains(path) {
+        if self.unlisted(path) {
             return None;
         }
         let (files, rel) = self.in_mount(path)?;
         let dir = if rel.is_empty() { rel } else { format!("{rel}/") };
         let below: Vec<&str> = except.iter().filter_map(|e| e.strip_prefix(&format!("{path}/"))).collect();
-        let apart = |k: &str| below.iter().any(|e| k.starts_with(&format!("{e}/")));
+        let apart = |k: &str| below.iter().any(|e| k == *e || k.starts_with(&format!("{e}/")));
         let mut inside = files.keys().filter_map(|k| k.strip_prefix(&dir));
-        Some(inside.any(|k| !k.is_empty() && !k.ends_with('/') && !apart(k)))
+        let found = inside.any(|k| !k.is_empty() && !k.ends_with('/') && !apart(k));
+        (found || !self.closed.contains(path)).then_some(found)
     }
 
     fn mkdir(&self, path: &str) -> Result<(), String> {
@@ -4178,6 +4179,59 @@ fn a_subvolume_that_nothing_mounts_is_a_lack_if_it_may_hold_files() {
     }
 }
 
+/// openSUSE's @ (the user, 2027-01-02): no lack, if all that it holds beside
+/// the running system is snapper's file, which that system has too.
+#[test]
+fn opensuses_unused_snapper_file_is_no_lack() {
+    const LEFT: &str = "@/etc/snapper/configs/root";
+    const OWN: &str = "@/.snapshots/1/snapshot/etc/snapper/configs/root";
+    const ALONE: &str = "@: this PC doesn't mount it: it holds only etc/snapper/configs/root, and the running system has its own copy of that file";
+    const LACK: &str = "LACK @: this PC doesn't mount it: its files aren't saved";
+    let top = format!("{WORK}/top-FS1");
+    let fstab = "UUID=FS1 / btrfs subvol=@/.snapshots/1/snapshot 0 0\nUUID=BOOT /boot ext4 defaults 1 2\nUUID=FS1 /home btrfs subvol=@/home 0 0\n";
+    for (what, files, want) in [
+        ("as installed", &[LEFT, OWN][..], ALONE),
+        ("one more file", &[LEFT, OWN, "@/etc/fstab"], LACK),
+        ("another file", &[OWN, "@/etc/snapper/configs/home"], LACK),
+        ("a file in a folder of its name", &[OWN, "@/etc/snapper/configs/root/x"], LACK),
+        ("no copy in the running system", &[LEFT], LACK),
+        ("a link", &[LEFT, OWN], LACK),
+        ("a link in the running system", &[LEFT, OWN], LACK),
+        ("a folder that can't be read", &[LEFT, OWN], LACK),
+        ("the running system is beside it", &[LEFT, "sys/etc/snapper/configs/root"], LACK),
+    ] {
+        let beside = what == "the running system is beside it";
+        let (root, fstab) = if beside {
+            ("sys", fstab.replace("@/.snapshots/1/snapshot", "sys"))
+        } else {
+            ("@/.snapshots/1/snapshot", fstab.to_string())
+        };
+        let list = format!("ID 256 gen 9 top level 5 parent_uuid - path @\nID 257 gen 9 top level 256 parent_uuid - path @/home\nID 258 gen 9 top level 256 parent_uuid - path {root}\n");
+        let mut f = btrfs_fake(0).text(&["btrfs", "subvolume", "list", "-qR", &top], &list);
+        f.content.remove("/dev/vda2");
+        f.subvol_ids.clear();
+        f.subvol_ids.insert(258, root.into());
+        let at = |p: &str| format!("{root}/{p}");
+        let (tab, release, boot, home) = (at("etc/fstab"), at("etc/os-release"), at("boot/"), at("home/"));
+        let mut all = vec![(tab.as_str(), fstab.as_str()), (release.as_str(), "ID=opensuse-leap\n"), (boot.as_str(), ""), (home.as_str(), ""), ("@/home/m/x", "")];
+        all.extend(files.iter().map(|p| (*p, "")));
+        let mut f = f
+            .text(&["btrfs", "inspect-internal", "rootid", ALT], "258\n")
+            .content("/dev/vda2", &all);
+        if what == "a link" {
+            f.links.insert(format!("{top}/{LEFT}"), "/nowhere".into());
+        } else if what == "a link in the running system" {
+            f.links.insert(format!("{ALT}/etc/snapper/configs/root"), "/nowhere".into());
+        } else if what == "a folder that can't be read" {
+            f.closed.insert(format!("{top}/@"));
+        }
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(subvolume_rows(&v), [want], "{what}");
+        assert_eq!(super::close(&f, STATE).0, 0);
+    }
+}
+
 /// One that can't be looked into may hold files.
 #[test]
 fn a_subvolume_that_cant_be_looked_into_is_a_lack() {
@@ -4465,6 +4519,12 @@ fn directories_alone_are_no_files() {
     std::fs::write(p.join("data/a/f"), "").unwrap();
     let apart = |dir: &str| h.has_files(p.to_str().unwrap(), &[p.join(dir).to_str().unwrap().to_string()]);
     assert_eq!((apart("data/a"), apart("srv")), (Some(false), Some(true)));
+    assert_eq!((apart("data/a/f"), apart("data/a/g")), (Some(false), Some(true)));
+    let regular = |name: &str| h.is_real_file(t.join(name).to_str().unwrap());
+    assert_eq!(
+        ["deep/data/a/b/f", "link/data/a/l", "fifo/data/p", "dirs/data", "none"].map(regular),
+        [true, false, false, false, false]
+    );
     let p = top("closed");
     std::fs::set_permissions(p.join("data/a"), PermissionsExt::from_mode(0o000)).unwrap();
     if std::fs::read_dir(p.join("data/a")).is_err() {

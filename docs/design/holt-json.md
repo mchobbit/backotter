@@ -1909,7 +1909,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `id` and its filesystem's UUID, `fs`;
   since 2027-01 also `snapshot`, true where it is certainly one; `holds_files`
   for the others, as a dataset's; and `partial`, true but for a snapshot, for
-  one without files and where nothing of its filesystem is mounted), `dataset`
+  one without files, for openSUSE's `@` with its installer's one file in it
+  (stick-backup.md), and where nothing of its filesystem is mounted), `dataset`
   (each that nothing mounted: canmount off or noauto, mountpoint `none`,
   or `legacy` with no fstab line; and, since 2027-01, one in `mounts` that a
   line of fstab is mounted over; `holds_files` true, false (folders alone

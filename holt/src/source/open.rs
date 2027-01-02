@@ -206,6 +206,10 @@ pub struct Root {
     pub deepin: bool,
 }
 
+/// Snapper's settings for `/`, in a root: openSUSE's installer leaves one in
+/// `@`, which nothing mounts.
+const LEFT_BY_SNAPPER: &str = "etc/snapper/configs/root";
+
 /// A dataset mounted before a line of fstab that hides its files.
 #[derive(Debug, Clone)]
 struct HiddenSet {
@@ -5698,12 +5702,29 @@ impl<'a> Opener<'a> {
                 && f.top.as_ref().is_some_and(read_only)
     }
 
+    /// Whether all that the subvolume S of F, at AT, holds beside ALL, F's
+    /// subvolumes, is the file `LEFT_BY_SNAPPER`, with the installed system's
+    /// root inside S and a file of its own there.
+    fn holds_snappers_alone(&self, f: &BtrfsFs, s: &parse::Subvol, at: &str, all: &[String]) -> bool {
+        let root_inside = self.mounted.as_ref().is_some_and(|r| {
+            matches!(&r.at, RootAt::Btrfs { uuid, path, .. }
+                if *uuid == f.uuid && path.starts_with(&format!("{}/", s.path)))
+        });
+        let left = format!("{at}/{LEFT_BY_SNAPPER}");
+        let but_that: Vec<String> = all.iter().chain([&left]).cloned().collect();
+        root_inside
+            && self.h.is_real_file(&left)
+            && self.h.is_real_file(&format!("{}/{LEFT_BY_SNAPPER}", self.o.altroot))
+            && self.h.has_files(at, &but_that) == Some(false)
+    }
+
     /// The row of `unmounted` for the subvolume S of F, which nothing mounts, or
     /// which the mount at OVER hides.  MOUNTED: those of F that are mounted.
     /// A backup without its files lacks something (the user, 2027-01-02,
     /// instead of only listing it, 2026-12-08), if anything of F is saved (else
     /// `coverage` speaks for it): not without a snapshot, nor one that is known
-    /// to hold no files, whatever the subvolumes in it do: each has its own row.
+    /// to hold no files, whatever the subvolumes in it do: each has its own row;
+    /// nor openSUSE's `@` (`holds_snappers_alone`).
     fn unmounted_subvolume(
         &self,
         f: &BtrfsFs,
@@ -5723,12 +5744,21 @@ impl<'a> Opener<'a> {
                 .set("partial", false)
                 .build();
         }
-        let files = f.top.as_ref().and_then(|top| {
+        let looked = f.top.as_ref().map(|top| {
             let at = |s: &parse::Subvol| format!("{top}/{}", s.path);
             let all: Vec<String> = f.subvols.iter().map(at).collect();
-            self.h.has_files(&at(s), &all)
+            let files = self.h.has_files(&at(s), &all);
+            // DECISION(opensuse-unused-snapper-file): openSUSE's installer leaves a settings file of
+            // snapper's in @, which the system in @/.snapshots/N/snapshot has its own copy of. It alone
+            // is no fault. Alternative: PARTIAL after every backup. User, 2027-01-02.
+            let snappers = files == Some(true) && self.holds_snappers_alone(f, s, &at(s), &all);
+            (files, snappers)
         });
+        let (files, snappers) = looked.unwrap_or_default();
         let says = match files {
+            Some(true) if snappers => &format!(
+                "it holds only {LEFT_BY_SNAPPER}, and the running system has its own copy of that file"
+            ),
             Some(true) => "its files aren't saved",
             Some(false) => "it holds no files",
             None => "it can't be looked into, and isn't saved",
@@ -5739,7 +5769,7 @@ impl<'a> Opener<'a> {
         row.set("snapshot", false)
             .set("holds_files", files)
             .set("why", format!("{at}: {says}"))
-            .set("partial", !mounted.is_empty() && files != Some(false))
+            .set("partial", !mounted.is_empty() && files != Some(false) && !snappers)
             .build()
     }
 

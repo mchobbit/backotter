@@ -81,6 +81,10 @@ pub trait Host {
     fn lexists(&self, path: &str) -> bool;
     /// Whether PATH is a directory and no symbolic link.
     fn is_real_dir(&self, path: &str) -> bool;
+    /// Whether PATH is a regular file and no symbolic link.
+    fn is_real_file(&self, path: &str) -> bool {
+        self.lexists(path) && self.readlink(path).is_none() && !self.is_real_dir(path)
+    }
     /// What the symbolic link PATH says, when it is one.
     fn readlink(&self, path: &str) -> Option<String>;
     /// PATH with every link resolved (a device's /dev path).
@@ -95,8 +99,9 @@ pub trait Host {
     }
     /// Whether directory PATH, the top of a file system or btrfs subvolume,
     /// has anything but directories in it, at any depth of it; None when that
-    /// can't be told, as one of them can't be read.  Not in those at EXCEPT,
-    /// which another file system or subvolume is in.
+    /// can't be told, as one of them can't be read.  What is at EXCEPT isn't
+    /// looked at: a directory that another file system or subvolume is in, or a
+    /// file.
     fn has_files(&self, path: &str, except: &[String]) -> Option<bool> {
         let _ = except;
         self.empty(path).map(|empty| !empty)
@@ -278,6 +283,10 @@ impl Host for RealHost {
         std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
     }
 
+    fn is_real_file(&self, path: &str) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+    }
+
     fn readlink(&self, path: &str) -> Option<String> {
         std::fs::read_link(path)
             .ok()
@@ -330,12 +339,12 @@ impl Host for RealHost {
                 if kind.is_dir() && dir == top && entry.file_name() == ".zfs" {
                     continue;
                 }
-                if !kind.is_dir() {
-                    return Some(true);
-                }
                 let inside = entry.path();
                 if except.iter().any(|e| Path::new(e) == inside) {
                     continue;
+                }
+                if !kind.is_dir() {
+                    return Some(true);
                 }
                 if device(&inside) == Some(here) {
                     dirs.push(inside);

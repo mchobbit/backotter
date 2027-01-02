@@ -1904,10 +1904,14 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   left out and named in `stale`), `{"kind": "zfs", "name", "health",
   "vdevs"}`.
   Open goes on; the caller warns.
-- `unmounted`: what isn't backed up (D8): `subvolume` (btrfs subvolumes
-  outside the mounted trees: snapshots, other roots), `dataset`
+- `unmounted`: what isn't backed up (D8): `subvolume` (a btrfs subvolume
+  outside the mounted trees, with its `id` and its filesystem's UUID, `fs`;
+  since 2027-01 also `snapshot`, true where it is certainly one; `holds_files`
+  for the others, as a dataset's; and `partial`, true but for a snapshot, for
+  one without files and where nothing of its filesystem is mounted), `dataset`
   (each that nothing mounted: canmount off or noauto, mountpoint `none`,
-  or `legacy` with no fstab line; `holds_files` true, false (folders alone
+  or `legacy` with no fstab line; and, since 2027-01, one in `mounts` that a
+  line of fstab is mounted over; `holds_files` true, false (folders alone
   are no files), or null when it couldn't be looked into; `partial`, since 2027-01, true but for false
   there; `size_bytes`; with `boot_environment`, that one's name, one of a
   boot environment whose own files are saved, which is listed only where

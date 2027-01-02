@@ -645,6 +645,17 @@ pub struct Subvol {
     pub path: String,
 }
 
+impl Subvol {
+    /// Whether it lies where Timeshift, snapper or Nobara's updater keep their
+    /// snapshots: writable ones too, and a system that one took the place of.
+    pub fn in_snapshots_place(&self) -> bool {
+        crate::load::shared::timeshift_name(&self.path).is_some()
+            || crate::load::shared::is_snappers(&self.path)
+            || crate::load::commands::nobara_job_path(&self.path)
+                .is_some_and(|(_, name)| matches!(name, "saved" | "root" | "displaced"))
+    }
+}
+
 /// `btrfs subvolume list -q TOP`, lines like
 /// `ID 256 gen 12 top level 5 parent_uuid - path @`.
 pub fn subvol_list(text: &str) -> Vec<Subvol> {

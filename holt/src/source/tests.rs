@@ -91,6 +91,8 @@ struct Fake {
     /// Files that are there and can't be read, and directories that can't be
     /// listed (by path, or by the source mounted there): why.
     bad: BTreeMap<String, String>,
+    /// Directories with one somewhere below that can't be listed (`has_files`).
+    closed: BTreeSet<String>,
 }
 
 fn key(argv: &[&str]) -> String {
@@ -642,12 +644,17 @@ impl Host for Fake {
     }
 
     /// (A name of `content` that ends in a slash is an empty directory.)
-    fn has_files(&self, path: &str) -> Option<bool> {
-        if self.unlisted(path) {
+    fn has_files(&self, path: &str, except: &[String]) -> Option<bool> {
+        let path = &as_mounted(path);
+        if self.unlisted(path) || self.closed.contains(path) {
             return None;
         }
         let (files, rel) = self.in_mount(path)?;
-        Some(files.keys().any(|k| k.starts_with(&rel) && !k.ends_with('/')))
+        let dir = if rel.is_empty() { rel } else { format!("{rel}/") };
+        let below: Vec<&str> = except.iter().filter_map(|e| e.strip_prefix(&format!("{path}/"))).collect();
+        let apart = |k: &str| below.iter().any(|e| k.starts_with(&format!("{e}/")));
+        let mut inside = files.keys().filter_map(|k| k.strip_prefix(&dir));
+        Some(inside.any(|k| !k.is_empty() && !k.ends_with('/') && !apart(k)))
     }
 
     fn mkdir(&self, path: &str) -> Result<(), String> {
@@ -4084,6 +4091,80 @@ fn btrfs_subvolumes_mount_by_fstab_and_unmounted_ones_are_named() {
     );
 }
 
+/// The rows of V's `unmounted` for btrfs subvolumes, one line each.
+fn subvolume_rows(v: &Value) -> Vec<String> {
+    let un = v.get_arr("unmounted").unwrap().iter();
+    un.filter(|u| u.get_str("kind") == Some("subvolume"))
+        .map(|u| {
+            let lack = if u.get_bool("partial").unwrap() { "LACK " } else { "" };
+            format!("{lack}{}: {}", u.get_str("name").unwrap(), u.get_str("why").unwrap())
+        })
+        .collect()
+}
+
+/// The user, 2027-01-02: a subvolume that nothing mounts is a lack, unless it
+/// is known to hold no files, or is certainly a snapshot.
+#[test]
+fn a_subvolume_that_nothing_mounts_is_a_lack_if_it_may_hold_files() {
+    const FILES: &str = "this PC doesn't mount it: its files aren't saved";
+    const NONE: &str = "this PC doesn't mount it: it holds no files";
+    const SNAPSHOT: &str = "a snapshot that this PC doesn't mount: not backed up";
+    let top = format!("{WORK}/top-FS1");
+    for (what, rows, files, want) in [
+        ("files", "- path old", &["old/etc/x"][..], vec![format!("LACK old: {FILES}")]),
+        ("empty", "- path old", &["old/"], vec![format!("old: {NONE}")]),
+        ("empty folders", "- path old", &["old/a/b/"], vec![format!("old: {NONE}")]),
+        // openSUSE's @: what is in it has rows of its own.
+        ("a parent of others", "- path old\n- path old/srv", &["old/srv/x"], vec![format!("old: {NONE}"), format!("LACK old/srv: {FILES}")]),
+        ("a name's beginning", "- path old\n- path old-2", &["old-2/x"], vec![format!("old: {NONE}"), format!("LACK old-2: {FILES}")]),
+        ("a read-only snapshot", "1-2 path ro", &["ro/x"], vec![format!("ro: {SNAPSHOT}")]),
+        // It may be a live one that was put back from a snapshot.
+        ("a writable one with an origin", "1-2 path old", &["old/x"], vec![format!("LACK old: {FILES}")]),
+        ("Timeshift's", "1-2 path timeshift-btrfs/snapshots/2026-11-14_04-34-40/@", &["timeshift-btrfs/snapshots/2026-11-14_04-34-40/@/x"],
+         vec![format!("timeshift-btrfs/snapshots/2026-11-14_04-34-40/@: {SNAPSHOT}")]),
+        ("the system that Timeshift put aside", "- path timeshift-btrfs/snapshots/2026-11-14_04-34-40/@", &["timeshift-btrfs/snapshots/2026-11-14_04-34-40/@/x"],
+         vec![format!("timeshift-btrfs/snapshots/2026-11-14_04-34-40/@: {SNAPSHOT}")]),
+        ("snapper's", "- path .snapshots/1/snapshot", &[".snapshots/1/snapshot/x"], vec![format!(".snapshots/1/snapshot: {SNAPSHOT}")]),
+        ("Nobara's", "- path .nobara-updater/0123456789abcdef0123456789abcdef/displaced", &[".nobara-updater/0123456789abcdef0123456789abcdef/displaced/x"],
+         vec![format!(".nobara-updater/0123456789abcdef0123456789abcdef/displaced: {SNAPSHOT}")]),
+        ("in a mounted one", "- path home/old", &["home/old/x"], vec![]),
+        ("in the mounted top level", "- path old", &["old/x"], vec![]),
+    ] {
+        let mut list = "ID 256 gen 9 top level 5 parent_uuid - path root\nID 257 gen 9 top level 5 parent_uuid - path home\n".to_string();
+        for (row, id) in rows.lines().zip(300..) {
+            let _ = writeln!(list, "ID {id} gen 9 top level 5 parent_uuid {row}");
+        }
+        let files: Vec<(&str, &str)> = files.iter().map(|f| (*f, "")).collect();
+        let mut f = btrfs_fake(0)
+            .text(&["btrfs", "subvolume", "list", "-q", &top], &list)
+            .text(&["btrfs", "property", "get", "-ts", &format!("{top}/ro"), "ro"], "ro=true\n")
+            .text(&["btrfs", "property", "get", "-ts", &format!("{top}/old"), "ro"], "ro=false\n")
+            .content("/dev/vda2", &files);
+        if what == "in the mounted top level" {
+            let fstab = "UUID=FS1 / btrfs subvol=root 0 0\nUUID=BOOT /boot ext4 defaults 1 2\nUUID=FS1 /home btrfs subvol=/ 0 0\n";
+            f = f.content("/dev/vda2", &[("root/etc/fstab", fstab)]);
+        }
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(subvolume_rows(&v), want, "{what}");
+        assert_eq!(super::close(&f, STATE).0, 0);
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// One that can't be looked into may hold files.
+#[test]
+fn a_subvolume_that_cant_be_looked_into_is_a_lack() {
+    let top = format!("{WORK}/top-FS1");
+    let mut f = btrfs_fake(0)
+        .text(&["btrfs", "subvolume", "list", "-q", &top], "ID 256 gen 9 top level 5 parent_uuid - path root\nID 257 gen 9 top level 5 parent_uuid - path home\nID 258 gen 9 top level 5 parent_uuid - path old\n")
+        .content("/dev/vda2", &[("old/x/", "")]);
+    f.closed.insert(format!("{top}/old"));
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(subvolume_rows(&v), ["LACK old: this PC doesn't mount it: it can't be looked into, and isn't saved"]);
+}
+
 /// The superblock of device ID of the btrfs FSID, which counts DEVS, as
 /// `btrfs inspect-internal dump-super` prints it.
 fn seeded_superblock(fsid: &str, devs: u32, id: u32) -> String {
@@ -4326,7 +4407,7 @@ fn directories_alone_are_no_files() {
         std::fs::create_dir_all(top.join("srv")).unwrap();
         top
     };
-    let has = |p: &std::path::Path| h.has_files(p.to_str().unwrap());
+    let has = |p: &std::path::Path| h.has_files(p.to_str().unwrap(), &[]);
     std::fs::create_dir_all(t.join("empty")).unwrap();
     assert_eq!(has(&t.join("empty")), Some(false));
     assert_eq!(has(&top("dirs")), Some(false));
@@ -4353,6 +4434,11 @@ fn directories_alone_are_no_files() {
     std::fs::create_dir(p.join("data/.zfs")).unwrap();
     std::fs::write(p.join("data/.zfs/f"), "").unwrap();
     assert_eq!(has(&p), Some(true));
+    // Nor is what lies in a directory that another subvolume is in.
+    let p = top("apart");
+    std::fs::write(p.join("data/a/f"), "").unwrap();
+    let apart = |dir: &str| h.has_files(p.to_str().unwrap(), &[p.join(dir).to_str().unwrap().to_string()]);
+    assert_eq!((apart("data/a"), apart("srv")), (Some(false), Some(true)));
     let p = top("closed");
     std::fs::set_permissions(p.join("data/a"), PermissionsExt::from_mode(0o000)).unwrap();
     if std::fs::read_dir(p.join("data/a")).is_err() {
@@ -9637,9 +9723,10 @@ fn a_dataset_and_a_line_at_one_path_are_one_with_a_slash_too_many() {
 /// its parent, which has no directory for it, is hidden on the installed
 /// system.  It used to be opened (the dataset hidden); the path-order fix
 /// refused the whole open target_unsafe.  It is opened again, the dataset
-/// mounted first as there, with a note.
+/// mounted first as there.  The backup lacks its files (the
+/// user, 2027-01-02).
 #[test]
-fn a_dataset_the_fstab_parent_hides_is_mounted_first_with_a_note_not_refused() {
+fn a_dataset_the_fstab_parent_hides_is_mounted_first_and_is_a_lack() {
     // UNLISTED: its files can't be listed, which isn't "it holds none".
     for (child, home, media, unlisted) in [
         (false, "/home", "/home/media", false),
@@ -9692,13 +9779,39 @@ fn a_dataset_the_fstab_parent_hides_is_mounted_first_with_a_note_not_refused() {
             .map(Value::compact)
             .filter(|n| n.contains("hidden"))
             .collect();
-        assert_eq!(notes.len(), 1, "{}", v.pretty());
-        assert!(
-            notes[0].contains("WARNING") && notes[0].contains("rpool/media's") && notes[0].contains("/home"),
-            "{notes:?}"
-        );
+        assert!(notes.is_empty(), "the row says it: {notes:?}");
+        let says = if unlisted { "it can't be looked into, and isn't saved" } else { "its files aren't saved" };
+        let mut lacks = vec![format!("dataset rpool/media: this PC mounts /home over it: {says}")];
+        if child {
+            lacks.push(format!("dataset rpool/media/sub: this PC mounts /home over it: {says}"));
+        }
+        assert_eq!(lost_sets(&v), lacks);
+        assert!(!f.calls.borrow().iter().any(|c| c.contains("mount -t zfs") && c.contains("rpool/media")));
         let (c, _) = super::close(&f, STATE);
         assert_eq!(c, 0);
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// What the backup lacks of V's datasets, beside other boot environments.
+fn lost_sets(v: &Value) -> Vec<String> {
+    bes(v).into_iter().filter(|l| l.starts_with("dataset ")).collect()
+}
+
+/// A hidden dataset with empty folders alone, one the mount point of the next,
+/// holds no files; that next one is judged by itself.
+#[test]
+fn a_hidden_dataset_without_files_is_no_lack() {
+    for (sub, lacks) in [("s/", None), ("s", Some("dataset rpool/media/sub: this PC mounts /home over it: its files aren't saved"))] {
+        let mut f = zfs_media_order(false, true, true);
+        f.content.insert("rpool/media".into(), [("sub/".into(), String::new())].into());
+        f.content.insert("rpool/media/sub".into(), [(sub.into(), String::new())].into());
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(lost_sets(&v), lacks.into_iter().collect::<Vec<_>>());
+        let notes = v.get("notes").unwrap().compact();
+        assert!(notes.contains("it is hidden under /home (it holds no files)"), "{notes}");
+        assert_eq!(super::close(&f, STATE).0, 0);
         all_closed(&f, &["/dev/vda"]);
     }
 }

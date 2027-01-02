@@ -93,10 +93,12 @@ pub trait Host {
     fn empty(&self, path: &str) -> Option<bool> {
         Some(self.list(path).is_empty())
     }
-    /// Whether directory PATH, the top of a file system, has anything but
-    /// directories in it, at any depth of that file system; None when that
-    /// can't be told, as one of them can't be read.
-    fn has_files(&self, path: &str) -> Option<bool> {
+    /// Whether directory PATH, the top of a file system or btrfs subvolume,
+    /// has anything but directories in it, at any depth of it; None when that
+    /// can't be told, as one of them can't be read.  Not in those at EXCEPT,
+    /// which another file system or subvolume is in.
+    fn has_files(&self, path: &str, except: &[String]) -> Option<bool> {
+        let _ = except;
         self.empty(path).map(|empty| !empty)
     }
     /// A directory of our own (mode 0700), with its parents.
@@ -307,7 +309,7 @@ impl Host for RealHost {
         }
     }
 
-    fn has_files(&self, path: &str) -> Option<bool> {
+    fn has_files(&self, path: &str, except: &[String]) -> Option<bool> {
         use std::os::unix::fs::MetadataExt;
         let device = |dir: &Path| std::fs::symlink_metadata(dir).ok().map(|m| m.dev());
         let top = Path::new(path);
@@ -331,8 +333,12 @@ impl Host for RealHost {
                 if !kind.is_dir() {
                     return Some(true);
                 }
-                if device(&entry.path()) == Some(here) {
-                    dirs.push(entry.path());
+                let inside = entry.path();
+                if except.iter().any(|e| Path::new(e) == inside) {
+                    continue;
+                }
+                if device(&inside) == Some(here) {
+                    dirs.push(inside);
                 } else {
                     known = false;
                 }

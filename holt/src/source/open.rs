@@ -206,6 +206,16 @@ pub struct Root {
     pub deepin: bool,
 }
 
+/// A dataset mounted before a line of fstab that hides its files.
+#[derive(Debug, Clone)]
+struct HiddenSet {
+    dataset: String,
+    /// The mount point of that line.
+    under: String,
+    /// Whether it holds files; None when that can't be told.
+    files: Option<bool>,
+}
+
 #[derive(Debug, Clone)]
 struct BtrfsFs {
     uuid: String,
@@ -321,6 +331,8 @@ pub struct Opener<'a> {
     other_bes: Vec<String>,
     /// The datasets of theirs that weren't mounted for the backup, and why.
     bes_left: Vec<(String, String)>,
+    /// The datasets that fstab mounts something over (`mount_hidden_first`).
+    hidden_sets: Vec<HiddenSet>,
     /// The root mounted at the altroot.
     mounted: Option<Root>,
     names_md: BTreeMap<String, String>,
@@ -411,6 +423,7 @@ impl<'a> Opener<'a> {
             zfs_sets: Vec::new(),
             other_bes: Vec::new(),
             bes_left: Vec::new(),
+            hidden_sets: Vec::new(),
             mounted: None,
             names_md: BTreeMap::new(),
             names_luks: BTreeMap::new(),
@@ -2434,7 +2447,7 @@ impl<'a> Opener<'a> {
                             .set("name", format!("{name}/{lv}"))
                             .set(
                                 "why",
-                                "activation skipped (a snapshot): the installed system doesn't activate it, not backed up",
+                                "LVM doesn't start it by itself (activation skip): not backed up",
                             )
                             .build(),
                     );
@@ -5427,9 +5440,10 @@ impl<'a> Opener<'a> {
     /// dataset mounted by zfs-mount.service, then an ext4 at its parent).
     /// They are mounted the same way here: FILE's mount undone, they
     /// mounted (refused, as ever, where the filesystem below has no
-    /// directory either), FILE mounted again over them, and a note.  The
-    /// backup then holds what the installed system shows at their path,
-    /// as before audit open-4, instead of a refusal of the whole open.
+    /// directory either), FILE mounted again over them.  The backup then
+    /// holds what the installed system shows at their path, as before audit
+    /// open-4, instead of a refusal of the whole open, and lacks their files
+    /// (`hidden_sets`, which `unsaved_datasets` lists; a note on one without).
     /// Their names, for `mount_rest` to pass over.
     fn mount_hidden_first(
         &mut self,
@@ -5475,20 +5489,21 @@ impl<'a> Opener<'a> {
         }
         for (ds, mp, rel) in &hidden {
             self.mount_dataset(ds, mp, rel)?;
-            if hidden.iter().any(|h| below(rel, &h.2)) {
-                continue;
+        }
+        let places: Vec<String> = hidden.iter().map(|h| h.1.clone()).collect();
+        for (ds, mp, rel) in &hidden {
+            let files = self.h.has_files(mp, &places);
+            self.hidden_sets.push(HiddenSet {
+                dataset: ds.clone(),
+                under: file.to_string(),
+                files,
+            });
+            // (One that may hold files is a lack, which says so itself.)
+            if files == Some(false) && !hidden.iter().any(|h| below(rel, &h.2)) {
+                self.note(format!(
+                    "ZFS {ds}'s mount point {rel} isn't a directory on fstab's {file} ({src}), so the installed system mounts {file} over it: mounted before {file}, as there, it is hidden under {file} (it holds no files)"
+                ));
             }
-            // (Not to be listed counts as holding some.)
-            let files = self.h.empty(mp) != Some(true);
-            self.note(format!(
-                "{}ZFS {ds}'s mount point {rel} isn't a directory on fstab's {file} ({src}), so the installed system mounts {file} over it: mounted before {file}, as there, its files are hidden under {file}{}",
-                if files { "WARNING: " } else { "" },
-                if files {
-                    " and not backed up"
-                } else {
-                    " (it holds none)"
-                }
-            ));
         }
         self.mount_at(
             "mount_failed",
@@ -5642,18 +5657,10 @@ impl<'a> Opener<'a> {
                 let shown = mounted
                     .iter()
                     .any(|m| m.is_empty() || s.path == *m || s.path.starts_with(&format!("{m}/")));
-                // DECISION(unmounted-subvolumes-listed): btrfs subvolumes that nothing mounts are
-                // only listed, not backed up. Alternative: back them up, or stop. User, 2026-12-08.
                 if !shown {
-                    self.unmounted.push(
-                        Obj::new()
-                            .set("kind", "subvolume")
-                            .set("name", s.path.as_str())
-                            .set("fs", f.uuid.as_str())
-                            .set("id", s.id)
-                            .set("why", "neither mounted nor inside a mounted subvolume: not backed up (D8)")
-                            .build(),
-                    );
+                    // (With nothing of it mounted, `coverage` speaks for it.)
+                    let row = self.unmounted_subvolume(&f, s, !mounted.is_empty());
+                    self.unmounted.push(row);
                 }
             }
             if let Some(top) = &f.top {
@@ -5661,6 +5668,54 @@ impl<'a> Opener<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the subvolume S of F is certainly a snapshot: a snapshot tool's,
+    /// by its place, or a read-only one that btrfs knows the origin of.  (A live
+    /// subvolume has an origin too, once it was put back from a snapshot.)
+    fn is_snapshot(&self, f: &BtrfsFs, s: &parse::Subvol) -> bool {
+        let read_only = |top: &String| {
+            let at = format!("{top}/{}", s.path);
+            let o = self.cmd(&["btrfs", "property", "get", "-ts", &at, "ro"]);
+            o.ok() && o.stdout.trim() == "ro=true"
+        };
+        s.in_snapshots_place()
+            || s.parent_uuid != "-" && f.top.as_ref().is_some_and(read_only)
+    }
+
+    /// The row of `unmounted` for the subvolume S of F, which nothing mounts.
+    /// A backup without its files lacks something (the user, 2027-01-02,
+    /// instead of only listing it, 2026-12-08), if anything of F is saved
+    /// (FS_SAVED): not without a snapshot, nor one that is known to hold no
+    /// files, whatever the subvolumes in it do: each has its own row.
+    fn unmounted_subvolume(&self, f: &BtrfsFs, s: &parse::Subvol, fs_saved: bool) -> Value {
+        let row = Obj::new()
+            .set("kind", "subvolume")
+            .set("name", s.path.as_str())
+            .set("fs", f.uuid.as_str())
+            .set("id", s.id);
+        if self.is_snapshot(f, s) {
+            return row
+                .set("snapshot", true)
+                .set("why", "a snapshot that this PC doesn't mount: not backed up")
+                .set("partial", false)
+                .build();
+        }
+        let files = f.top.as_ref().and_then(|top| {
+            let at = |s: &parse::Subvol| format!("{top}/{}", s.path);
+            let all: Vec<String> = f.subvols.iter().map(at).collect();
+            self.h.has_files(&at(s), &all)
+        });
+        let says = match files {
+            Some(true) => "its files aren't saved",
+            Some(false) => "it holds no files",
+            None => "it can't be looked into, and isn't saved",
+        };
+        row.set("snapshot", false)
+            .set("holds_files", files)
+            .set("why", format!("this PC doesn't mount it: {says}"))
+            .set("partial", fs_saved && files != Some(false))
+            .build()
     }
 
     /// Every filesystem on the internal disks, through the stack, is

@@ -43,7 +43,7 @@
 //! them); what isn't saved of a boot environment is listed as `partial`
 //! (`unsaved_datasets`); anything else nothing mounts still stops the run.
 
-use super::{MOUNTABLE, Opener, R, Refusal, Root, RootAt, Step, ZfsSet, refuse_dev};
+use super::{HiddenSet, MOUNTABLE, Opener, R, Refusal, Root, RootAt, Step, ZfsSet, refuse_dev};
 use crate::json::{Obj, Value};
 use crate::source::parse::{self, Dev};
 use crate::sys::{TreeBe, TreeEsp};
@@ -801,7 +801,11 @@ impl Opener<'_> {
                 && be_of(&set.name, &bes, root_ds).is_none()
                 && !self.saved(&set.name)
             {
-                others.push((set, self.holds_files(set)?, None));
+                let files = match self.hidden_set(&set.name) {
+                    Some(hidden) => hidden.files,
+                    None => self.holds_files(set)?,
+                };
+                others.push((set, files, None));
             }
         }
         for (set, files, be) in others {
@@ -812,7 +816,9 @@ impl Opener<'_> {
                 None => "it can't be looked into, and isn't saved",
             };
             let how = self.why_left(set);
-            let why = if be.is_some() {
+            let why = if let Some(hidden) = self.hidden_set(&set.name) {
+                format!("this PC mounts {} over it: {says}", hidden.under)
+            } else if be.is_some() {
                 format!("{says} ({how})")
             } else if set.canmount == "on" && set.mountpoint == "legacy" {
                 format!("nothing here says where this PC mounts it ({how}): {says}")
@@ -857,8 +863,16 @@ impl Opener<'_> {
         all.iter().filter(|be| !nested(be)).cloned().collect()
     }
 
-    /// Whether the dataset DS is mounted for the backup.
+    /// The dataset DS, if fstab mounts something over it.
+    fn hidden_set(&self, ds: &str) -> Option<&HiddenSet> {
+        self.hidden_sets.iter().find(|hidden| hidden.dataset == ds)
+    }
+
+    /// Whether the dataset DS is mounted for the backup, where its files show.
     fn saved(&self, ds: &str) -> bool {
+        if self.hidden_set(ds).is_some() {
+            return false;
+        }
         self.state.tree_bes.iter().any(|m| m.dataset == ds)
             || self.mounts.iter().any(|m| m.get_str("source") == Some(ds))
     }
@@ -878,7 +892,7 @@ impl Opener<'_> {
             "ro,zfsutil"
         };
         let argv = ["mount", "-t", "zfs", "-o", opts, &set.name, &probe];
-        let files = self.probe(&argv, &probe, |s| s.h.has_files(&probe))?;
+        let files = self.probe(&argv, &probe, |s| s.h.has_files(&probe, &[]))?;
         Ok(files.flatten())
     }
 

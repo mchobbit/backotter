@@ -35,7 +35,7 @@ unattended-upgrades.service dnf-makecache.timer dnf-makecache.service dnf-automa
 dnf-automatic-download.timer dnf-automatic-notifyonly.timer dnf5-automatic.timer packagekit.service
 packagekit-offline-update.service fwupd-refresh.timer pamac-mirrorlist.timer pamac-cleancache.timer tuxedo-tomte.timer
 tuxedo-tomte.service transactional-update.timer rebootmgr.service pve-daily-update.timer pop-system-updater.service
-mintupdate-automation-upgrade.timer mintupdate-automation-autoremove.timer snapd.service snapd.socket""".split()
+mintupdate-automation-upgrade.timer mintupdate-automation-autoremove.timer snapd.service snapd.socket cachyos-rate-mirrors.timer""".split()
 
 SYSTEMCTL = r"""#!/bin/sh
 echo "systemctl $*" >>"$T/log"

@@ -645,7 +645,8 @@ testbed's lock unless named read-only.
      tuxedo-tomte.service transactional-update.timer rebootmgr.service
      pve-daily-update.timer pop-system-updater.service
      mintupdate-automation-upgrade.timer
-     mintupdate-automation-autoremove.timer snapd.service snapd.socket`.
+     mintupdate-automation-autoremove.timer snapd.service snapd.socket
+     cachyos-rate-mirrors.timer`.
      None of bs1-common's `UPDATERS`, `SNAPSHOTTERS`, `UPDATER_DAEMONS`,
      `SYSUPDATE_MASK` may be in it (a test parses bs1-common and checks);
   4. each user unit of `USER_UNITS` (`gnome-software.service`) that the

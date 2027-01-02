@@ -1393,14 +1393,15 @@ class Lane:
             env["BS1_TYPE_KEY"] = "drive"
         return env
 
-    def untyped(self, row):
+    def untyped(self, row, asks=False):
         """do()'s words for a boot that should open by itself: on an encrypted system the Pi, if there
-        is one, types should it ask all the same (backshot1's BS1_TYPE_LATE); on any other it never does."""
+        is one, types should it ask all the same (backshot1's BS1_TYPE_LATE); on any other it never does.
+        asks: the run's own baseline says attended, so it types as early as at a typed boot (as cycle does)."""
         if not self.typist():
             return {}
         if row["unlock"] == "none":
             return {"env": {"BS1_TYPE_KEY": "no"}}
-        return {"env": {"BS1_TYPE_KEY": "drive", "BS1_TYPE_LATE": "yes"}, "late": self.typed_note(row)}
+        return {"env": {"BS1_TYPE_KEY": "drive", "BS1_TYPE_LATE": "no" if asks else "yes"}, "late": self.typed_note(row)}
 
     def typed_note(self, row):
         # Of an old mybig512 run too: a restore gives each volume the drive's key.  That is mybig512's
@@ -1413,10 +1414,10 @@ class Lane:
     def typed(self, row, half):
         return row["unlock"] == "attended" and not (half == "B" and row.get("adopt_before_b"))
 
-    def wait_host(self, row, typed):
+    def wait_host(self, row, typed, asks=False):
         if typed:
             return self.must("wait-host", env=self.typed_env(), typed=self.typed_note(row))
-        return self.must("wait-host", **self.untyped(row))
+        return self.must("wait-host", **self.untyped(row, asks))
 
     def kexec_row(self, rid):
         return any(r["id"] == rid and (r.get("bootstrap") or {}).get("kexec_result") for r in self.rows()["rows"])
@@ -1474,7 +1475,7 @@ class Lane:
             return
         raise Park(r["step"], r["log"], f"exit {r['rc']}: {r['last']}")
 
-    def roundtrip(self, row, run, steps, to_stick=True, load_wipes=False):
+    def roundtrip(self, row, run, steps, to_stick=True, load_wipes=False, asks=False):
         lw = ["--load-wipes"] if load_wipes else []
         if steps:
             if to_stick:
@@ -1482,7 +1483,7 @@ class Lane:
             self.must("plan", [run, *lw])
             self.must("phase2", [run, *lw])
             self.must("reboot")
-            self.wait_host(row, self.typed(row, self.half))
+            self.wait_host(row, self.typed(row, self.half), asks)
             self.must("hold", ["on"])
             self.verify(row, run)
         else:
@@ -1498,7 +1499,7 @@ class Lane:
                 if not self.dry:
                     self.journal(f"{self.half}.cycle", "OK", f"by its steps, {self.typist()} typing if it asks: "
                                  f"{run}'s baseline/unlock.txt says \"{first[:160]}\"")
-                return self.roundtrip(row, run, steps=True, to_stick=to_stick, load_wipes=load_wipes)
+                return self.roundtrip(row, run, steps=True, to_stick=to_stick, load_wipes=load_wipes, asks=True)
             if first is not None:
                 why = (f"{run}'s baseline/unlock.txt says \"{first[:160]}\", which backshot1 cycle refuses: "
                        f"set the row's mode to steps in rows.json (its unlock to attended too if someone types "

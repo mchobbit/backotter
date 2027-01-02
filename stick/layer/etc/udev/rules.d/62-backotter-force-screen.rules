@@ -1,0 +1,11 @@
+# BackOtter rescue stick: a graphics card appeared, or a display came or went: look whether the
+# picture must be turned on (/usr/lib/backotter/force-screen; docs/design/plymouth.md, "No display
+# found: the picture is turned on").  "restart": its wait counts from the last change.  Not once a
+# display was found (the file "done").
+SUBSYSTEM!="drm", GOTO="backotter_force_screen_end"
+ENV{DEVTYPE}!="drm_minor", GOTO="backotter_force_screen_end"
+KERNEL!="card[0-9]*", GOTO="backotter_force_screen_end"
+TEST=="/run/backotter-screen/done", GOTO="backotter_force_screen_end"
+ACTION=="add", RUN+="/usr/bin/systemctl --no-block restart backotter-force-screen.service"
+ACTION=="change", ENV{HOTPLUG}=="1", RUN+="/usr/bin/systemctl --no-block restart backotter-force-screen.service"
+LABEL="backotter_force_screen_end"

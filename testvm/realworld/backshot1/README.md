@@ -4019,21 +4019,43 @@ The drive's passphrase is the one in the drive's `keys/disk-passphrase`, which a
 restored or newly installed volume opens with (exceptions: the limits, below).
 Just before the restart, the driver looks in `~/.ssh/backshot1` for a file named
 `*disk-passphrase` or `*-recovery-key` with the same bytes (the first by name,
-if several have them), and the Pi types that file.  If there is none, or the drive's key can't be read, the restart goes on
-and nothing is typed.
+if several have them), and the Pi types that file.  If there is none, or the drive's key can't be read, the restart goes on,
+and the Pi types the backups alone (next); with no backups, nothing.
+
+**Backups** (user, 2027-01-02).  An old restored system may still have an older
+passphrase.  So when the one above was typed twice and no system came up, the Pi
+types the next one.
+
+- The conf's `TYPIST_BACKUP` names the files in `~/.ssh/backshot1`:
+  `disk-passphrase` (the usual one) and the testbed's own (`a100-disk-passphrase`
+  and so on).  A file with the same bytes as one before it in the turn is
+  skipped.  So the usual one is the backup where the drive has the older one.
+- `BS1_TYPE_BACKUP="NAME NAME"` uses these backups instead; `BS1_TYPE_BACKUP=no`
+  uses none.
+- Each passphrase is typed twice in a row, then the next one, then again from the
+  first.  A boot can have two prompts (GRUB's, then the initramfs's), and the first try can come before
+  the prompt is there.  A try that failed (`TYPIST=failed`) isn't one of the two.
+- A backup that is missing, unreadable, empty or not printable ASCII is left out,
+  and a line on stderr says so.
+- A file that `BS1_TYPE_KEY` names gets backups too.  But if that file itself
+  can't be typed, nothing is, and a person is asked at once.
 
 - **When.**  `wait-host` sleeps 30 s, then starts its wait.  Where a prompt is
   expected (an attended run, or `BS1_TYPE_KEY` is set), the Pi types 60 s into
   the wait.  Where the system should open by itself (`BS1_TYPE_LATE=yes` says so
   when `BS1_TYPE_KEY` is set), it types after 210 s: in BackShot1All's run of
   2026-12-31 such systems were up within 2 min.  Then it types every 120 s, at
-  most 5 times (`TYPIST_DELAY`, `TYPIST_EVERY`, `TYPIST_TRIES`).  Each try is
+  most 5 times, and 2 more for each backup (`TYPIST_DELAY`, `TYPIST_EVERY`,
+  `TYPIST_TRIES`).  These are the earliest times: each try waits for the look for
+  the system to end, which took up to about a minute in BackShot1All's run of
+  2027-01-01.  Each try is
   Ctrl+U, the passphrase and Enter.  So a boot with two prompts takes two tries.
-  Unless `BS1_WAIT_HOST` is set, the wait is then at least 20 min.
+  Unless `BS1_WAIT_HOST` is set, the wait is then at least 20 min, and 5 min
+  more for each backup.
 - **`cycle`** goes by the run's own `unlock.txt`.  `none`: nothing is typed.
   `drive` or `own`: late, as above.  `attended`: early; but first it checks, before it
   wipes anything, that the Pi is there and has the key.  If not, it refuses the
-  run, as it always did.
+  run, as it always did; backups don't count for this check.
 - **Never into a system that is up.**  Each try comes after a look for the
   system by SSH, and after a ping and an SSH probe of its name and of the
   address it had before the restart.
@@ -4042,7 +4064,8 @@ and nothing is typed.
   next `wait-host` types only if the Pi was seen there, at most 15 min
   before.  That record counts once.  If the Pi is plugged into the controller,
   nothing is typed.
-- **What it says.**  `TYPIST=typed N`, `TYPIST=failed N WHY` (the Pi or the PC
+- **What it says.**  `TYPIST=typed N` (for a backup, `TYPIST=typed N (backup:
+  NAME)`), `TYPIST=failed N WHY` (the Pi or the PC
   didn't take the keys; tried again) or `TYPIST=gave-up WHY`: then a person
   types, and the wait goes on as usual.  If the Pi can't type where no prompt is
   expected, only a line on stderr says so.
@@ -4065,7 +4088,12 @@ Its limits:
   French keyboard too.  A prompt with another layout gets other characters.
 - `drive` is the key on the drive at the restart.  A volume made before that key
   was changed, or whose LUKS header was kept from the source (deepin's), may have
-  another passphrase.
+  another passphrase.  The Pi opens it only if that one is among the backups.
+- A backup doesn't help at GRUB's own prompt: after one wrong passphrase, GRUB
+  shows its rescue shell and asks no more.  A person restarts the machine then.
+- A boot with three prompts gets the backups, twice each, between its second and
+  its third right answer.  The third prompt must allow those wrong answers
+  (`BS1_TYPE_BACKUP=no` avoids them).
 - The Pi must be plugged into that testbed, and be seen there before the
   restart.  After a restart by hand, a person types.
 - Anyone with root on the Pi can type on the PC.

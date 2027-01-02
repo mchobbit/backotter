@@ -173,10 +173,10 @@ ESP_COPIES='' SNAPOPTS=()
 BE_COPIES='' BE_UNREADABLE=no
 FAR=no                              # whether this rustic-bko can say how far it is (far_run)
 STICK_SEQ=                          # the kernel's number of the stick (stick_gone)
-# ask_flush's: whether the stick has a command to write out its own memory
-# (yes, no; kernel: it isn't asked by one, or wasn't yet).  MARK_LOST: the
-# backup was marked as checked, and the stick didn't confirm that.
-FLUSHES=kernel MARK_LOST=no
+# flush_stick's: no: the stick says that it has no command to write out its own
+# memory, so it can't say that it has everything.  FLUSH_WHY: its error.
+# MARK_LOST: the backup was marked as checked, and the stick didn't confirm that.
+FLUSHES=yes FLUSH_WHY='' MARK_LOST=no
 STORING=no                          # whether the store may hold something of this run's
 # A switched-off deepin 25 (deepin_root), and what it mounts over its own root
 # (source_view's JSON; empty for every other system): resolve_in_src.
@@ -1416,12 +1416,13 @@ mount_p4() {
 }
 
 # reopen: partition 4 off and on again, so that what follows is read from the
-# stick, not from this PC's memory.  The log is in RAM meanwhile.
+# stick, not from this PC's memory; nor, where the stick can say that it wrote
+# that out, from the stick's own.  The log is in RAM meanwhile.
 reopen() {
     local on=$LOG i
     cp "$LOG" "$WORK/run.log" || die "can't keep the log in RAM"
-    btrfs filesystem sync "$BK" 2>/dev/null
     LOG=$WORK/run.log ON_STICK=no
+    run btrfs filesystem sync "$BK" || die "the stick didn't take all that was written to it.  $(stick_advice)"
     run umount "$BK" || die "the stick's partition $PARTNO can't be taken off: a program or a shell uses it"
     release_mnt "$BK"
     for i in 1 2 3 4 5 6 7 8 9 10 11; do
@@ -1430,6 +1431,8 @@ reopen() {
         [[ $i -lt 11 ]] || die "a program still holds the stick's partition $PARTNO, so the check could read this PC's memory and not the stick.  Start the stick again, and try again"
         sleep 0.5
     done
+    flush_stick all || die "$FLUSH_WHY.  $(stick_advice)"
+    [[ $FLUSHES == yes ]] || sleep 10       # Time to write it: the check then reads less from its memory.
     run blockdev --flushbufs "/dev/$STICK" || die "this PC's memory of the stick can't be emptied, so the check could read that and not the stick"
     mount_p4
     [[ $(json_get "$BK/$MARK" stick_id) == "$STICK_ID" ]] || die "$P4 changed under us"
@@ -1512,6 +1515,9 @@ result_lines() {
             if [[ $WROTE == no ]]; then
                 tell "STOPPED: $w."
                 tell "Nothing was written: the stick and this PC's disks are as they were."
+            elif [[ $SNAP_CHECKED == yes && $FLUSHES == no ]]; then
+                tell "RESULT: FAIL, after the backup was read back and marked as checked.  What failed: $w."
+                tell "Nothing was written to this PC's disks."
             elif [[ $SNAP_CHECKED == yes ]]; then
                 tell "RESULT: FAIL, but the backup itself is good: it was read back from the stick, and is marked as checked.  What failed after it: $w."
                 tell "Nothing was written to this PC's disks."
@@ -1553,9 +1559,23 @@ unconfirmed() {
     else
         return 0
     fi
-    RESULT=FAIL REASON+=".  Put it back in, start the PC from it, and back up again"
+    RESULT=FAIL REASON+=".  $(stick_advice)"
     mark_lost
     ! stick_gone || ON_STICK=no
+    last_again
+}
+
+# stick_advice: what to do about a stick that didn't confirm what it was given.
+stick_advice() {
+    if stick_gone; then
+        echo "Put it back in, start the PC from it, and back up again"
+    else
+        echo "Try again, and use another stick if it happens again"
+    fi
+}
+
+# last_again: finish's last lines anew, and in the log in RAM: the stick's is closed.
+last_again() {
     LOG=$WORK/run.log
     last=$(result_lines)
     LOG=/dev/null
@@ -1567,18 +1587,29 @@ mark_lost() {
     SNAP_CHECKED=no
 }
 
-# ask_flush: FLUSHES.  A stick that gives an error instead isn't asked at the
-# end either, so that no good backup is called a FAIL for it.
-ask_flush() {
+# flush_stick ask|all: the stick writes out its own memory (all: after this
+# PC's).  FLUSHES=no where it says that it hasn't that command.  False with
+# FLUSH_WHY: its error, or no answer; 5 is its error (bko-store flush).
+flush_stick() {
     local why rc
-    why=$("$STOREPY" flush "/dev/$STICK" ask 2>&1)
+    why=$("$STOREPY" flush "/dev/$STICK" "$1" 2>&1)
     rc=$?
-    case $rc in
-        0) FLUSHES=yes ;;
-        4) FLUSHES=kernel ;;
-        *) FLUSHES=no ;;
-    esac
     say "the stick is told to write out its own memory (SYNCHRONIZE CACHE): exit $rc${why:+, $why}"
+    case $rc in
+        0 | 4) FLUSHES=yes ;;
+        3) FLUSHES=no ;;
+        *)
+            FLUSH_WHY="the stick didn't say that it has all that was written to it${why:+ ($why)}"
+            return "$rc"
+            ;;
+    esac
+}
+
+# ask_flush: before the first write: a stick that reports an error of its own
+# now would do so later too, or not any more.  One that gives no clear answer
+# is asked again after the saving and at the end: an error is a FAIL there.
+ask_flush() {
+    flush_stick ask || [[ $? -ne 5 ]] || die "the stick reports an error of its own ${FLUSH_WHY##*that was written to it }.  $(stick_advice)"
 }
 
 # waits_for_stick: whether a good backup is on a stick that can't say that it has it.
@@ -1586,11 +1617,12 @@ waits_for_stick() { [[ $FLUSHES == no && ($RESULT == PASS || $RESULT == PARTIAL 
 
 # confirm_stick: that the stick has all that was written to it, as far as it can say.
 confirm_stick() {
-    local why all=sync
+    local was=$FLUSHES
     [[ -n $STICK && $WROTE == yes ]] || return 0
-    [[ $FLUSHES != yes ]] || all=all
-    why=$("$STOREPY" flush "/dev/$STICK" "$all" 2>&1) || stick_gone ||
-        unconfirmed "the stick didn't say that it has all that was written to it${why:+ ($why)}"
+    LOG=$WORK/run.log
+    flush_stick all || stick_gone || unconfirmed "$FLUSH_WHY"
+    [[ $FLUSHES == "$was" ]] || last_again
+    LOG=/dev/null
     if ! stick_gone && waits_for_stick; then
         echo "This stick can't confirm that it has everything: waiting 10 seconds for it." | to_screen
         sleep 10
@@ -1687,7 +1719,7 @@ finish() {
                 unconfirmed "the stick didn't take all that was written to it${why:+ (${why##*: })}"
             if ! umount "$BK" 2>"$WORK/umount.err"; then
                 cat "$WORK/umount.err" >>"$WORK/run.log"
-                [[ $RESULT == FAIL ]] || { RESULT=FAIL REASON="the stick's partition $PARTNO can't be unmounted"; last=$(result_lines); }
+                [[ $RESULT == FAIL ]] || { RESULT=FAIL REASON="the stick's partition $PARTNO can't be unmounted"; last_again; }
             fi
         fi
         release_mnt "$BK"

@@ -78,12 +78,14 @@ Commands (each reads and writes only what it names; none writes a disk but
       rustic-bko doesn't write to its own log then, are added to ERRLOG, a
       line each: its form without --json-progress, but with the cause alone.  TOTAL: how many bytes there are,
       where rustic-bko can't tell.  Ctrl-C ends CMD, and this only then.
-  flush DISK ask|sync|all
+  flush DISK ask|all
       ask: gives the disk the SCSI command to write out its own memory
       (SYNCHRONIZE CACHE); one that hasn't it is no longer given it by the
-      kernel either.  sync: what this PC's memory has for the disk is written.
-      all: both.  Exit 0: done; 3: the disk hasn't that command (ask); 4: it
-      can't be given one (an SD card: the kernel does it); 5: it failed
+      kernel either.  all: what this PC's memory has for the disk is written
+      first.  Exit 0: done; 3: the disk says that it hasn't that command; 4: it
+      can't be given one (an SD card: the kernel does it); 5: the disk reports
+      an error, and may have lost data (it may report that only once); 6: no
+      answer that says either, after five tries
   write-speed DIR
       the bytes a second that DIR's filesystem takes: 64 MiB of random bytes,
       each MiB on the disk before the next (less when it is nearly full), in
@@ -955,37 +957,47 @@ SG_IO, SG_DXFER_NONE, SYNCHRONIZE_CACHE = 0x2285, -1, 0x35
 
 def sync_cache(fd):
     """One SYNCHRONIZE CACHE(10) for the whole of the disk FD: (its SCSI status,
-    the host's, the sense key or None).  OSError: FD takes no SCSI commands."""
+    the host's, the sense key or None, its code (ASC) or None, whether it is of
+    an earlier command: "deferred").  OSError: FD takes no SCSI commands."""
     cdb, sense = ctypes.create_string_buffer(bytes([SYNCHRONIZE_CACHE]) + bytes(9), 10), ctypes.create_string_buffer(64)
     h = SgIoHdr(interface_id=ord("S"), dxfer_direction=SG_DXFER_NONE, cmd_len=10, mx_sb_len=64,
                 cmdp=ctypes.addressof(cdb), sbp=ctypes.addressof(sense), timeout=120000)
     fcntl.ioctl(fd, SG_IO, h)
     sb = sense.raw[:h.sb_len_wr]
-    key = None
-    if len(sb) > 2 and sb[0] & 0x7f in (0x70, 0x71):
-        key = sb[2] & 15
-    elif len(sb) > 1 and sb[0] & 0x7f in (0x72, 0x73):
-        key = sb[1] & 15
-    return h.status, h.host_status, key
+    key = asc = None
+    kind = sb[0] & 0x7f if sb else 0
+    if len(sb) > 2 and kind in (0x70, 0x71):
+        key, asc = sb[2] & 15, sb[12] if len(sb) > 12 else None
+    elif len(sb) > 2 and kind in (0x72, 0x73):
+        key, asc = sb[1] & 15, sb[2]
+    return h.status, h.host_status, key, asc, kind in (0x71, 0x73)
 
 
 def flush_disk(fd, wait=time.sleep):
     """(flush's exit status, why) of the disk's own memory."""
     for left in (4, 3, 2, 1, 0):
         try:
-            status, host, key = sync_cache(fd)
+            status, host, key, asc, deferred = sync_cache(fd)
         except OSError as e:
             if e.errno in (errno.ENOTTY, errno.EINVAL, errno.EOPNOTSUPP):
                 return 4, "it takes no SCSI commands"
-            return 5, e.strerror
-        if not host and (status == 0 or key in (0, 1)):     # (1: recovered)
+            return 6, e.strerror
+        if not host and (status == 0 or key == 1):      # (1: recovered)
             return 0, ""
-        if not host and key == 5:
+        # No such command, or none of this form (its fields are all 0).
+        if not host and key == 5 and asc in (0x20, 0x24) and not deferred:
             return 3, "it has no such command"
-        # Busy, not ready, or something happened to it (a reset) that it says once.
-        if host or not (status == 8 or key in (2, 6)) or not left:
-            return 5, "the disk answers with an error (status %d, host %d, sense %s)" % (status, host, key)
-        wait(1)
+        why = "%s (status %d, host %d, sense %s/%s%s)" % (
+            {2: "not ready", 3: "medium error", 4: "hardware error", 6: "it was reset", 11: "aborted"}.get(key, "an error"),
+            status, host, key, asc, ", of an earlier command" if deferred else "")
+        # What passes: busy, not ready, a reset that it says once, an aborted
+        # command, the bus.  All else isn't asked again: the next answer may be
+        # good, and the data lost all the same.
+        if not host and key is not None and (deferred or key not in (0, 2, 6, 11)):
+            return 5, why
+        if left:
+            wait(1)
+    return 6, why
 
 
 def flush(dev, what, sysfs="/sys"):
@@ -993,10 +1005,10 @@ def flush(dev, what, sysfs="/sys"):
     try:
         if what != "ask":
             os.fsync(fd)
-        rc, why = (0, "") if what == "sync" else flush_disk(fd)
+        rc, why = flush_disk(fd)
     finally:
         os.close(fd)
-    if rc == 3 and what == "ask":
+    if rc == 3:
         # A disk that says it has a memory of its own, and hasn't the command:
         # every flush of a filesystem on it would be an I/O error.
         try:
@@ -1599,11 +1611,11 @@ def main(argv):
         progress(rest[0], None if rest[1] == "-" else int(rest[1]), run_lines(rest[2:], ended),
                  ended=ended, saves="backup" in rest[2:])
         return ended[0]
-    elif cmd == "flush" and len(rest) == 2 and rest[1] in ("ask", "sync", "all"):
+    elif cmd == "flush" and len(rest) == 2 and rest[1] in ("ask", "all"):
         try:
             rc, why = flush(*rest)
         except OSError as e:
-            rc, why = 5, e.strerror
+            rc, why = 6, e.strerror
         if why:
             print(why)
         return rc

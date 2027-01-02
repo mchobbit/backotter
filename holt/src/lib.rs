@@ -570,11 +570,16 @@ mod dump_layout_tests {
         .unwrap();
         assert!(compact.ends_with('\n'));
         assert_eq!(compact.lines().count(), 1);
-        // The same report either way (the timestamp may move between them).
+        // The same report either way (the timestamps may move between them).
         let drop_ts = |s: &str| {
             let mut v = crate::json::parse(s).unwrap();
             if let crate::json::Value::Obj(m) = &mut v {
                 m.retain(|(k, _)| k != "generated");
+                for (_, v) in m.iter_mut().filter(|(k, _)| k == "time") {
+                    if let crate::json::Value::Obj(t) = v {
+                        t.retain(|(k, _)| k != "measured_at");
+                    }
+                }
             }
             v.compact()
         };

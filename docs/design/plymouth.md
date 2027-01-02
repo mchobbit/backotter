@@ -868,8 +868,9 @@ What it will do:
 - If there is still no display, it turns on every HDMI, DVI and VGA port of
   every card.
 - Then it looks which of them really send a picture (`enabled`), once that has
-  been the same for 3 s and the splash, which has the display until it ends,
-  is gone. Ports without a picture go back to `detect`, the kernel's normal
+  been the same for 3 s (25 s while one is dark: see "More ports than
+  pictures") and the splash, which has the display until it ends, is gone.
+  Ports without a picture go back to `detect`, the kernel's normal
   detection ("More ports than pictures", below). One line in the journal names
   the ports with a picture: "No display was found: the picture was turned on
   at ...". If no port has one within 300 s, all go back, and the line says so.
@@ -878,9 +879,10 @@ What it will do:
   ports back to `detect` and logs one line. A port of its own whose monitor
   gave its data (EDID) stays on: detection doesn't find that monitor, so it
   could go dark.
-- When it runs and finds that a monitor gave its data at one of its ports, it
-  puts its other ports back to `detect`. It can't notice that at the moment
-  it happens (see "A monitor plugged in or switched on later").
+- A port that is lit keeps its picture. Only if one of its ports has a
+  monitor's data and is dark do its ports without data go back to `detect`, to
+  make room for that one. It looks at this after turning ports on, and at
+  each later event, each time with the same wait of 25 s.
 - It turns each port on once per boot at most.
 - Once a display was found and stayed, it does nothing more until the next
   boot: detection works on that PC. Unplugging that monitor later turns
@@ -943,6 +945,15 @@ back to normal detection. The number of pipes isn't asked for beforehand: only
 debugfs has it without a program of our own, and a port may also be limited to
 some of the pipes. `enabled` gives the result itself.
 
+A port can also be dark for a while only. The kernel lights it in the
+background, and if its lock is taken at that moment, it tries again 10 s later
+(`output_poll_execute`). On g3 that happened in 7 of 70 tries, so there the
+picture can come 10 s late. So a dark port counts only after 25 s.
+
+A monitor plugged in later at a port that went back can stay dark for 3 to 4 s
+while the other ports use all the pipes: only when it has been there for 3 s do
+they go back.
+
 **A monitor plugged in or switched on later.** A port that is turned on
 reports `connected` whatever is plugged in. From Linux 7.3's source, the kernel
 then tells nobody when a monitor is first plugged in there:
@@ -1002,6 +1013,8 @@ power.
   fits later monitors to it (`drm_fb_helper_hotplug_event`). On a larger
   monitor the console can be used, but it isn't sharp or doesn't fill the
   screen.
+- A PC with g3's fault and fewer pipes than ports stays dark if its monitor is
+  on a port that had to go back: detection doesn't find it there.
 - A port wrongly reported as connected (some PCs have a built-in panel's port
   with no panel) counts as a display, so nothing is turned on.
 - A graphics card that appears after the picture was turned on, such as a USB
@@ -1010,7 +1023,9 @@ power.
 
 **Tried on g3, 2027-01-02**, in the running rescue system, with the files in
 `/run`. After `detect` both ports said `disconnected`, no modes. By the rule
-and the unit both were `connected`, `enabled`, 1024x768 after 5.3 s. One port
+and the unit both were `connected`, `enabled`, 1024x768, and stayed so, in 55 of
+55 tries: after 5.2 to 5.3 s in 49, and 15.4 to 15.7 s in the 6 where the
+kernel was late ("More ports than pictures"). One port
 taken for a real display, and `--release`, gave `detect` back. Not tried: a
 whole boot with it, so not the splash either; a card with more ports than
 pipes (g3 has two ports and three pipes); a monitor that gives its data; other

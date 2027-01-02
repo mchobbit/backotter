@@ -21,8 +21,9 @@
 # kernel tells nobody when a monitor is plugged in there.  So only ports that
 # really send a picture stay on: a card with more ports than it can drive at
 # once leaves some dark, and those go back to "detect", the kernel's own
-# detection.  So do the others once one of them has a monitor that gives its
-# data (edid), and all without one once another port gets a display.  Once a
+# detection.  If a dark one has a monitor that gives its data (edid), that one
+# stays and those without data go back.  And all without data go back once
+# another port gets a display.  Once a
 # display has been found and stayed it does nothing more until the next boot.
 # It changes only /sys and its own files in /run, never a disk.
 # bko.no-force-screen on the kernel's command line turns it off, and so does a
@@ -50,6 +51,8 @@ WAIT_DP=5               # more, on a PC with DisplayPort
 WAIT_AGAIN=2            # after the new look
 WAIT_DRIVERS=30         # at most, for udev to load the other drivers
 WAIT_CARD=170           # at most, more, while a graphics card has no driver yet
+SAME=3                  # seconds without a change before its lit ports count
+SAME_DARK=25            # when some are dark: the kernel may light one 10 s late
 WAIT_PICTURE=300        # at most, for the splash to end and a picture to come
 
 status_of() { cat "$drm/$1/status" 2>/dev/null; }
@@ -72,6 +75,7 @@ again() { systemctl --no-block restart "$unit" >/dev/null 2>&1; exit 0; }
 joined() {
     # shellcheck disable=SC2086
     set -- $1
+    [ $# -gt 0 ] || return 0
     j=$1
     shift
     while [ $# -gt 1 ]; do j="$j, $1"; shift; done
@@ -111,6 +115,8 @@ look() {
 }
 
 # keep PORTS: only these, of its own, stay on; back: the others, now "detect".
+# It fails when the list can't be written: then no again, which would find the
+# old list, and so on for ever.
 keep() {
     back=
     while read -r port; do
@@ -119,8 +125,7 @@ keep() {
             *) set_port "$port" detect; back="$back $port" ;;
         esac
     done <"$forced"
-    for port in $1; do echo "$port"; done >"$forced.new"
-    mv -f "$forced.new" "$forced"
+    for port in $1; do echo "$port"; done >"$forced.new" && mv -f "$forced.new" "$forced"
 }
 
 # edids: its own ports with a monitor that gave its data, and without.
@@ -130,6 +135,16 @@ edids() {
     while read -r port; do
         if has_edid "$port"; then with_edid="$with_edid $port"; else without_edid="$without_edid $port"; fi
     done <"$forced"
+}
+
+# crowded: a port with a monitor's data is dark, and others are on without.
+crowded() {
+    edids
+    [ -n "$without_edid" ] || return 1
+    for port in $with_edid; do
+        lit "$port" || return 0
+    done
+    return 1
 }
 
 # settled [new]: looks, and ends the run when there is a display.  It counts
@@ -157,22 +172,34 @@ splash_up() {
     read -r pid 2>/dev/null <"$splash" && read -r comm 2>/dev/null <"$proc/$pid/comm" && [ "$comm" = plymouthd ]
 }
 
-# check: which of its ports send a picture, once that is the same for 3 s and
-# the splash, which has the display until it ends, is gone.
+# check: which of its ports send a picture, once that has been the same for a
+# while and the splash, which has the display until it ends, is gone.  (When
+# the kernel finds its lock taken it lights the port at its next regular look,
+# 10 s later: seen on g3, 1 time in 10.)  If a port with a monitor's data is
+# dark even so, the card can't drive them all: those without data go back.  A
+# lit port loses its picture only for that.
 check() {
     n=0 same=0 last=
     while [ "$n" -lt "$WAIT_PICTURE" ]; do
-        on=
+        [ ! -e "$done" ] || exit 0      # --release meanwhile
+        on='' need=$SAME
         while read -r port; do
-            ! lit "$port" || on="$on $port"
+            if lit "$port"; then on="$on $port"; else need=$SAME_DARK; fi
         done <"$forced"
         if [ -n "$on" ] && [ "$on" = "$last" ] && ! splash_up; then same=$((same + 1)); else same=0; fi
-        [ "$same" -lt 3 ] || break
+        [ "$same" -lt "$need" ] || break
         last=$on n=$((n + 1))
         sleep 1
     done
     trap '' TERM
-    keep "$on"
+    [ ! -e "$done" ] || exit 0
+    if crowded; then
+        rm -f "$checked"
+        keep "$with_edid" || exit 0
+        echo "A monitor gave its data at $(joined "$with_edid"), and the card can't drive all ports: $(joined "$back") back to normal detection."
+        again
+    fi
+    keep "$on" && kept=yes || kept=no
     : >"$checked"
     if [ -z "$on" ]; then
         echo "No display was found, and the picture could not be turned on at $(joined "$back")."
@@ -180,7 +207,8 @@ check() {
         [ -z "$back" ] || back=" Not at $(joined "$back"), which the card can't drive as well: back to normal detection."
         echo "No display was found: the picture was turned on at $(joined "$on") (bko.no-force-screen on the kernel's command line stops this).$back"
     fi
-    again
+    [ "$kept" = no ] || again
+    exit 0
 }
 
 # card_waits: a graphics card on the PCI bus that has no driver's ports yet.
@@ -225,14 +253,7 @@ mkdir -p "$run" || exit 0
 
 settled
 if [ -s "$forced" ]; then
-    edids
-    if [ -n "$with_edid" ] && [ -n "$without_edid" ]; then
-        trap '' TERM
-        keep "$with_edid"
-        echo "A monitor gave its data at $(joined "$with_edid"): $(joined "$back") back to normal detection."
-        again
-    fi
-    [ -e "$checked" ] || check
+    if [ ! -e "$checked" ] || crowded; then check; fi
     [ -n "$off" ] || exit 0         # its own ports' change
 fi
 [ "$picture" = no ] || exit 0
@@ -251,7 +272,7 @@ sleep "$WAIT_AGAIN"
 settled new
 [ "$picture" = no ] || exit 0
 if [ -z "$off" ]; then
-    [ -s "$forced" ] ||
+    [ -s "$tried" ] ||
         echo "No display was found, and only DisplayPort could have one: the picture is not turned on there."
     exit 0
 fi
@@ -278,6 +299,6 @@ if [ -z "$on" ]; then
     echo "No display was found, and the picture could not be turned on at $(joined "$back")."
     exit 0
 fi
-keep "$on"
 # The rest in a new run, which looks where a picture comes (check).
-again
+keep "$on" && again
+exit 0

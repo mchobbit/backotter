@@ -76,6 +76,7 @@ exec "$REAL_HEAD" "$@"
 '''
 # (The list of ports is replaced after the ports were changed.)
 MV = r'''#!/bin/sh
+[ ! -e "$T/mv-fails" ] || exit 1
 [ ! -e "$T/term-at-mv" ] || { rm "$T/term-at-mv"; kill -TERM "$PPID"; }
 exec /bin/mv "$@"
 '''
@@ -335,6 +336,14 @@ class MorePortsThanPictures(Base):
         self.assertEqual(self.run_it(), "")
         self.assertEqual(self.words()["card0-VGA-1"], "detect")
 
+    def test_a_port_lit_10_s_late(self):
+        # Seen on g3: the kernel lights it at its next regular look.  It stays on.
+        self.step(13, 'rm "$D/card0-VGA-1/dark"')
+        out = self.run_it()
+        self.assertEqual(set(self.words().values()), {"on"})
+        self.assertEqual(len(self.forced()), 3)
+        self.assertNotIn("Not at", out)
+
     def test_a_monitor_there_later(self):
         self.run_it()
         self.port("card0-VGA-1", "connected")
@@ -342,6 +351,32 @@ class MorePortsThanPictures(Base):
         self.assertIn("A display was found at card0-VGA-1: card0-HDMI-A-1 and card0-HDMI-A-2 back to", out)
         self.assertEqual(self.words(), {"card0-VGA-1": "connected", "card0-HDMI-A-1": "detect", "card0-HDMI-A-2": "detect"})
         self.assertTrue(self.done())
+
+    def test_released_by_hand_during_the_check(self):
+        # --release in its first wait: the check ends at once and says nothing.
+        self.step(3, f"'{SH}' '{SCRIPT}' --release")
+        self.assertEqual(self.run_it(), "")
+        self.assertEqual(self.log.count("sleep 1"), 1)
+        self.assertEqual(set(self.words().values()), {"detect"})
+        self.assertTrue(self.done())
+
+    def test_a_pid_file_of_another_program(self):
+        # plymouthd is gone, and its number belongs to another program now.
+        (self.t / "splash-pid").write_text("77\n")
+        (self.t / "proc" / "77").mkdir()
+        (self.t / "proc" / "77" / "comm").write_text("bash\n")
+        self.run_it()
+        self.assertEqual(self.log.count("sleep 1"), 26)
+        self.assertEqual(self.words()["card0-VGA-1"], "detect")
+
+    def test_no_ports_left_and_a_displayport(self):
+        # Every port was tried, and none is on: "only DisplayPort" would be wrong.
+        for p in ("card0-HDMI-A-1", "card0-HDMI-A-2"):
+            (self.drm / p / "dark").touch()
+        self.port("card0-DP-1")
+        self.assertNotIn("DisplayPort", self.run_it())
+        self.assertEqual(self.forced(), [])
+        self.assertEqual(self.run_it(), "")
 
     def test_no_picture_anywhere(self):
         for p in ("card0-HDMI-A-1", "card0-HDMI-A-2"):
@@ -363,7 +398,7 @@ class MorePortsThanPictures(Base):
         self.step(30, 'rm -r "$BKO_SCREEN_PROC/77" "$D"/*/dark; touch "$D/card0-VGA-1/dark"')
         self.run_it()
         self.assertEqual(self.words(), {"card0-VGA-1": "detect", "card0-HDMI-A-1": "on", "card0-HDMI-A-2": "on"})
-        self.assertLess(self.log.count("sleep 1"), 40)
+        self.assertLess(self.log.count("sleep 1"), 70)
         # A pid file left behind is no splash.
         self.assertTrue((self.t / "splash-pid").exists())
 
@@ -381,8 +416,11 @@ class AMonitorsData(Base):
     def edid(self, port, data=EDID):
         (self.drm / port / "edid").write_bytes(data)
 
-    def test_the_others_go_back(self):
-        # Seen whenever it runs: at once, or later.
+    def dark(self, port, dark=True):
+        (self.drm / port / "dark").touch() if dark else (self.drm / port / "dark").unlink()
+
+    def test_lit_ports_keep_their_picture(self):
+        # The card drives both: data at one of them, at once or later, takes nothing from the other.
         for when in ("at once", "later"):
             with self.subTest(when=when):
                 shutil.rmtree(self.state, True)
@@ -391,22 +429,67 @@ class AMonitorsData(Base):
                 self.edid("card0-HDMI-A-2", b"")
                 if when == "later":
                     self.run_it()
-                    self.assertEqual(len(self.forced()), 2)
                 self.edid("card0-HDMI-A-2")
-                out = self.run_it()
-                self.assertIn("A monitor gave its data at card0-HDMI-A-2: card0-HDMI-A-1 back to normal detection.\n", out)
-                self.assertEqual(self.words()["card0-HDMI-A-1"], "detect")
-                self.assertEqual(self.words()["card0-HDMI-A-2"], "on")
-                self.assertEqual(self.forced(), ["card0-HDMI-A-2"])
-                self.assertFalse(self.done())
-                self.assertEqual(self.run_it(), "")
+                self.assertNotIn("gave its data", self.run_it())
+                self.assertEqual(self.words(), {"card0-HDMI-A-1": "on", "card0-HDMI-A-2": "on", "card0-DP-1": "detect"})
+                self.assertEqual(len(self.forced()), 2)
 
-    def test_a_stop_meanwhile(self):
+    def test_a_dark_port_with_data_gets_the_room(self):
+        # One pipe: the kernel lights HDMI-A-1, and HDMI-A-2 once the other is off.
+        self.dark("card0-HDMI-A-2")
+        self.edid("card0-HDMI-A-2")
+        self.step(29, 'rm -f "$D/card0-HDMI-A-2/dark"')    # (in the first check's last wait)
+        out = self.run_it()
+        self.assertEqual(out.splitlines()[0], "A monitor gave its data at card0-HDMI-A-2, and the card can't drive "
+                                              "all ports: card0-HDMI-A-1 back to normal detection.")
+        self.assertIn(" turned on at card0-HDMI-A-2 (", out.splitlines()[1])
+        self.assertEqual(len(out.splitlines()), 2)
+        self.assertEqual(self.words()["card0-HDMI-A-1"], "detect")
+        self.assertEqual(self.words()["card0-HDMI-A-2"], "on")
+        self.assertEqual(self.forced(), ["card0-HDMI-A-2"])
+        self.assertFalse(self.done())
+        self.assertEqual(self.run_it(), "")
+
+    def later_dark(self):
+        """Both lit; at a later event HDMI-A-1 has data and is dark."""
         self.run_it()
         self.edid("card0-HDMI-A-1")
+        (self.drm / "card0-HDMI-A-1" / "enabled").write_text("disabled\n")
+
+    def test_later_dark_for_a_moment_only(self):
+        self.later_dark()
+        self.assertNotIn("back to", self.run_it())
+        self.assertEqual(len(self.forced()), 2)
+
+    def test_later_with_a_stop_meanwhile(self):
+        self.later_dark()
+        self.dark("card0-HDMI-A-1")
+        (self.t / "step26").write_text(f"rm '{self.drm}/card0-HDMI-A-1/dark'\n")      # (in the check's last wait)
         (self.t / "term-at-mv").touch()
         self.assertIn("card0-HDMI-A-2 back to", self.run_it())
+        self.assertFalse((self.t / "term-at-mv").exists())
         self.assertEqual(self.forced(), ["card0-HDMI-A-1"])
+
+    def test_a_list_that_cannot_be_written(self):
+        # No restart then: it would find the old list again, for ever.
+        (self.t / "mv-fails").touch()
+        self.run_it()
+        self.assertNotIn(RESTART, self.log)
+        (self.t / "mv-fails").unlink()
+        shutil.rmtree(self.state)
+        for p in ("card0-HDMI-A-1", "card0-HDMI-A-2", "card0-DP-1"):
+            self.port(p)
+        self.later_dark()
+        self.dark("card0-HDMI-A-1")
+        (self.t / "mv-fails").touch()
+        self.run_it()
+        self.assertNotIn(RESTART, self.log)
+        # And in check.
+        (self.state / "checked").unlink(missing_ok=True)
+        self.edid("card0-HDMI-A-1", b"")
+        self.dark("card0-HDMI-A-1", False)
+        self.assertIn("No display was found", self.run_it())
+        self.assertNotIn(RESTART, self.log)
 
     def test_it_stays_on_when_another_port_gets_a_display(self):
         # Detection doesn't find its monitor: it would go dark.

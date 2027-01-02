@@ -35,6 +35,18 @@ throwaway copy of `openbsd8`, with Rust from OpenBSD's packages; see
 `../build-rustic-native.sh` for `SRC=` (local trees) and the rest.  The build takes about 2 minutes on choubox; the image is about
 770 MB (the root about 610 MB, of which the two binaries 74 MB).
 
+bash with TAB completion, nano and rsync aren't in the base system (ping, less and
+ifconfig are), so they come from OpenBSD's packages
+(`packages-stable` first, for the fixes since the release), with the libraries
+they need, since 2027-01-01.  `fetch` runs `../bsd_pkgs.py`, which takes today's versions
+each time and keeps them in `tools/` beside the other media.  The lists are
+signed: they must be by the release's package key, which is in `bsd_pkgs.py`.
+`../bsd/tools.sh` unpacks them into `/usr/local` as `build.sh assemble` runs, without headers,
+translations, info pages and rsync's service script, and runs each in the image's root.
+`/usr/local/lib/backotter/tools.txt` lists them, with where each came from.  root's login
+shell and `/bin/sh` stay the system's: bko-rescue's shell and the console menu start bash
+with `/usr/local/lib/backotter/bashrc`, which `/root/.bashrc` reads too.
+
 ## How it's made
 
 OpenBSD has no live system, so `build.sh` makes one the way the installer

@@ -1,0 +1,43 @@
+# BackOtter rescue stick: the start-up file of the bash a person gets
+# (docs/design/rescue-tui.md, "The shell"): bko-rescue's shell key on Linux
+# and the four BSDs and the BSD console menu's item 1 run
+# "bash --rcfile THIS -i", and on the BSDs /root/.bashrc reads it, for a
+# "bash" typed by hand.  It is /usr/lib/backotter/bashrc on Linux and
+# /usr/local/lib/backotter/bashrc on the BSDs; an image without it (illumos,
+# Haiku) keeps its sh there.  It says nothing when something is missing.
+
+case $- in *i*) ;; *) return 0 ;; esac
+# Once a shell: on the BSDs ~/.bashrc and --rcfile can both name this file.
+[[ -z ${bko_bashrc:-} ]] || return 0
+bko_bashrc=1
+
+# Linux: --rcfile took ~/.bashrc's place, which has Ubuntu's prompt and aliases.
+if [[ $OSTYPE == linux* && -r ~/.bashrc ]]; then
+    . ~/.bashrc
+fi
+
+# DragonFly's serial line has TERM=dialup (/etc/ttys), a terminal that can't
+# move the cursor: nano and less don't work there.
+[[ ${TERM:-} != dialup ]] || TERM=vt100
+
+# DragonFly's screen (syscons, cons25) doesn't know ESC [ ? 2004 h, and would
+# show its "2004h" before every prompt.
+[[ ${TERM:-} != cons25* ]] || bind 'set enable-bracketed-paste off' 2>/dev/null
+
+# TAB completion, where nothing has loaded it yet.
+if [[ -z ${BASH_COMPLETION_VERSINFO:-} ]]; then
+    for bko_f in /usr/share /usr/local/share /usr/pkg/share; do
+        if [[ -r $bko_f/bash-completion/bash_completion ]]; then
+            . "$bko_f/bash-completion/bash_completion"
+            break
+        fi
+    done
+    unset bko_f
+fi
+
+# The "menu" alias and the line saying so, from the console's own $ENV file.
+# Only that one: FreeBSD's ~/.profile sets ENV to ~/.shrc, whose "bind" lines
+# are its sh's.
+if [[ ${ENV:-} == */shell-env && -r $ENV ]]; then
+    . "$ENV"
+fi

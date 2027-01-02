@@ -817,7 +817,7 @@ def to_first_screen(d, a, log):
     d.send(b"s" if b"Arrows" in first.group(1) else b"\ts", settle=False)
     m = d.raw_mark()
     d.expect_raw(PROMPT, secs=60, nudge="\r", since=m)
-    # (bash as sh, Haiku's: bracketed paste off, or its ESC [ ?2004l after the exit line below
+    # (bash, or Haiku's as sh: bracketed paste off, or its ESC [ ?2004l after the exit line below
     # comes after begin(), where the profile allows no such sequence: rt15a's haiku6.)
     d.line("stty -echo; [ -z \"$BASH_VERSION\" ] || bind 'set enable-bracketed-paste off' 2>/dev/null;"
            " echo %s-$((6*7)); echo term $TERM; %s --version; %s --profile; echo %s-$((6*7))-END"

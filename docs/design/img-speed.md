@@ -207,13 +207,15 @@ vm-store generation and the stick/ files. Others arrive over the network at
 build time: Linux's layer from the -updates and -security pockets and from
 apt.bcachefs.org (a pinned `BCACHEFS_DEB_VERSION`, but a third-party
 repository), FreeBSD's `freebsd-update -b` and OpenBSD's syspatches (their
-signed list is fetched afresh by every `fetch`). NetBSD and DragonFly have no
+signed list is fetched afresh by every `fetch`), and the tools' packages (bash,
+nano, rsync and so on) of all four BSDs, whose index `stick/bsd_pkgs.py` reads
+afresh by every `fetch`. The NetBSD and DragonFly bases themselves have no
 binary updates. Haiku's updates come from the haiku6 guest's packages, and
 illumos's from the omnios60 builder's (below), so they follow its generation.
-**A digest therefore cannot prove that a Linux, FreeBSD or OpenBSD base is
-current.** The planner never runs `fetch`, so new media, syspatches or a
-moved kayak branch are seen only by the next full build. The OS-update
-cadence (D3) decides when the network is consulted again.
+**A digest therefore cannot prove that a Linux or BSD base is current.** The
+planner never runs `fetch`, so new media, syspatches, tool packages or a moved
+kayak branch are seen only by the next full build. The OS-update cadence (D3)
+decides when the network is consulted again.
 
 **illumos's pin (2026-12-06).** `stick/illumos/build.sh` freezes kayak's
 image (`pkg freeze`, before its install) at the builder's installed

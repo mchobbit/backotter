@@ -14,11 +14,12 @@ stick/boot-test.py IMG {bios,uefi} --platform netbsd
 
 ## What goes in
 
-`platform.conf`'s `fetch` downloads the sets `base etc kern-GENERIC misc modules
+`platform.conf`'s `fetch_sets` downloads the sets `base etc kern-GENERIC misc modules
 rescue` from cdn.netbsd.org into `~/backotter-work/img-media/netbsd/RELEASE/` and checks
 each against the release's hash list signed by the NetBSD Security Officer (the key
 fetched by full fingerprint, as `testvm/make-netbsd.sh` does).  `EXTRA_SETS=comp`
-fetches more, e.g. for a build VM.  Not included: comp, games, man, tests, text, X.
+fetches more: `build-rustic.sh` does that for its build VM.  The image's `fetch` calls
+it, then gets the tools' packages (below).  Not included: comp, games, man, tests, text, X.
 
 `restic-bko` and `rustic-bko` come from `~/backotter-work/bko-bin/netbsd/`,
 and `bko-holt` from `~/backotter-work/holt-bin/netbsd/` (`BKO_HOLT_BIN`, a pinned set of holt's builds).
@@ -34,6 +35,18 @@ IPv6 route out) and `certctl rehash` (no TLS trust anchors until then).
 (`~/backotter-work/vms-bko-build/netbsd11-rust.qcow2`), which later builds
 start from; the work is in `../build-rustic-native.sh`, shared with FreeBSD,
 OpenBSD and OmniOS.  AlpineBSD runs the same binary: its libc is NetBSD's.
+
+bash with TAB completion, nano and rsync aren't in the base system (ping, less and
+ifconfig are), so they come from pkgsrc's binary packages
+(`pkgsrc/packages/NetBSD/x86_64/11.0_QUARTER`, the newest quarter that has them all), with the libraries
+they need, since 2027-01-01.  `fetch` runs `../bsd_pkgs.py`, which takes today's versions
+each time and keeps them in `tools/` beside the other media.  **Nobody signs
+them**, unlike the sets: the check is HTTPS, and the SHA512 list on the same server.
+`../bsd/tools.sh` unpacks them into `/usr/pkg` as `build.sh assemble` runs, without headers,
+translations, info pages and rsync's service script, and runs each in the image's root.
+`/usr/local/lib/backotter/tools.txt` lists them, with where each came from.  root's login
+shell and `/bin/sh` stay the system's: bko-rescue's shell and the console menu start bash
+with `/usr/local/lib/backotter/bashrc`, which `/root/.bashrc` reads too.
 
 ## Layout
 
@@ -83,6 +96,7 @@ aren't signed).  No first-boot resize, unlike NetBSD's own live image.
   `sshd_config.backotter`'s lines come first in `/etc/ssh/sshd_config`; no host
   keys are shipped.
 - TLS trust anchors are set up at build time (`certctl rehash`).
+- bash, nano and rsync are in `/usr/pkg/bin`, at the end of the console's `PATH`.
 - Disk tools are base's: gpt, dkctl, disklabel, fdisk, newfs, fsck_ffs,
   newfs_msdos, zpool/zfs (NetBSD's own ZFS, not OpenZFS, so the marker's `zfs` is
   null), lvm, raidctl, cgdconfig; and `/rescue`.

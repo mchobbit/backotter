@@ -2962,12 +2962,99 @@ which a child doesn't inherit as ignored.  Each console first:
 - **The shell's `$ENV`**: a file in RAM (`/run/backotter/shell-env`, on
   the BSDs and illumos `/var/run/backotter/shell-env`, on Haiku
   `/boot/system/var/run/backotter/shell-env`) that bko-rescue's shell
-  (`/bin/sh -i`) reads: the alias `menu` (the console's menu) and a line
+  reads (bash through its start-up file, "The shell" below; `/bin/sh -i`
+  itself): the alias `menu` (the console's menu) and a line
   saying so, in an interactive shell only.  NetBSD's sh reads `$ENV` when
   it runs a script too, and the console run as `menu` then took its own
   `menu() {` for the alias (found on the image, below); the BSD console
   also unaliases `menu` first.  `$BKO_MENU` (`console --menu`) is the same
   command, for scripts: the tests run `exec $BKO_MENU`.
+
+**The shell** (2027-01-01).  bko-rescue's shell key (`s`) opens bash with
+TAB completion and the `menu` alias, where the image has bash and
+BackOtter's start-up file for it, `stick/layer/usr/lib/backotter/bashrc`:
+`/usr/lib/backotter/bashrc` on Linux, `/usr/local/lib/backotter/bashrc` on
+the four BSDs.  That file is the switch: no file, no bash.  The shell is
+`bash --rcfile FILE -i`.  What a person gets:
+
+| Image | bko-rescue's `s` | The menu's 1) Shell | `bash` typed at a root shell |
+|---|---|---|---|
+| Linux | bash, completion, `menu`; Ubuntu's `~/.bashrc` (prompt, aliases) first | `bash --login`, as before: completion from Ubuntu's `/etc/profile.d`, no `menu` | Ubuntu's own: no completion |
+| FreeBSD, NetBSD, OpenBSD, DragonFly | bash, completion, `menu` | the same bash; before, a login sh | completion too (`/root/.bashrc` reads the file) |
+| illumos, Haiku | `/bin/sh -i` and `menu`, as before | as before (`/bin/sh -l`; Haiku `/bin/bash -l`) | as the system has it |
+
+What holds, and the test that says so (`testvm/test2/tests/test_console_launcher.py`
+where no other is named):
+
+- bash only with the start-up file there; else, or when bash doesn't run
+  (a missing library), the sh of before: `sys.rs`'s
+  `the_shell_is_bash_only_with_our_start_up_file`, and for the menu
+  `test_shell_is_bash_only_with_the_start_up_file`.
+- The alias works, its line comes once, TAB completes, and nothing goes to
+  stderr, also when the file is read twice: `Bashrc`'s
+  `test_the_alias_its_line_once_and_completion`, `test_the_bsds_bashrc_line`
+  and `test_linux_reads_the_users_own_first_and_no_loop`; a typed TAB in
+  `BsdMenuShell`.
+- It says nothing when the completion, `$ENV` or the home folder is
+  missing: `test_it_says_nothing_when_something_is_missing`.
+- A script gets none of it: `test_a_script_gets_nothing`.  No system's
+  `/bin/sh` and no root login shell changes.
+- Of `$ENV` it reads the console's file alone: FreeBSD's `~/.profile` sets
+  `ENV=~/.shrc`, whose `bind` lines are its sh's and errors in bash
+  (`test_another_env_file_is_left_alone`).
+- On DragonFly's screen (`cons25`) bracketed paste is off: syscons doesn't
+  know `ESC [ ? 2004 h` and would show its `2004h` before each prompt.
+  Elsewhere it is bash's default, on
+  (`test_no_bracketed_paste_on_dragonflys_screen_alone`).  Known fault, in
+  looks only: nano sends such a code itself, so a stray `2004l` stands before
+  the first prompt after nano there.
+- On DragonFly's serial line the shell's `TERM` is `vt100`, not getty's
+  `dialup`, a terminal that can't move the cursor: nano and less don't work
+  with that (`test_dragonflys_serial_line_gets_a_terminal_with_a_cursor`).
+  The `/bin/sh` it falls back to keeps `dialup`.
+- The BSD console's PATH has NetBSD's `/usr/pkg/sbin` and `/usr/pkg/bin`,
+  last, and only there: `test_path_has_netbsds_packages_last_and_only_there`.
+
+The menu's Shell on the BSDs is no login shell any more, so `/etc/profile`
+and `~/.profile` aren't read there (FreeBSD's sets `PAGER`, for one).  The
+tests type their checks in the system's own sh all the same: after item 1,
+boot-test.py's `TO_SH` goes from bash to it with `exec` (and does nothing
+on an image without bash), for img-boot.py, ro-boot-zoo.py and spike.py
+too.  bash's prompt ends as sh's does (`# `), so `to_menu` and the other
+drivers needed no change.
+
+Tried 2027-01-01 in the i20261231 Linux image's own userland (bash 5.3.9,
+bwrap on cinqcent, no boot), with the new bko-rescue, console and
+start-up file: the shell, TAB, `menu` there and back, item 1 and back; the
+same with the BSD console, dash as its sh; and the fall back to sh.
+
+Tried the same day, with the i20261231 images' own files:
+
+- The BSDs, in test guests, each in a chroot of its image's root (FreeBSD
+  15.1, NetBSD 11.1, OpenBSD 8.0, DragonFly 6.4): `stick/bsd/tools.sh`, then
+  the menu's shell with its TAB completion and `menu`, nano, and rsync (also
+  over SSH).  This found two faults: `tools.sh` stopped on FreeBSD 15, and
+  nano and less didn't work with DragonFly's `TERM=dialup`.  Both are mended,
+  and the mended files passed on those two systems.
+- Linux, in a chroot on cinqcent (no guest, no boot), on the two published
+  layers: the package step and its checks.
+
+**No image with these tools has been built or booted yet.**
+
+What they add: 768 KiB to the Linux image (worked out from the new layer's
+size); and to the BSDs' roots, on the images' own file systems (UFS, FFS),
+FreeBSD 11.9 MiB, NetBSD 10.8 MiB, OpenBSD 8.3 MiB, DragonFly 14.1 MiB.
+
+Where the images differ:
+
+- Linux: less is now the pager that `systemctl` and `journalctl` open (it was
+  `more`); `q` leaves it.
+- OpenBSD and DragonFly: rsync has no `-A` (ACLs) and no `-X` (extended
+  attributes).  OpenBSD's, the package's minimal flavour, has no zstd
+  compression either.
+- NetBSD and DragonFly: nobody signs their packages.  The check is HTTPS and
+  the checksums on the same server.  FreeBSD's, OpenBSD's and Ubuntu's are
+  signed.
 
 **The menu stays.**  bko-rescue restores from a repository; the old menu's
 other items are the stick's.  What the menu offers that bko-rescue doesn't:
@@ -2975,7 +3062,7 @@ other items are the stick's.  What the menu offers that bko-rescue doesn't:
 | The menu's | bko-rescue | Kept reachable by |
 |---|---|---|
 | The status screen: network addresses, the disks, the RAM line (run from RAM, low-RAM mode), the remote-access note, the failed-units line (since PL7 on the `plymouth` branch), a run on another console | none of it | the menu, as before |
-| 1) Shell (a login shell) | `s`: `/bin/sh -i` | both |
+| 1) Shell (Linux, illumos, Haiku: a login shell; the BSDs: the same bash as `s`) | `s`: bash with completion on Linux and the BSDs, `/bin/sh -i` on illumos and Haiku ("The shell" above) | both |
 | 2) Allow remote access (SSH) | none | the menu |
 | 3) Reboot, 4) Power off | only on Done (`restart_argv`, `power_off_argv`) | the menu |
 | Linux 5) Back up this PC to this stick (`bko-stick-backup`) | none | the menu, and the GRUB entries as before |
@@ -3066,8 +3153,9 @@ image from before RT13 works unchanged.  img-boot.py, key-login-test.py
 and ro-boot-zoo.py take `MENU` and the `Console` from boot-test.py;
 spike.py's `SerialLine` and stick-backup-qemu.py's `VM` do the same with
 their own `to_menu`, and so does bko-realworld-1a's QEMU test
-(`rw1a-qemu.py`'s `to_shell`).  RescueGrind's L1 types on the screen, not
-the serial line: its `keyboard-shell` check types the keys `shell_keys`
+(`rw1a-qemu.py`'s `to_shell`).  At the BSD menu's Shell the harnesses go on
+to the system's sh first (`TO_SH`, "The shell" above).  RescueGrind's L1
+types on the screen, not the serial line: its `keyboard-shell` check types the keys `shell_keys`
 picks from what the console shows (the serial line's first screen, or on
 Linux the screen itself, `/dev/vcs1` by SSH): the old menu's `1`, else
 bko-rescue's `s` (after a Tab off a text field), and the marker's `echo`
@@ -3089,7 +3177,7 @@ comes first.  img-boot.py starts no sshd at a menu that fails the check, so
 a `+img` run FAILs at "rescuer boots", and `rescuer-serial.log.vm-run` says
 why.  key-login-test.py has the check in both its cases.
 
-**Tests.**  `testvm/test2/tests/test_console_launcher.py` (71 cases, no
+**Tests.**  `testvm/test2/tests/test_console_launcher.py` (no
 host): each console sourced with `BKO_CONSOLE_LIB=1` and driven with
 stubs (the loop and its fallback, the slow failure, the end with 0, no
 bko-rescue, `--menu`, getty's arguments, the dry run, the boot's run first,

@@ -1003,10 +1003,14 @@ impl Sys for RealSys {
     }
 
     fn shell(&mut self) {
-        let sh = ["/bin/sh", "/system/bin/sh"].into_iter().find(|p| Path::new(p).exists()).unwrap_or("/bin/sh");
+        let exists = |p: &str| Path::new(p).exists();
+        let (sh, args) = match bash_at(exists).filter(|(bash, _)| runs(bash)) {
+            Some((bash, rc)) => (bash, vec!["--rcfile", rc, "-i"]),
+            None => (sh_at(exists), vec!["-i"]),
+        };
         let _ = io::stdout().write_all(b"A shell.  Type exit to go back to bko-rescue.\n");
         let _ = io::stdout().flush();
-        let _ = Command::new(sh).arg("-i").status();
+        let _ = Command::new(sh).args(args).status();
     }
 
     fn now(&self) -> i64 {
@@ -1142,6 +1146,25 @@ pub fn reachable(host: &str, port: u16, ms: u64) -> bool {
     });
     // (No thread to be had: not known to answer.)
     looking.is_ok() && rx.recv_timeout(Duration::from_millis(ms.saturating_mul(2).max(500))).unwrap_or(false)
+}
+
+/// The shell key's bash, and BackOtter's start-up file for it (TAB completion,
+/// the `menu` alias), where the image has both: Linux and the four BSDs.  The
+/// file is the switch: illumos has a bash, but no such file, and keeps its sh.
+fn bash_at(exists: impl Fn(&str) -> bool) -> Option<(&'static str, &'static str)> {
+    let bash = ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/usr/pkg/bin/bash"].into_iter().find(|p| exists(p))?;
+    let rc = ["/usr/lib/backotter/bashrc", "/usr/local/lib/backotter/bashrc"].into_iter().find(|p| exists(p))?;
+    Some((bash, rc))
+}
+
+/// The shell key's sh, where there is no such bash or it doesn't run.
+fn sh_at(exists: impl Fn(&str) -> bool) -> &'static str {
+    ["/bin/sh", "/system/bin/sh"].into_iter().find(|p| exists(p)).unwrap_or("/bin/sh")
+}
+
+/// Whether BASH runs at all: one short of a library starts, and ends at once.
+fn runs(bash: &str) -> bool {
+    Command::new(bash).args(["-c", ":"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 /// UID's home in a passwd file's TEXT (`name:pw:uid:gid:gecos:home:shell`),
@@ -2519,6 +2542,28 @@ mod tests {
         };
         let at = ["A shell.  Type exit to go back to bko-rescue.\n", "42-said\n", "back\n"].map(|s| said.find(s).unwrap_or_else(|| panic!("{s:?} not in {said:?}")));
         assert!(at.is_sorted(), "{said}");
+    }
+
+    #[test]
+    fn the_shell_is_bash_only_with_our_start_up_file() {
+        let at = |have: &[&str]| {
+            let exists = |p: &str| have.contains(&p);
+            (bash_at(exists), sh_at(exists))
+        };
+        let (linux, bsd) = ("/usr/lib/backotter/bashrc", "/usr/local/lib/backotter/bashrc");
+        // Linux (/bin is a link to /usr/bin), FreeBSD, OpenBSD and DragonFly, NetBSD.
+        assert_eq!(at(&["/bin/sh", "/bin/bash", "/usr/bin/bash", linux]), (Some(("/bin/bash", linux)), "/bin/sh"));
+        assert_eq!(at(&["/bin/sh", "/usr/bin/bash", linux]).0, Some(("/usr/bin/bash", linux)));
+        assert_eq!(at(&["/bin/sh", "/usr/local/bin/bash", bsd]).0, Some(("/usr/local/bin/bash", bsd)));
+        assert_eq!(at(&["/bin/sh", "/usr/pkg/bin/bash", bsd]).0, Some(("/usr/pkg/bin/bash", bsd)));
+        // No bash; a bash without the file (illumos, Haiku, an image from before it).
+        assert_eq!(at(&["/bin/sh", bsd]), (None, "/bin/sh"));
+        assert_eq!(at(&["/bin/sh", "/usr/bin/bash"]), (None, "/bin/sh"));
+        assert_eq!(at(&["/bin/sh", "/bin/bash"]), (None, "/bin/sh"));
+        // Android's sh; nothing found.
+        assert_eq!(at(&["/system/bin/sh"]), (None, "/system/bin/sh"));
+        assert_eq!(at(&[]), (None, "/bin/sh"));
+        assert!(runs("/bin/sh") && !runs("/nowhere/bash") && !runs("/bin/false"));
     }
 
     #[test]

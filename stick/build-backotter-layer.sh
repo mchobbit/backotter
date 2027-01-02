@@ -83,6 +83,9 @@
 #     in the layer.
 #   - adds bzip2 and lzop, which bko-mondo runs for a Mondo backup packed with
 #     them (xz is in the base)
+#   - adds ping, nano, less, rsync and ifconfig, for whoever sits at the
+#     console (the user, 2027-01-01), whose shell there is the base's bash with
+#     its completion (stick/layer's bashrc); rsync's service stays off
 #   - adds restic-bko, rustic-bko, bko-holt, bko-mondo and bko-rescue in
 #     /usr/local/bin
 #   - swap in compressed RAM only: systemd-zram-generator's zram0, half of
@@ -130,7 +133,9 @@ ARCHIVE=http://archive.ubuntu.com/ubuntu/
 # systemd-zram-generator (universe): compressed swap in RAM, zram0
 # (docs/design/rescue-ram.md, R4; its config is stick/layer's).
 # bzip2 (main) and lzop (universe): bko-mondo's unpackers.
-ARCHIVE_PACKAGES=(dosfstools nilfs-tools f2fs-tools systemd-zram-generator bzip2 lzop)
+# iputils-ping to net-tools (main): ping, nano, less, rsync and ifconfig, which
+# the minimal server lacks.
+ARCHIVE_PACKAGES=(dosfstools nilfs-tools f2fs-tools systemd-zram-generator bzip2 lzop iputils-ping nano less rsync net-tools)
 # The release's -updates and -security pockets, whatever they have newer than
 # the above: the base is up to date with them (slim-base-layer.sh), so the
 # layer must be too.  Through another host of Ubuntu's, which serves the same
@@ -195,7 +200,8 @@ MASK_UNITS=(
 RTC_DIRECTIVES='rtcsync|rtcfile|rtcautotrim'
 # udev rules masked by stick/layer's empty files of the same name (see them).
 MASK_RULES=(64-md-raid-assembly.rules 69-lvm.rules 69-bcache.rules)
-DISABLE_UNITS=(ssh.service ssh.socket)     # remote-access and key-access start ssh.service
+# remote-access and key-access start ssh.service; rsync is here as a command.
+DISABLE_UNITS=(ssh.service ssh.socket rsync.service)
 ENABLE_UNITS=(backotter-key-access.service)
 # The boot splash's theme (docs/design/plymouth.md, "Where everything goes"):
 # bko.plymouth and watermark.png are stick/layer's; the rest is copied from
@@ -855,6 +861,19 @@ in_root dpkg --audit | grep . && die "dpkg --audit reports problems"
 for c in wpa_supplicant efibootmgr zpool zfs sshd mkfs.vfat mkfs.jfs mkfs.nilfs2 mkfs.f2fs mkfs.bcachefs; do
     in_root sh -c "command -v $c" >/dev/null || die "missing $c after install"
 done
+# For whoever sits at the console: the tools run, none is setuid, and the bash
+# that bko-rescue's shell starts has completion.  In a session of its own: an
+# interactive bash would take this terminal.
+for c in "bash --version" "nano --version" "rsync --version" "less --version" "ping -V" "ifconfig lo"; do
+    # shellcheck disable=SC2086
+    in_root $c >/dev/null 2>&1 || die "$c fails in the image"
+done
+c=$(in_root sh -c 'dpkg -L iputils-ping nano less rsync net-tools | while read -r f; do
+    if [ -f "$f" ] && { [ -u "$f" ] || [ -g "$f" ]; }; then echo "$f"; fi; done')
+[[ -z $c ]] || die "setuid or setgid: $c"
+setsid -w chroot "$root" env -i PATH=/usr/sbin:/usr/bin HOME=/root TERM=vt100 \
+    bash --rcfile /usr/lib/backotter/bashrc -ic 'complete -p -D' >/dev/null 2>&1 </dev/null ||
+    die "bash with /usr/lib/backotter/bashrc has no completion"
 # zram (docs/design/rescue-ram.md, R4): the generator, and stick/layer's config for it.
 [[ -x $root/usr/lib/systemd/system-generators/zram-generator ]] ||
     die "systemd-zram-generator installed no /usr/lib/systemd/system-generators/zram-generator"

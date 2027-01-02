@@ -68,6 +68,10 @@ check tmpfs 'for d in /etc /var /root /tmp; do mount | grep -q " on $d (tmpfs" |
 check installer-gone '! grep -q "^installer:" /etc/master.passwd && grep -q "^root:\*:" /etc/master.passwd && echo "no installer, root locked"'
 check pfi-gone 'test ! -e /etc/rc.d/pfi'
 check tools 'for c in fdisk disklabel64 gpt newfs newfs_hammer2 hammer2 newfs_msdos mount_msdos cryptsetup lvm dmsetup camcontrol cpdup ssh; do command -v $c >/dev/null || { echo no $c; exit 1; }; done; echo all present'
+# For whoever sits at the console (the user, 2027-01-01): bash with TAB completion, as
+# bko-rescue's shell and the menu start it, and the usual small tools.
+check user-tools 'for c in "bash --version" "nano --version" "rsync --version" "less -V" "ifconfig lo0" "ping -c 1 127.0.0.1"; do $c >/dev/null 2>&1 </dev/null || { echo "$c fails"; exit 1; }; done; echo all run'
+check menu-bash 'ENV=/var/run/backotter/shell-env bash --rcfile /usr/local/lib/backotter/bashrc -ic "complete -p -D && alias menu" >/dev/null 2>&1 </dev/null && echo "completion and the menu alias" || { echo "no bash, no completion or no menu alias"; exit 1; }'
 check binaries 'restic-bko version | head -n 1 | grep backotter && rustic-bko --version | grep backotter'
 check bko-holt 'bko-holt --version | grep "^bko-holt [0-9]"'
 # bko-rescue (docs/design/rescue-tui.md, RT9): a tool every image carries, as bko-holt

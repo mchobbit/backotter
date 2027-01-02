@@ -105,9 +105,12 @@ assemble() {
     cyl=$((HEADS * SECTORS))
     [ $((ESP_START + esp_sectors)) -eq "$root_start" ] && [ $((root_start % cyl)) -eq 0 ] ||
         die "the official image's slice 2 isn't where expected"
+    in=$PWD/in
+    . in/tools.sh               # bash, nano and rsync
+    tools_stage
     used_kb=$(du -skx src | cut -f1)
     ours_kb=$(du -skL in/restic-bko in/rustic-bko in/bko-holt in/bko-rescue | awk '{ n += $1 } END { print n }')
-    root_sectors=$(( ((used_kb + ours_kb) * 11 / 10 + (ROOM_MB + 2) * 1024) * 2 ))
+    root_sectors=$(( ((used_kb + ours_kb + $(tools_kib)) * 11 / 10 + (ROOM_MB + 2) * 1024) * 2 ))
     root_sectors=$(( (root_sectors + cyl - 1) / cyl * cyl ))
     config_start=$((root_start + root_sectors))
     total=$((config_start + CONFIG_SECTORS))
@@ -152,6 +155,8 @@ EOF
     mnt "/dev/${dst_vn}s2a" dst
     cpdup -i0 src dst
     (cd dst; configure)
+    mounts="dst/dev $mounts"    # the check's, if a signal stops it
+    tools_install "$PWD/dst"
     df -h dst | tail -n 1 | awk '{ print "Root file system: " $3 " used, " $4 " free" }'
 }
 

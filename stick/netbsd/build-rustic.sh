@@ -11,7 +11,7 @@
 # Writes $BKO_BIN/netbsd/rustic-bko and rustic-commit (BKO_BIN defaults to
 # ~/backotter-work/bko-bin), where make-img-bsd.sh netbsd picks it up.  PORT
 # (default 2412) is the guest's SSH port here.  The comp set comes from
-# platform.conf's fetch, so it's checked against the release's signed hash
+# platform.conf's fetch_sets, so it's checked against the release's signed hash
 # list.  SRC, FAST, CPUS and MEMORY (here 8 and 8192 by default) and --setup
 # are described in ../build-rustic-native.sh, which does the work.  Takes
 # about half an hour on 8 CPUs, plus about 10 minutes to install the tools
@@ -33,7 +33,7 @@ PKGSRC=https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/11.0_2026Q3/All
 install_tools() {
     local media_dir=$WORK/img-media/netbsd
     mkdir -p "$media_dir"
-    EXTRA_SETS=comp fetch "$media_dir"
+    EXTRA_SETS=comp fetch_sets "$media_dir"
     # libfetch tries IPv6 first, which QEMU's user network can't reach, and the
     # guest has no TLS trust anchors until certctl sets them up.
     vm_sh "PATH=$GUEST_PATH; export PATH

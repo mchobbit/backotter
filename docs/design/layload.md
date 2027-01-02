@@ -1408,8 +1408,14 @@ them too, last.
   missing without the other, and nothing is said of it.
 - **Names:** the text has the array's md name and UUID beside the kernel's name
   for it at the dump, as `md127` may be another array on the restored system.
-  The command to put a member back has `/dev/disk/by-id/md-uuid-UUID` (mdadm's
-  udev rule makes it there for an array that runs).
+  The command to put a member or a spare back is `mdadm "$(readlink -f
+  /dev/disk/by-id/md-uuid-UUID)" --add DEVICE`.  mdadm's udev rule makes that
+  link for an array that runs.  The shell follows it to `/dev/mdN`, as mdadm
+  4.4 refuses the link itself ("cannot be set as devname.  Reason: Too long or
+  empty"): but for the kernel's own names it takes only `/dev/md/NAME`,
+  `/dev/md_NAME` or `NAME`, with a NAME of at most 32 characters from
+  `A-Za-z0-9.-_`.  If the link isn't there, mdadm ends with an error and
+  changes nothing.
 - Under `--json` each such text is also a `warning` event of close, after its
   last command: bko-rescue shows it on its last screen, or behind
   < Warnings >.

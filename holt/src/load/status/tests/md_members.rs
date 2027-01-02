@@ -70,7 +70,7 @@ fn not_made(nodes: &str) -> (State, String) {
     (State::NotDone, format!("not made: {nodes}"))
 }
 
-const VDB2_GONE: &str = "/dev/vdb2 is missing from the md array md0 (deb13:0, UUID 30313233:34353637:38393a3b:3c3d3e3f): vda2 was a member of it when the dump was made, but /dev/vdb2 doesn't show as one now. md0 (raid1) can run without it, with 1 of its 2 devices, but if one more of its disks fails, all that is on it is lost. To put it back, run mdadm /dev/disk/by-id/md-uuid-30313233:34353637:38393a3b:3c3d3e3f --add DEVICE on the restored system, with the name that /dev/vdb2 has there for DEVICE; that overwrites what is on it";
+const VDB2_GONE: &str = "/dev/vdb2 is missing from the md array md0 (deb13:0, UUID 30313233:34353637:38393a3b:3c3d3e3f): vda2 was a member of it when the dump was made, but /dev/vdb2 doesn't show as one now. md0 (raid1) can run without it, with 1 of its 2 devices, but if one more of its disks fails, all that is on it is lost. To put it back, run mdadm \"$(readlink -f /dev/disk/by-id/md-uuid-30313233:34353637:38393a3b:3c3d3e3f)\" --add DEVICE on the restored system, with the name that /dev/vdb2 has there for DEVICE; that overwrites what is on it";
 
 /// A mirror runs without one of its two members, so close is done, but names
 /// it.  Without both it is a failure, and a whole mirror gets no word.

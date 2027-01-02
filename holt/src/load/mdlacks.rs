@@ -216,10 +216,14 @@ impl<'a> Array<'a> {
         }
     }
 
-    /// How to give it the device that NODE is here.
+    /// How to give it the device that NODE is here.  The shell follows the
+    /// by-id link: mdadm 4.4 refuses a name that is long or has a ':'.
     fn add(&self, node: &str) -> String {
         let (array, which) = match &self.uuid {
-            Some(u) => (format!("/dev/disk/by-id/md-uuid-{u}"), String::new()),
+            Some(u) => (
+                format!("\"$(readlink -f /dev/disk/by-id/md-uuid-{u})\""),
+                String::new(),
+            ),
             None => (
                 "/dev/mdN".to_string(),
                 format!(

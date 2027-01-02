@@ -226,11 +226,11 @@ fn names_the_array_by_what_stays_the_same() {
     for (i, want) in [
         (
             1,
-            "/dev/t1 is missing from the md array md127 (host:data, UUID 30313233:34353637:38393a3b:3c3d3e3f): s1 was a member of it when the dump was made, but /dev/t1 doesn't show as one now. md127 (raid5) can run without it, with 2 of its 3 devices, but if one more of its disks fails, all that is on it is lost. To put it back, run mdadm /dev/disk/by-id/md-uuid-30313233:34353637:38393a3b:3c3d3e3f --add DEVICE on the restored system, with the name that /dev/t1 has there for DEVICE; that overwrites what is on it",
+            "/dev/t1 is missing from the md array md127 (host:data, UUID 30313233:34353637:38393a3b:3c3d3e3f): s1 was a member of it when the dump was made, but /dev/t1 doesn't show as one now. md127 (raid5) can run without it, with 2 of its 3 devices, but if one more of its disks fails, all that is on it is lost. To put it back, run mdadm \"$(readlink -f /dev/disk/by-id/md-uuid-30313233:34353637:38393a3b:3c3d3e3f)\" --add DEVICE on the restored system, with the name that /dev/t1 has there for DEVICE; that overwrites what is on it",
         ),
         (
             3,
-            "/dev/t3 is missing from the md array md127 (host:data, UUID 30313233:34353637:38393a3b:3c3d3e3f): s3 was a spare of it when the dump was made, but /dev/t3 doesn't show as one now. md127 (raid5) can run without it, but has one spare fewer if a disk fails. To put it back, run mdadm /dev/disk/by-id/md-uuid-30313233:34353637:38393a3b:3c3d3e3f --add DEVICE on the restored system, with the name that /dev/t3 has there for DEVICE; that overwrites what is on it",
+            "/dev/t3 is missing from the md array md127 (host:data, UUID 30313233:34353637:38393a3b:3c3d3e3f): s3 was a spare of it when the dump was made, but /dev/t3 doesn't show as one now. md127 (raid5) can run without it, but has one spare fewer if a disk fails. To put it back, run mdadm \"$(readlink -f /dev/disk/by-id/md-uuid-30313233:34353637:38393a3b:3c3d3e3f)\" --add DEVICE on the restored system, with the name that /dev/t3 has there for DEVICE; that overwrites what is on it",
         ),
         (
             4,
@@ -260,6 +260,26 @@ fn names_the_array_by_what_stays_the_same() {
             said.contains("is missing from the md array md127: "),
             "{said}"
         );
+    }
+}
+
+/// What mdadm is given is the array's own node: 4.4 refuses the by-id link's
+/// name ("cannot be set as devname.  Reason: Too long or empty").
+#[test]
+fn the_command_gives_mdadm_the_node_that_the_link_is_of() {
+    let a = array("raid5", 3, None, &["0", "1", "2", "none"]);
+    let tools = "readlink() { [ \"$*\" = \"-f $LINK\" ] && echo /dev/md126; }; mdadm() { printf '%s\\n' \"$@\"; }; ";
+    for i in [1, 3] {
+        let said = missing(&a, &[i], &[]).unwrap().remove(0).1.unwrap();
+        let (_, rest) = said.split_once(", run ").unwrap();
+        let (command, _) = rest.split_once(" on the restored system").unwrap();
+        let sh = std::process::Command::new("sh")
+            .args(["-c", &format!("{tools}{command}")])
+            .env("LINK", format!("/dev/disk/by-id/md-uuid-{UUID}"))
+            .output()
+            .unwrap();
+        let args = String::from_utf8(sh.stdout).unwrap();
+        assert_eq!(args, "/dev/md126\n--add\nDEVICE\n", "{command}");
     }
 }
 

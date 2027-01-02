@@ -878,7 +878,7 @@ impl Pc for Real {
             true => first(self, |r| r.sync_cache(10), Real::stick_gone, Real::unclear),
             // (Partition 4 may not be there yet, to ask the disk through.)
             false => match self.flush_other() {
-                Said::Passing(_) => Said::Done,
+                Said::Passing(_) => Said::NoCommand,
                 said => said,
             },
         };

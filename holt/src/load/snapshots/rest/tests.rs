@@ -175,6 +175,29 @@ fn what_may_not_be_filled() {
     runs(&b, &step(&["@c"], &[]));
 }
 
+/// A command for one of them runs where that is there and is load's: not once it was
+/// deleted, or somebody stored files in it, nor after close has ended the list.
+#[test]
+fn a_command_for_one_of_them() {
+    let subs = ["@a", "@b", "@c"];
+    let b = bench("if-ours", &subs);
+    b.write(&format!("{TOP}/@b/mine"), "mine");
+    let delete = ["btrfs", "subvolume", "delete", &format!("{TOP}/@c")];
+    runs(&b, &Cmd::new(&delete));
+    let sets = |p: &str| {
+        let at = format!("{TOP}/{p}");
+        let set = ["btrfs", "property", "set", "-ts", &at, "ro", "true"];
+        let a = [&["bko-holt", VERB, "if-ours", TOP, p, "--run"], &set[..]].concat();
+        runs(&b, &Cmd::new(&a));
+        b.is_ro(p)
+    };
+    assert_eq!(subs.map(sets), [true, false, false]);
+    let c = Cmd::new(&["bko-holt", VERB, "if-ours", TOP, "@a", "--run", "false"]);
+    assert_ne!(b.run(&c).0, Some(0));
+    let c = Cmd::new(&["bko-holt", VERB, "if-ours", TOP, "@a"]);
+    fails(&b, &c, 1, &["if-ours: no PATH and --run"]);
+}
+
 /// A failure names all of it, and the next run restores it.
 #[test]
 fn a_failure_leaves_what_is_there() {

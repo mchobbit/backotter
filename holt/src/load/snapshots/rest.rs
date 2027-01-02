@@ -32,11 +32,16 @@ use std::path::{Path, PathBuf};
 pub(crate) const NOTE: &str = "Note: additional entries exist in destination";
 
 /// What the top level's own files are called.
-const OWN: &str = "the top level's own files";
+pub(crate) const OWN: &str = "the top level's own files";
+
+/// Between a subvolume's name and why it isn't restored, in the line that says so.
+pub(crate) const LACKS: &str = ": not restored: ";
+/// Before the names of all, when the archiver failed.
+pub(crate) const STAYS: &str = "what is there stays, but may not be complete: ";
 
 /// So much may be written between two looks at the free space, at the least that is counted
 /// on: a run that began near the reserve had up to 122 MiB less at the next.
-const AHEAD: u64 = 128 << 20;
+pub(crate) const AHEAD: u64 = 128 << 20;
 
 struct Rest<'a> {
     host: &'a dyn Host,
@@ -173,8 +178,13 @@ impl<'a> Rest<'a> {
                 .say("what no mount of this btrfs showed: restored already");
             let is_whole = |p: &&str| list.whole.values().any(|w| w == p);
             let lacks = self.subs.iter().filter(|p| !is_whole(p));
-            let why = || "an earlier run couldn't restore it".to_string();
-            return Ok(self.named(&lacks.map(|p| (*p, why())).collect()));
+            let why = |p: &str| {
+                let at = self.at(p);
+                format!(
+                    "an earlier run couldn't restore it; the backup should have its files at {at}"
+                )
+            };
+            return Ok(self.named(&lacks.map(|p| (*p, why(p))).collect()));
         }
         let times = Times::of(self.top);
         let mut lacks = self.lacks()?;
@@ -189,17 +199,15 @@ impl<'a> Rest<'a> {
         // there stays, and is named as incomplete. Alternative: delete all of the rest.
         // User, 2027-01-01.
         let all = [OWN].into_iter().chain(self.subs.iter().copied());
-        self.host.warn(&format!(
-            "what is there stays, but may not be complete: {}",
-            all.collect::<Vec<_>>().join(", ")
-        ));
+        self.host
+            .warn(&format!("{STAYS}{}", all.collect::<Vec<_>>().join(", ")));
         done
     }
 
     /// Says what LACKS lacks: the step's exit status.
     fn named(&self, lacks: &Lacks<'_>) -> u8 {
         for (path, why) in lacks {
-            self.host.warn(&format!("{path}: not restored: {why}"));
+            self.host.warn(&format!("{path}{LACKS}{why}"));
         }
         u8::from(!lacks.is_empty())
     }

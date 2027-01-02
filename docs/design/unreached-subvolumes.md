@@ -124,6 +124,19 @@ Changes to LIVE 3.2 in **bold**:
 - The boot stage must not make the rest's subvolumes read-only before they are filled (`filled_late`, commands/sharing.rs:697, gets them too).
 - **Quotas wait for the stage if there is a rest.** Today `format` turns them on if no snapshot is shared (commands/btrfs.rs:552). A subvolume of the rest shared its data on the source and is written in full here, so a limit on exclusive data could stop it [NV: inferred].
 
+**Built in slice 4b** (`commands/sharing.rs`, `late.rs`, `space.rs`, `snapstage.rs`), and what is different from the points above:
+
+- **The boot stage and close get their steps for the list also where there is only a rest**, and without `--repo` too, as for late snapshots: an earlier run may have made the list.
+- **`Kind::Rest` is one step for many names.** If it fails, each name becomes a failure of its own. Those that the step itself left out have their own cause, from its lines "X: not restored: WHY"; the others share the archiver's. A name that the list has as `whole` (for the top level's own files: `top`) didn't fail.
+- **If the top level can't be mounted**, all of the rest is named as skipped.
+- **The read-only flags (6) go through a new verb**, `btrfs-snapshot if-ours TOP PATH --run COMMAND`: it does nothing for a subvolume that was deleted since or is somebody else's. A plain `btrfs property set` would have failed, or set the flag on the user's own.
+- **Quotas: with simple quotas only the rest's own groups wait.** Those quotas are on from `mkfs` on.
+- **The archiver is asked before the restore stage** whether it knows `--target-metadata` and `--verify-existing`, and not only after boot.
+- **In an estimate of the space** the rest counts as one thing, with 128 MiB more than it holds, as the step stops that much early. The top level's own files are named there without a figure.
+- **Two btrfs's have a `/` each.** Status tells them apart by `at`.
+- **After a restart** the list doesn't say why one was left out: status says "not restored yet" of it, and the next run gives the cause.
+- **`--btrfs-snapshots copy` with a row**: what `format` makes empty is filled after boot, as the rest.
+
 The order differs from the design, which has the top level's own files last (DESIGN, "The `snapshots` stage", 5). First is better:
 - an unmounted `/data` matters more than old snapshots, also when the disk fills up;
 - `timeshift-btrfs/snapshots/DATE` is there, with its own mode, owner and times, before its `@` is put in.
@@ -134,7 +147,7 @@ The order differs from the design, which has the top level's own files last (DES
 rustic-bko ... restore --numeric-id --target-metadata --verify-existing --glob-file RUN_DIR/rest.globs SNAP:/.bko-holt/btrfs/<UUID> TOP
 ```
 
-**Built in slice 4a** (`load/snapshots/rest.rs`, and the words in `load/state.rs`); no plan has the step until slice 4b. What slice 4b needs to know, and what is different from the points below:
+**Built in slice 4a** (`load/snapshots/rest.rs`, and the words in `load/state.rs`); slice 4b put it in the plans (end of 3.4). What the plan needs to know of it, and what is different from the points below:
 
 - `rest TOP [--sub PATH]... [--leave PATH]... [--keep-free BYTES] --from SNAPSHOT:/.bko-holt/btrfs/UUID --run ARCHIVER...`. `--sub`: each subvolume of the rest. `--leave`: the reached ones, and each snapshot of the btrfs that isn't in the rest, also one that isn't made. The step itself leaves out the files beside all of these. Its environment needs `RUSTIC_STRICT_EXIT=true`, as `fill`'s does: without it a run in which files failed would count as whole. `Sharing::by_archiver` sets it.
 - `list-begin TOP [--record FILE]... [--rest [--sub PATH]...] BACKUP LATE...`: `--rest` also where the rest is only the top level's own files. The options come first, as a subvolume may be called like one.
@@ -240,7 +253,7 @@ The design's third, *left out by choice, now*, comes with its option in stage 5.
 - **Status** names each late snapshot and each subvolume of the rest, and `/` for the top level's own files. The texts say "subvolumes" where not all are snapshots.
 - **JSON.** In `snapshots_missing`, `at` is the path in the backup. That is also the place in the restored tree, *unless it starts with `/.bko-holt/`: then the tree doesn't show it*. Those of the rest get `"rest": true`.
 - **The stick and BackShot1.** With raw volumes their list of tool files lacks `.bko-holt/btrfs` (`bko-stick-lib:1989` [M]), so a good restore would be called incomplete: add it. The comparison of late snapshots works for unreached ones by their `path`. The rest it reports as "not compared", until stage 4.
-- **Without `--repo`** a note says how to restore the rest by hand, with the paths to leave out.
+- **Without `--repo`** a note says how to restore the rest by hand, with the paths to leave out. It is to be done before the boot stage, as that makes what was read-only on the source read-only again.
 - **bko-rescue**: nothing to change [M].
 - **Try again, Go on, the secrets, hibernation**: as 1b has them.
 

@@ -548,8 +548,13 @@ impl Builder<'_> {
         // which they would slow down, with the IDs those got.  Simple
         // quotas are on from mkfs (-O squota) and count only extents
         // written while on: nothing of them waits for the restore but the
-        // shared snapshots' own qgroups (btrfs_quota).
-        if quota && (plan.shared.is_empty() || self.btrfs_squota(fs)) {
+        // own qgroups of the shared snapshots and of the rest (btrfs_quota).
+        // DECISION(quotas-wait-for-rest): where the backup has unmounted subvolumes of a btrfs,
+        // its quotas go on once those are restored: each comes back in full, so a limit on
+        // what it has for itself alone could stop it. Alternative: at once, as without those.
+        // Default, not asked.
+        let waits = !plan.shared.is_empty() || plan.rest_at.is_some();
+        if quota && (!waits || self.btrfs_squota(fs)) {
             self.btrfs_quota(fs, &top, &plan, None, out);
         }
         out.push(Cmd::new(&["umount", &top]));
@@ -619,7 +624,8 @@ impl Builder<'_> {
     /// higher-level qgroups, members and limits are made in the format
     /// stage (AFTER false), but for the shared snapshots' level-0 qgroups,
     /// which don't exist until a later stage makes them (AFTER: how it
-    /// marks a snapshot's steps, but not a live subvolume's).
+    /// marks a snapshot's steps, but not a live subvolume's), and those of
+    /// the rest, which a limit could stop.
     pub(super) fn btrfs_quota(
         &self,
         fs: &Value,
@@ -655,7 +661,9 @@ impl Builder<'_> {
         }
         for (id, q) in named() {
             let later = made_later(plan, id);
-            if squota && later.is_some() != after {
+            let its_path = path_of_group(fs, id);
+            let is_rest = its_path.as_ref().is_some_and(|p| plan.rest.contains(p));
+            if squota && (later.is_some() || is_rest) != after {
                 continue;
             }
             let mut steps = qgroup_steps(q, id, top, after);
@@ -667,7 +675,7 @@ impl Builder<'_> {
             if let Some(snapshots) = snapshots {
                 let of = later.as_ref().map(|(snapshot, _)| &**snapshot);
                 let path = later.as_ref().map(|(_, path)| path.clone());
-                let path = path.or_else(|| path_of_group(fs, id));
+                let path = path.or(its_path);
                 snapshots.quota_steps(&mut steps, of, path.as_deref());
             }
             out.extend(steps);

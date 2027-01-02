@@ -180,6 +180,9 @@ pub struct Plan {
     /// The subvolumes that only the backup's row has (`InRow`), and that aren't made as
     /// snapshots, in the dump's order.
     pub rest: Vec<String>,
+    /// Where the backup has what no mount of this btrfs showed: those, and the top level's
+    /// own files.  None: it has no such row.
+    pub rest_at: Option<String>,
     /// What the temporary names of those not whole yet start with, if this has any
     /// (`snapshots::free_prefix`).
     pub unfinished: String,

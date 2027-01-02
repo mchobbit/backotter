@@ -1304,6 +1304,41 @@ fn reflinked_copies_in_snapshots_count_in_full() {
     assert_eq!(f.1.as_array().unwrap().len(), 2, "{}", n[0].text);
 }
 
+/// What no mount showed comes before the snapshots and in full: it takes their room, and is
+/// named before them; the top level's own files have no figure.
+#[test]
+fn what_no_mount_showed_comes_first() {
+    let with = |data: u64| {
+        let mut v = fedora();
+        let size = size(&v);
+        live(&mut v, size / 10 * 9 - 200 * MIB - 3 * GIB, 0, 0);
+        snapshots(&mut v, &[("old", GIB, GIB)]);
+        let uuid = btrfs(&mut v).str_at(&["uuid"]).unwrap().to_string();
+        let data = format!(
+            r#"{{"id": 400, "gen": 99, "parent": 5, "top_level": 5, "parent_uuid": null, "uuid": "bc000000-0000-4000-8000-000000000400", "path": "<FS_TREE>/@data", "readonly": false, "space": {{"live": false, "seen": true, "full_bytes": {data}, "full_disk_bytes": {data}}}}}"#
+        );
+        let subs = btrfs(&mut v).get_mut("subvolumes").unwrap();
+        subs.as_array_mut().unwrap().push(crate::json::parse(&data).unwrap());
+        let sources = format!(
+            r#"[{{"path": "/", "from": "/", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/root"}},
+                {{"path": "/home", "from": "/home", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/home"}},
+                {{"path": "/.bko-holt/btrfs/{uuid}", "from": null, "device": "vda3", "fstype": "btrfs", "source": null, "subvol": "/", "exclude": ["/root", "/home"]}}]"#
+        );
+        set_at(v.get_mut("storage").unwrap(), &["backup_sources"], crate::json::parse(&sources).unwrap());
+        built(&v, &REPO)
+    };
+    assert!(notes(&with(GIB / 2), NoteCode::SnapshotsMayNotFit).is_empty());
+    for (data, all) in [(GIB + 900 * MIB, &["root/old"][..]), (4 * GIB, &["/", "@data", "root/old"])] {
+        let b = with(data);
+        let n = notes(&b, NoteCode::SnapshotsMayNotFit);
+        assert_eq!(n.len(), 1, "{data}: {:?}", b.coded_notes());
+        assert_eq!(named(&n[0]), all, "{}", n[0].text);
+        assert!(n[0].text.contains("not all subvolumes may fit"), "{}", n[0].text);
+        let said = "the top level's own files, @data (together up to ";
+        assert_eq!(n[0].text.contains(said), data == 4 * GIB, "{}", n[0].text);
+    }
+}
+
 /// What was compressed on the source may not be here: the warnings give both ends.
 #[test]
 fn a_warning_gives_both_ends_where_something_compresses() {

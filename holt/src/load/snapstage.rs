@@ -1,11 +1,11 @@
 //! What status knows of the snapshots stage, which makes the snapshots that the system
-//! starts without (docs/design/live-first.md, 3.4): which are still to be made, and
+//! starts without, and restores what no mount showed (docs/design/live-first.md, 3.4): which are still to be made, and
 //! whether the live system is complete.  The lists on the btrfs's tell it (state.rs),
 //! after a restart too.
 
 use super::codes::Problem;
 use super::commands::Built;
-use super::late::{self, Lacks, Late, Missing};
+use super::late::{self, Lacks, Missing};
 use super::layout::Layout;
 use super::snapid::{self, Same};
 use super::state::State as List;
@@ -39,6 +39,8 @@ fn list_on(dev: &str, sys: &Sys) -> Result<Option<List>, String> {
 #[derive(Debug, Default)]
 pub(crate) struct Seen {
     total: usize,
+    /// Not all of those are snapshots (`Late::is_rest`).
+    has_rest: bool,
     /// This session's stage made them all.
     pub is_done: bool,
     /// The live system is complete, and only the snapshots are still to be made.
@@ -74,6 +76,7 @@ impl Seen {
         }
         let mut out = Self {
             total: built.late.len(),
+            has_rest: built.late.iter().any(|l| l.is_rest),
             is_done,
             ..Self::default()
         };
@@ -108,8 +111,10 @@ impl Seen {
                 Same::Unknown(why) => out.unsure = Some(why),
             }
             booted.push(list.booted);
-            let is_whole = |l: &Late| list.whole.values().any(|p| Some(p) == l.name.as_ref());
-            let missing = built.late.iter().filter(|l| l.fs == fs && !is_whole(l));
+            let missing = built
+                .late
+                .iter()
+                .filter(|l| l.fs == fs && !l.is_whole(&list));
             out.missing.extend(missing.map(Lacks::not_made_yet));
         }
         if is_done || out.other.is_some() {
@@ -156,16 +161,28 @@ impl Seen {
         } else {
             "  Do that before you restart this rescue system: after a restart load may not know that the system is complete, and restore it again."
         };
+        let is_snapshot = |x: &Lacks| !x.is_rest;
+        let only_snapshots = !self.missing.is_empty() && self.missing.iter().all(is_snapshot);
+        let more = if only_snapshots { "" } else { REST_LATER };
+        let (what, make, more) = if self.has_rest {
+            ("subvolumes and snapshots are restored", "restore", more)
+        } else {
+            ("snapshots are made", "make", "")
+        };
         self.is_due.then(|| {
-            format!("The system is complete and can start, but not all its btrfs snapshots are made yet.  To make them: {open}this load with --repo and --through close.  Until then quotas may be off, and a read-only subvolume that one of them belongs in may be writable.{until}")
+            format!("The system is complete and can start, but not all its btrfs {what} yet.  To {make} them: {open}this load with --repo and --through close.  Until then quotas may be off, and a read-only subvolume that one of them belongs in may be writable.{until}{more}")
         })
     }
 
     /// Those that FAILED, by this session's marks, and those still to be made.
     pub fn missing(&self, failed: Option<Missing>) -> Option<Missing> {
         let mut m = failed.unwrap_or_default();
-        m.total = self.total;
-        let is_new = |x: &&Lacks| m.all.iter().all(|f| f.path != x.path);
+        (m.total, m.has_rest) = (self.total, self.has_rest);
+        // (Each btrfs has its own top level.)
+        let is_it = |f: &Lacks, x: &Lacks| {
+            f.path == x.path && (f.path.as_deref() != Some(late::TOP) || f.at == x.at)
+        };
+        let is_new = |x: &&Lacks| !m.all.iter().any(|f| is_it(f, x));
         let more: Vec<_> = self.missing.iter().filter(is_new).cloned().collect();
         m.all.extend(more);
         (!m.all.is_empty()).then_some(m)
@@ -192,7 +209,11 @@ impl Seen {
         } else if none_made {
             (
                 State::NotDone,
-                format!("not made yet: {}", names.join(", ")),
+                format!(
+                    "not {} yet: {}",
+                    if self.has_rest { "restored" } else { "made" },
+                    names.join(", ")
+                ),
             )
         } else if !names.is_empty() {
             let (n, m) = (names.len(), self.total);
@@ -216,6 +237,9 @@ impl Seen {
         (state, why)
     }
 }
+
+/// What to know before what no mount showed is restored into a system that is in use.
+pub(crate) const REST_LATER: &str = "  Load writes the backup's files over those of the same name, in the top level of the btrfs itself too: first save elsewhere what you changed or stored there.  Use this bko-holt for it, or a newer one: an older one doesn't know of this.";
 
 /// Why the restored system's file systems can't be mounted: it was started since, and
 /// hibernates.  It goes on with what it had in memory, and what load writes meanwhile

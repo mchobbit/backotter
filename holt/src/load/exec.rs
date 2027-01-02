@@ -24,7 +24,7 @@ use super::commands::{Built, Cmd};
 use super::jsonout::{self, FailFacts};
 use super::kept;
 use super::keptwipe;
-use super::late::{self, Kind, Lacks, Missing, Run, Turn};
+use super::late::{self, Failed, Kind, Lacks, Missing, Run, Turn};
 use super::layout::Layout;
 use super::reposecrets::{Given, RepoSecrets};
 use super::snapid;
@@ -1274,7 +1274,16 @@ fn run_cmd_json_out(
         };
         Ok((warned, (kept, err)))
     } else {
-        let text = failed_text(c, &prog, &status, &err, &tail);
+        let mut text = failed_text(c, &prog, &status, &err, &tail);
+        // (`Run::fail` gives each of the rest its own.)
+        if is_list(c, "rest") {
+            let own = err.lines().filter(|l| l.contains(snapshots::rest::LACKS));
+            for l in own {
+                if !text.lines().any(|t| t.trim() == l.trim()) {
+                    text.push_str(&format!("\n    {l}"));
+                }
+            }
+        }
         Err(StepFail {
             text,
             facts,
@@ -2843,8 +2852,9 @@ fn run_core(
                     Turn::Run => {}
                     Turn::Skip => continue,
                     Turn::Fail(why) => {
+                        let was = late.failed.len();
                         late.fail(l, &why, None);
-                        err += &snapshot_failed(&late, &mut log, ev, &at);
+                        err += &snapshots_failed(&late.failed[was..], &mut log, ev, &at);
                         continue;
                     }
                 }
@@ -2966,8 +2976,15 @@ fn run_core(
                 goes_on = is_settled && l.may_fail(status) && !is_stopped(f, ev);
                 if goes_on {
                     log_line(&mut log, &format!("FAILED: {}", f.text));
-                    late.fail(l, &f.text, status);
-                    err += &snapshot_failed(&late, &mut log, ev, &at);
+                    let was = late.failed.len();
+                    // (Of the rest, what is there and whole stays so.)
+                    let top = sys.p(&super::commands::btrfs_top(&l.fs));
+                    let list = (l.kind == Kind::Rest).then(|| super::state::State::read(&top));
+                    match list.and_then(Result::ok).flatten() {
+                        Some(list) => late.fail(&l.without_restored(&list), &f.text, status),
+                        None => late.fail(l, &f.text, status),
+                    }
+                    err += &snapshots_failed(&late.failed[was..], &mut log, ev, &at);
                     // (The next ones need its room.)
                     if let Some(u) = l.undo.as_deref().filter(|_| l.is_full(&f.text, status)) {
                         let drop = late::in_state(u, Some(late::DROP));
@@ -3162,7 +3179,7 @@ fn run_core(
             lacks_at = Some(s);
         }
         if matches!(s, Stage::Restore | Stage::Snapshots | Stage::Close) {
-            let mut now = Missing::of(&late.failed, b.late.len());
+            let mut now = Missing::of(&late.failed, &b.late);
             now.all.iter_mut().for_each(|x| x.is_late |= s != Stage::Restore);
             // What the stages before it left out, without what an earlier run of this one
             // said.
@@ -4562,6 +4579,7 @@ fn missing_text(m: &Missing, is_booted: bool, later: Option<bool>) -> String {
         text += &format!("\n{}", late::HOW_KEPT);
     }
     let by_hand = |x: &Lacks| x.text.contains(snapshots::BEFORE_RESTART);
+    let has_rest = m.failed().any(|x| x.is_rest);
     text += if m.failed().all(by_hand) {
         // (To restore them again wouldn't help.)
         if is_booted {
@@ -4578,6 +4596,9 @@ fn missing_text(m: &Missing, is_booted: bool, later: Option<bool>) -> String {
     } else {
         "\nThey are still in the backup.  The boot and close stages make the system start without them; run those first."
     };
+    if has_rest && is_booted {
+        text += &format!("\n{}{NOT_FILLED}", snapstage::REST_LATER.trim_start());
+    }
     if !absent.is_empty() {
         text += &format!("\nNot in the backup, so not made:{absent}");
     }
@@ -4586,6 +4607,9 @@ fn missing_text(m: &Missing, is_booted: bool, later: Option<bool>) -> String {
 
 /// What to do about snapshots that are missing where they have a stage of their own.
 const MAKE_LATER: &str = "\nThe system can be started without them, and they are still in the backup.  To make them, now or later: in this rescue system, --only open (where the disks are encrypted, or hold LVM, RAID or a pool; a container that the restored system opens by a key file of its own needs that file then, by --key-file), then this load again with --through close.  It makes only those that are missing, and leaves the system itself as it is then.  If you have started that system, shut it down before (don't hibernate it).  A snapshot that the system mounts may be there unfinished or empty.  Change nothing in it: what you change in an unfinished one is lost when it is made, and an empty one that has files then isn't made.";
+
+/// What a later try never restores (`snapshots::rest`).
+const NOT_FILLED: &str = "  It doesn't restore a subvolume that was deleted since, or in which something else stored files while it was empty: it names that each time, and ends with exit status 7.  Restore such a one by hand, from its place in the backup.";
 
 /// The same where a restart would make load forget that the system is complete.
 const MAKE_NOW: &str = "\nThe system can be started without them, and they are still in the backup.  But make them BEFORE you restart this rescue system: the disks don't say that the system is complete, so after a restart load would restore it again, over what was changed in it, or refuse.  To make them: --only open (where the disks are encrypted, or hold LVM, RAID or a pool; a container that the restored system opens by a key file of its own needs that file then, by --key-file), then this load again with --through close.";
@@ -4618,19 +4642,27 @@ fn forget_copy(sys: &Sys, p: &plan::Planned) {
     }
 }
 
-/// Says that the last of LATE's snapshots failed in the command at AT, in the log
-/// and as an event; and the line for standard error.
-fn snapshot_failed(
-    late: &Run,
+/// Says that the snapshots FAILED did so in the command at AT, in the log and as an event
+/// each; and the lines for standard error.
+fn snapshots_failed(
+    failed: &[Failed],
     log: &mut Option<std::fs::File>,
     ev: &mut Events<'_>,
     at: &At,
 ) -> String {
-    let Some(x) = late.failed.last() else {
-        return String::new();
-    };
+    failed.iter().map(|x| snapshot_failed(x, log, ev, at)).collect()
+}
+
+fn snapshot_failed(
+    x: &Failed,
+    log: &mut Option<std::fs::File>,
+    ev: &mut Events<'_>,
+    at: &At,
+) -> String {
     let what = if x.is_absent {
         "a btrfs snapshot isn't made"
+    } else if x.late.is_rest && x.late.kind == Kind::Rest {
+        "a part of a btrfs, load goes on without it"
     } else {
         "a btrfs snapshot, load goes on without it"
     };
@@ -4653,6 +4685,7 @@ fn snapshot_failed(
         .set("cause", jsonout::clipped(&x.cause, 4096))
         .set("kept_as", Value::Null)
         .set("text", jsonout::clipped(&x.text(), 4096))
+        .set_some("rest", x.late.is_rest.then_some(true))
         .build(),
     );
     format!("bko-holt load: {}: {text}\n", at.stage.name())

@@ -219,7 +219,10 @@ impl Planned<'_> {
             let its = all.find(|v| v.get_str("path").map(from_the_top) == Some(path));
             its.and_then(|v| v.bool_at(&["space", "has_files"])) == Some(false)
         };
-        let all = self.subs.iter().filter(|s| in_row.contains(s.path.as_str()));
+        let all = self
+            .subs
+            .iter()
+            .filter(|s| in_row.contains(s.path.as_str()));
         all.map(|s| {
             let mut others = self.subs.iter().filter(|o| o.path != s.path);
             let is_whole = !is_empty(&s.path) && !others.any(|o| shared::under(&o.path, &s.path));
@@ -340,19 +343,64 @@ fn recovery_root_note(uuid: &str, mounts: &[Mount], empty: &[String]) -> Option<
     ))
 }
 
-/// The note on what the backup has in ROW of the btrfs UUID, which isn't restored yet.
-/// REST: the subvolumes there that aren't made as snapshots (`Plan::rest`).
-fn row_note(uuid: &str, row: &TopRow, rest: &[String]) -> String {
-    let subs: Vec<String> = rest.iter().map(|p| format!("{p} (made empty)")).collect();
-    let and = match subs.len() {
+/// The notes on what the backup has at AT of the btrfs FS that no mount showed, and that PLAN
+/// doesn't make as snapshots (`Plan::rest`).  `BY_HAND`: there is no --repo.
+fn rest_notes(fs: &Planned<'_>, at: &str, plan: &Plan, by_hand: bool) -> Vec<String> {
+    let (uuid, rest) = (fs.uuid, &plan.rest);
+    let and = match rest.len() {
         0 => "",
         1 => ", and the subvolume ",
         _ => ", and the subvolumes ",
     };
+    let has = format!(
+        "btrfs {uuid}: the backup also has, at {at}, what no mount showed when it was made: the files of the top level itself{and}{}.",
+        rest.join(", ")
+    );
+    if by_hand {
+        return vec![format!("{has} {}", how_by_hand(fs, at, plan))];
+    }
+    let in_full = if rest.is_empty() {
+        ""
+    } else {
+        ", each subvolume in full, so without what it shared with another"
+    };
+    let mut out = vec![format!(
+        "{has} They are restored in the snapshots stage, after boot{in_full}"
+    )];
+    let needed = plan.needed.iter().filter(|(p, _)| rest.contains(p));
+    let needed = needed.map(|(p, line)| format!("{p}, which fstab mounts at {line}"));
+    let default = default_subvolume(fs.entry);
+    let default = fs.path_of(default).filter(|p| rest.contains(p));
+    let default = default.map(|p| format!("{p}, the default subvolume"));
+    out.extend(needed.chain(default).map(|what| {
+        format!("btrfs {uuid}: {what}, is empty until the snapshots stage has run: let that end before you start the restored system")
+    }));
+    out
+}
+
+/// How to restore that without load.
+fn how_by_hand(fs: &Planned<'_>, at: &str, plan: &Plan) -> String {
+    // (Load makes those as snapshots, and their places stay free here.)
+    let in_row = plan.shared.iter().filter(|x| x.in_row);
+    let beside = in_row.clone().filter_map(|x| plan.beside.get(&x.path));
+    let beside = beside.flatten().filter_map(|f| f.strip_prefix(at));
+    let out: BTreeSet<&str> = in_row
+        .map(|x| x.path.as_str())
+        .chain(beside.map(|f| f.trim_start_matches('/')))
+        .collect();
+    let out = Vec::from_iter(out).join(", ");
+    let but = if out.is_empty() {
+        out
+    } else {
+        format!(", but for {out}, and what is in them")
+    };
+    let quotas = if fs.entry.get_bool("quota_enabled") == Some(true) {
+        "  Then turn its quotas on, and set its limits: load does that in the snapshots stage"
+    } else {
+        ""
+    };
     format!(
-        "btrfs {uuid}: the backup also has, at {}, what no mount showed when it was made: the files of the top level itself{and}{}. This bko-holt doesn't restore them yet: they stay in the backup",
-        row.at,
-        subs.join(", ")
+        "Only a load with --repo restores them.  By hand, after the restore and before the boot stage: mount this btrfs with -o subvolid=5, and restore {at} onto that{but}, with the archiver's --numeric-id and --target-metadata, and with neither --exact nor --delete, which would delete all that the backup has elsewhere{quotas}"
     )
 }
 
@@ -414,11 +462,9 @@ impl Builder<'_> {
         let rest = fs.subs.iter().map(|x| &x.path);
         let rest = rest.filter(|p| in_row.contains(p.as_str()) && !plan.is_shared(p));
         plan.rest = rest.cloned().collect();
+        plan.rest_at = row.as_ref().and_then(|r| r.backup_path(""));
         let notes = not_made_notes(uuid, &left_out, &mounts);
         self.notes.extend(notes);
-        if let Some(row) = &row {
-            self.notes.push(row_note(uuid, row, &plan.rest));
-        }
         if !left_out.is_empty() {
             let kinds = left_out.into_iter().map(|l| (l.path, l.kind));
             self.not_made.insert(uuid.to_string(), kinds.collect());
@@ -428,8 +474,8 @@ impl Builder<'_> {
         let lacking = empty.iter().filter(|(path, _)| !plan.rest.contains(path));
         let lacking: Vec<String> = lacking.map(|(_, name)| name.clone()).collect();
         self.notes.extend(made_empty_note(uuid, &lacking));
-        let empty: Vec<String> = empty.into_iter().map(|(_, name)| name).collect();
-        self.notes.extend(recovery_root_note(uuid, &mounts, &empty));
+        let recovery = recovery_root_note(uuid, &mounts, &lacking);
+        self.notes.extend(recovery);
         plan.needed = needed;
         // (Not where the backup has other files at its own mount:
         // load/elsewhere.rs.)
@@ -440,6 +486,10 @@ impl Builder<'_> {
         let read = toprow::read_by_the_backup(&self.layout.v, &mounts);
         let shown = if row.is_some() { &read } else { &mounts };
         plan.beside = fs.beside(&plan, shown, row.as_ref());
+        if let Some(at) = &plan.rest_at {
+            let notes = rest_notes(fs, at, &plan, self.opts.repo.is_none());
+            self.notes.extend(notes);
+        }
         let a_name = shared::backup_path(&mounts, fs.others, "x");
         plan.top_at = a_name.map(|p| p[..p.len() - 1].to_string());
         // (The links between snapshots run through those not made too.)
@@ -642,7 +692,10 @@ impl Builder<'_> {
             };
             shared::plan_mounted(subs, mounts, fs.others, &facts)
         } else {
-            let (own, order) = ((&[][..], &[][..]), (&is_live as shared::LiveRule<'_>, is_short));
+            let (own, order) = (
+                (&[][..], &[][..]),
+                (&is_live as shared::LiveRule<'_>, is_short),
+            );
             shared::plan_making(subs, mounts, fs.others, own, in_row, &line_ids, order)
         };
         for x in plan.shared.iter().filter(|x| x.id != Some(x.new_id)) {

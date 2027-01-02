@@ -443,21 +443,44 @@ fn toprow(text: &str) -> Result<String, String> {
     Ok(v.compact())
 }
 
-/// A row makes no difference to what load does but where it brings snapshots that no
-/// mount showed: elsewhere nothing but the notes on what the backup has changes.
+/// A row changes nothing of what load does outside the snapshots stage but what that needs:
+/// the list, the archiver's options, quotas, which wait for it, and grub's menu.  And it
+/// changes the notes on what the backup has.
 #[test]
-fn golden_a_row_changes_the_notes_or_brings_snapshots() {
+fn golden_a_row_brings_steps_after_boot_alone() {
     let told = [
         "the backup also has",
         "made empty, the backup having none of",
         "not in the backup; not made",
+        "the archiver asks for it again after the boot stage",
     ];
-    let is_told = |l: &str| l.starts_with("#   - ") && told.iter().any(|t| l.contains(t));
-    let without_notes = |text: &str| -> Vec<String> {
-        let lines = text.lines().filter(|l| !is_told(l));
-        lines.map(str::to_string).collect()
+    let of_it = [
+        "btrfs-snapshot",
+        "btrfs quota",
+        "btrfs qgroup",
+        "restore --help",
+        "/run/bko-holt/btrfs/",
+        "grub-btrfs",
+        "grub-mkconfig",
+        // (Close's script, which ends the list.)
+        "sh -c 'dev=$1; top=$2",
+        "\"$dev\"",
+        "\"$top\"",
+        "\"$@\" || s=1",
+        "s=0",
+    ];
+    let is_known = |l: &str| match l.strip_prefix("#   - ") {
+        Some(note) => told.iter().any(|t| note.contains(t)),
+        None => l.starts_with("# ") || of_it.iter().any(|x| l.contains(x)),
     };
-    let (mut with_row, mut told_of, mut changed) = (Vec::new(), 0, Vec::new());
+    // A plan's lines, without that stage.
+    let lines = |text: &str| -> Vec<String> {
+        let stage = text
+            .split("\n# ---- ")
+            .filter(|s| !s.starts_with("snapshots "));
+        stage.flat_map(str::lines).map(str::to_string).collect()
+    };
+    let (mut with_row, mut told_of, mut odd) = (Vec::new(), 0, Vec::new());
     for e in entries(&corpus_dir())
         .unwrap()
         .iter()
@@ -469,9 +492,16 @@ fn golden_a_row_changes_the_notes_or_brings_snapshots() {
         };
         let was = common::golden_text(&common::plan(&text, 0).unwrap());
         let now = common::golden_text(&common::plan(&edited, 0).unwrap());
-        if without_notes(&now) != without_notes(&was) {
-            changed.push(e.name.clone());
+        let mut gone = lines(&was);
+        for l in lines(&now) {
+            match gone.iter().position(|x| *x == l) {
+                Some(i) => drop(gone.remove(i)),
+                None if is_known(&l) => {}
+                None => odd.push(format!("{}: + {l}", e.name)),
+            }
         }
+        gone.retain(|l| !is_known(l));
+        odd.extend(gone.iter().map(|l| format!("{}: - {l}", e.name)));
         told_of += usize::from(now.contains(told[0]));
         with_row.push(e.name.clone());
     }
@@ -481,8 +511,7 @@ fn golden_a_row_changes_the_notes_or_brings_snapshots() {
         with_row.join(", ")
     );
     assert!(told_of > 5, "{with_row:?}");
-    // (`plan+toprow.txt` has what becomes of its three.)
-    assert_eq!(changed, ["biglinux"]);
+    assert!(odd.is_empty(), "{}", odd.join("\n"));
 }
 
 /// How a plan differs from the one kept.

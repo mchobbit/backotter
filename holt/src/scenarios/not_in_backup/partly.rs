@@ -540,8 +540,8 @@ fn in_place_a_row_is_no_answer() {
     }
 }
 
-/// What the plan of a dump with a row says, and nothing else, is another: of what the
-/// backup has of the btrfs, or, where that becomes an ext4, that it has files of it.
+/// What the plan of a dump with a row says is another, and without --repo little else: of
+/// what the backup has of the btrfs, or, where that becomes an ext4, that it has files of it.
 #[test]
 fn a_row_is_told_of_in_the_plan() {
     let (mut v, _) = of_btrfs(&[]);
@@ -560,7 +560,7 @@ fn a_row_is_told_of_in_the_plan() {
             &[][..],
             1,
             format!(
-                "#   - btrfs {uuid}: the backup also has, at /.bko-holt/btrfs/{uuid}, what no mount showed when it was made: the files of the top level itself, and the subvolumes @old (made empty), @media (made empty). This bko-holt doesn't restore them yet: they stay in the backup"
+                "#   - btrfs {uuid}: the backup also has, at /.bko-holt/btrfs/{uuid}, what no mount showed when it was made: the files of the top level itself, and the subvolumes @old, @media. Only a load with --repo restores them.  By hand, after the restore and before the boot stage: mount this btrfs with -o subvolid=5, and restore /.bko-holt/btrfs/{uuid} onto that, with the archiver's --numeric-id and --target-metadata, and with neither --exact nor --delete, which would delete all that the backup has elsewhere"
             ),
         ),
         (
@@ -590,6 +590,15 @@ fn a_row_is_told_of_in_the_plan() {
         let all = was.len();
         was.retain(|l| !l.contains("made empty, the backup having none of"));
         assert_eq!(all - was.len(), lost);
+        // (And the steps for the list, which an earlier run with --repo may have made.)
+        let lists = ["list-boot ", "list-end "].map(|verb| now.iter().any(|l| l.contains(verb)));
+        assert_eq!(lists, [more.is_empty(); 2]);
+        if more.is_empty() {
+            let new = now.iter().filter(|l| !was.contains(l)).count();
+            assert!(new <= 15, "{new}: {now:#?}");
+            let mut old = was.iter().peekable();
+            now.retain(|l| old.next_if_eq(&l).is_some());
+        }
         assert_eq!(now, was, "{more:?}");
     }
     // One with everything in the backup's usual places has no row.
@@ -611,7 +620,7 @@ fn a_row_is_told_of_in_the_plan() {
             "its own, which aren't in the backup",
             format!("its own, which the backup has at /.bko-holt/btrfs/{uuid};"),
         );
-        let named = "the subvolumes @old (made empty), @media (made empty). ";
+        let named = "the subvolumes @old, @media. ";
         for (what, is_now) in [(lost, false), (&there, true), (named, true)] {
             let has = [&was, &now].map(|plan| note(plan, what));
             assert_eq!(has, [!is_now, is_now], "{over}: {what}: {now:#?}");

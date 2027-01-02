@@ -21,8 +21,10 @@ use super::commands::{Builder, Built, Cmd};
 use super::covered::mounted;
 use super::fit::{self, By};
 use super::landing::Goes;
+use super::late::{TOP, label};
 use super::layout::Layout;
 use super::shared::Sub;
+use super::snapshots::rest::AHEAD;
 use super::{Options, Stage};
 use crate::json::Value;
 use crate::report::{human, some_of};
@@ -144,10 +146,11 @@ struct Holds {
 }
 
 /// A snapshot that load makes after the main restore, and what it adds: in blocks
-/// that nothing before it has, in whole files, and in those if nothing compresses.
+/// that nothing before it has, in whole files, and in those if nothing compresses.  Or the
+/// subvolumes that no mount showed, as one: they are restored in one run.
 #[derive(Debug, Clone, PartialEq)]
 struct Snapshot {
-    path: String,
+    paths: Vec<String>,
     least: u64,
     most: u64,
     loose: u64,
@@ -172,6 +175,19 @@ struct After {
     unknown: usize,
     /// The paths of all that the system starts without, in that order.
     late: Vec<String>,
+    /// So many of those are no snapshots, but what no mount showed: the first ones.
+    rest: usize,
+}
+
+impl After {
+    /// What to call all that the system starts without.
+    fn noun(&self) -> &'static str {
+        if self.rest > 0 {
+            "subvolumes"
+        } else {
+            "snapshots"
+        }
+    }
 }
 
 /// A to B, for a person.
@@ -205,10 +221,15 @@ fn named(names: &[String]) -> String {
 }
 
 /// The warning for the btrfs UUID that not all its snapshots may fit: WHAT, why, and
-/// WHICH will be missing.
-fn short_text(uuid: &str, what: &str, why: &str, which: &str) -> String {
+/// WHICH will be missing.  `HAS_REST`: `After::rest` isn't 0.
+fn short_text(uuid: &str, what: &str, why: &str, which: &str, has_rest: bool) -> String {
+    let rest = if has_rest {
+        "what no mount showed when the backup was made (if there is no room for all of that, what is there of it stays), then "
+    } else {
+        ""
+    };
     format!(
-        "btrfs {uuid}: WARNING: {what}: {why}.  Load restores the live system first, then the snapshots, the newest first; one that finds no room is left out, and the next older one is tried.  {which}.  The restore goes on without those, names them at its end and ends with exit status 7; they stay in the backup.  Restore to a bigger disk to have them all"
+        "btrfs {uuid}: WARNING: {what}: {why}.  Load restores the live system first, then {rest}the snapshots, the newest first; one that finds no room is left out, and the next older one is tried.  {which}.  The restore goes on without those, names them at its end and ends with exit status 7; they stay in the backup.  Restore to a bigger disk to have them all"
     )
 }
 
@@ -499,9 +520,15 @@ impl Builder<'_> {
                 ));
             }
             if let Some(used) = used.filter(|_| is_short) {
+                let plan = self.btrfs.get(&uuid);
+                let has_rest = plan.is_some_and(|p| p.rest_at.is_some());
                 let text = short_text(
                     &uuid,
-                    "not all snapshots may fit",
+                    if has_rest {
+                        "not all subvolumes may fit"
+                    } else {
+                        "not all snapshots may fit"
+                    },
                     &format!(
                         "the source's file system had {} in use, and the one made here can hold {}, of which {} stay free",
                         human(used),
@@ -509,6 +536,7 @@ impl Builder<'_> {
                         human(watched)
                     ),
                     &format!("Which will be missing isn't known ({why})"),
+                    has_rest,
                 );
                 self.coded_note(short_note(&uuid, text, vec![], used, size));
             }
@@ -596,6 +624,39 @@ impl Builder<'_> {
         });
         let mut all: Vec<Made<'_>> = filled.chain(shared).collect();
         all.sort_by_key(|(path, _)| !live.contains(*path));
+        // Between the two comes what no mount showed, each subvolume in full.  (Of the top
+        // level's own files the dump knows nothing.)
+        let (mut rest, mut rest_bytes) = (Vec::new(), (0u64, 0u64));
+        if plan.rest_at.is_some() {
+            rest.push(TOP.to_string());
+            out.late.push(TOP.to_string());
+        }
+        for path in &plan.rest {
+            out.late.push(path.clone());
+            let its = known.get(path).copied();
+            let is_empty = its.and_then(|v| v.bool_at(&["space", "has_files"])) == Some(false);
+            let full = its.and_then(|v| Some((figure(v, "full")?, loose(v, "full"))));
+            let Some((most, if_loose)) = full.or(is_empty.then_some((0, None))) else {
+                out.unknown += 1;
+                continue;
+            };
+            rest.push(path.clone());
+            rest_bytes.0 = rest_bytes.0.saturating_add(most);
+            rest_bytes.1 = rest_bytes
+                .1
+                .saturating_add(if_loose.unwrap_or(most).max(most));
+        }
+        out.rest = out.late.len();
+        // (`rest` stops that much before the free space is down to what stays.)
+        let up_to = [rest_bytes.0, rest_bytes.1].map(|n| n.saturating_add(AHEAD));
+        let rest = (out.rest > 0).then(|| Snapshot {
+            paths: rest,
+            least: rest_bytes.0,
+            most: rest_bytes.0,
+            loose: rest_bytes.1,
+            up_to: up_to.into(),
+            is_live: false,
+        });
         let all_of = |of: &dyn Fn(&Value, &str) -> Option<u64>, k, (path, kids): &Made<'_>| {
             let its = std::iter::once(path).chain(kids);
             sum(its.map(|p| of(known.get(*p)?, k)))
@@ -650,7 +711,7 @@ impl Builder<'_> {
                 continue;
             };
             out.made.push(Snapshot {
-                path: (*path).clone(),
+                paths: vec![(*path).clone()],
                 least,
                 most,
                 loose,
@@ -658,11 +719,12 @@ impl Builder<'_> {
                 is_live,
             });
         }
-        // The rest that the backup has.
+        let n_live = out.made.iter().filter(|s| s.is_live).count();
+        out.made.splice(n_live..n_live, rest);
+        // What else the backup has.
         for (path, v) in &known {
             let flag = |k: &str| v.at(&["space", k]).and_then(Value::as_bool);
-            let is_made = all
-                .iter()
+            let is_made = plan.rest.contains(path) || { all.iter() }
                 .any(|(p, kids)| *p == path || kids.contains(&path));
             let skipped = self.not_made_kind(fs, v).is_some();
             if flag("seen") == Some(true) && flag("live") == Some(false) && !is_made && !skipped {
@@ -688,7 +750,8 @@ impl Builder<'_> {
         let unknown = match after.unknown {
             0 => String::new(),
             n => format!(
-                "; how much {n} of its snapshots hold isn't known, as the dump's time ran out before it had measured them, so they may not fit"
+                "; how much {n} of its {} hold isn't known, as the dump's time ran out before it had measured them, so they may not fit",
+                after.noun()
             ),
         };
         let others: Vec<&Snapshot> = after.made.iter().filter(|s| !s.is_live).collect();
@@ -703,12 +766,15 @@ impl Builder<'_> {
         let own = after.made.iter().filter(|s| s.is_live);
         let all_room = own.fold(room.unwrap_or(0), |n, s| n.saturating_add(s.up_to.0));
         let over = missing(&after.made, all_room);
+        // (The top level's own files have no figure.)
+        let measured = others.iter().flat_map(|s| &s.paths).filter(|p| *p != TOP);
+        let measured = measured.count();
         if room.is_some() && over.is_empty() && used.is_none() || after.late.is_empty() {
-            let more = match others.len() {
+            let more = match measured {
                 0 => String::new(),
-                n => format!(", and {n} snapshots {need_them} more"),
+                n => format!(", and {n} {} {need_them} more", after.noun()),
             };
-            let newest = if self.short.contains(uuid) {
+            let newest = if self.short.contains(uuid) && after.late.len() > after.rest {
                 ".  Load makes the newest snapshots first"
             } else {
                 ""
@@ -720,12 +786,13 @@ impl Builder<'_> {
         // the erase and at the end. Alternative: refuse, or let the user pick which to restore.
         // User, 2026-12-25.
         let what = match after.late.len() {
+            _ if after.rest > 0 => "not all subvolumes may fit".to_string(),
             1 => "the snapshot may not fit".to_string(),
             n => format!("not all {n} snapshots may fit"),
         };
-        let needs = match others.len() {
+        let needs = match measured {
             0 => String::new(),
-            _ => format!(", and the snapshots need {need_them}"),
+            _ => format!(", and the {} need {need_them}", after.noun()),
         };
         let had = used.map_or_else(String::new, |used| {
             format!("; the source's file system had {} in use", human(used))
@@ -737,16 +804,27 @@ impl Builder<'_> {
             human(kept),
             human(room.unwrap_or(0)),
         );
+        let names_of = |paths: &[String]| -> Vec<String> {
+            paths.iter().map(|p| label(p).to_string()).collect()
+        };
         let (paths, which) = if room.is_none() {
             let which = format!(
                 "By the estimate there is no room for any of them: {}",
-                named(&after.late)
+                named(&names_of(&after.late))
             );
             (after.late.clone(), which)
         } else if over.is_empty() {
             (vec![], "Which will be missing isn't known".into())
         } else {
-            let names = { over.iter() }.map(|s| format!("{} (up to {})", s.path, human(s.up_to.1)));
+            // (None of the rest is left out: it would stop part way, and nobody knows where.)
+            let names = over.iter().flat_map(|s| {
+                let mut names = names_of(&s.paths);
+                if let Some(last) = names.last_mut() {
+                    let all = if s.paths.len() > 1 { "together " } else { "" };
+                    *last += &format!(" ({all}up to {})", human(s.up_to.1));
+                }
+                names
+            });
             let shared = match over.len() {
                 1 => "",
                 _ => ".  What several of them share counts for each, so some of these may be there",
@@ -755,9 +833,10 @@ impl Builder<'_> {
                 "By the estimate these may be missing: {}{shared}",
                 named(&names.collect::<Vec<_>>())
             );
-            (over.iter().map(|s| s.path.clone()).collect(), which)
+            let paths = over.iter().flat_map(|s| s.paths.clone());
+            (paths.collect(), which)
         };
-        let text = short_text(uuid, &what, &why, &which);
+        let text = short_text(uuid, &what, &why, &which, after.rest > 0);
         let paths = paths.into_iter().map(Value::from).collect();
         let all = need.saturating_add(most).max(used.unwrap_or(0));
         self.coded_note(short_note(uuid, text, paths, all, size));
@@ -797,7 +876,9 @@ impl Builder<'_> {
             .iter()
             .filter(|(_, c)| {
                 c.argv.first().is_some_and(|p| p == "zfs")
-                    || self.fam.is_some() && c.argv.starts_with(&["mount", "-t", "zfs"].map(String::from))
+                    || self.fam.is_some()
+                        && c.argv
+                            .starts_with(&["mount", "-t", "zfs"].map(String::from))
             })
             .filter_map(|(_, c)| mounted(c).map(|(ds, _, _)| ds.to_string()))
             .filter(|ds| of_pool(ds))
@@ -1325,7 +1406,7 @@ mod tests {
             let all = order.map(|s| {
                 let (own, most) = (adds[s], adds[..=s].iter().sum());
                 Snapshot {
-                    path: s.to_string(),
+                    paths: vec![s.to_string()],
                     least: own,
                     most: own,
                     loose: own,

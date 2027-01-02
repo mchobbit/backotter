@@ -1406,7 +1406,9 @@ fn the_newest_of_those_that_no_mount_showed_come_first() {
     r.b.write("why", "error: writing /x: No space left on device (os error 28)");
     let (code, _, err) = r.load(&["--through", "snapshots"]);
     assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
-    assert_eq!(r.restored(), ["s/3", "s/2", "s/1"].map(at), "{err}");
+    let of_row = format!("1a2b3c4d:{ROW}");
+    let all = [vec![of_row], ["s/3", "s/2", "s/1"].map(at).to_vec()].concat();
+    assert_eq!(r.restored(), all, "{err}");
     let ids = ["s/3", "s/2", "s/1"].map(|p| r.b.id(p));
     assert_eq!(ids, [Some(260), None, Some(262)], "{err}");
     assert!(r.b.is_ro("s/1") && r.b.is_ro("s/3"));
@@ -1676,3 +1678,6 @@ fn a_nested_one_that_comes_back_as_a_directory_is_said() {
 
 #[path = "snapstage_tests.rs"]
 mod snapstage_tests;
+
+#[path = "rest_tests.rs"]
+mod rest_tests;

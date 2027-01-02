@@ -38,6 +38,7 @@ const ARCHIVER: &str = r#"#!/bin/sh
 echo "restore $*" >>"$B/log"
 for a do from=$to; to=$a; done
 case " $* " in *" restore "*:*) ;; *) exit 0 ;; esac
+case " $* " in *" --glob-file "*) exit ;; esac
 [ ! -f "$B/backup${from#*:}" ] || { cp -a "$B/backup${from#*:}" "$to"; exit; }
 find "$to" -mindepth 1 -delete || exit
 ! grep -qsxF -e "$from" "$B/fat" || while head -c 1000000 /dev/zero; do sleep .02; done >"$to/one"
@@ -160,7 +161,10 @@ fn with_a_date() -> Value {
     let subs = v.at_mut(&["storage", "btrfs", "0", "subvolumes"]).unwrap();
     // (What no mount showed isn't made as a snapshot of a read-only @home.)
     subs.as_array_mut().unwrap()[1].put("readonly", false);
-    for (id, path, of) in [(261, TS.to_string(), 256), (262, TS.replace("/@", "/@home"), 257)] {
+    for (id, path, of) in [
+        (261, TS.to_string(), 256),
+        (262, TS.replace("/@", "/@home"), 257),
+    ] {
         let sub = format!(
             r#"{{"id": {id}, "gen": {id}, "top_level": 5, "path": "<FS_TREE>/{path}", "uuid": "u{id}", "parent_uuid": "u{of}", "readonly": false}}"#
         );
@@ -169,6 +173,35 @@ fn with_a_date() -> Value {
     }
     with_row(v, &[])
 }
+
+/// `with_a_date`, with @data, which nothing mounts and has a limit, and a read-only one
+/// in it.
+fn with_data() -> Value {
+    let mut v = with_a_date();
+    let fs = v.at_mut(&["storage", "btrfs", "0"]).unwrap();
+    for (id, path, ro) in [(263, "@data", false), (264, "@data/in", true)] {
+        let sub = format!(
+            r#"{{"id": {id}, "gen": {id}, "top_level": 5, "path": "<FS_TREE>/{path}", "uuid": "u{id}", "parent_uuid": null, "readonly": {ro}}}"#
+        );
+        let all = fs.at_mut(&["subvolumes"]).unwrap().as_array_mut().unwrap();
+        all.push(crate::json::parse(&sub).unwrap());
+    }
+    let groups = r#"[{"qgroupid": "0/263", "max_exclusive": 1048576}]"#;
+    fs.put("qgroups", crate::json::parse(groups).unwrap());
+    v
+}
+
+/// The real archiver, for what load restores from the backup's own places.
+const REAL: &str = r#"#!/bin/sh
+echo "restore $*" >>"$B/log"
+case " $* " in *" restore "*:* | *" ls "*:* | *" --help "*) ;; *) exit 0 ;; esac
+for a do
+    shift
+    case $a in /srv/r) a=$B/repo ;; */k/pw) a=$B/pw ;; 1a2b3c4d:*) a=latest:${a#*:} ;; esac
+    set -- "$@" "$a"
+done
+RUSTIC_NO_CACHE=true exec "$B/archiver" "$@"
+"#;
 
 /// The machine that is restored: its disks are files.
 struct Machine {
@@ -580,7 +613,10 @@ fn a_timeshift_snapshot_on_a_real_btrfs() {
         assert_eq!(there(m), done, "{when}");
         for p in ["@", "@home"] {
             let path = format!("{dir}/{p}");
-            assert!(m.is_exact((FIRST, &path, &format!("{ROW}/{path}"))), "{when}: {p}");
+            assert!(
+                m.is_exact((FIRST, &path, &format!("{ROW}/{path}"))),
+                "{when}: {p}"
+            );
         }
         let meta = |at: &str| format!("stat -c '%a %u:%g %Y' {at}; cat {at}");
         let its = sh(&m.dir, &meta(&format!("backup{ROW}/{info}")));
@@ -625,4 +661,88 @@ fn a_timeshift_snapshot_on_a_real_btrfs() {
     }
     println!("{cuts} cuts before it was done, {writable} just after a part got its name");
     assert!(cuts > 15 && writable <= 2, "{cuts} {writable}");
+}
+
+/// All that the backup has of a btrfs whose top level no mount showed, by the real archiver
+/// (`BKO_HOLT_ARCHIVER=/path/to/rustic-bko`): the top level's own files, @data with its
+/// limit, one in that, snapshots and a Timeshift date.  All is as in the backup, to the last
+/// time; then once more with the power failing before any command, and Go on.
+#[test]
+#[ignore = "root only: loop devices, btrfs, a real archiver"]
+fn all_of_a_top_level_on_a_real_btrfs() {
+    let dir = TS.strip_suffix("/@").unwrap();
+    let archiver = std::env::var("BKO_HOLT_ARCHIVER").expect("BKO_HOLT_ARCHIVER");
+    let new = |name| {
+        let m = Machine::of(name, with_data());
+        let one = format!(
+            "r=backup{ROW}; mkdir -p $r/{dir} $r/@s $r/@data/in $r/dir; cp -a backup/mnt/top/@s/2 backup/mnt/top/@s/3 $r/@s/
+             for p in {dir}/@ {dir}/@home @data @data/in; do cp -a backup/mnt/top/@s/2/. $r/$p; echo $p >$r/$p/own; done
+             head -c 3000000 /dev/urandom >$r/@data/more; echo '{{}}' >$r/{dir}/info.json; echo note >$r/note
+             chmod 640 $r/note $r/{dir}/info.json; chown 7:8 $r/note $r/dir $r/{dir}; chmod 2711 $r/dir
+             chown 5:6 $r; chmod 751 $r; find $r -depth -type d -exec touch -d @1300000000.123456789 {{}} +
+             echo x >pw; ln -s {archiver} archiver
+             export RUSTIC_NO_CACHE=true RUSTIC_REPOSITORY=$PWD/repo RUSTIC_PASSWORD=x
+             ./archiver backup --init --as-path / $PWD/backup"
+        );
+        sh(&m.dir, &one);
+        m.r.b.write("bin/rustic-bko", REAL);
+        // (As format does, with their IDs: 263 and 264.)
+        m.on(FIRST, "for i in 1 2 3 4 5; do btrfs -q subvolume create x; btrfs -q subvolume delete x; done; btrfs -q subvolume sync .
+             btrfs -q subvolume create @data; btrfs -q subvolume create @data/in");
+        let (code, _, err) = m.r.load(&["--through", "boot"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        m
+    };
+    let all = r"find . \( -path ./@rootfs -o -path ./@home -o -path ./.bko-holt-state \) -prune -o -type d -printf '%P %m %U:%G %T@\n' -o -printf '%P %y %m %U:%G %s %l %n %T@\n' | sort
+        find . \( -path ./@rootfs -o -path ./@home \) -prune -o -type f -exec md5sum {} + | sort";
+    let is_done = |m: &Machine, when: &str| {
+        let (got, want) = (
+            m.on(FIRST, all),
+            sh(&m.dir.join(format!("backup{ROW}")), all),
+        );
+        let odd = |a: &str, b: &str| {
+            a.lines()
+                .filter(|l| !b.lines().any(|x| x == *l))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            got == want,
+            "{when}: got\n{}\nand want\n{}",
+            odd(&got, &want),
+            odd(&want, &got)
+        );
+        let live = m.on(FIRST, "cat @home/one; LC_ALL=C ls -A; for p in . @data @data/in @s/2; do btrfs property get -ts $p ro; done; btrfs qgroup show -e --raw . | grep -c 1048576");
+        let want = "live\n@data\n@home\n@rootfs\n@s\ndir\nnote\ntimeshift-btrfs\nro=true\nro=false\nro=true\nro=true\n1\n";
+        assert_eq!(live, want, "{when}");
+        assert!(m.is_exact(LATE[0]) && m.is_exact(LATE[3]), "{when}");
+    };
+    let m = new("row-real");
+    let (code, _, err) = m.r.load(&["--through", "close"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    is_done(&m, "without a cut");
+    drop(m);
+
+    let mut m = new("row-cuts");
+    let n = m.copies();
+    let (code, _, err) = m.r.load(&["--through", "close"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    m.r.lay = known(with_data());
+    let mut again = 0;
+    for i in 0..n.get() {
+        m.attach(&format!("-{i}"));
+        m.r.restart();
+        let booted = "grep -qsx booted .bko-holt-state && echo yes || :";
+        if !m.on(FIRST, booted).is_empty() && !m.on(SECOND, booted).is_empty() {
+            again += 1;
+            for stage in ["open", "mount", "snapshots", "close"] {
+                let (code, _, err) = m.r.load(&["--only", stage]);
+                assert_eq!(code, EXIT_OK, "cut {i}, {stage}: {err}");
+            }
+            is_done(&m, &format!("cut {i}"));
+        }
+        sh(&m.dir, &format!("rm first-{i} second-{i}"));
+    }
+    println!("{again} of {} cuts gone on from", n.get());
+    assert!(again > 15, "{again}");
 }

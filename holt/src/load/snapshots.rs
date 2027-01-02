@@ -1471,8 +1471,10 @@ fn flags(args: &[String]) -> Done<(Flags<'_>, &[String])> {
                 ""
             }
             "--new-id" | "--unfinished" | "--base" | "--from" | "--clone-at" | "--clone-from"
-            | "--beside" | "--sibling" | "--later" | "--part" | "--rw" | "--fstab" | "--keep-free"
-            | "--sub" | "--leave" => rest.next().ok_or_else(|| format!("{f} needs a value"))?,
+            | "--beside" | "--sibling" | "--later" | "--part" | "--rw" | "--fstab"
+            | "--keep-free" | "--sub" | "--leave" => {
+                rest.next().ok_or_else(|| format!("{f} needs a value"))?
+            }
             _ => return Err(format!("unknown option {f}")),
         };
         out.push((f, value));
@@ -1729,6 +1731,26 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
         } else {
             rest::run(host, Path::new(top), rest)
         };
+    }
+    if verb == "if-ours" {
+        // A command for a subvolume of the rest: not where that was deleted since, or is
+        // somebody else's.
+        let [path, run, command @ ..] = rest else {
+            return Err(format!(
+                "bko-holt {VERB} {verb}: no PATH and {}",
+                super::shtools::RUN
+            ));
+        };
+        let s = Snap {
+            is_late: true,
+            ..snap(path, String::new())
+        };
+        let has_files = |place: &Path| rest::has_files(host, place, &[]);
+        let is_there = run == super::shtools::RUN && host.is_sub(&s.place());
+        if !is_there || has_ended(host, &s.top)? || s.is_anothers(has_files)? {
+            return Ok(0);
+        }
+        return host.run(&command.iter().map(String::as_str).collect::<Vec<_>>());
     }
     if verb == "ensure" {
         // Each of them, whatever becomes of the others.

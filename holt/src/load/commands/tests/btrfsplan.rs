@@ -369,9 +369,11 @@ fn nobara_updater_snapshots_that_the_backup_has() {
         assert_eq!(fills(&b, Stage::Restore, path), None);
         assert_lacks!(format_text(&b), path);
     }
-    assert_lacks!(text(b.stage(Stage::Snapshots)), JOB2);
+    for name in ["saved", "root", "displaced"] {
+        assert_eq!(fills(&b, Stage::Snapshots, &format!(".nobara-updater/{JOB2}/{name}")), None);
+    }
     for note in [
-        format!("what no mount showed when it was made: the files of the top level itself. This"),
+        "what no mount showed when it was made: the files of the top level itself. They are restored in the snapshots stage, after boot".to_string(),
         format!("1 nobara-updater recovery job ({JOB2}): its snapshots are not in the backup"),
         format!("recovery entry (/boot/loader/entries/nobara-recovery-{JOB2}.conf and /boot/nobara-updater/{JOB2}/), restored with /boot, boots nothing"),
     ] {
@@ -381,11 +383,12 @@ fn nobara_updater_snapshots_that_the_backup_has() {
     assert_lacks!(b.notes, "the backup having none of its files");
 }
 
-/// What can't be made as a snapshot is still made empty by the format stage: one without
+/// What can't be made as a snapshot is made empty by the format stage, and filled in one
+/// run with the top level's own files, after boot: one without
 /// a relative that is mounted, one with another in it, one without files; and all of them
 /// with --btrfs-snapshots copy.
 #[test]
-fn the_rest_of_what_the_backup_has_is_made_empty() {
+fn the_rest_of_what_the_backup_has_is_made_empty_first() {
     let old = "timeshift-btrfs/snapshots/2026-11-14_10-00-01/@";
     let subvolumes = [
         subvolume(256, "@rootfs", 0, false),
@@ -401,9 +404,16 @@ fn the_rest_of_what_the_backup_has_is_made_empty() {
     set(&mut v, "storage.btrfs.0.subvolumes.5.space", json(is_empty));
     let v = with_row(&v, r#""/@rootfs""#);
     let rest = ["@data", "@data_old", "holder", "holder/inner", "blank"];
-    let list = |paths: &[&str]| paths.iter().map(|p| format!("{p} (made empty)")).collect::<Vec<_>>().join(", ");
+    let said = |paths: &[&str]| format!("and the subvolumes {}. They are", paths.join(", "));
+    let filled = |b: &Built| {
+        let mut all = b.stage(Stage::Snapshots).iter();
+        let c = all.find(|c| c.argv.get(2).is_some_and(|v| v == "rest")).unwrap();
+        let subs = c.argv.windows(2).filter(|w| w[0] == "--sub");
+        subs.map(|w| w[1].clone()).collect::<Vec<_>>()
+    };
     let b = built_from(&v, &FROM_REPO);
-    assert_has!(b.notes.join("\n"), format!("and the subvolumes {}. This", list(&rest)));
+    assert_has!(b.notes.join("\n"), said(&rest));
+    assert_eq!(filled(&b), rest);
     assert_lacks!(b.notes, "restored as a full copy");
     let is_made = |b: &Built, path: &str| {
         let format = format_text(b);
@@ -415,9 +425,10 @@ fn the_rest_of_what_the_backup_has_is_made_empty() {
     }
     assert!(!is_made(&b, old) && fills(&b, Stage::Snapshots, old).is_some());
     let b = built_from(&v, &[&FROM_REPO[..], &["--btrfs-snapshots", "copy"]].concat());
-    assert!(is_made(&b, old) && b.stage(Stage::Snapshots).is_empty());
     let all = [&rest[..], &[old]].concat();
-    assert_has!(b.notes.join("\n"), format!("and the subvolumes {}. This", list(&all)));
+    assert!(is_made(&b, old) && fills(&b, Stage::Snapshots, old).is_none());
+    assert_has!(b.notes.join("\n"), said(&all));
+    assert_eq!(filled(&b), all);
     // The system would start from an empty one.
     let v = changed(&v, &[(DEFAULT_SUBVOLUME, "262")]);
     let b = built_from(&v, &[&FROM_REPO[..], &["--btrfs-snapshots", "copy"]].concat());

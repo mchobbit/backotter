@@ -20,8 +20,10 @@
 //! one, which a line of fstab may go by.
 
 use super::commands::Cmd;
-use super::snapshots::{HIDDEN, Left};
 use super::shared::timeshift_name;
+use super::snapshots::rest::{LACKS, OWN, STAYS};
+use super::snapshots::{HIDDEN, Left};
+use super::state::State as List;
 use super::toprow;
 use crate::json::{Obj, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,6 +44,8 @@ pub enum Kind {
     /// It restores the files beside a snapshot of the live system's, which starts without
     /// them.  The snapshots stage does it again.
     Beside,
+    /// It restores all of `Late::rest`, in one run.
+    Rest,
     #[default]
     Other,
 }
@@ -75,13 +79,44 @@ pub struct Late {
     /// `nofail` or `noauto` mounts, and that line's place.
     pub line: Option<(String, String)>,
     pub kind: Kind,
+    /// It is no snapshot, but of what no mount of the btrfs showed when the backup was made
+    /// (load/snapshots/rest.rs): a subvolume, or as `TOP` the top level's own files.
+    pub is_rest: bool,
+    /// What a step of `Kind::Rest` restores.
+    pub rest: Vec<Late>,
     /// Run when it failed (`Kind::Makes`), once all are made: puts what is there of
     /// the snapshot aside, or deletes it where `STATE` is set (load/snapshots.rs).
     /// With `DROP`, run at once: it only gives the room back.
     pub undo: Option<Box<Cmd>>,
 }
 
+/// The name of the top level's own files, as of a subvolume there.
+pub const TOP: &str = "/";
+
+/// What a person is told of the subvolume NAME.
+pub fn label(name: &str) -> &str {
+    if name == TOP { OWN } else { name }
+}
+
 impl Late {
+    /// Whether LIST, the one on its btrfs, says that it is there and whole.
+    pub fn is_whole(&self, list: &List) -> bool {
+        match self.name.as_deref() {
+            Some(TOP) => list.top,
+            name => list.whole.values().any(|p| Some(p.as_str()) == name),
+        }
+    }
+
+    /// The step without what LIST has as restored: what is left failed.
+    pub fn without_restored(&self, list: &List) -> Self {
+        let mut out = self.clone();
+        // (If all of it is there, something else went wrong, and nobody knows with which.)
+        if !self.rest.iter().all(|l| l.is_whole(list)) {
+            out.rest.retain(|l| !l.is_whole(list));
+        }
+        out
+    }
+
     /// Whether the stage goes on where the step ends with the exit status STATUS.
     pub fn may_fail(&self, status: Option<i32>) -> bool {
         let is_absent = self.kind == Kind::Makes && status == Some(EXIT_NOT_THERE);
@@ -99,7 +134,8 @@ impl Late {
     /// Whether the step, which ended with the exit status STATUS and said WHY, found
     /// no room for its snapshot.
     pub fn is_full(&self, why: &str, status: Option<i32>) -> bool {
-        self.kind == Kind::Makes && (status == Some(EXIT_LOW) || no_space(why).is_some())
+        let writes = matches!(self.kind, Kind::Makes | Kind::Rest);
+        writes && (status == Some(EXIT_LOW) || no_space(why).is_some())
     }
 
     /// What the live system lacks where the step's failure ends the stage; None: the
@@ -153,6 +189,8 @@ pub struct Failed {
     pub skipped: bool,
     /// The backup hasn't got it: no failure, if what was made of it is gone.
     pub is_absent: bool,
+    /// The step left out just this one of the rest, and said why.
+    is_left_out: bool,
     pub cause: String,
     /// What is there of it, as the undoing left it.
     pub left: Option<Left>,
@@ -181,6 +219,7 @@ impl Failed {
                 let place = late.at.as_deref().unwrap_or_default();
                 but(&format!("it isn't mounted at {place}"))
             }
+            Kind::Rest => self.rest_text(label(name)),
             Kind::Opens | Kind::Makes | Kind::Other => {
                 let how = if self.is_absent {
                     "the backup hasn't got it".to_string()
@@ -193,6 +232,20 @@ impl Failed {
                 all.extend(self.what_is_left());
                 all.join("; ")
             }
+        }
+    }
+
+    /// The same for NAME, one of the rest.
+    fn rest_text(&self, name: &str) -> String {
+        let (cause, at) = (&self.cause, self.late.at.as_deref().unwrap_or_default());
+        if self.is_left_out {
+            format!("{name}{LACKS}{cause}")
+        } else if self.skipped {
+            format!("{name}: skipped, {cause}; the backup has its files at {at}")
+        } else {
+            format!(
+                "{name}: failed: {cause}; what is there of it stays, but may not be complete; the backup has its files at {at}"
+            )
         }
     }
 
@@ -287,9 +340,14 @@ pub enum Turn {
 }
 
 impl Run {
-    /// Whether a step that makes the snapshot NAME of the btrfs FS failed.
+    /// Whether a step that makes the snapshot NAME of the btrfs FS failed, or nothing was
+    /// tried for the subvolume NAME.
     fn is_missing(&self, fs: &str, name: &str) -> bool {
-        self.failed.iter().any(|f| f.late.is_of(fs, name))
+        let is_skipped = |f: &Failed| {
+            f.skipped && f.late.is_rest && f.late.fs == fs && f.late.name.as_deref() == Some(name)
+        };
+        let mut all = self.failed.iter();
+        all.any(|f| f.late.is_of(fs, name) || is_skipped(f))
     }
 
     pub fn turn(&self, l: &Late) -> Turn {
@@ -300,6 +358,7 @@ impl Run {
         match (name, its.or(all)) {
             (Some(n), _) if self.is_missing(&l.fs, n) => Turn::Skip,
             (Some(_), Some(why)) => Turn::Fail(why.clone()),
+            (None, Some(why)) if l.kind == Kind::Rest => Turn::Fail(why.clone()),
             // (A top level that is mounted is unmounted again.)
             (None, Some(_)) if its.is_some() || l.kind != Kind::Other => Turn::Skip,
             _ => Turn::Run,
@@ -317,6 +376,36 @@ impl Run {
             self.shut.insert(l.fs.clone(), why);
             return;
         }
+        if l.kind == Kind::Rest {
+            self.fail_rest(l, why, status);
+        } else {
+            self.fail_one(l, why, status);
+        }
+    }
+
+    /// `fail` for L's `rest`, each with the line of its own in WHY, if it has one.
+    fn fail_rest(&mut self, l: &Late, why: &str, status: Option<i32>) {
+        let is_own = |line: &&str| line.contains(LACKS) || line.trim().starts_with(STAYS);
+        let of_all: Vec<&str> = why.lines().filter(|l| !is_own(l)).collect();
+        let of_all = of_all.join("\n");
+        for x in &l.rest {
+            let start = format!("{}{LACKS}", x.name.as_deref().unwrap_or_default());
+            let its = why
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(&start));
+            let one = Late {
+                kind: Kind::Rest,
+                ..x.clone()
+            };
+            self.fail_one(&one, &of_all, status);
+            if let Some((f, its)) = self.failed.last_mut().zip(its) {
+                (f.cause, f.is_left_out) = (its.to_string(), true);
+            }
+        }
+    }
+
+    /// `fail` for a step that is for one snapshot, one subvolume, or all.
+    fn fail_one(&mut self, l: &Late, why: &str, status: Option<i32>) {
         let is_absent = l.kind == Kind::Makes && status == Some(EXIT_NOT_THERE);
         let is_full = l.is_full(why, status);
         let is_shut = [&l.fs, ""].iter().any(|fs| self.shut.contains_key(*fs));
@@ -330,6 +419,7 @@ impl Run {
             is_owed: l.undo.is_some() && !is_shut,
             skipped: is_shut,
             is_absent,
+            is_left_out: false,
             cause: if is_full && status == Some(EXIT_LOW) {
                 "no room, but for what stays free for the system".into()
             } else if is_full {
@@ -449,6 +539,8 @@ pub struct Missing {
     /// Of how many, without the live system's, though `all` may have one of those; 0 also
     /// where `read` can't tell.
     pub total: usize,
+    /// Not all of those are snapshots (`Late::is_rest`).
+    pub has_rest: bool,
     pub all: Vec<Lacks>,
 }
 
@@ -490,12 +582,16 @@ pub struct Lacks {
     /// The snapshots stage said it, or is still to make it: the next run of that stage
     /// says it anew.  (Only the mark has it, not what the events and status print.)
     pub is_late: bool,
+    /// `Late::is_rest`.
+    pub is_rest: bool,
 }
 
 impl Missing {
-    pub fn of(failed: &[Failed], total: usize) -> Self {
+    /// FAILED, of LATE, `commands::Built::late`.
+    pub fn of(failed: &[Failed], late: &[Late]) -> Self {
         Self {
-            total,
+            total: late.len(),
+            has_rest: late.iter().any(|l| l.is_rest),
             all: failed.iter().map(Lacks::of).collect(),
         }
     }
@@ -517,13 +613,25 @@ impl Missing {
     /// The names of those that failed, each once.
     pub fn names(&self) -> Vec<&str> {
         let mut seen = BTreeSet::new();
-        let all = self.failed().filter_map(|x| x.path.as_deref());
-        all.filter(|n| seen.insert(*n)).collect()
+        // (Each btrfs has its own `TOP`.)
+        let at = |x: &Lacks| x.at.clone().filter(|_| x.path.as_deref() == Some(TOP));
+        let all = self
+            .failed()
+            .filter_map(|x| Some((x.path.as_deref()?, at(x))));
+        let all = all.filter(|x| seen.insert(x.clone()));
+        all.map(|(name, _)| label(name)).collect()
     }
 
     /// How many failed.
     pub fn count(&self) -> String {
         let n = self.names().len();
+        if self.has_rest && n > 0 {
+            let m = self.total.max(n);
+            let was = if n == 1 { "wasn't" } else { "weren't" };
+            return format!(
+                "{n} of the {m} btrfs subvolumes that load restores last {was} restored completely"
+            );
+        }
         match (n, self.total.max(n)) {
             (0, _) => "a step after its btrfs snapshots failed".into(),
             (1, 1) => "its only btrfs snapshot wasn't restored completely".into(),
@@ -565,7 +673,9 @@ impl Missing {
                 v.put("late", true);
             }
         }
-        let doc = Obj::new().set("total", self.total).set("missing", all);
+        let doc = Obj::new().set("total", self.total);
+        let doc = doc.set_some("has_rest", self.has_rest.then_some(true));
+        let doc = doc.set("missing", all);
         format!("{}\n", doc.build().compact())
     }
 
@@ -582,13 +692,14 @@ impl Missing {
                 ..Lacks::default()
             };
             return Self {
-                total: 0,
                 all: vec![unknown],
+                ..Self::default()
             };
         }
         let total = doc.get_u64("total").and_then(|n| n.try_into().ok());
         Self {
             total: total.unwrap_or_default(),
+            has_rest: doc.get_bool("has_rest") == Some(true),
             all,
         }
     }
@@ -597,13 +708,15 @@ impl Missing {
 impl Lacks {
     /// LATE, one of `commands::Built::late`, that no stage has failed on.
     pub fn not_made_yet(late: &Late) -> Self {
-        let name = late.name.as_deref().unwrap_or_default();
+        let name = label(late.name.as_deref().unwrap_or_default());
+        let how = if late.is_rest { "restored" } else { "made" };
         Self {
             path: late.name.clone(),
             state: State::NotMadeYet,
             at: late.at.clone(),
-            text: format!("{name}: not made yet"),
+            text: format!("{name}: not {how} yet"),
             is_late: true,
+            is_rest: late.is_rest,
             ..Self::default()
         }
     }
@@ -615,7 +728,7 @@ impl Lacks {
             path: f.late.name.clone(),
             state: match f.late.kind {
                 _ if f.is_absent => State::NotInBackup,
-                Kind::Opens | Kind::Makes | Kind::Other => State::Incomplete,
+                Kind::Opens | Kind::Makes | Kind::Rest | Kind::Other => State::Incomplete,
                 Kind::ReadOnly | Kind::Quota | Kind::Mounts | Kind::Id | Kind::Beside => {
                     State::Inexact
                 }
@@ -626,6 +739,7 @@ impl Lacks {
             kept,
             text: f.text(),
             is_late: f.late.kind == Kind::Beside,
+            is_rest: f.late.is_rest,
         }
     }
 
@@ -640,6 +754,7 @@ impl Lacks {
             .set("kept_as", self.kept.clone())
             .set("kept_at", self.kept_at.clone())
             .set("text", self.text.clone())
+            .set_some("rest", self.is_rest.then_some(true))
             .build()
     }
 
@@ -658,6 +773,7 @@ impl Lacks {
             kept_at: text("kept_at"),
             text: text("text").unwrap_or_default(),
             is_late: x.get_bool("late") == Some(true),
+            is_rest: x.get_bool("rest") == Some(true),
         }
     }
 }
@@ -716,6 +832,63 @@ mod tests {
         assert_eq!(l.lacks().unwrap(), text);
         assert_eq!(with(l, |l| l.is_live = false).lacks(), None);
         assert_eq!(live(all_of("u", Makes)).lacks(), None);
+    }
+
+    /// The step for what no mount showed: each of it fails on its own line, the left-out
+    /// ones by their own causes; the mark keeps which those are.
+    #[test]
+    fn what_no_mount_showed() {
+        let at = |p: &str| format!("/.bko-holt/btrfs/u{p}");
+        let one = |name: &str, p: &str| {
+            with(of(name, Other), |l| (l.is_rest, l.at) = (true, Some(at(p))))
+        };
+        let all = vec![one(TOP, ""), one("@a", "/@a"), one("@b", "/@b")];
+        let step = with(all_of("u", Kind::Rest), |l| l.rest = all.clone());
+        let mut r = Run::default();
+        let why = "x failed (exit status: 1):\n    error: lost\n    @b: not restored: it is in use\n    what is there stays, but may not be complete: the top level's own files, @a";
+        r.fail(&step, why, Some(1));
+        let said: Vec<String> = r.failed.iter().map(Failed::text).collect();
+        let stays = |name: &str, p: &str| {
+            format!(
+                "{name}: failed: error: lost; what is there of it stays, but may not be complete; the backup has its files at {}",
+                at(p)
+            )
+        };
+        let want = [
+            stays(OWN, ""),
+            stays("@a", "/@a"),
+            "@b: not restored: it is in use".into(),
+        ];
+        assert_eq!(said, want);
+
+        let m = Missing::of(&r.failed, &[all.clone(), vec![of("s", Makes)]].concat());
+        assert_eq!(
+            m.count(),
+            "3 of the 4 btrfs subvolumes that load restores last weren't restored completely"
+        );
+        assert_eq!(m.names(), [OWN, "@a", "@b"]);
+        assert_eq!(Missing::read(&m.mark()), m);
+        assert_eq!(m.mark().matches(r#""rest":true"#).count(), 3);
+
+        let mut list = List::default();
+        assert!(all.iter().all(|l| !l.is_whole(&list)));
+        list.top = true;
+        list.whole.insert("x".into(), "@a".into());
+        assert_eq!(step.without_restored(&list).rest, [one("@b", "/@b")]);
+
+        // Two btrfs's: each has files of its own.
+        let other = with(one(TOP, ""), |l| {
+            (l.fs, l.at) = ("v".into(), Some("/v".into()))
+        });
+        let step = with(step, |l| l.rest = vec![all[0].clone(), other]);
+        let mut r = Run::default();
+        r.fail(&step, "no luck", Some(EXIT_LOW));
+        assert_eq!(Missing::of(&r.failed, &step.rest).names(), [OWN, OWN]);
+        let said = r.failed[0].text();
+        assert!(
+            said.contains("no room, but for what stays free for the system"),
+            "{said}"
+        );
     }
 
     /// The line for each failure, and what is left in its order.
@@ -903,7 +1076,7 @@ mod tests {
         a.late.beside = vec!["/s/x".into(), "/s/info.xml".into()];
         let left = a.left.insert(Left::default());
         (left.kept, left.gone) = (Some("k".into()), vec!["info.xml".into()]);
-        let m = Missing::of(&all, 5);
+        let m = Missing::of(&all, &vec![Late::default(); 5]);
         let mark = r#"{"total":5,"missing":[{"path":"a \"b\"\n","state":"incomplete","at":"/s/a","gone":["/s/info.xml"],"kept_as":"k","kept_at":"/k","text":"a \"b\"\n: failed: why; what could be restored is in k; deleted beside it, so that snapper doesn't list it: /s/info.xml"},{"path":"c","state":"inexact","at":null,"gone":[],"kept_as":null,"kept_at":null,"text":"c: restored, but its quota isn't as it was: why"},{"path":"d","state":"not-in-backup","at":null,"gone":[],"kept_as":null,"kept_at":null,"text":"d: the backup hasn't got it"}]}"#;
         assert_eq!(m.mark(), format!("{mark}\n"));
         assert_eq!(Missing::read(&m.mark()), m);
@@ -928,7 +1101,8 @@ mod tests {
             let status = |n| if n < 'c' { 1 } else { 44 };
             let kind = |n| if n == 'b' { Quota } else { Makes };
             let one = |n: char| failed(&of(&n.to_string(), kind(n)), status(n));
-            Missing::of(&names.chars().map(one).collect::<Vec<_>>(), total)
+            let late = vec![Late::default(); total];
+            Missing::of(&names.chars().map(one).collect::<Vec<_>>(), &late)
         };
         let all = [("a", 0), ("ca", 3), ("bab", 3), ("dc", 3)].map(|(n, m)| missing(n, m));
         let expected = [
@@ -939,7 +1113,7 @@ mod tests {
         ];
         assert_eq!(all.each_ref().map(Missing::text), expected);
         assert!(!all[3].is_failure());
-        let state = |kind| Missing::of(&[failed(&of("a", kind), 1)], 1).all[0].state;
+        let state = |kind| Missing::of(&[failed(&of("a", kind), 1)], &[]).all[0].state;
         assert_eq!([Makes, Other].map(state), [State::Incomplete; 2]);
         let states = [ReadOnly, Quota, Mounts, Id].map(state);
         assert_eq!(states, [State::Inexact; 4]);

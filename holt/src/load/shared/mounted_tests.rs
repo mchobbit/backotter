@@ -1412,7 +1412,8 @@ esac"#,
     // can't be restored, for the reason in `why`.  What `full-with` names finds no
     // room while the subvolume named after it has files.  What it restores has a file
     // that says from where.  With `sticky`, it can't write below a directory that
-    // has the sticky bit; with `makes-sticky`, it makes one.
+    // has the sticky bit; with `makes-sticky`, it makes one.  A run with a file of globs
+    // also fills the directories of `in-row`, but for those that the globs leave out.
     (
         "rustic-bko",
         r#"echo "restore $*" >>"$B/log"
@@ -1430,7 +1431,7 @@ while read -r what with; do
   done
 done <"$B/full-with"
 case " $* " in
-*" --help "*) echo "--exact --clone-from --target-metadata" ;;
+*" --help "*) echo "--exact --clone-from --target-metadata --verify-existing" ;;
 *" restore "*)
   for d do :; done
   ! grep -qx "$(/usr/bin/stat -c %i "$d")" "$B/ro" || { echo "chmod $d: Read-only file system" >&2; exit 1; }
@@ -1438,6 +1439,10 @@ case " $* " in
   for src do [ "$src" = "$d" ] || last=$src; done
   [ ! -f "$d" ] || { echo "$last" >"$d"; exit 0; }
   mkdir -p "$d"; echo "$last" >"$d/from"
+  g=; for a do [ "$g" != - ] || g=$a; [ "$a" != --glob-file ] || g=-; done
+  [ -z "$g" ] || while IFS= read -r p; do
+    grep -qxF -e "!/$p" "$g" || [ ! -d "$d/$p" ] || echo "$last/$p" >"$d/$p/from"
+  done <"$B/in-row"
   [ ! -e "$B/makes-sticky" ] || { mkdir -p "$d/tmp"; chmod 1777 "$d/tmp"; } ;; esac"#,
     ),
     ("bko-holt", "exit 0"),
@@ -1465,6 +1470,7 @@ impl Bench {
             "gone",
             "bad",
             "full-with",
+            "in-row",
         ] {
             b.write(f, "");
         }

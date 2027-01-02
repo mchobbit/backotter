@@ -520,7 +520,7 @@ impl Builder<'_> {
 
     /// Checks, in PRE, that the archiver has what this layout's btrfs needs:
     /// --exact for shared snapshots, --target-metadata where an alias is left
-    /// out.  The message names 0.11.4+backotter.11: before it, --clone-from into
+    /// out, and that with --verify-existing for what no mount showed.  The message names 0.11.4+backotter.11: before it, --clone-from into
     /// a snapshot inside the subvolume cloned from (`CachyOS`'s and Fedora's
     /// @/.snapshots/N) could empty a file there of the snapshot's size.
     pub(super) fn check_archiver(&self, pre: &mut Vec<Cmd>) {
@@ -528,9 +528,11 @@ impl Builder<'_> {
         let mut plans = self.btrfs.values();
         let has_snapshots = plans.any(|p| !p.shared.is_empty() || !p.filled.is_empty());
         let has_aliases = self.btrfs.values().any(|p| !p.aliases.is_empty());
+        let has_rest = self.btrfs.values().any(|p| p.rest_at.is_some());
         let need = [
             (has_snapshots, "--exact"),
-            (has_aliases, "--target-metadata"),
+            (has_aliases || has_rest, "--target-metadata"),
+            (has_rest, "--verify-existing"),
         ];
         let need: Vec<&str> = need.iter().filter(|n| n.0).map(|n| n.1).collect();
         if need.is_empty() {

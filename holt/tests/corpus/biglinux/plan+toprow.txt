@@ -5,8 +5,8 @@
 #   vda (24 GiB) -> /dev/sdq
 #
 # Notes:
-#   - btrfs bc000000-0000-4000-8000-000000000004: the backup also has, at /.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004, what no mount showed when it was made: the files of the top level itself. This bko-holt doesn't restore them yet: they stay in the backup
-#   - no --password-file: unless a variable gives it the repository's password, the archiver asks for it again after the boot stage, for the btrfs snapshots that are made then
+#   - btrfs bc000000-0000-4000-8000-000000000004: the backup also has, at /.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004, what no mount showed when it was made: the files of the top level itself. They are restored in the snapshots stage, after boot
+#   - no --password-file: unless a variable gives it the repository's password, the archiver asks for it again after the boot stage, for the btrfs subvolumes and snapshots that are restored then
 
 # ---- partition ----
 # vda -> /dev/sdq: clear the old table and signatures
@@ -78,12 +78,12 @@ mkdir -p -m 700 /run/bko-holt
 cat > /run/bko-holt/archiver-profile.toml <<'EOF'
 
 EOF
-# the archiver's restore --exact, for the btrfs snapshots and aliases
-sh -c 'rustic-bko restore --help > /run/bko-holt/restore.help 2>&1; grep -q -- '\''--exact'\'' /run/bko-holt/restore.help || { echo "rustic-bko has no restore --exact, which this layout'\''s btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer" >&2; exit 1; }'
+# the archiver's restore --exact and --target-metadata and --verify-existing, for the btrfs snapshots and aliases
+sh -c 'rustic-bko restore --help > /run/bko-holt/restore.help 2>&1; grep -q -- '\''--exact'\'' /run/bko-holt/restore.help && grep -q -- '\''--target-metadata'\'' /run/bko-holt/restore.help && grep -q -- '\''--verify-existing'\'' /run/bko-holt/restore.help || { echo "rustic-bko has no restore --exact and --target-metadata and --verify-existing, which this layout'\''s btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer" >&2; exit 1; }'
 mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 mount -t btrfs -o subvolid=5,noatime /dev/sdq2 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
-# btrfs bc000000-0000-4000-8000-000000000004: a list of the snapshots that are made after boot, with what is in their places now
-bko-holt btrfs-snapshot list-begin /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 --record timeshift-btrfs/snapshots/2026-11-14_04-34-40/info.json --record timeshift-btrfs/snapshots/2026-11-14_06-22-37/info.json --record timeshift-btrfs/snapshots/2026-11-14_06-22-40/info.json latest timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ timeshift-btrfs/snapshots/2026-11-14_06-22-40/@
+# btrfs bc000000-0000-4000-8000-000000000004: a list of the subvolumes and snapshots that are restored after boot, with what is in their places now
+bko-holt btrfs-snapshot list-begin /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 --record timeshift-btrfs/snapshots/2026-11-14_04-34-40/info.json --record timeshift-btrfs/snapshots/2026-11-14_06-22-37/info.json --record timeshift-btrfs/snapshots/2026-11-14_06-22-40/info.json --rest latest timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ timeshift-btrfs/snapshots/2026-11-14_06-22-40/@
 umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 # snapshot latest of /srv/bko-repo, with BackOtter's restore flags
 RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' latest /mnt/bko-target
@@ -146,17 +146,20 @@ bash -c 'set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/
 
 # ---- snapshots ----
 mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
-# btrfs bc000000-0000-4000-8000-000000000004: its shared snapshots (noatime: reading them changes nothing)
+# btrfs bc000000-0000-4000-8000-000000000004: its other subvolumes and snapshots (noatime: reading them changes nothing)
 mount -t btrfs -o subvolid=5,noatime /dev/sdq2 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
-# the system can start: the lists say so, also after a restart; only the snapshots are still to be made
+# the system can start: the lists say so, also after a restart; only what the steps below bring back is still to come
 bko-holt btrfs-snapshot list-booted /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 mkdir -p -m 700 /run/bko-holt
 # an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply
 cat > /run/bko-holt/archiver-profile.toml <<'EOF'
 
 EOF
-# the archiver's restore --exact, for the btrfs snapshots and aliases
-sh -c 'rustic-bko restore --help > /run/bko-holt/restore.help 2>&1; grep -q -- '\''--exact'\'' /run/bko-holt/restore.help || { echo "rustic-bko has no restore --exact, which this layout'\''s btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer" >&2; exit 1; }'
+# the archiver's restore --exact and --target-metadata and --verify-existing, for the btrfs snapshots and aliases
+sh -c 'rustic-bko restore --help > /run/bko-holt/restore.help 2>&1; grep -q -- '\''--exact'\'' /run/bko-holt/restore.help && grep -q -- '\''--target-metadata'\'' /run/bko-holt/restore.help && grep -q -- '\''--verify-existing'\'' /run/bko-holt/restore.help || { echo "rustic-bko has no restore --exact and --target-metadata and --verify-existing, which this layout'\''s btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer" >&2; exit 1; }'
+touch -r /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 /run/bko-holt/times.bc000000-0000-4000-8000-000000000004
+# btrfs bc000000-0000-4000-8000-000000000004: what no mount showed when the backup was made: the top level's own files, restored over what is there, and never with --exact or --delete
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot rest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 --leave @ --leave @home --leave @swapfile --leave timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ --leave timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ --leave timeshift-btrfs/snapshots/2026-11-14_06-22-40/@ --keep-free 2545313382 --from latest:/.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
 touch -r /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 /run/bko-holt/times.bc000000-0000-4000-8000-000000000004
 # timeshift-btrfs/snapshots/2026-11-14_04-34-40/@: a snapshot of @ (ID 259, as on the source), under a temporary name until it is made exact
 # if one of its steps fails, go on with the next one, and once all are made: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ 259 --late --new-id 259 --beside info.json --date
@@ -195,7 +198,7 @@ touch -r /run/bko-holt/times.bc000000-0000-4000-8000-000000000004 /run/bko-holt/
 umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 
 # ---- close ----
-# every snapshot is made, so the list of them goes (not run while one is missing)
+# all subvolumes and snapshots are there, so the list of them goes (not run while one is missing)
 sh -c 'dev=$1; top=$2; ro=$3; shift 4
 [ -e "$dev" ] || exit 0
 mkdir -p "$top" && mount -t btrfs -o subvolid=5,noatime "$dev" "$top" || exit

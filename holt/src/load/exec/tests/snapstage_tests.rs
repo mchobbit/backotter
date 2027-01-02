@@ -69,20 +69,20 @@ fn goes_on(v: &Value) -> String {
     format!("{}{again}", all.join(" "))
 }
 
-fn missing(v: &Value) -> Vec<String> {
+pub(super) fn missing(v: &Value) -> Vec<String> {
     let all = v.get("snapshots_missing").and_then(Value::as_array);
     let all = all.into_iter().flatten();
     let s = |x: &Value, k: &str| x.get_str(k).unwrap_or_default().to_string();
     all.map(|x| format!("{} {} {}", s(x, "path"), s(x, "state"), s(x, "text"))).collect()
 }
 
-fn states(v: &Value) -> String {
+pub(super) fn states(v: &Value) -> String {
     let of = |s: &str| row(v, s).0;
     format!("{} {} {}", of("restore"), of("boot"), of("snapshots"))
 }
 
 /// Ran stages of a run.
-fn ran(evs: &[Value]) -> Vec<&str> {
+pub(super) fn ran(evs: &[Value]) -> Vec<&str> {
     of_kind(evs, "stage_done").iter().map(|e| e.get_str("stage").unwrap()).collect()
 }
 

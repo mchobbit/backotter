@@ -65,6 +65,7 @@ must() { run "$@" || die "this failed: $*"; }
 LACKING=()      # what load says of each, once load_through saw exit status 7
 UNNAMED=no      # yes: load's status can't name them, so nor what the tree lacks
 LATER=0         # how many load makes after boot: they aren't there yet when the tree is compared
+PARTS=snapshots # what those are called; subvolumes where load's status has others too ("rest")
 
 # load_through STAGE DIR: load through STAGE, --commit; its exit status, but 0
 # where only snapshots are missing: LACKING.  Load's status is in
@@ -80,12 +81,13 @@ load_through() {
     rc=$?
     [[ $rc -eq 7 || $rc -eq 0 && $1 == restore ]] || return "$rc"
     "${LOAD[@]}" --only status --json >"$2/lacking.json" 2>>"$LOG"
+    ! grep -q '"rest": *true' "$2/lacking.json" || PARTS=subvolumes
     [[ $1 != restore ]] || LATER=$(($(lacking "$2/lacking.json" later | tr -cd '\0' | wc -c)))
     [[ $rc -eq 7 ]] || return 0
     LACKING=()
     while IFS= read -r -d '' x; do LACKING+=("$x"); done < <(lacking "$2/lacking.json" text)
     [[ ${#LACKING[@]} -gt 0 ]] || { UNNAMED=yes LACKING=("some of them: bko-holt load's log has the names"); }
-    say "WARNING: the system is restored, but not all its btrfs snapshots are; it is made to start all the same"
+    say "WARNING: the system is restored, but not all its btrfs $PARTS are; it is made to start all the same"
 }
 
 # lacking FILE text|later|places: of the snapshots missing by load's status in
@@ -119,16 +121,21 @@ load_ended() {
 
 # lacking_removed FILE DIFF: how many of the differences in DIFF, rustic-bko
 # diff's output, are at those places (at least: a device or a socket is one of
-# its lines, and in none of the totals counted here).
+# its lines, and in none of the totals counted here).  So are those of what the backup
+# has of a btrfs that no mount showed, /.bko-holt/btrfs/UUID: load never restores that
+# into the tree.  (The directory above counts with them, unless images are there too: the
+# caller counts it with those.)
 lacking_removed() {
     lacking "$1" places | python3 -c 'import os, sys
 at = [os.fsdecode(x).strip("/") for x in sys.stdin.buffer.read().split(b"\0") if x]
-n = 0
+n, rows, images, above = 0, 0, 0, 0
 for l in open(sys.argv[1], encoding="utf-8", errors="surrogateescape"):
     if l.startswith(("-    \"", "+    \"")):
         p = l.rstrip("\n")[6:-1].rstrip("/")
-        n += any(p == a or p.startswith(a + "/") for a in at)
-print(n)' "$2"
+        row = l[0] == "-" and (p + "/").startswith(".bko-holt/btrfs/")
+        n += row or any(p == a or p.startswith(a + "/") for a in at)
+        rows, images, above = rows + row, images + p.startswith(".bko-holt/raw"), above + (l[0] == "-" and p == ".bko-holt")
+print(n + (above if rows and not images else 0))' "$2"
 }
 
 [[ $EUID -eq 0 ]] || { echo "$0: run it as root" >&2; exit 2; }

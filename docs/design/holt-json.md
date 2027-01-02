@@ -3571,8 +3571,11 @@ one.  An older `load` (from 2026-12-28 on) takes the row for the files
 themselves, and doesn't ask.
 
 `load` restores from it the snapshots that share with a mounted subvolume, and the
-files beside them that tell their tool of them (Timeshift's `info.json`).  Not restored
-yet: the rest of what the row has.  The plan names that in a note.
+files beside them that tell their tool of them (Timeshift's `info.json`).  The rest of
+what the row has (the other subvolumes, and the top level's own files) comes in the
+stage `snapshots`, after boot; what of it isn't restored is in `snapshots_missing`,
+with `rest`.  Never into the restored tree: a caller that compares that with the
+backup leaves out `/.bko-holt/btrfs`.
 
 ### Schema
 

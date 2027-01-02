@@ -254,7 +254,7 @@ The design's third, *left out by choice, now*, comes with its option in stage 5.
 - **JSON.** In `snapshots_missing`, `at` is the path in the backup. That is also the place in the restored tree, *unless it starts with `/.bko-holt/`: then the tree doesn't show it*. Those of the rest get `"rest": true`.
 - **The stick and BackShot1.** With raw volumes their list of tool files lacks `.bko-holt/btrfs` (`bko-stick-lib:1989` [M]), so a good restore would be called incomplete: add it. The comparison of late snapshots works for unreached ones by their `path`. The rest it reports as "not compared", until stage 4.
 - **Without `--repo`** a note says how to restore the rest by hand, with the paths to leave out. It is to be done before the boot stage, as that makes what was read-only on the source read-only again.
-- **bko-rescue**: nothing to change [M].
+- **bko-rescue**: its texts change, as Go on writes the backup's files over newer ones of the same name in the rest. (This said "nothing to change"; slice 5 found that wrong: see section 4.)
 - **Try again, Go on, the secrets, hibernation**: as 1b has them.
 
 ### 3.9 Older and newer versions together
@@ -328,6 +328,12 @@ Tests, as root on a real btrfs (`exec/tests/loop_tests.rs`):
 Tests: a plan with only a rest; quotas with a limit and only a rest; a read-only subvolume of the rest after boot; the names in status, with and without the disk open; the old and the new list with an older load's reader.
 
 **Slice 5.** As in 3.8. Also with raw volumes: the message of `bko-stick-backup` on what load keeps of the system's `/.bko-holt` has to name `btrfs/` among what it leaves out, and so has the backup's own list of excludes. `testvm/rescue/holt_schema.py` learns `rest`.
+
+**Built in slice 5**, and what is different from 3.8:
+- *bko-rescue did need changes.* Resume said "the system on these disks stays as it is. Only its other snapshots are made", while Go on writes over the rest. It now says to save elsewhere what was changed there, and Done says to store nothing there until then. The stage's label is "Restore other subvolumes". Where only the opened disks tell what is left (after a restart), and in the texts that don't know, both are named.
+- *The comparison with the backup* (the stick's, BackShot1's and `bko-realworld-1a`'s) also left the row's files in `/.bko-holt/btrfs` as differences: `lacking_removed` counts them. Without raw volumes the tree never has `/.bko-holt`.
+- *BackShot1 can't pass on a backup with a row* until stage 4: what isn't compared fails it, on purpose. The stick's own restore passes, and names it.
+- `bko-store gaps` named the row's device as "None": an entry without a `source` is named by its `device`.
 
 **Slice 6.** `NotMade` and its users (`commands/btrfsplan.rs`, `commands/btrfs.rs`, `commands.rs`, `space.rs`).
 Tests: each reason; btrbk's snapshot isn't made; one known to be empty, and one of an older dump, are made empty; one that fstab needs; one with something in it that is made; the refusal for the default subvolume, with and without a row. Golden plan of `biglinux`: only the wording changes.

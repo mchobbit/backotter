@@ -123,7 +123,9 @@ already do.
    listed as expected. Anything else turns PASS into FAIL, with the list.
    The btrfs snapshots that load makes after boot are compared the same
    way, and by their extended attributes, before load's stage `close`
-   (live-first.md, slice 11); the result names each one.
+   (live-first.md, slice 11); the result names each one.  What load restores then
+   of what no mount of a btrfs showed is only named as not compared
+   (unreached-subvolumes.md, section 7).
 10. **Logs:**
     - in RAM (`/run/backotter/stick-restore/<stamp>/`);
     - on the restored system, as load writes them today (`/var/log/bko-holt`).

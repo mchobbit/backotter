@@ -79,6 +79,7 @@ must() { run "$@" || die "$STEP: this failed: $*"; }
 LACKING=()      # what load says of each, once load_through saw exit status 7
 UNNAMED=no      # yes: load's status can't name them, so nor what the tree lacks
 LATER=0         # how many load makes after boot: they aren't there yet when the tree is compared
+PARTS=snapshots # what those are called; subvolumes where load's status has others too ("rest")
 
 # load_through STAGE DIR: load through STAGE, --commit; its exit status, but 0
 # where only snapshots are missing: LACKING.  Load's status is in
@@ -94,12 +95,13 @@ load_through() {
     rc=$?
     [[ $rc -eq 7 || $rc -eq 0 && $1 == restore ]] || return "$rc"
     "${LOAD[@]}" --only status --json >"$2/lacking.json" 2>>"$LOG"
+    ! grep -q '"rest": *true' "$2/lacking.json" || PARTS=subvolumes
     [[ $1 != restore ]] || LATER=$(($(lacking "$2/lacking.json" later | tr -cd '\0' | wc -c)))
     [[ $rc -eq 7 ]] || return 0
     LACKING=()
     while IFS= read -r -d '' x; do LACKING+=("$x"); done < <(lacking "$2/lacking.json" text)
     [[ ${#LACKING[@]} -gt 0 ]] || { UNNAMED=yes LACKING=("some of them: bko-holt load's log has the names"); }
-    say "WARNING: the system is restored, but not all its btrfs snapshots are; it is made to start all the same"
+    say "WARNING: the system is restored, but not all its btrfs $PARTS are; it is made to start all the same"
 }
 
 # lacking FILE text|later|places: of the snapshots missing by load's status in
@@ -133,16 +135,21 @@ load_ended() {
 
 # lacking_removed FILE DIFF: how many of the differences in DIFF, rustic-bko
 # diff's output, are at those places (at least: a device or a socket is one of
-# its lines, and in none of the totals counted here).
+# its lines, and in none of the totals counted here).  So are those of what the backup
+# has of a btrfs that no mount showed, /.bko-holt/btrfs/UUID: load never restores that
+# into the tree.  (The directory above counts with them, unless images are there too: the
+# caller counts it with those.)
 lacking_removed() {
     lacking "$1" places | python3 -c 'import os, sys
 at = [os.fsdecode(x).strip("/") for x in sys.stdin.buffer.read().split(b"\0") if x]
-n = 0
+n, rows, images, above = 0, 0, 0, 0
 for l in open(sys.argv[1], encoding="utf-8", errors="surrogateescape"):
     if l.startswith(("-    \"", "+    \"")):
         p = l.rstrip("\n")[6:-1].rstrip("/")
-        n += any(p == a or p.startswith(a + "/") for a in at)
-print(n)' "$2"
+        row = l[0] == "-" and (p + "/").startswith(".bko-holt/btrfs/")
+        n += row or any(p == a or p.startswith(a + "/") for a in at)
+        rows, images, above = rows + row, images + p.startswith(".bko-holt/raw"), above + (l[0] == "-" and p == ".bko-holt")
+print(n + (above if rows and not images else 0))' "$2"
 }
 
 # ---- the btrfs snapshots that load makes after boot --------------------------
@@ -159,7 +166,7 @@ LATE_WORDS=     # the file with its words
 # to DIR (private: it has every name); and which btrfs of TREE it will be on.
 late_list() {
     [[ $LATER -gt 0 ]] || return 0
-    step "keeping the backup's list of the $LATER btrfs snapshot(s) that load makes after boot"
+    step "keeping the backup's list of the $LATER btrfs $PARTS that load makes after boot"
     mkdir -p -m 700 "$1"
     late_snapshots list "$@" </dev/null 2>>"$LOG" || say "WARNING: that didn't work: they can't be compared after they are made"
 }
@@ -170,12 +177,12 @@ late_list() {
 # opened again, as boot has wiped those.
 late_compare() {
     [[ $LATER -gt 0 ]] || return 0
-    step "comparing the btrfs snapshots that load made after boot with the backup"
+    step "comparing the btrfs $PARTS that load made after boot with the backup"
     "${LOAD[@]}" --only status --json >"$1/status.json" 2>>"$LOG"
     # (In mounts of its own, which go with it.  In a subshell, as what a signal's trap says would go to the file.)
     (LATE_LACKING=${#LACKING[@]} LATE_UNNAMED=$UNNAMED late_snapshots compare "$@") >"$1/words" 2>>"$LOG"
     LATE_RC=$?
-    [[ -s $1/words ]] || { LATE_RC=2; echo "The $LATER btrfs snapshot(s) that load made after boot weren't compared with the backup: that failed (see the log)." >"$1/words"; }
+    [[ -s $1/words ]] || { LATE_RC=2; echo "The $LATER btrfs $PARTS that load made after boot weren't compared with the backup: that failed (see the log)." >"$1/words"; }
     LATE_WORDS=$1/words
     late_words
     step "closing the restored system"
@@ -262,6 +269,11 @@ def make_lists(status, tree, snap):
         is_it = fs == "btrfs" and root + at[len(top):] == "/" + path
         new = {"path": path, "at": at, "devs": [dev] if is_it else sorted({m[1] for m in mounts if m[2] == "btrfs"})}
         new["list"] = "%s/%d.gz" % (out, len(index))
+        if x.get("rest"):
+            # No snapshot, but of what no mount showed: for stage 4 of docs/design/backup-all-snapshots.md.
+            new.update(rest=True, why="it is no snapshot, and only those are compared yet; the backup has it at " + at)
+            index.append(new)
+            continue
         try:
             if slow:        # (Each of the others would take as long.)
                 raise slow
@@ -337,7 +349,7 @@ def compare_all():
     verdicts = {"same": [], "differs": [], "missing": [], "absent": [], "not compared": []}
     log = open(out + "/differences.txt", "w", errors="surrogateescape")
     for x in index:
-        name = shown(x["path"])
+        name = shown(x["path"]) if x["path"] != "/" else "the top level\x27s own files"
         mine = next((y for y in said if (y.get("path"), y.get("at")) == (x["path"], x["at"])), {})
         on = [tops[d] for d in x["devs"] if d in tops and os.path.isdir(tops[d] + "/" + x["path"])]
         closed = [why_not[d] for d in x["devs"] if d in why_not]
@@ -367,7 +379,8 @@ def compare_all():
     for top in tops.values():
         subprocess.run(["umount", top])
     same, differs = verdicts["same"], verdicts["differs"]
-    print("Of %d btrfs snapshot(s) that load makes after boot, %d were compared with the backup (names, types, sizes, owners, modes, times and extended attributes; the contents load checks itself):" % (len(index), len(same) + len(differs)))
+    what = "subvolume" if any(x.get("rest") for x in index) else "snapshot"
+    print("Of %d btrfs %s(s) that load makes after boot, %d were compared with the backup (names, types, sizes, owners, modes, times and extended attributes; the contents load checks itself):" % (len(index), what, len(same) + len(differs)))
     for key, words in (("same", "the same as in the backup"), ("differs", "DIFFERS from the backup"), ("missing", "MISSING"),
                        ("absent", "missing, as the backup hasn\x27t got it"), ("not compared", "NOT COMPARED")):
         for text in verdicts[key]:
@@ -1988,7 +2001,7 @@ BE_DIRS = ("run/bko-be", "var/run/bko-be")
 # below RAW_DIRS.
 TOOL, RAW_DIRS = [".bko-holt"], []
 if "raw_volumes=yes" in raw:
-    TOOL = [".bko-holt/luks-headers", ".bko-holt/system.json", ".bko-holt/source-open.json"]
+    TOOL = [".bko-holt/luks-headers", ".bko-holt/system.json", ".bko-holt/source-open.json", ".bko-holt/btrfs"]
     RAW_DIRS = [".bko-holt/raw"]
     if "raw_partitions=yes" in raw:
         TOOL.append(".bko-holt/rawpart")
@@ -2133,7 +2146,7 @@ def compare(r, s, l):
     if below(r, virtual):
         return
     if under(r, LACKING):
-        what = "a btrfs snapshot that load could not restore, a file beside it, or the list that load keeps of them"
+        what = "a btrfs snapshot or subvolume that load could not restore or makes later, a file beside it, or the list that load keeps of them"
         reasons[what] = reasons.get(what, 0) + 1
         return
     if r in virtual:

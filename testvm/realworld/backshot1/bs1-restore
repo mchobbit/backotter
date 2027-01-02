@@ -218,7 +218,7 @@ LATE_WORDS=     # the file with its words
 # to DIR (private: it has every name); and which btrfs of TREE it will be on.
 late_list() {
     [[ $LATER -gt 0 ]] || return 0
-    step "keeping the backup's list of the $LATER btrfs snapshot(s) that load makes after boot"
+    step "keeping the backup's list of the $LATER btrfs $PARTS that load makes after boot"
     mkdir -p -m 700 "$1"
     late_snapshots list "$@" </dev/null 2>>"$LOG" || say "WARNING: that didn't work: they can't be compared after they are made"
 }
@@ -229,12 +229,12 @@ late_list() {
 # opened again, as boot has wiped those.
 late_compare() {
     [[ $LATER -gt 0 ]] || return 0
-    step "comparing the btrfs snapshots that load made after boot with the backup"
+    step "comparing the btrfs $PARTS that load made after boot with the backup"
     "${LOAD[@]}" --only status --json >"$1/status.json" 2>>"$LOG"
     # (In mounts of its own, which go with it.  In a subshell, as what a signal's trap says would go to the file.)
     (LATE_LACKING=${#LACKING[@]} LATE_UNNAMED=$UNNAMED late_snapshots compare "$@") >"$1/words" 2>>"$LOG"
     LATE_RC=$?
-    [[ -s $1/words ]] || { LATE_RC=2; echo "The $LATER btrfs snapshot(s) that load made after boot weren't compared with the backup: that failed (see the log)." >"$1/words"; }
+    [[ -s $1/words ]] || { LATE_RC=2; echo "The $LATER btrfs $PARTS that load made after boot weren't compared with the backup: that failed (see the log)." >"$1/words"; }
     LATE_WORDS=$1/words
     late_words
     step "closing the restored system"
@@ -321,6 +321,11 @@ def make_lists(status, tree, snap):
         is_it = fs == "btrfs" and root + at[len(top):] == "/" + path
         new = {"path": path, "at": at, "devs": [dev] if is_it else sorted({m[1] for m in mounts if m[2] == "btrfs"})}
         new["list"] = "%s/%d.gz" % (out, len(index))
+        if x.get("rest"):
+            # No snapshot, but of what no mount showed: for stage 4 of docs/design/backup-all-snapshots.md.
+            new.update(rest=True, why="it is no snapshot, and only those are compared yet; the backup has it at " + at)
+            index.append(new)
+            continue
         try:
             if slow:        # (Each of the others would take as long.)
                 raise slow
@@ -396,7 +401,7 @@ def compare_all():
     verdicts = {"same": [], "differs": [], "missing": [], "absent": [], "not compared": []}
     log = open(out + "/differences.txt", "w", errors="surrogateescape")
     for x in index:
-        name = shown(x["path"])
+        name = shown(x["path"]) if x["path"] != "/" else "the top level\x27s own files"
         mine = next((y for y in said if (y.get("path"), y.get("at")) == (x["path"], x["at"])), {})
         on = [tops[d] for d in x["devs"] if d in tops and os.path.isdir(tops[d] + "/" + x["path"])]
         closed = [why_not[d] for d in x["devs"] if d in why_not]
@@ -426,7 +431,8 @@ def compare_all():
     for top in tops.values():
         subprocess.run(["umount", top])
     same, differs = verdicts["same"], verdicts["differs"]
-    print("Of %d btrfs snapshot(s) that load makes after boot, %d were compared with the backup (names, types, sizes, owners, modes, times and extended attributes; the contents load checks itself):" % (len(index), len(same) + len(differs)))
+    what = "subvolume" if any(x.get("rest") for x in index) else "snapshot"
+    print("Of %d btrfs %s(s) that load makes after boot, %d were compared with the backup (names, types, sizes, owners, modes, times and extended attributes; the contents load checks itself):" % (len(index), what, len(same) + len(differs)))
     for key, words in (("same", "the same as in the backup"), ("differs", "DIFFERS from the backup"), ("missing", "MISSING"),
                        ("absent", "missing, as the backup hasn\x27t got it"), ("not compared", "NOT COMPARED")):
         for text in verdicts[key]:
@@ -1206,9 +1212,9 @@ fi
 left=$(lacking_removed "$ATTEMPT/lacking.json" "$ATTEMPT/diff.txt")
 if [[ ${#LACKING[@]} -gt 0 || $left -gt 0 ]]; then
     changes=$((changes > left ? changes - left : 0))
-    say "$left of the differences are the btrfs snapshots that load couldn't restore or makes later, or that the backup hasn't got"
+    say "$left of the differences are the btrfs $PARTS that load couldn't restore or makes later, or that the backup hasn't got, or what it has under /.bko-holt/btrfs"
     while IFS= read -r -d '' x; do
-        strict_left+=(--without "${x#/}" "a btrfs snapshot that load couldn't restore or makes later, or a file beside it")
+        strict_left+=(--without "${x#/}" "a btrfs snapshot or subvolume that load couldn't restore or makes later, or a file beside it")
     done < <(lacking "$ATTEMPT/lacking.json" places)
 fi
 say "differences: $changes (the list is in diff.txt)"
@@ -1252,7 +1258,7 @@ else
         *) strict_rc=2 strict_out="couldn't be made (strict.err)" ;;
     esac
 fi
-[[ $LATER -eq 0 ]] || strict_out+="; without $LATER btrfs snapshot(s) that load makes after it, compared once they are made"
+[[ $LATER -eq 0 ]] || strict_out+="; without $LATER btrfs $PARTS that load makes after it, compared once they are made"
 strict_out="the strict comparison, before the first boot: $strict_out"
 if [[ $strict_rc -ne 0 ]]; then
     [[ $STRICT != check || $UNNAMED == yes ]] || { strict_stops; die "$strict_out"; }
@@ -1279,9 +1285,9 @@ tee -a "$LOG" <"$ATTEMPT/status.txt"
 [[ $rc -eq 0 ]] && load_ended "$ATTEMPT/status.txt" ||
     die "the disk doesn't match the layout (status.txt)"
 [[ ${#LACKING[@]} -eq 0 ]] ||
-    die "the system is restored, but not all its btrfs snapshots are: $(printf '%s; ' "${LACKING[@]}")"
+    die "the system is restored, but not all its btrfs $PARTS are: $(printf '%s; ' "${LACKING[@]}")"
 [[ $LATE_RC -eq 0 ]] ||
-    die "the system is restored, but its btrfs snapshots $([[ $LATE_RC -eq 1 ]] && echo "aren't as in the backup" || echo "couldn't all be compared with the backup") (late/words)"
+    die "the system is restored, but its btrfs $PARTS $([[ $LATE_RC -eq 1 ]] && echo "aren't as in the backup" || echo "couldn't all be compared with the backup") (late/words)"
 
 # FreeBSD: base's efibootmgr in place of bs1-efi (bsd_entries_named:
 # bs1-common-freebsd).

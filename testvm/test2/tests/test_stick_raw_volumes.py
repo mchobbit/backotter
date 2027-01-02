@@ -255,6 +255,12 @@ class Gaps(Base):
         self.assertEqual(self.gaps(d, ["/mnt"], opened={"extra": [{"target": "/data"}]}), [])
         self.assertEqual(self.gaps(d, ["/mnt"], opened={"unmounted": [{"name": "/dev/vdb1"}]}), [])
 
+    def test_what_no_mount_showed_of_a_btrfs(self):
+        """This backup hasn't got it, and its entry has no source: its device is named."""
+        row = "/.bko-holt/btrfs/U"
+        d = layout(backup_sources=[{"path": row, "from": None, "device": "vda2", "fstype": "btrfs", "subvol": "/"}])
+        self.assertEqual(self.gaps(d, ["/"]), [["path", row, "0", "/dev/vda2, btrfs"]])
+
     def test_unread_volume_matched_whole(self):
         d = layout(lvs={"v": [lv("a"), lv("a-b"), lv("r", "raid1"), lv("on", active="dm-1")]})
         d["warnings"] = ["LV v/a-b isn't active: load refuses this layout", "LV v/r: load refuses this layout", "v/on load refuses"]
@@ -759,6 +765,16 @@ class Compare(Base):
             rc, un = self.compare(self.SNAP, {".bko-holt": 1, ".bko-holt/raw": 1, "etc": 1, f: 1}, self.VOLS)
             self.assertEqual(rc, 1)
             self.assertIn(f + ": restored, but it is a backup tool file", un)
+
+    def test_what_no_mount_showed_of_a_btrfs(self):
+        """The backup has it under /.bko-holt/btrfs: load never restores it there, also where it keeps the rest."""
+        s = dict(self.SNAP, **{".bko-holt/btrfs": 1, ".bko-holt/btrfs/U": 1, ".bko-holt/btrfs/U/f": 1})
+        tree = {".bko-holt": 1, ".bko-holt/raw": 1, "etc": 1}
+        self.assertEqual(self.compare(s, tree, self.VOLS), (0, ""))
+        self.assertEqual(self.compare(s, {"etc": 1}, ""), (0, ""))
+        rc, un = self.compare(s, dict(tree, **{".bko-holt/btrfs": 1}), self.VOLS)
+        self.assertEqual(rc, 1)
+        self.assertIn(".bko-holt/btrfs: restored, but it is a backup tool file", un)
 
     def test_rawpart_by_the_layout(self):
         s = dict(self.SNAP, **{".bko-holt/rawpart": 1})

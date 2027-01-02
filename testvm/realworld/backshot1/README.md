@@ -4463,8 +4463,10 @@ The btrfs snapshots that load makes only after its boot stage aren't there yet.
 `bs1-restore` compares them with the backup before load's stage `close` (names, types, sizes,
 owners, modes, times, extended attributes), and its log names each one as the
 same, different, missing or not compared.  Any but the first fails the restore,
-unless the backup hasn't got it.  The record is `restores/STAMP/late/`: `words` and
-`differences.txt`.
+unless the backup hasn't got it.  What load restores then of what no mount of a btrfs
+showed (its status says `rest`) isn't compared yet, so a backup with that fails here
+until stage 4 of `docs/design/backup-all-snapshots.md` compares it.  The record is `restores/STAMP/late/`:
+`words` and `differences.txt`.
 
 **It is a check since 2026-12-28** (`STRICT=check` at the top of
 `bs1-restore`): any difference, or that it couldn't be made, stops the

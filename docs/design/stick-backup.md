@@ -270,7 +270,8 @@ user: keep it exactly when bko-holt load would keep it, so the restore
 matches the source).  Load restores a snapshot's `/.bko-holt` only when
 the layout has raw volumes (`storage.dm_devices[].raw_volume`,
 load/commands.rs `restore`, `has_raw_volumes`), and then all of it but
-what it never restores from any snapshot: `system.json`, `luks-headers/`
+what it never restores from any snapshot: `system.json`, `luks-headers/`,
+`btrfs/` (where a backup has what no mount of a btrfs showed: holt-json.md)
 and the images in `raw/` (with raw partitions, in `rawpart/` too).  Load
 tells the backup tool's files from the system's by those paths alone.  So
 the backup keeps the system's own `/.bko-holt` exactly then (`bko-store

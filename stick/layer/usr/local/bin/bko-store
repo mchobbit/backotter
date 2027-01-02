@@ -830,8 +830,10 @@ def gaps(d, list_path, targets_path, opened, src):
     there |= {e.get("target") for e in dicts(opened.get("extra"))} | {r["image"] for r in images}
     said = {real(u.get("name")) for u in dicts(opened.get("unmounted"))}
     for b in dicts(st.get("backup_sources")):
-        path, node = str(b.get("path")), str(b.get("source"))
-        dev = "/dev/%s" % b.get("device") if b.get("device") else node
+        path, dev = str(b.get("path")), "/dev/%s" % b.get("device") if b.get("device") else None
+        # (What no mount showed of a btrfs has no source: holt-json.md.)
+        node = str(b.get("source") or dev)
+        dev = dev or node
         if {path, b.get("from")} & there or {real(node), real(dev)} & said:
             continue
         out.append(("path", clean(path, 4000) or "?", 0, "%s, %s" % (clean(node), clean(str(b.get("fstype"))))))

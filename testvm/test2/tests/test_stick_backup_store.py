@@ -272,9 +272,9 @@ class BkoHoltDir(unittest.TestCase):
         opts, out, src = self.run_block([".bko-holt/raw/vg/", ".bko-holt/notes", ".bko-holt/system.json"], raw_volumes=True)
         g = "!%s/.bko-holt" % str(src).replace("[", "\\[").replace("]", "\\]")
         globs = [o for o in opts if o != "--glob"]
-        self.assertEqual(globs, [g + "/system.json", g + "/luks-headers", g + "/raw/*"])
+        self.assertEqual(globs, [g + "/system.json", g + "/luks-headers", g + "/btrfs", g + "/raw/*"])
         self.assertNotIn(g, globs, "the folder itself is kept")
-        self.assertIn("kept, as bko-holt load keeps it then", out)
+        self.assertIn("kept, as bko-holt load keeps it then, less its system.json, luks-headers/, btrfs/ and raw/'s images", out)
         # Stacked: this run adds its own source-open.json there too.
         opts, out, src = self.run_block([".bko-holt/source-open.json"], raw_volumes=True, stacked="yes")
         g = "!%s/.bko-holt" % str(src).replace("[", "\\[").replace("]", "\\]")

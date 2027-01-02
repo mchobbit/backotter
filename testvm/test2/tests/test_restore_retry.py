@@ -318,7 +318,7 @@ WORK={t}/work LOG={t}/work/run.log BIN={t}/holt STACKSPY={BIN}/bko-stick-stacks 
 STEP=starting RESULT=FAIL REASON= DRY={'yes' if dry else 'no'} ERASING=no LOADED=no REDO=no TO_MENU=no BK_MNT=no OWN_MNT=no PW_OURS=no
 ANY=no BKPART=p4 BKDISK= STICK=sdz MID=m MREL=m HOST=h OS=Deepin SNAP_ID=1 SNAP_WHEN=now SNAP_BYTES=1 SNAPARG=1:/
 PARTIAL_N= HEALED=no BUILT_DEGRADED=no ROOTMETA=no ONLY_DISK=yes REPO=/r PW=/p LAYOUT={t}/run/layout.json
-DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() LACKING=() UNNAMED=no LATER=0 LATE_RC=0 LATE_WORDS= nh={2 if kept else 0}
+DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() LACKING=() UNNAMED=no LATER=0 PARTS=snapshots LATE_RC=0 LATE_WORDS= nh={2 if kept else 0}
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --map vda=/dev/vdb --erase /dev/vdb --only-disk vdb)
 {own}
 snap_text() {{ :; }}
@@ -426,6 +426,20 @@ trap finish EXIT
             self.assertEqual(r.returncode, want, r.stdout + r.stderr)
             self.assertIn(result, r.stdout)
             self.assertIn("what was found", r.stdout)
+
+    def test_where_not_all_are_snapshots(self):
+        """What no mount of a btrfs showed ("rest" in load's status) comes after boot too: the texts say subvolumes."""
+        late = self.LATE + [{"path": "@data", "state": "not-made-yet", "at": "/.bko-holt/btrfs/U/@data", "text": "@data: not restored yet", "rest": True}]
+        self.late(rc=1)
+        self.lacks(late)
+        r, _ = self.go()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("the backup's list of the 3 btrfs subvolumes that load makes after boot", r.stdout)
+        self.assertIn("RESULT: FAIL: btrfs subvolumes aren't as in the backup", r.stdout)
+        self.lacks([dict(late[2], state="incomplete")])
+        r, _ = self.go()
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        self.assertIn("RESULT: PARTIAL: the system is restored and starts, but not all its btrfs subvolumes are", r.stdout)
 
     def test_a_stop_during_their_comparison(self):
         """Nothing stays open, and the system is said to be restored."""
@@ -587,7 +601,7 @@ class Bs1(Base):
         return self.bash(f"""set -uo pipefail
 ATTEMPT={t}/work LOG={t}/work/restore.log RUN={t}/run BIN={t}/holt HERE={t} STEP=starting
 FREEBSD= FIT= REFORMAT=() ONLY_DISK=yes PLAN_ONLY={'yes' if plan_only else 'no'} WIPED=no ERASE=SER1
-LACKING=() UNNAMED=no LATER=0 LOAD_WIPES={'yes' if load_wipes else 'no'} RUNDIR={t}/rundir HOLT_RUN={t}/holt-run
+LACKING=() UNNAMED=no LATER=0 PARTS=snapshots LOAD_WIPES={'yes' if load_wipes else 'no'} RUNDIR={t}/rundir HOLT_RUN={t}/holt-run
 REPO=/r SNAP=/ disk=vdb drive=sdz stick=sdz bystanders=
 layout_is_uefi() {{ return 1; }}
 layout_keys() {{ :; }}
@@ -874,6 +888,21 @@ class Words(Base):
         for f, want in ((doc, len(ours)), (self.t / "none.json", 0)):
             r, _ = self.bash(text + f'lacking_removed "{f}" "{diff}"\n')
             self.assertEqual((r.returncode, r.stdout), (0, f"{want}\n"), r.stderr)
+
+    def test_lacking_removed_what_no_mount_showed(self):
+        """What the backup has of a btrfs that no mount showed never comes into the tree, missing or not:
+        each of its lines once.  The directory above only where its own images' count hasn't it."""
+        doc, diff = self.t / "lacking.json", self.t / "diff.txt"
+        doc.write_text(json.dumps({"snapshots_missing": [
+            {"path": "/", "state": "incomplete", "at": "/.bko-holt/btrfs/U", "gone": [], "text": "t", "rest": True}]}))
+        row = ['-    ".bko-holt/btrfs/"', '-    ".bko-holt/btrfs/U/"', '-    ".bko-holt/btrfs/U/f"', '-    ".bko-holt/btrfs/V/f"']
+        above, images = ['-    ".bko-holt/"'], ['-    ".bko-holt/rawpart/"', '-    ".bko-holt/rawpart/a.img"']
+        others = ['+    ".bko-holt/btrfs/V/g"', '-    ".bko-holt/btrfsx"', 'M    ".bko-holt/btrfs/V/h"']
+        text = function(LIB, "lacking") + function(LIB, "lacking_removed")
+        for what, want in ((row + others, 4), (row + above + others, 5), (row + above + images, 4), (above, 0)):
+            diff.write_text("\n".join(what) + "\n")
+            r, _ = self.bash(text + f'lacking_removed "{doc}" "{diff}"\n')
+            self.assertEqual((r.returncode, r.stdout), (0, f"{want}\n"), (what, r.stderr))
 
     def test_no_script_stops_at_missing_snapshots(self):
         """Load's exit 7 isn't a failure to stop at, after either stage: each

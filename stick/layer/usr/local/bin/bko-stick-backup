@@ -2125,7 +2125,8 @@ done
 # /.bko-holt is the backup tool's own name.  bko-holt load restores an
 # installed system's own /.bko-holt exactly when the layout has raw volumes
 # (load/commands.rs restore, has_raw_volumes), all of it but what it never
-# restores from any snapshot: its system.json, source-open.json, luks-headers/ and what is in
+# restores from any snapshot: its system.json, source-open.json, luks-headers/, btrfs/ (where
+# a backup has what no mount of a btrfs showed) and what is in
 # raw/ (and rawpart/, with raw partitions).  So the backup keeps it then,
 # less those (the snapshot's own system.json and LUKS2 headers go in at
 # those paths, --add-file, and an image in raw/ would be taken for a raw
@@ -2136,7 +2137,7 @@ if [[ -e $SRC/.bko-holt || -L $SRC/.bko-holt ]]; then
     bh=$(sed 's/[][*?{}\\!]/\\&/g' <<<"$SRC")/.bko-holt
     raw=$("$STOREPY" raw-of "$WORK/layout.json" 2>>"$LOG") || die "can't tell whether the layout has raw volumes (bko-store raw-of)"
     if [[ $raw == *raw_volumes=yes* && -d $SRC/.bko-holt && ! -L $SRC/.bko-holt ]]; then
-        opts+=(--glob "!$bh/system.json" --glob "!$bh/luks-headers" --glob "!$bh/raw/*")
+        opts+=(--glob "!$bh/system.json" --glob "!$bh/luks-headers" --glob "!$bh/btrfs" --glob "!$bh/raw/*")
         [[ $raw != *raw_partitions=yes* ]] || opts+=(--glob "!$bh/rawpart/*")
         # One that isn't a directory would take the images' place in the merge.
         for d in raw rawpart; do
@@ -2150,7 +2151,7 @@ if [[ -e $SRC/.bko-holt || -L $SRC/.bko-holt ]]; then
             [[ ! -e $SRC/.bko-holt/source-open.json && ! -L $SRC/.bko-holt/source-open.json ]] ||
                 say "WARNING: the installed system's own /.bko-holt/source-open.json is left out: this backup's own goes there, and a restore leaves it out (bko-holt load restores no /.bko-holt/source-open.json)"
         fi
-        say "/.bko-holt is the installed system's own, and its layout has raw volumes: kept, as bko-holt load keeps it then, less its system.json, luks-headers/ and raw/'s images, which load never restores"
+        say "/.bko-holt is the installed system's own, and its layout has raw volumes: kept, as bko-holt load keeps it then, less its system.json, luks-headers/, btrfs/ and raw/'s images, which load never restores"
     else
         say "/.bko-holt is the installed system's own (one an older backup left?): left out, as bko-holt load leaves it out$([[ $raw == *raw_volumes=yes* ]] && echo " (it isn't a directory)" || echo " of a layout without raw volumes")"
         opts+=(--glob "!$bh")

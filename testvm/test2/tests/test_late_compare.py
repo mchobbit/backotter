@@ -204,6 +204,26 @@ class Late(unittest.TestCase):
         why = "rustic-bko ls latest:/.snapshots/1: it took too long, and was stopped"
         self.assertEqual(self.compare(2), [f"  NOT COMPARED: @snaps/{n}/snapshot: {why}" for n in (1, 2)])
 
+    def test_what_no_mount_showed(self):
+        """Load restores it in the same stage, and it is no snapshot: its files aren't listed or compared yet,
+        and that is said of each.  A snapshot that no mount showed is compared."""
+        row = "/.bko-holt/btrfs/U"
+        late = [{"path": p, "state": "not-made-yet", "at": row + a, "text": p, "rest": True} for p, a in (("/", ""), ("@data", "/@data"))]
+        late.append({"path": "@snaps/1/snapshot", "state": "not-made-yet", "at": row + "/@snaps/1/snapshot", "text": "x"})
+        self.backup = {k.replace("/.snapshots", row + "/@snaps"): v for k, v in self.backup.items()}
+        self.disk["@data"] = entry("dir")
+        for failed in ([], [dict(late[1], state="incomplete", text="@data: failed: no room")]):
+            with self.subTest(failed=failed):
+                (self.t / "pw").write_text("pw")
+                self.said = lambda *states: {"snapshots_missing": late if states else failed}
+                self.list("not-made-yet")
+                lines = self.compare(2, lacking=len(failed))
+                self.assertIn("Of 3 btrfs subvolume(s) that load makes after boot, 1 were compared", self.head)
+                why = f"it is no snapshot, and only those are compared yet; the backup has it at {row}"
+                want = [f"  the same as in the backup: @snaps/1/snapshot (8 entries)"]
+                want += ["  MISSING: @data: failed: no room"] * len(failed) + [f"  NOT COMPARED: the top level's own files: {why}"]
+                self.assertEqual(lines, want + [f"  NOT COMPARED: @data: {why}/@data"] * (not failed))
+
     def test_one_that_only_lacks_its_flag_is_compared(self):
         self.list()
         self.assertEqual(len([x for x in self.compare(0, "inexact", lacking=1) if "the same" in x]), 2)

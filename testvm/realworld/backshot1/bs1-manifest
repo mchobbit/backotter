@@ -311,6 +311,12 @@ GONE = [
     # cupsd's print jobs, removed a day after they were printed, and the
     # PPDs of the network's printers, which cups-browsed adds and removes.
     "var/spool/cups/[cd][0-9]*", "etc/cups/ppd/*",
+    # snapd's note to its clients that it is down.  snapd writes it when it
+    # stops to wait for its socket, as it does where there are no snaps, and
+    # removes it at each start, whatever it says (Daemon.Start,
+    # updateMaintenanceFile, daemon.go).  bs1-hold stops a snapd that hasn't
+    # got that far, and so there is none (zorin-18-20261116-181641, x13).
+    "var/lib/snapd/maintenance.json",
     # chronyd's NTS cookies, a file per server; sudo's timestamps.
     "var/lib/chrony/*.nts", "var/lib/sudo/ts/*",
     # gvfsd-metadata's journals, each with a random name; gnome-shell's
@@ -1398,7 +1404,21 @@ def alc_ok(label, rel, old, new):
 # named user's uid NAME's in the restored system's passwd (the manifest's
 # PASSWD_USERS row), or 0 for root.  With contents, another mode, owner or
 # ACL, or a NAME the passwd doesn't give that uid, it stays unexpected.
+#
+# The mount points themselves, media/USER/LABEL, are on the root filesystem,
+# so a backup made with a drive in has them, and a restore brings them back,
+# empty.  udisksd keeps the mounts it made in UDISKS_STATE and, when it
+# starts, removes the directory of each that isn't mounted now
+# (udisks_state_check_mounted_fs_entry, udisksstate.c).  It makes one for
+# each drive the desktop mounts: with other drives in than at the backup,
+# some are gone and some are new (zorin-18-20261116-181641 on x13: the old
+# drive's and the old stick's gone, the new ones' there).  So an empty
+# directory media/USER/LABEL, root's, 0700, without attributes, in a
+# media/USER that is udisks's, is expected (udisks_mount_point): gone, when
+# UDISKS_STATE has changed since the baseline; added, when there is one.
 UDISKS_MEDIA = re.compile(r"media/([^/]+)")
+UDISKS_LABEL = re.compile(r"(media/[^/]+)/[^/]+")
+UDISKS_STATE = "var/lib/udisks2/mounted-fs-persistent"
 ACL_ACCESS = "system.posix_acl_access"
 # Linux's ACL xattr (posix_acl_xattr.h): a version, then (tag, perm, id).
 ACL_VERSION, ACL_UNDEFINED_ID = 2, 0xFFFFFFFF
@@ -1417,11 +1437,14 @@ def udisks_media(rel, rows, users):
     """(NAME, uid) if REL, in ROWS (the after manifest's), is udisks's empty
     media/NAME for NAME (USERS: the restored passwd's, PASSWD_USERS), else
     None.  Whether REL is new is the caller's."""
+    return None if any(under(p, rel) and p != rel for p in rows) else udisks_user(rel, rows, users)
+
+
+def udisks_user(rel, rows, users):
+    """udisks_media's answer for a media/NAME that may hold something."""
     m = UDISKS_MEDIA.fullmatch(rel)
     r = rows.get(rel)
     if not m or r is None or int(r[0], 8) != stat.S_IFDIR | 0o750 or list(r[1:3]) != ["0", "0"] or len(r) < 7:
-        return None
-    if any(under(p, rel) and p != rel for p in rows):
         return None
     xa = parse_xattrs(r[6])
     if set(xa) != {ACL_ACCESS}:
@@ -1440,6 +1463,25 @@ def udisks_media(rel, rows, users):
     if users.get(name) == uid or (name == "root" and uid == 0):
         return name, uid
     return None
+
+
+def udisks_mount_point(label, rel, old, new, users):
+    """Whether REL, missing or added (LABEL), is a mount point udisksd removed
+    or made: an empty media/USER/LABEL (see UDISKS_STATE above).  USERS: the
+    restored passwd's, for both sides: an older baseline has none."""
+    m = UDISKS_LABEL.fullmatch(rel)
+    if not m or label not in ("missing", "added"):
+        return False
+    rows = old if label == "missing" else new
+    r = rows[rel]
+    if int(r[0], 8) != stat.S_IFDIR | 0o700 or list(r[1:3]) != ["0", "0"] or parse_xattrs(r[6]):
+        return False
+    if any(under(p, rel) and p != rel for p in rows) or not udisks_user(m.group(1), rows, users):
+        return False
+    was, now = old.get(UDISKS_STATE), new.get(UDISKS_STATE)
+    if now is None or not stat.S_ISREG(int(now[0], 8)):
+        return False
+    return label == "added" or (was is not None and stat.S_ISREG(int(was[0], 8)) and was[5] != now[5])
 
 
 # The restored system's users ({name: uid} of the tree's etc/passwd), a
@@ -4453,6 +4495,12 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
     for p, (name, uid) in sorted(media.items()):
         print(f"udisks: {p}, empty, root's, 0750 with an ACL granting uid {uid} r-x, is the directory udisksd made for "
               f"{name}'s automounts: expected")
+    points = {(label, p) for label, paths in (("missing", missing), ("added", added)) for p in paths
+              if not kept(p, held) and udisks_mount_point(label, p, old, new, users)}
+    for label, p in sorted(points):
+        print(f"udisks: {shown(p)}, an empty mount point of udisksd's, " +
+              ("is gone: it removes those of drives that aren't mounted" if label == "missing" else
+               "is new: it made it for a drive mounted now") + ": expected")
     greeter = (PARROT_GREETER in missing and not kept(PARROT_GREETER, held)
                and parrot_greeter_ok("missing", PARROT_GREETER, old, new, read_passwd(old_path)))
     if greeter:
@@ -4515,6 +4563,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
                        and not lvm_ok(p, label, old, new, lvm_free)
                        and not (alc and alc_ok(label, p, old, new))
                        and not (label == "added" and p in media)
+                       and (label, p) not in points
                        and not (label == "missing" and greeter and p == PARROT_GREETER)
                        and not (label == "missing" and p in archived)
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))

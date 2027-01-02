@@ -1,0 +1,23 @@
+[Unit]
+Description=BackOtter look for a display (and turn the picture on if there is none)
+# Started, and started anew, by 62-backotter-force-screen.rules
+# (docs/design/plymouth.md, "No display found: the picture is turned on").
+# Nothing waits for it and it pulls nothing in: no default dependencies, so
+# that an emergency boot stays one (they would start sysinit.target there).
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+# A display that comes and goes starts it many times: no limit, which would
+# leave it failed.
+StartLimitIntervalSec=0
+
+[Service]
+# Not oneshot: its start would be a job for as long as it waits, and tty1's
+# getty (Type=idle) waits for jobs, up to 5 s.
+Type=simple
+# "-": an error or a signal doesn't leave it failed ("Boot problems" on the
+# console).  Only a graphics driver that hangs while this writes to its port
+# can: systemd then can't stop it.
+ExecStart=-/usr/lib/backotter/force-screen
+# It finishes the ports it is turning on before it stops.
+TimeoutStopSec=20

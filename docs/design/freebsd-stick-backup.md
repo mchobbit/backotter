@@ -834,40 +834,37 @@ name, those known to mean nothing are passed over, and any other makes the
 backup PARTIAL in its own words.
 
 **How the stick is asked.**  The rules and the words are the Linux stick's
-(stick-backup.md on the branch `feat/linux-stick-screens`, `c188cdbe8`).  Three
+(stick-backup.md on the branch `feat/linux-stick-screens`, `e8cacc8c3`).  Three
 times the stick gets the SCSI command to write out its own memory (SYNCHRONIZE
-CACHE): after the `YES`; after the saving, once partition 4 is unmounted and
-before the check reads it back; and at the end.  FreeBSD sends that by itself
-only when the whole disk is closed, and the stick's own system still runs from
-it.  Its answer:
+CACHE): after the `YES`, before the first write; after the saving, once
+partition 4 is unmounted and before the check reads it back; and at the end.
+FreeBSD sends that by itself only when the whole disk is closed, and the
+stick's own system still runs from it.  Its answer:
 
-- Done: the run goes on.
-- **No such command** (ILLEGAL REQUEST, code 20h or 24h, and nothing else): the
-  run waits 10 seconds by itself before the check and at the end.  The result,
-  still PASS, has the line "This stick can't confirm that it has everything.
-  This run waited 10 seconds for it at the end."
-- **What passes** (it was reset, it is busy or not ready, the command was
-  aborted, an error on the bus): it is asked again, five times in all, a second
-  apart (but not for more than about two minutes, if the stick hangs).  No good
-  answer then is a FAIL.
-- **Its own error** (medium, hardware, or any error of an earlier write): a
-  FAIL at once.  It isn't asked again, as a stick says that only once, and its
-  next answer could be good with the data lost.
+- **Done**: the run goes on.
+- **No such command** (any ILLEGAL REQUEST, but not one of an earlier command):
+  the run waits 10 seconds by itself before the check and at the end.  The
+  result, still PASS, has the line "This stick can't confirm that it has
+  everything.  This run waited 10 seconds for it at the end."  After a "done"
+  before the writing it is a FAIL.
+- **No clear answer**: it was reset, it is busy or not ready, the command was
+  aborted, an error on the bus, or no answer in time.  The stick is asked again,
+  five times in all, a second apart, and the screen says so.
+  - After the `YES`: the same answer each time may be a good stick's that hasn't
+    the command; a reset in between doesn't count as another answer.  The run
+    says "This stick can't confirm that it has saved everything" with the
+    answer, and asks whether to go on; Enter stops.  Without a terminal it
+    stops, unless it has `--accept-unconfirmed`.  Where it goes on, that very
+    answer counts as "no such command" from then on, and no other.  Answers that
+    differ stop the run.
+  - Later: a FAIL.
+- **The stick's own error** (medium, hardware, or any error of an earlier
+  command): the run stops at once, with a FAIL if it wrote something.  The stick
+  isn't asked again, as it says that only once, and its next answer could be good
+  with the data lost.
 
-**After the `YES`** nothing is written yet, so no error can be of this run's
-data, and the stick is asked on after any error, for about 30 seconds at most:
-
-- The same error at every try (a reset in between doesn't count) is how this
-  stick is.  A good stick may be so, and its backup shouldn't FAIL after hours.
-  So the screen says "This stick can't confirm that it has saved everything", the
-  error, and "The backup will still be read back and checked", and asks whether
-  to go on.  Enter stops.  Without a terminal the run stops, unless `--accept-unconfirmed` is given.  If
-  it goes on, the same error later counts as "no such command" does, and any
-  other error is a FAIL.  What it costs: a real loss that the stick tells of in
-  just those words isn't taken for one.  The read-back still finds what was lost
-  before it.
-- An error that it gives once, or several different ones: the run stops, and
-  nothing is written.
+A stick that hangs: no more tries after the `YES` once 30 seconds are over (10
+for each answer), later after 2 minutes (60 for each answer).
 
 It is asked with `camcontrol cmd`, which asks once and shows the stick's answer.
 The kernel's own flush (`DIOCGFLUSH`, da(4)) isn't used for a stick: it asks
@@ -906,11 +903,11 @@ was written, or once it has found that the stick has no such command.
   exit status is 1.  The mark and the log's PASS may be on the stick all the
   same.  They are then true of the backup itself, which was confirmed and read
   back before; what was written after it isn't confirmed.
-- Of a stick without the command, the run has only what the kernel reports and
-  the read-back.  A read-back may come from the stick's own memory.
+- Of a stick without the command, or one whose unclear answer the person agreed
+  to, the run has only what the kernel reports and the read-back.  A read-back may come from the stick's own memory.
 - After a reset a good answer doesn't say that nothing was lost by it.  Before
-  the read-back, that finds it.  At the end it is only the mark, the texts and
-  the log that aren't read again.
+  the read-back, that finds it.  At the end, the mark, the texts and the log
+  aren't read again here; the Linux stick reads them back then.
 - Nothing can say what a stick doesn't report, or what it loses later.
 
 **The command** (`bko-holt stick-backup`; `bko-stick-backup` on the stick):

@@ -220,7 +220,7 @@ impl Lab {
         match r {
             Ok(()) => Said::Done,
             Err(e) if e == "can't" => Said::NoCommand,
-            Err(e) if e.starts_with("it was reset") => Said::Passing(e),
+            Err(e) if ["it was reset", "odd"].iter().any(|w| e.starts_with(w)) => Said::Passing(e),
             Err(e) => Said::Error(e),
         }
     }
@@ -481,14 +481,14 @@ impl Pc for Lab {
     }
     fn first_flush(&mut self) -> Said {
         match self.flushed("flush0") {
-            Said::Error(e) if e.starts_with("odd") => Said::Odd(e),
+            Said::Passing(e) if e.starts_with("odd") => Said::Odd(e),
             s => s,
         }
     }
     fn flush(&mut self, odd: Option<&str>) -> Said {
         assert!(self.off);
         match self.flushed(if self.mounted { "flush1" } else { "flush2" }) {
-            Said::Error(e) | Said::Passing(e) if odd == Some(&e) => Said::NoCommand,
+            Said::Passing(e) if odd == Some(&e) => Said::NoCommand,
             s => s,
         }
     }
@@ -2775,5 +2775,13 @@ fn w3_a_stick_that_can_not_confirm_is_asked_about_before_the_writing() {
         assert!(
             l.said("Don't rely on this backup: the stick didn't say") && l.said("(medium error)")
         );
+    }
+    // It had the command, and then it hasn't: no stick that can't say.
+    for at in ["flush1", "flush2"] {
+        let mut l = Lab::new("w3odd7");
+        l.fails.push((at, "can't".into()));
+        assert_eq!(l.go(&[]).code(), 1);
+        assert!(l.said("(it says that it has no such command, and it did it before the writing)"));
+        assert!(l.at("wait").is_none() && !l.said("can't confirm"));
     }
 }

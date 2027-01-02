@@ -253,8 +253,7 @@ fn said(ran: Option<(i32, String)>) -> Said {
     let now = sense.strip_prefix("Deferred error: ");
     let deferred = now.is_some();
     let sense = now.unwrap_or(sense);
-    let (key, rest) = sense.split_once(" asc:").unwrap_or((sense, ""));
-    let asc = rest.split(',').next().unwrap_or_default();
+    let key = sense.split_once(" asc:").map_or(sense, |(k, _)| k);
     let what = match key {
         "NOT READY" => "not ready",
         "MEDIUM ERROR" => "medium error",
@@ -273,7 +272,7 @@ fn said(ran: Option<(i32, String)>) -> Said {
     let why = format!("{what} ({detail}{of})");
     match key {
         "RECOVERED ERROR" => Said::Done,
-        "ILLEGAL REQUEST" if !deferred && ["20", "24"].contains(&asc) => Said::NoCommand,
+        "ILLEGAL REQUEST" if !deferred => Said::NoCommand,
         "NO SENSE" | "NOT READY" | "UNIT ATTENTION" | "ABORTED COMMAND" if !deferred => {
             Said::Passing(why)
         }
@@ -300,7 +299,7 @@ fn flush_scsi<T>(
     let (mut last, start) = (String::new(), Instant::now());
     for n in 1..=TRIES {
         match ask(pc) {
-            Said::Error(e) | Said::Passing(e) if odd == Some(&e) => return Said::NoCommand,
+            Said::Passing(e) if odd == Some(&e) => return Said::NoCommand,
             Said::Passing(e) => last = e,
             sure => return sure,
         }
@@ -312,9 +311,9 @@ fn flush_scsi<T>(
     Said::Passing(last)
 }
 
-/// The same before the first write.  Errors aren't of this run's data, so the
-/// stick is asked on: the same one each time (but for a reset in between, which
-/// its own silence brings) is how this stick is (`Odd`).
+/// The same before the first write.  The same unclear answer each time may be a
+/// good stick's (`Odd`); a reset in between, which its own silence brings,
+/// doesn't count as another one.
 fn first<T>(
     pc: &mut T,
     ask: impl Fn(&T) -> Said,
@@ -322,17 +321,11 @@ fn first<T>(
     unclear: impl Fn(&mut T, &str),
 ) -> Said {
     let (mut all, start) = (Vec::<String>::new(), Instant::now());
-    let mut own = None;
     for n in 1..=TRIES {
-        let e = match ask(pc) {
-            Said::Error(e) => {
-                own.get_or_insert_with(|| e.clone());
-                e
-            }
-            Said::Passing(e) | Said::Odd(e) => e,
-            sure => return own.map_or(sure, Said::Error),
-        };
-        all.push(e);
+        match ask(pc) {
+            Said::Passing(e) => all.push(e),
+            sure => return sure,
+        }
         if n == TRIES || gone(pc) || (n > 1 && start.elapsed() > Duration::from_secs(30)) {
             break;
         }
@@ -345,7 +338,7 @@ fn first<T>(
     if !gone(pc) && all.iter().all(|e| *e == all[0]) {
         return Said::Odd(all.remove(0));
     }
-    own.map_or(Said::Passing(last), Said::Error)
+    Said::Passing(last)
 }
 
 /// The slice DEV of a disk that isn't a SCSI one, told by the kernel to write
@@ -1233,6 +1226,7 @@ mod flush_tests {
         for s in [
             "ILLEGAL REQUEST asc:20,0 (Invalid command operation code)",
             "ILLEGAL REQUEST asc:24,0 (Invalid field in CDB)",
+            "ILLEGAL REQUEST asc:21,0 (Logical block address out of range)",
         ] {
             assert_eq!(sense(s), Said::NoCommand);
             assert!(matches!(
@@ -1244,7 +1238,6 @@ mod flush_tests {
             MEDIUM,
             "HARDWARE ERROR asc:44,0 (Internal target failure)",
             "DATA PROTECT asc:27,0 (Write protected)",
-            "ILLEGAL REQUEST asc:21,0 (Logical block address out of range)",
             "Deferred error: UNIT ATTENTION asc:29,0 (Power on)",
             "something new",
         ] {
@@ -1322,16 +1315,9 @@ mod flush_tests {
     #[test]
     fn a_stick_that_answers_oddly_each_time_is_found_before_the_first_write() {
         const ODD: &str = "ABORTED COMMAND asc:0,0 (No additional sense information)";
-        const LBA: &str = "ILLEGAL REQUEST asc:21,0 (Logical block address out of range)";
+        const BUSY: &str = "NOT READY asc:4,1 (Logical unit is in process of becoming ready)";
         let before = |a: &[&str]| flushed(a, None, false, true);
-        for a in [
-            &[ODD][..],
-            &[LBA],
-            &[MEDIUM],
-            &[RESET],
-            &[ODD, RESET, ODD],
-            &[RESET, ODD],
-        ] {
+        for a in [&[ODD][..], &[RESET], &[ODD, RESET, ODD], &[RESET, ODD]] {
             let (r, n) = before(a);
             assert!(matches!(r, Said::Odd(_)), "{a:?}: {r:?}");
             assert_eq!(n, 5);
@@ -1340,23 +1326,18 @@ mod flush_tests {
         // What passed.
         assert_eq!(before(&[""]), (Said::Done, 1));
         assert_eq!(before(&[RESET, ""]), (Said::Done, 2));
-        // No way of this stick's: an error that it said once, or several.
-        for a in [
-            &[MEDIUM, ""][..],
-            &[RESET, MEDIUM, ""],
-            &[ODD, MEDIUM, ODD],
-            &[MEDIUM, ODD],
-        ] {
-            let r = before(a).0;
+        // Its own error, at once; and answers that differ.
+        for (a, asked) in [(&[MEDIUM, ""][..], 1), (&[ODD, MEDIUM, ODD], 2)] {
+            let (r, n) = before(a);
             assert!(
                 matches!(&r, Said::Error(e) if e.starts_with("medium")),
-                "{a:?}: {r:?}"
+                "{r:?}"
             );
+            assert_eq!(n, asked);
         }
-        assert!(matches!(
-            flushed(&[ODD], None, true, true),
-            (Said::Passing(_), 1)
-        ));
+        assert!(matches!(before(&[BUSY, ODD]), (Said::Passing(_), 5)));
+        let (r, n) = flushed(&[ODD], None, true, true);
+        assert!(matches!(r, Said::Passing(_)) && n == 1);
         // Later the same answer is "can't confirm", at once; any other counts.
         let odd = text(sense(ODD));
         let later = |a: &[&str]| flushed(a, Some(&odd), false, false);
@@ -1365,9 +1346,5 @@ mod flush_tests {
         assert_eq!(later(&[""]), (Said::Done, 1));
         assert!(matches!(later(&[MEDIUM]), (Said::Error(_), 1)));
         assert!(matches!(later(&[RESET]), (Said::Passing(_), 5)));
-        assert_eq!(
-            flushed(&[MEDIUM], Some(&text(sense(MEDIUM))), false, false),
-            (Said::NoCommand, 1)
-        );
     }
 }

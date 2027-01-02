@@ -512,6 +512,8 @@ struct Run<'a> {
     told_gone: bool,
     /// The stick says that it can't write out its own memory when told to.
     mute: bool,
+    /// It did so before the first write: it has that command.
+    can: bool,
     /// Or it answers with this error each time, and the person goes on.
     odd: Option<String>,
 }
@@ -532,6 +534,7 @@ fn run(pc: &mut dyn Pc, o: &Opts) -> End {
         notes: Vec::new(),
         told_gone: false,
         mute: false,
+        can: false,
         odd: None,
     };
     let end = r
@@ -1283,7 +1286,7 @@ impl Run<'_> {
                 ));
             }
             Said::Odd(e) => self.unconfirmed(e)?,
-            said => self.mute = said == Said::NoCommand,
+            said => (self.can, self.mute) = (said == Said::Done, said == Said::NoCommand),
         }
         self.go_on()?;
         self.wrote = true;
@@ -1684,7 +1687,7 @@ impl Run<'_> {
         self.pc.say("Checking the backup: taking the stick's partition off and on again, so that everything is read from the stick");
         self.pc.take_off()?;
         // Only what the stick has confirmed is read back, and marked after it.
-        let flushed = self.pc.flush(self.odd.as_deref());
+        let flushed = self.flush();
         self.mute = flushed == Said::NoCommand;
         if self.mute {
             // (Time to write it: the check then reads less from its memory.)
@@ -1845,6 +1848,17 @@ impl Run<'_> {
         }
     }
 
+    /// `Pc::flush`.  A stick that had the command and hasn't it now isn't one
+    /// that can't say: something is wrong with it.
+    fn flush(&mut self) -> Said {
+        match self.pc.flush(self.odd.as_deref()) {
+            Said::NoCommand if self.can => Said::Error(
+                "it says that it has no such command, and it did it before the writing".into(),
+            ),
+            said => said,
+        }
+    }
+
     /// The stick answers with the error E each time: on with it?
     fn unconfirmed(&mut self, e: String) -> R<()> {
         const CANT: &str = "this stick can't confirm that it has saved everything";
@@ -1923,7 +1937,7 @@ impl Run<'_> {
         }
         let good = matches!(end, End::Pass | End::Partial);
         let was = self.mute;
-        let flushed = self.pc.flush(self.odd.as_deref());
+        let flushed = self.flush();
         self.mute = flushed == Said::NoCommand;
         let mut error = String::new();
         if let Said::Error(e) | Said::Passing(e) | Said::Odd(e) = &flushed {

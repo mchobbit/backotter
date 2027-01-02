@@ -160,6 +160,12 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   (a Raspberry Pi: `root@x13keyboard.local` and so on), for keys where SSH can't
   reach: firmware, boot menus, passphrase prompts.  Read docs/usb-keyboards.md
   before you use one: the keys go to a real PC, perhaps in another session's test.
+  Any test that needs typing on a testbed uses that testbed's own keyboard (user,
+  2027-01-02): `x13keyboard` for x13, `g3keyboard` for g3, `a100keyboard` for
+  a100.  Hold the testbed's claim, and run `usbkbd status` on its Pi before the
+  test starts.  For a disk passphrase let BackShot1 type (`bs1-all` does so by
+  itself; by hand `BS1_TYPE_KEY=drive`).  Ask a person to type only if the Pi
+  can't: say why.
 - Choubox is no longer a farm host (user, 2026-12-13): it is the BackShot1
   testbed `g3`, renamed that day, a disabled row under its old name in
   testvm/hosts.json. The user approved wiping it, its data saved on Bigfoot.
@@ -197,8 +203,9 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   resume them afterwards. Retest only the affected cells.
 - Never SendMessage a running workflow agent (it forks a duplicate); steer it
   through files or its next prompt.
-- In a series of restore tests, runs that need a typed passphrase or a console
-  go first.
+- In a series of restore tests, runs that need a person at the keyboard or a
+  console go first.  A testbed's USB keyboard does the typing where it can (see
+  "Farm etiquette"); those runs need not go first.
 
 ## Two controllers
 - A controller is the machine whose t2 drives the farm. t2's locks and run dirs

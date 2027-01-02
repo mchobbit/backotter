@@ -856,7 +856,19 @@ def run_lines(cmd, ended):
 STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
-def progress(errlog, total, src, log=None, screen=None, clock=time.monotonic):
+def far_end(st, total, rc, saves):
+    """The last line of a step that ended with RC, of its last status ST: 100%
+    where it SAVES files and ended well (3: some couldn't be read), as how much
+    there is was only counted before.  None: it failed, or was stopped."""
+    done = st.get("bytes_done")
+    if not isinstance(done, int) or rc != 0 and not (saves and rc == 3):
+        return None
+    if saves:
+        return "  100%% (%s of %s)" % (size_words(done), size_words(done))
+    return far_words(dict(st, seconds_remaining=None, seconds_elapsed=0), total)
+
+
+def progress(errlog, total, src, log=None, screen=None, clock=time.monotonic, ended=(), saves=False):
     for s in STOPS:
         signal.signal(s, signal.SIG_IGN)
     log = log or sys.stdout.buffer
@@ -866,7 +878,7 @@ def progress(errlog, total, src, log=None, screen=None, clock=time.monotonic):
         except OSError:
             screen = open(os.devnull, "w")
     tty = screen.isatty()
-    every, told, line, shown = (4 if tty else 60), clock(), None, None
+    every, told, line, shown, last = (4 if tty else 60), clock(), None, None, {}
     if tty:
         told -= 3       # the first after a second
     def show():
@@ -888,7 +900,7 @@ def progress(errlog, total, src, log=None, screen=None, clock=time.monotonic):
                 pass
         kind = d.get("message_type") if isinstance(d, dict) else None
         if kind == "status":
-            line = far_words(d, total) or line
+            line, last = far_words(d, total) or line, d
             if line and clock() - told >= every:
                 told = clock()
                 show()
@@ -910,10 +922,12 @@ def progress(errlog, total, src, log=None, screen=None, clock=time.monotonic):
         except OSError:     # nothing takes it any more: the progress goes on
             log = open(os.devnull, "wb")
             os.dup2(log.fileno(), 1)
-    if tty and shown:
+    if shown:
+        line = far_end(last, total, ended[0] if ended else 1, saves) or shown
         show()
-        screen.write("\n")
-        screen.flush()
+        if tty:
+            screen.write("\n")
+            screen.flush()
     return 0
 
 
@@ -1503,7 +1517,8 @@ def main(argv):
         raw_stored(*rest)
     elif cmd == "progress" and len(rest) > 2 and (rest[1] == "-" or rest[1].isdigit()):
         ended = []
-        progress(rest[0], None if rest[1] == "-" else int(rest[1]), run_lines(rest[2:], ended))
+        progress(rest[0], None if rest[1] == "-" else int(rest[1]), run_lines(rest[2:], ended),
+                 ended=ended, saves="backup" in rest[2:])
         return ended[0]
     elif cmd == "write-speed" and len(rest) == 1:
         try:

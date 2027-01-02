@@ -214,6 +214,10 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
   with its cause: the PARTIAL list is read from that log.  `progress` runs
   rustic-bko itself and reads its errors and its output apart: in one pipe a
   line of progress could split an error's, and its file went unnamed.
+  A step that saves files or a raw volume and ended well (exit 0, or 3 for
+  files it couldn't read) ends at `100% (6.5 GiB of 6.5 GiB)`, as how much
+  there was to read was only counted before; one that failed or was stopped
+  stays at the last line it had.  The check ends with its own count.
 - **A run that wrote nothing** ends `STOPPED: why.` and "Nothing was written",
   not `RESULT: FAIL`; its exit status is still 1.
 - **`RESULT: FAIL.`** is kept for a run that wrote to the stick, and says

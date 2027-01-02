@@ -667,7 +667,7 @@ class Progress(unittest.TestCase):
         d.update({k: v for k, v in (("seconds_remaining", left), ("seconds_elapsed", secs)) if v is not None})
         return d
 
-    def go(self, lines, step=5, tty=True, total=None):
+    def go(self, lines, step=5, tty=True, total=None, ended=(0,), saves=True):
         import signal
         keep = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         clock = iter(range(0, 100000, step))
@@ -676,7 +676,7 @@ class Progress(unittest.TestCase):
         import tempfile
         with tempfile.NamedTemporaryFile() as err:
             try:
-                self.assertEqual(store.progress(err.name, total, src, log, screen, lambda: next(clock)), 0)
+                self.assertEqual(store.progress(err.name, total, src, log, screen, lambda: next(clock), ended, saves), 0)
             finally:
                 for s, h in keep.items():
                     signal.signal(s, h)
@@ -699,6 +699,23 @@ class Progress(unittest.TestCase):
             "  100% (10.0 GiB of 10.0 GiB)".ljust(74) + "\n"])
         self.assertTrue(all(len(x.rstrip("\n")) == 74 for x in out.split("\r")[1:]))
         self.assertEqual(log, "[INFO] hello\n", "no progress in the log, and all else")
+
+    def test_the_last_line_of_a_step_that_ended_well(self):
+        end = lambda of=10 * GIB, **kw: self.go([self.status(GIB, of, 90), self.status(8 * GIB, of, 50)], **kw)[0].split("\r" if kw.get("tty", True) else "\n")[1:]
+        full = "  100% (8.0 GiB of 8.0 GiB)"
+        for rc in 0, 3:
+            self.assertEqual([x.rstrip() for x in end(ended=(rc,))][-1], full)
+        self.assertEqual(end(of=5 * GIB)[-1].rstrip(), full, "it read more than was counted")
+        # A terminal or not: then it has to have said something before.
+        self.assertEqual(end(tty=False, step=100)[-2:], [full, ""])
+        # A failure, a stop, a program that isn't there: as the last one was.
+        for rc in 1, 2, 130, 143, 127:
+            out = end(ended=(rc,))
+            self.assertNotIn("100%", "".join(out))
+            self.assertIn("80%", out[-1])
+        # The check isn't made to look whole, and 3 is a failure of it.
+        self.assertEqual(end(saves=False)[-1].rstrip(), "  80% (8.0 GiB of 10.0 GiB)")
+        self.assertIn("about 1 minute left", end(saves=False, ended=(3,))[-1])
 
     def test_not_more_than_every_4_seconds_or_a_line_a_minute(self):
         lines = [self.status(i << 20) for i in range(1, 121)]
@@ -747,6 +764,22 @@ exit 3
         r = self.go('FAR=no; far_run backup - rustic-bko --no-progress backup; echo "RC=$?"')
         self.assertIn("RC=3\n", r.stdout)
         self.assertIn("ARGS --no-progress backup\n", (self.t / "work" / "run.log").read_text())
+
+    def test_the_end_as_the_script_runs_it(self):
+        # (bko-store itself, its screen a terminal.)
+        for what, code, want in (("backup", 0, "100% (50 MiB of 50 MiB)"), ("backup", 3, "100% (50 MiB of 50 MiB)"), ("backup", 1, "50% (50 MiB of 100 MiB)"),
+                                 ("check", 0, "50% (50 MiB of 100 MiB)"), ("backup", "kill", "50% (50 MiB of 100 MiB)")):
+            exe(self.t / "bin" / "rustic-bko", """#!/bin/bash
+for i in 1 2; do echo '{"message_type":"status","total_bytes":104857600,"bytes_done":52428800,"seconds_remaining":9}'; sleep 1.2; done
+%s""" % ("kill -TERM $$" if code == "kill" else f"exit {code}"))
+            main, side = pty.openpty()
+            r = subprocess.run([BASH, "-c", 'python3 "$1" progress "$2" - rustic-bko $3 3>&2', "-", str(stacks.BIN / "bko-store"), str(self.t / "e"), what],
+                               stderr=side, stdout=subprocess.PIPE, env=dict(os.environ, PATH=f"{self.t}/bin:{os.environ['PATH']}"), timeout=60)
+            os.close(side)
+            out = os.read(main, 65536).decode()
+            os.close(main)
+            self.assertEqual(r.returncode, 143 if code == "kill" else code)
+            self.assertIn(want, out.split("\r")[-2 if out.endswith("\r\n") else -1], out)
 
     def test_an_error_isnt_split_by_a_line_of_progress(self):
         # Two writes to the errors, and a line of output between them, as rustic-bko's threads do.

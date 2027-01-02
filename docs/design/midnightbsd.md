@@ -574,6 +574,10 @@ and in 4.1; the Realtek wasn't needed. Logs on Bigfoot:
 
 ### The run, step by step (done on 2026-12-28)
 
+**2027-01-02: these steps can't be repeated as written.** The PNY stick they name,
+07188A90D1861099, is now g3's Linux stick. The FreeBSD lane has no stick until a
+new one is named (testvm/realworld/backshot1/README.md, "Testbeds").
+
 #### What it erases
 
 | Disk | Serial | What is on it now | When it goes |

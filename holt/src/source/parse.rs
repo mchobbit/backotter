@@ -636,28 +636,39 @@ pub fn tab_rows(text: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// A btrfs subvolume: ID, its parent UUID (`-` for none: not a snapshot)
-/// and its path from the top level.
+/// A btrfs subvolume: ID, its parent UUID (`-` for none: not a snapshot),
+/// its received UUID (`-` but for one that `btrfs receive` made: its parent is
+/// then the one received before it) and its path from the top level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subvol {
     pub id: u64,
     pub parent_uuid: String,
+    pub received_uuid: String,
     pub path: String,
 }
 
 impl Subvol {
     /// Whether it lies where Timeshift, snapper or Nobara's updater keep their
-    /// snapshots: writable ones too, and a system that one took the place of.
-    pub fn in_snapshots_place(&self) -> bool {
-        crate::load::shared::timeshift_name(&self.path).is_some()
-            || crate::load::shared::is_snappers(&self.path)
-            || crate::load::commands::nobara_job_path(&self.path)
-                .is_some_and(|(_, name)| matches!(name, "saved" | "root" | "displaced"))
+    /// snapshots: writable ones too, a system that one took the place of, and
+    /// what lies inside one of them.  Not inside one of MOUNTED, the
+    /// subvolumes in use: openSUSE's running system is one of snapper's.
+    pub fn in_snapshots_place(&self, mounted: &[String]) -> bool {
+        let ends = self.path.match_indices('/').map(|(i, _)| &self.path[..i]);
+        ends.filter(|dir| !mounted.iter().any(|m| m == dir))
+            .chain([self.path.as_str()])
+            .any(is_snapshots_place)
     }
 }
 
-/// `btrfs subvolume list -q TOP`, lines like
-/// `ID 256 gen 12 top level 5 parent_uuid - path @`.
+fn is_snapshots_place(path: &str) -> bool {
+    crate::load::shared::timeshift_name(path).is_some()
+        || crate::load::shared::is_snappers(path)
+        || crate::load::commands::nobara_job_path(path)
+            .is_some_and(|(_, name)| matches!(name, "saved" | "root" | "displaced"))
+}
+
+/// `btrfs subvolume list -qR TOP`, lines like
+/// `ID 256 gen 12 top level 5 parent_uuid - received_uuid - path @`.
 pub fn subvol_list(text: &str) -> Vec<Subvol> {
     // autoreviewed: original kept
     text.lines()
@@ -665,14 +676,14 @@ pub fn subvol_list(text: &str) -> Vec<Subvol> {
             let (head, path) = l.split_once(" path ")?;
             let w: Vec<&str> = head.split_whitespace().collect();
             let id = w.get(1)?.parse().ok()?;
-            let pu = w
-                .iter()
-                .position(|x| *x == "parent_uuid")
-                .and_then(|i| w.get(i + 1))
-                .map_or("-", |s| s);
+            let after = |key: &str| {
+                let value = w.iter().position(|x| *x == key).and_then(|i| w.get(i + 1));
+                value.map_or("-", |s| s).to_string()
+            };
             Some(Subvol {
                 id,
-                parent_uuid: pu.to_string(),
+                parent_uuid: after("parent_uuid"),
+                received_uuid: after("received_uuid"),
                 path: path.to_string(),
             })
         })
@@ -1690,6 +1701,7 @@ ARRAY /dev/md2
         let subvol = |id: u64, parent_uuid: &str, path: &str| Subvol {
             id,
             parent_uuid: parent_uuid.into(),
+            received_uuid: "-".into(),
             path: path.into(),
         };
         let list = "ID 256 gen 30 top level 5 parent_uuid - path @\nID 257 gen 31 top level 5 path a path b \nno subvolume\nID 300 gen 40 top level 256 parent_uuid 1a2b path @/.snapshots/1/snapshot\n";
@@ -1701,6 +1713,20 @@ ARRAY /dev/md2
                 subvol(300, "1a2b", "@/.snapshots/1/snapshot"),
             ]
         );
+        let received =
+            subvol_list("ID 9 gen 9 top level 5 parent_uuid 1a2b received_uuid 3c4d path b\n");
+        assert_eq!(
+            (
+                received[0].parent_uuid.as_str(),
+                received[0].received_uuid.as_str()
+            ),
+            ("1a2b", "3c4d")
+        );
+        // openSUSE's running system is one of snapper's: what is in it isn't in a snapshot.
+        let inside = subvol(301, "-", "@/.snapshots/1/snapshot/home");
+        assert!(inside.in_snapshots_place(&["@/.snapshots/2/snapshot".into()]));
+        assert!(!inside.in_snapshots_place(&["@/.snapshots/1/snapshot".into()]));
+        assert!(!subvol(302, "-", "@/home").in_snapshots_place(&[]));
         assert_eq!(get_default("ID 5 (FS_TREE)\n"), Some(5));
         assert_eq!(get_default("ID 256 gen 9 top level 5 path @\n"), Some(256));
         assert_eq!(get_default("ERROR: x\nID 5 (FS_TREE)\n"), None);

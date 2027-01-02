@@ -829,15 +829,22 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   partition.  The check after the restore finds a folder that the backup doesn't
   have, so the restore ends in FAIL, with the system restored.
 - **A btrfs subvolume that the PC doesn't mount** is a lack too, since
-  2027-01-02, unless it is inside one that is mounted (then it is backed up) or
-  is known to hold no files.  The stick looks into each, read-only.  A subvolume
+  2027-01-02, unless it shows inside one that is mounted (then it is backed up)
+  or is known to hold no files.  If another mount hides it there (an old
+  subvolume at `@/home`, say, with `@home` mounted at `/home`), it is a lack too,
+  in the words "this PC mounts /home over it".  The stick looks into each,
+  read-only.  A subvolume
   in it counts as one of its own, so one that only holds others is no fault.  It
   is tagged `excluded:PATH`, its path in the file system with no slash before
   it, and a restore makes it again, empty.  Snapshots are no fault.  A subvolume
   counts as a snapshot if it lies where Timeshift, snapper or Nobara's updater
-  keep theirs, or if it is read-only and btrfs knows what it was made from.  One
-  that was made from another and can be written to may be a system put back from
-  a snapshot, so that one counts as a lack.  openSUSE Leap and Tumbleweed have
+  keep theirs, whatever it holds.  That includes the old system that Timeshift
+  puts there after a rollback, and the subvolumes inside it (Docker's layers,
+  say).  It also counts as one if it is read-only and btrfs knows what it was
+  made from, but not if `btrfs receive` made it: another PC's backup, sent here,
+  is read-only and has a parent too.  One that was made from another and can be
+  written to may be a system put back from a snapshot, so that one counts as a
+  lack.  openSUSE Leap and Tumbleweed have
   one such subvolume after every installation: `@`, in which the installer
   leaves `etc/snapper/configs/root`.  Their backups are PARTIAL for it.  The
   stick doesn't look at files beside the subvolumes, in the top level itself.
@@ -1038,7 +1045,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q44 | The same disk with a thin volume and its snapshot, which LVM doesn't start; written 2026-12-22, not run | refused, naming the snapshot and `--leave-out`, nothing written; with `--leave-out` exit 3, `RESULT: PARTIAL`, tagged `excluded:rawvg/snap` |
 | Q45 | `ubuntu26-zfs` with a ZFS volume of random bytes and one for swap that nothing uses | PARTIAL for the first alone, named on the confirm screen and in the result, tagged `excluded:POOL/NAME`; restored as Q40's are, both volumes are there again, of their size and empty |
 | Q46 | `void-zbm-enc` with its other boot environment hidden from the boot menu (`org.zfsbootmenu:active=off`), a dataset without files in it, and a `mountpoint=legacy` dataset with files outside it | PARTIAL for the boot environment and the one with files, and nothing else: both named on the confirm screen and in the result, tagged `excluded:zroot/ROOT/void-6.18` and `excluded:zroot/docker`; restored as Q40's are, both are there again, empty |
-| Q47 | `fedora44` with a btrfs subvolume that nothing mounts and that has a file in it, an empty one in that, and a read-only snapshot of it (Q35 and Q40 have the guest as it is: PASS) | PARTIAL for the one with the file alone, tagged `excluded:old-data`; the other two listed as no fault; restored as Q40's are, it is there again, empty |
+| Q47 | `fedora44` with a btrfs subvolume that nothing mounts and that has a file in it, an empty one in that, a read-only snapshot of it, two that `btrfs receive` made (the second on top of the first), and one with a file at the root's `/home`, which `home` is mounted over (Q35 and Q40 have the guest as it is: PASS) | PARTIAL for the one with the file, the received ones and the hidden one, each tagged `excluded:PATH`; the empty one and the snapshot listed as no fault; restored as Q40's are, the four are there again, empty |
 | Q48 | `rocky10-lvm` with a volume in its group that LVM doesn't start by itself, an ext4 with a file in it (Q35 and Q40: PASS as it is) | refused, naming it and `--leave-out`, nothing written; with `--leave-out` PARTIAL for it alone; restored as Q40's are, it is there again, of its size and empty, and LVM doesn't start it |
 | Q49 | `void-zbm` with a dataset at `/boot/efi/data`, which the EFI partition is mounted over | PARTIAL for it alone, named on the confirm screen and in the result, tagged `excluded:zroot/data`; not restored (see the open point above) |
 | Q43r | Q43's backup restored as Q40's are (`rt_restore`), onto blank disks of the guest's and a blank second disk of its size and serial; written 2026-12-23 for the fsmeta/judge comparisons, not run | PASS, D8's compare 0 unexpected; each `rawvg` LV hashes (sha256) as the preparing boot hashed it on the source; `judge.py` of bko-holt's dump of the restored disks (boot B, before their first boot) against its dump of the source exits 0; the restored guest boots |

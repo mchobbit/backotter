@@ -461,6 +461,15 @@ pub fn shows(all: &[Mount], v: &Mount, m: &Mount) -> bool {
     false
 }
 
+/// The mount of ALL that hides what M shows from V, a mount of the same
+/// filesystem that has it: one that hides V (`covered_by`), or one on V at the
+/// directory or on the way to it.  None where V shows it, or doesn't have it.
+pub fn covered_in<'a>(all: &'a [Mount], v: &Mount, m: &Mount) -> Option<&'a Mount> {
+    let place = place_on(v, m)?;
+    let over = || first_met(all, v, |dir| dir == place || below(dir, &place));
+    covered_by(all, v).or_else(over)
+}
+
 /// Where V has the directory that M shows, if that is one of V's filesystem
 /// and in what V shows of it, whatever is mounted over it there.
 fn place_on(v: &Mount, m: &Mount) -> Option<String> {

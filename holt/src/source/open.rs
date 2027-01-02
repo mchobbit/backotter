@@ -3660,7 +3660,7 @@ impl<'a> Opener<'a> {
                 .find(|d| d.name == dev)
                 .map(|d| d.label.clone())
                 .unwrap_or_default();
-            let o = self.cmd(&["btrfs", "subvolume", "list", "-q", &top]);
+            let o = self.cmd(&["btrfs", "subvolume", "list", "-qR", &top]);
             if !o.ok() {
                 let text = format!("{dev}'s btrfs subvolumes can't be listed ({})", o.why());
                 if self.is_root(&top) {
@@ -5634,14 +5634,15 @@ impl<'a> Opener<'a> {
     }
 
     /// D8: btrfs subvolumes neither mounted nor inside a mounted one are
-    /// named; then the top-level mounts go, so the dump sees only the tree.
+    /// named, and those inside one that another mount hides there; then the
+    /// top-level mounts go, so the dump sees only the tree.
     fn subvolumes_and_tops(&mut self) -> R<()> {
         let alt = self.o.altroot.clone();
         let mi = crate::mounts::parse_mountinfo(
             &self.h.read("/proc/self/mountinfo").unwrap_or_default(),
         );
         for f in self.btrfs.clone() {
-            let mounted: Vec<String> = mi
+            let views: Vec<&crate::mounts::Mount> = mi
                 .iter()
                 .filter(|m| {
                     m.fstype == "btrfs"
@@ -5651,15 +5652,25 @@ impl<'a> Opener<'a> {
                     self.resolve_spec(&m.source)
                         .is_some_and(|d| d.uuid == f.uuid)
                 })
-                .map(|m| m.root.trim_start_matches('/').to_string())
                 .collect();
+            let root = |m: &&crate::mounts::Mount| m.root.trim_start_matches('/').to_string();
+            let mounted: Vec<String> = views.iter().map(root).collect();
             for s in &f.subvols {
-                let shown = mounted
-                    .iter()
-                    .any(|m| m.is_empty() || s.path == *m || s.path.starts_with(&format!("{m}/")));
+                let its = |v: &crate::mounts::Mount| {
+                    let mut m = v.clone();
+                    m.root = format!("/{}", s.path);
+                    m
+                };
+                let shown = views.iter().any(|v| {
+                    !crate::mounts::hidden(&mi, v) && crate::mounts::shows(&mi, v, &its(v))
+                });
                 if !shown {
-                    // (With nothing of it mounted, `coverage` speaks for it.)
-                    let row = self.unmounted_subvolume(&f, s, !mounted.is_empty());
+                    let over = views
+                        .iter()
+                        .find_map(|v| crate::mounts::covered_in(&mi, v, &its(v)))
+                        .map(|m| m.target.strip_prefix(&alt).unwrap_or(&m.target))
+                        .map(|at| if at.is_empty() { "/" } else { at });
+                    let row = self.unmounted_subvolume(&f, s, &mounted, over);
                     self.unmounted.push(row);
                 }
             }
@@ -5670,31 +5681,42 @@ impl<'a> Opener<'a> {
         Ok(())
     }
 
-    /// Whether the subvolume S of F is certainly a snapshot: a snapshot tool's,
-    /// by its place, or a read-only one that btrfs knows the origin of.  (A live
-    /// subvolume has an origin too, once it was put back from a snapshot.)
-    fn is_snapshot(&self, f: &BtrfsFs, s: &parse::Subvol) -> bool {
+    /// Whether the subvolume S of F, which has those of MOUNTED in use, is
+    /// certainly a snapshot: a snapshot tool's, by its place, or a read-only one
+    /// that btrfs knows the origin of.  (A live subvolume has an origin too, once
+    /// it was put back from a snapshot; and so has one that `btrfs receive` made,
+    /// another PC's backup, say: the one received before it.)
+    fn is_snapshot(&self, f: &BtrfsFs, s: &parse::Subvol, mounted: &[String]) -> bool {
         let read_only = |top: &String| {
             let at = format!("{top}/{}", s.path);
             let o = self.cmd(&["btrfs", "property", "get", "-ts", &at, "ro"]);
             o.ok() && o.stdout.trim() == "ro=true"
         };
-        s.in_snapshots_place()
-            || s.parent_uuid != "-" && f.top.as_ref().is_some_and(read_only)
+        s.in_snapshots_place(mounted)
+            || s.parent_uuid != "-"
+                && s.received_uuid == "-"
+                && f.top.as_ref().is_some_and(read_only)
     }
 
-    /// The row of `unmounted` for the subvolume S of F, which nothing mounts.
+    /// The row of `unmounted` for the subvolume S of F, which nothing mounts, or
+    /// which the mount at OVER hides.  MOUNTED: those of F that are mounted.
     /// A backup without its files lacks something (the user, 2027-01-02,
-    /// instead of only listing it, 2026-12-08), if anything of F is saved
-    /// (FS_SAVED): not without a snapshot, nor one that is known to hold no
-    /// files, whatever the subvolumes in it do: each has its own row.
-    fn unmounted_subvolume(&self, f: &BtrfsFs, s: &parse::Subvol, fs_saved: bool) -> Value {
+    /// instead of only listing it, 2026-12-08), if anything of F is saved (else
+    /// `coverage` speaks for it): not without a snapshot, nor one that is known
+    /// to hold no files, whatever the subvolumes in it do: each has its own row.
+    fn unmounted_subvolume(
+        &self,
+        f: &BtrfsFs,
+        s: &parse::Subvol,
+        mounted: &[String],
+        over: Option<&str>,
+    ) -> Value {
         let row = Obj::new()
             .set("kind", "subvolume")
             .set("name", s.path.as_str())
             .set("fs", f.uuid.as_str())
             .set("id", s.id);
-        if self.is_snapshot(f, s) {
+        if self.is_snapshot(f, s, mounted) {
             return row
                 .set("snapshot", true)
                 .set("why", "a snapshot that this PC doesn't mount: not backed up")
@@ -5711,10 +5733,13 @@ impl<'a> Opener<'a> {
             Some(false) => "it holds no files",
             None => "it can't be looked into, and isn't saved",
         };
+        let at = over.map_or("this PC doesn't mount it".into(), |over| {
+            format!("this PC mounts {over} over it")
+        });
         row.set("snapshot", false)
             .set("holds_files", files)
-            .set("why", format!("this PC doesn't mount it: {says}"))
-            .set("partial", fs_saved && files != Some(false))
+            .set("why", format!("{at}: {says}"))
+            .set("partial", !mounted.is_empty() && files != Some(false))
             .build()
     }
 

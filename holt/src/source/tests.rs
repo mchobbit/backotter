@@ -11,6 +11,7 @@ use super::host::{Host, Out};
 use super::open::Opts;
 use super::parse::LSBLK_COLUMNS;
 use crate::json::{Obj, Value};
+use crate::mounts::below;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -531,14 +532,21 @@ impl Host for Fake {
     fn read(&self, path: &str) -> Option<String> {
         if path == "/proc/self/mountinfo" {
             let esc = |s: &str| s.replace('\\', "\\134").replace(' ', "\\040");
-            return Some(self.mounts.borrow().iter().enumerate().fold(
+            let all = self.mounts.borrow();
+            return Some(all.iter().enumerate().fold(
                 String::new(),
                 |mut s, (i, m)| {
+                    // (On the mount made before it that shows its place; one
+                    // filesystem has one device number.)
+                    let on = all[..i].iter().enumerate();
+                    let on = on.filter(|(_, o)| o.target == m.target || below(&o.target, &m.target));
+                    let on = on.max_by_key(|(j, o)| (o.target.len(), *j)).map_or(1, |(j, _)| j + 30);
+                    let fs = all.iter().position(|o| o.source == m.source && o.fstype == m.fstype);
                     let _ = writeln!(
                         s,
-                        "{} 1 0:{} /{} {} ro - {} {} ro",
+                        "{} {on} 0:{} /{} {} ro - {} {} ro",
                         i + 30,
-                        i + 30,
+                        fs.unwrap_or(i) + 30,
                         m.sub,
                         esc(&m.target),
                         m.fstype,
@@ -4024,7 +4032,7 @@ fn btrfs_fake(log_root: u64) -> Fake {
         .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
         .text(&["btrfs", "inspect-internal", "dump-super", "/dev/vda2"], &format!("csum_type\t0 (crc32c)\nmagic\t\t_BHRfS_M [match]\nfsid\t\tFS1\nlog_root\t{log_root}\nnum_devices\t1\n"))
         .text(&["btrfs", "subvolume", "get-default", &top], "ID 5 (FS_TREE)\n")
-        .text(&["btrfs", "subvolume", "list", "-q", &top], "ID 256 gen 9 top level 5 parent_uuid - path root\nID 257 gen 9 top level 5 parent_uuid - path home\nID 258 gen 9 top level 5 parent_uuid 1-2 path snap\nID 259 gen 9 top level 256 parent_uuid - path root/var/lib/machines\n")
+        .text(&["btrfs", "subvolume", "list", "-qR", &top], "ID 256 gen 9 top level 5 parent_uuid - path root\nID 257 gen 9 top level 5 parent_uuid - path home\nID 258 gen 9 top level 5 parent_uuid 1-2 path snap\nID 259 gen 9 top level 256 parent_uuid - path root/var/lib/machines\n")
         .text(&["btrfs", "inspect-internal", "rootid", ALT], "256\n")
         .text(&["dumpe2fs", "-h", "/dev/vda1"], "Filesystem features: has_journal\n")
         .content("/dev/vda2", &[("root/etc/fstab", fstab), ("root/etc/os-release", "ID=fedora\n"), ("root/boot/.k", ""), ("root/home/.k", ""), ("home/m/x", ""), ("snap/etc/fstab", fstab), ("snap/etc/os-release", "ID=fedora\n")])
@@ -4102,8 +4110,9 @@ fn subvolume_rows(v: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The user, 2027-01-02: a subvolume that nothing mounts is a lack, unless it
-/// is known to hold no files, or is certainly a snapshot.
+/// The user, 2027-01-02: a subvolume that nothing mounts, or that another mount
+/// hides, is a lack, unless it is known to hold no files, or is certainly a
+/// snapshot.
 #[test]
 fn a_subvolume_that_nothing_mounts_is_a_lack_if_it_may_hold_files() {
     const FILES: &str = "this PC doesn't mount it: its files aren't saved";
@@ -4127,8 +4136,24 @@ fn a_subvolume_that_nothing_mounts_is_a_lack_if_it_may_hold_files() {
         ("snapper's", "- path .snapshots/1/snapshot", &[".snapshots/1/snapshot/x"], vec![format!(".snapshots/1/snapshot: {SNAPSHOT}")]),
         ("Nobara's", "- path .nobara-updater/0123456789abcdef0123456789abcdef/displaced", &[".nobara-updater/0123456789abcdef0123456789abcdef/displaced/x"],
          vec![format!(".nobara-updater/0123456789abcdef0123456789abcdef/displaced: {SNAPSHOT}")]),
+        // The old system, Docker's layers and all.
+        ("in Timeshift's", "- path timeshift-btrfs/snapshots/2026-11-14_04-34-40/@/var/lib/docker/btrfs/subvolumes/1a",
+         &["timeshift-btrfs/snapshots/2026-11-14_04-34-40/@/var/lib/docker/btrfs/subvolumes/1a/x"],
+         vec![format!("timeshift-btrfs/snapshots/2026-11-14_04-34-40/@/var/lib/docker/btrfs/subvolumes/1a: {SNAPSHOT}")]),
+        ("beside Timeshift's", "- path timeshift-btrfs/old", &["timeshift-btrfs/old/x"], vec![format!("LACK timeshift-btrfs/old: {FILES}")]),
+        // Read-only, and its origin is the one received before it (btrbk's, from another PC).
+        ("a received one", "1-2 received_uuid 3-4 path ro", &["ro/x"], vec![format!("LACK ro: {FILES}")]),
+        ("a received one, empty", "1-2 received_uuid 3-4 path ro", &["ro/"], vec![format!("ro: {NONE}")]),
+        ("no received one", "1-2 received_uuid - path ro", &["ro/x"], vec![format!("ro: {SNAPSHOT}")]),
+        ("snapper's, received", "1-2 received_uuid 3-4 path .snapshots/1/snapshot", &[".snapshots/1/snapshot/x"], vec![format!(".snapshots/1/snapshot: {SNAPSHOT}")]),
         ("in a mounted one", "- path home/old", &["home/old/x"], vec![]),
-        ("in the mounted top level", "- path old", &["old/x"], vec![]),
+        ("in the mounted top level", "- path old\n- path root/home/old", &["old/x", "root/home/old/x"], vec![]),
+        // In the mounted root, where fstab mounts another subvolume, or another disk, over it.
+        ("hidden", "- path root/home", &["root/home/x"], vec!["LACK root/home: this PC mounts /home over it: its files aren't saved".into()]),
+        ("hidden, farther up", "- path root/boot/old/er", &["root/boot/old/er/x"], vec!["LACK root/boot/old/er: this PC mounts /boot over it: its files aren't saved".into()]),
+        ("hidden, empty", "- path root/home/old", &["root/home/old/a/"], vec!["root/home/old: this PC mounts /home over it: it holds no files".into()]),
+        ("hidden, a snapshot", "1-2 path root/home/ro", &["root/home/ro/x"], vec![format!("root/home/ro: {SNAPSHOT}")]),
+        ("a hidden one's name's beginning", "- path root/home-2", &["root/home-2/x"], vec![]),
     ] {
         let mut list = "ID 256 gen 9 top level 5 parent_uuid - path root\nID 257 gen 9 top level 5 parent_uuid - path home\n".to_string();
         for (row, id) in rows.lines().zip(300..) {
@@ -4136,8 +4161,9 @@ fn a_subvolume_that_nothing_mounts_is_a_lack_if_it_may_hold_files() {
         }
         let files: Vec<(&str, &str)> = files.iter().map(|f| (*f, "")).collect();
         let mut f = btrfs_fake(0)
-            .text(&["btrfs", "subvolume", "list", "-q", &top], &list)
+            .text(&["btrfs", "subvolume", "list", "-qR", &top], &list)
             .text(&["btrfs", "property", "get", "-ts", &format!("{top}/ro"), "ro"], "ro=true\n")
+            .text(&["btrfs", "property", "get", "-ts", &format!("{top}/root/home/ro"), "ro"], "ro=true\n")
             .text(&["btrfs", "property", "get", "-ts", &format!("{top}/old"), "ro"], "ro=false\n")
             .content("/dev/vda2", &files);
         if what == "in the mounted top level" {
@@ -4157,7 +4183,7 @@ fn a_subvolume_that_nothing_mounts_is_a_lack_if_it_may_hold_files() {
 fn a_subvolume_that_cant_be_looked_into_is_a_lack() {
     let top = format!("{WORK}/top-FS1");
     let mut f = btrfs_fake(0)
-        .text(&["btrfs", "subvolume", "list", "-q", &top], "ID 256 gen 9 top level 5 parent_uuid - path root\nID 257 gen 9 top level 5 parent_uuid - path home\nID 258 gen 9 top level 5 parent_uuid - path old\n")
+        .text(&["btrfs", "subvolume", "list", "-qR", &top], "ID 256 gen 9 top level 5 parent_uuid - path root\nID 257 gen 9 top level 5 parent_uuid - path home\nID 258 gen 9 top level 5 parent_uuid - path old\n")
         .content("/dev/vda2", &[("old/x/", "")]);
     f.closed.insert(format!("{top}/old"));
     let (c, v) = open(&f, &opts(&["vda"], &[]));
@@ -6792,7 +6818,7 @@ fn data_btrfs(root: bool) -> Fake {
         .text(&["btrfs", "inspect-internal", "dump-super", "/dev/vda2"], "csum_type\t0 (crc32c)\nmagic\t\t_BHRfS_M [match]\nfsid\t\tFS1\nlog_root\t0\nnum_devices\t1\n")
         .text(&["btrfs", "subvolume", "get-default", &top], "ID 5 (FS_TREE)\n")
         .exact(
-            &format!("btrfs subvolume list -q {top}"),
+            &format!("btrfs subvolume list -qR {top}"),
             Out::fail(1, "ERROR: can't perform the search"),
         )
         .content("/dev/vda2", &[("m/x", "")]);
@@ -7398,7 +7424,7 @@ fn a_cryptdevice_path_names_neither_volume_of_a_root_on_two() {
                 "ID 5 (FS_TREE)\n",
             )
             .text(
-                &["btrfs", "subvolume", "list", "-q", &top],
+                &["btrfs", "subvolume", "list", "-qR", &top],
                 "ID 256 gen 9 top level 5 parent_uuid - path root\n",
             )
             .text(&["btrfs", "inspect-internal", "rootid", ALT], "256\n")
@@ -7505,7 +7531,7 @@ fn names_beside_an_lv(files: &[(&str, &str)]) -> Vec<String> {
             &["btrfs", "subvolume", "get-default", &top],
             "ID 5 (FS_TREE)\n",
         )
-        .text(&["btrfs", "subvolume", "list", "-q", &top], "")
+        .text(&["btrfs", "subvolume", "list", "-qR", &top], "")
         .text(&["btrfs", "inspect-internal", "rootid", ALT], "5\n")
         .content("/dev/vda1", &[(".k", "")]);
     for dev in ["/dev/vda2", "/dev/mapper/vg0-root"] {
@@ -7869,7 +7895,7 @@ fn abroot_on_btrfs_takes_the_present_root_by_its_label() {
                 &["btrfs", "subvolume", "get-default", &top],
                 "ID 5 (FS_TREE)\n",
             )
-            .text(&["btrfs", "subvolume", "list", "-q", &top], "");
+            .text(&["btrfs", "subvolume", "list", "-qR", &top], "");
     }
     for d in ["/dev/vda2", "/dev/vda3", "/dev/vda4", "/dev/vda5"] {
         f = f.text(
@@ -9042,7 +9068,7 @@ fn btrfs_roots(def: &str, list: &str, roots: &[(u64, &str, &str)], booted: u64) 
         .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
         .text(&["btrfs", "inspect-internal", "dump-super", "/dev/vda2"], "csum_type\t0 (crc32c)\nmagic\t\t_BHRfS_M [match]\nfsid\t\tFS1\nlog_root\t0\nnum_devices\t1\n")
         .text(&["btrfs", "subvolume", "get-default", &top], def)
-        .text(&["btrfs", "subvolume", "list", "-q", &top], list)
+        .text(&["btrfs", "subvolume", "list", "-qR", &top], list)
         .text(&["btrfs", "inspect-internal", "rootid", ALT], &format!("{booted}\n"))
         .content("/dev/vda2", &[("@home/m/x", "")]);
     let mut grub = String::new();

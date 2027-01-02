@@ -1905,7 +1905,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   "vdevs"}`.
   Open goes on; the caller warns.
 - `unmounted`: what isn't backed up (D8): `subvolume` (a btrfs subvolume
-  outside the mounted trees, with its `id` and its filesystem's UUID, `fs`;
+  outside the mounted trees, or in one where another mount hides it, with its
+  `id` and its filesystem's UUID, `fs`;
   since 2027-01 also `snapshot`, true where it is certainly one; `holds_files`
   for the others, as a dataset's; and `partial`, true but for a snapshot, for
   one without files and where nothing of its filesystem is mounted), `dataset`

@@ -401,6 +401,9 @@ The stick-stacks.md "S5 built" section has the details.
 - **A degraded source** is restored whole when the PC has a disk for each
   missing member.  Each such disk is asked for in the disk menu ("missing
   when the backup was made"), and its partitions are copied from a member's.
+  But load makes a ZFS mirror without the missing disk: the pool comes back as
+  one disk (or a mirror of those left), and the confirm screen and the result
+  say so, with how to add a disk (`zpool attach`).
   With too few disks, the restore says so and asks for `DEGRADED` before it
   builds the array or pool degraded.
 - **Passphrases** are asked before the plan and the `ERASE` screen:

@@ -2713,6 +2713,53 @@ esac
 
 
 
+@unittest.skipUnless(BASH, "needs bash")
+class HealedWords(unittest.TestCase):
+    """What the restore says of a degraded source with a disk for each missing member."""
+
+    NOTE = ("#   - WARNING: ZFS pool rpool: /dev/nvme1n1p3 of its mirror-0 was gone or empty when the dump was made: a restore makes mirror-0 "
+            "without it, one disk, not a mirror.  To add a disk to it after a restore: zpool attach rpool /dev/nvme0n1p3 DEVICE\n")
+    OTHER = "#   - ZFS pool rpool: its hot spare /dev/vdz was gone or empty when the dump was made, and held none of the pool's files: a restore makes the pool without it.  To give the pool another: zpool add rpool spare DEVICE\n"
+
+    def words(self, plan, groups):
+        text = SCRIPT.read_text()
+        own = "".join(function(text, n) for n in ("pools_less", "healed_words", "printable"))
+        with tempfile.NamedTemporaryFile("w") as f:
+            f.write("# Notes:\n" + plan)
+            f.flush()
+            r = subprocess.run([BASH, "-c", f"set -uo pipefail; export LC_ALL=C; LESS=() DEG_LINES=({groups})\n{own}pools_less {f.name}\nhealed_words before; healed_words after"],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stderr, "")
+        return r.stdout.splitlines()
+
+    def test_all_of_it_comes_back(self):
+        for plan in "", self.OTHER:
+            before, after = self.words(plan, "a b")
+            self.assertTrue(before.startswith("It is restored whole: "))
+            self.assertTrue(after.startswith("The array(s) or pool(s) degraded when the backup was made came back whole: "))
+
+    def test_a_pool_that_comes_back_as_one_disk(self):
+        # ubuntu26-zfsmirror without a disk: its /boot array is whole again, its pool isn't a mirror.
+        self.assertEqual(self.words(self.NOTE * 2, "a b"), [
+            "The ZFS pool rpool comes back without its missing disk: one disk, not a mirror.  To add a disk to it after the restore: zpool attach.",
+            "What else was degraded is restored whole: each missing member gets a disk of its own (below), filled from the others.",
+            "The ZFS pool rpool came back without its missing disk: one disk, not a mirror.  To add a disk to it after the restore: zpool attach.",
+            "What else was degraded when the backup was made came back whole: each missing member has a disk of its own again."])
+        got = self.words(self.NOTE.replace("one disk, not a mirror", "a mirror of those left").replace("WARNING: ", ""), "a")
+        self.assertEqual(len(got), 2)
+        self.assertIn("without its missing disk: a mirror of those left.", got[0])
+        self.assertNotIn("whole", "".join(got))
+
+    def test_the_words_are_loads_and_are_asked_for(self):
+        holt = (REPO / "holt" / "src" / "load" / "commands" / "vdevs.rs").read_text()
+        for x in "a restore makes {name} without it, {now}.  To add a disk to it after a restore: ", '"one disk, not a mirror"', '"a mirror of those left"':
+            self.assertIn(x, holt)
+        t = SCRIPT.read_text()
+        self.assertLess(t.index('pools_less "$WORK/plan.txt"'), t.index("|| healed_words before"))
+        self.assertIn("< <(healed_words after)", function(t, "finish"))
+        self.assertIn('[[ $HEALED == no || ${#LESS[@]} -gt 0 ]] || echo "degraded: restored whole"', function(t, "finish"))
+
+
 # rustic-bko ls --json --long: $FAKE_T/snap.json for the snapshot (--recursive),
 # $FAKE_T/tree.json for the restored tree.  zfs get canmount: $FAKE_T/canmount.json.
 FAKE_RUSTIC = r"""#!/usr/bin/env python3

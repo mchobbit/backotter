@@ -174,7 +174,8 @@ opens them read-only on the stick again:
       compare them)
   Q41 D2's restore: ubuntu26-raid and ubuntu26-zfsmirror backed up with disk 1 left out;
       onto all their disks ("degraded source" in the list; disk 1 asked for, menu 1):
-      restored whole, booted with every member (/proc/mdstat, zpool status), a SeaBIOS
+      restored whole, booted with every member (/proc/mdstat, zpool status; zfsmirror's
+      pool comes back as one disk, not a mirror, and the restore says so), a SeaBIOS
       guest (zfsmirror) with GRUB in every disk's MBR and booted again with the last disk
       first; onto the disks the backup has: DEGRADED typed, built degraded, booted; both
       again with disk 0 left out, the one a UEFI guest's fstab has /boot/efi on (raid):
@@ -4361,11 +4362,12 @@ def q40(a: argparse.Namespace, res: Results) -> None:
 
 
 def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tuple[str, ...],
-              part: tuple[str, ...], part0: tuple[str, ...]) -> None:
+              part: tuple[str, ...], part0: tuple[str, ...], says: tuple[str, ...]) -> None:
     """Q41 for guest G: its backups and restores (q41's docstring).  Each restore's files go
     when it ends, and a backup's once its last restore has run (pass or fail, as JANITOR.done
     decides), so the guest holds one backup and one restore at most (N5, 2026-12-10:
-    everything stayed until the guest ended, 30.0 GiB for ubuntu26-zfsmirror)."""
+    everything stayed until the guest ended, 30.0 GiB for ubuntu26-zfsmirror).  SAYS: what the
+    restore onto a disk for each member says on its confirm screen and with its result."""
     gdir = os.path.join(a.vms, g)
     n = len(spike().guest_disks(gdir, g))
 
@@ -4403,7 +4405,7 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
         if not facts.get("id"):
             return
         out = restore((1,), pre="1\n",
-                      want=("degraded source: ", "missing when the backup was made", "restored whole"),
+                      want=("degraded source: ", "missing when the backup was made", *says),
                       booted=checks(whole, False, f"{g} whole"), both_orders=True)
         res.check(case, "Type DEGRADED" not in out, f"{g} whole: no DEGRADED question with a disk for each member")
         restore((1,), onto=tuple(i for i in range(n) if i != 1), pre="DEGRADED\n",
@@ -4424,7 +4426,7 @@ def q41_guest(a: argparse.Namespace, res: Results, case: str, g: str, whole: tup
         facts, _ = rt_backup(a, res, case, g, drop=(0,), esps=src)
         if facts.get("id"):
             restore((0,), pre="1\n",
-                    want=("degraded source: ", "missing when the backup was made", "restored whole"),
+                    want=("degraded source: ", "missing when the backup was made", *says),
                     booted=checks(whole + esp, False, f"{g} whole, disk 0 left out"), both_orders=True)
             # The stand-in ESP gets a boot entry (the user, 2026-12-16), in B's NVRAM.
             restore((0,), onto=tuple(range(1, n)), pre="DEGRADED\n",
@@ -4459,20 +4461,24 @@ def q41(a: argparse.Namespace, res: Results) -> None:
     """Q41: D2's restore: ubuntu26-raid and ubuntu26-zfsmirror backed up with disk 1 left out
     (degraded:NAME), then restored (1) onto blank disks for all of them: "degraded source"
     in its list, the healthy layout (disk 1 asked for: menu 1), restored whole, booted with
-    a healthy array and pool; (2) onto the disks the backup has: DEGRADED typed, built
+    a healthy array and pool (the pool on one disk, not a mirror, as load makes it without the
+    missing disk; the restore says so); (2) onto the disks the backup has: DEGRADED typed, built
     degraded, booted.  Then both with disk 0 left out instead, the one fstab's /boot/efi is
     on (raid): mounted after either, and after the degraded one no unit failed, the first
     disk's ESP alone has the UUID fstab names, and fstab is the source's.  Last,
     debian13-stack with disk 0 left out, built degraded (q41_other_esp)."""
     case = "Q41"
-    for g, whole, part, part0 in (
-            ("ubuntu26-raid", (r"\[4/4\] \[UUUU\]",), (r"\[4/3\] \[U_UU\]",), (r"\[4/3\] \[_UUU\]",)),
-            ("ubuntu26-zfsmirror", (r"\[2/2\] \[UU\]", r"mirror-0\s+ONLINE"),
-             (r"\[2/1\] \[U_\]", r"state: ONLINE"), (r"\[2/1\] \[_U\]", r"state: ONLINE"))):
+    for g, whole, part, part0, says in (
+            ("ubuntu26-raid", (r"\[4/4\] \[UUUU\]",), (r"\[4/3\] \[U_UU\]",), (r"\[4/3\] \[_UUU\]",),
+             ("It is restored whole", "came back whole")),
+            ("ubuntu26-zfsmirror", (r"\[2/2\] \[UU\]", r"(?s)rpool\s+ONLINE(?!.*mirror-0)"),
+             (r"\[2/1\] \[U_\]", r"state: ONLINE"), (r"\[2/1\] \[_U\]", r"state: ONLINE"),
+             ("rpool comes back without its missing disk: one disk, not a mirror", "What else was degraded is restored whole",
+              "rpool came back without its missing disk: one disk, not a mirror"))):
         if not res.check(case, os.path.isdir(os.path.join(a.vms, g)), f"{g}: the guest is there"):
             continue
         m = JANITOR.mark(case)
-        q41_guest(a, res, case, g, whole, part, part0)
+        q41_guest(a, res, case, g, whole, part, part0, says)
         # (Its files go even when its first backup gave no id.)
         JANITOR.done((case,), f"q41-{g}-*.qcow2", f"q41-{g}-*.fd", since=m)
     g = "debian13-stack"

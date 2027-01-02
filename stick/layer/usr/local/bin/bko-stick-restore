@@ -127,7 +127,8 @@
 # end.  A backup made from a degraded md array or ZFS pool (tagged
 # degraded:NAME) is restored whole when this PC has a disk for each missing
 # member (asked for like a disk that isn't here; its partitions copied from a
-# member's), else, after DEGRADED, with the members the backup has.  The list
+# member's), but for a ZFS mirror, which load makes without the missing disk
+# (the confirm screen and the result say so); else, after DEGRADED, with the members the backup has.  The list
 # of backups marks those "degraded source" and PARTIAL ones (files missing).
 # After the restore the result names each TPM2, FIDO2, PKCS#11, clevis or
 # recovery-key enrolment to make again.
@@ -176,6 +177,9 @@ ANY=no TO_MENU=no BKDEV= BKFS= BKDISK= BKON="this stick" BKPART="the stick's par
 FOUND=() FOUND_TEXT=() FOUND_MATCH=()
 KEYS=() PPF=() TYPED=() KEYSAID=() TOKENS=() DEG_LINES=() NK=0 KEYFILE= NOTED=no HDRS=
 SRCDOC=- PARTIAL_N= HEALED=no BUILT_DEGRADED=no
+# The ZFS pools that load makes without a missing mirror disk, whatever disks
+# this PC has: NAME, a tab, and what is left of the mirror in load's words.
+LESS=()
 # bko-stick-stacks heal's answer for a degraded build without fstab's ESP: esp
 # (PARTITION DISK UUID), or otheresp, noesp or lostesp (the word, DIR, SPEC, STOPS, OTHER or WHY).
 # NOLOADER: why the ESP it has doesn't start the system unless load's plan
@@ -359,6 +363,32 @@ esp_gone() {
     local e="the EFI partition the system"
     if [[ ${ESPLEFT[1]} == - ]]; then e+=" starts from"; else e+=" mounts at ${ESPLEFT[1]} (${ESPLEFT[2]})"; fi
     echo "$e was on a missing disk"
+}
+
+# pools_less PLAN: LESS, from the notes of load's PLAN (without_gone_mirrored
+# in holt/src/load/commands/vdevs.rs).
+pools_less() {
+    mapfile -t LESS < <(sed -nE 's/^#   - (WARNING: )?ZFS pool (.+): .* a restore makes [^ ]+ without it, ([^.]+)\.  To add a disk.*/\2\t\3/p' "$1" | sort -u)
+}
+
+# healed_words before|after: what becomes of what was degraded, with a disk for
+# each missing member: on the confirm screen, and with the result.
+healed_words() {
+    local x
+    for x in ${LESS[@]+"${LESS[@]}"}; do
+        echo "The ZFS pool $(printable "${x%%$'\t'*}") $(if [[ $1 == before ]]; then echo comes; else echo came; fi) back without its missing disk: ${x#*$'\t'}.  To add a disk to it after the restore: zpool attach."
+    done
+    if [[ ${#LESS[@]} -eq 0 && $1 == before ]]; then
+        echo "It is restored whole: each missing member gets a disk of its own (below), filled from the others."
+    elif [[ ${#LESS[@]} -eq 0 ]]; then
+        echo "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
+    elif [[ ${#DEG_LINES[@]} -gt $(printf '%s\n' "${LESS[@]%%$'\t'*}" | sort -u | wc -l) ]]; then
+        if [[ $1 == before ]]; then
+            echo "What else was degraded is restored whole: each missing member gets a disk of its own (below), filled from the others."
+        else
+            echo "What else was degraded when the backup was made came back whole: each missing member has a disk of its own again."
+        fi
+    fi
 }
 
 # esp_words: what a degraded build does without the ESP fstab mounts, at
@@ -1862,7 +1892,8 @@ finish() {
             [[ -z $PARTIAL_N ]] || echo "partial: $PARTIAL_N"
             for x in ${LACKING[@]+"${LACKING[@]}"}; do echo "missing snapshot: ${x//$'\n'/ }"; done
             for x in ${DEG_LINES[@]+"${DEG_LINES[@]}"}; do echo "degraded: $x"; done
-            [[ $HEALED == no ]] || echo "degraded: restored whole"
+            [[ $HEALED == no || ${#LESS[@]} -gt 0 ]] || echo "degraded: restored whole"
+            for x in ${LESS[@]+"${LESS[@]}"}; do echo "degraded: ${x%%$'\t'*} restored without its missing disk: ${x#*$'\t'}"; done
             [[ $BUILT_DEGRADED == no ]] || echo "degraded: built degraded"
             for x in ${TOKENS[@]+"${TOKENS[@]}"}; do echo "re-enrol: ${x//$'\t'/ }"; done
         } >"$WORK/RESULT"
@@ -1876,7 +1907,7 @@ finish() {
             [[ $RESULT == PASS ]] || lacking_words
             say "Restored ${HOST:-the machine} ($OS), the backup of $SNAP_WHEN, onto $(targets_text)."
             [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made: left out, or back without some of their metadata (its unreadable.txt lists them)."
-            [[ $HEALED == no ]] || say "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
+            [[ $HEALED == no ]] || while IFS= read -r x; do say "$x"; done < <(healed_words after)
             [[ $BUILT_DEGRADED == no ]] || say "Built DEGRADED, as the backup's source was: add a disk for each missing member (mdadm --add, zpool attach) to make it whole."
             [[ $BUILT_DEGRADED == no ]] || while IFS= read -r x; do say "$x"; done < <(esp_words)
             # What load had to say about Alpine's initramfs (load/mkinitfs.rs).
@@ -2275,7 +2306,7 @@ case $hrc in
         need=$((nlayout + nsyn))
         if [[ $heal_ok == yes && ${#INTERNAL[@]} -ge $need ]]; then
             LAYOUT=$WORK/layout-healed.json HEALED=yes
-            say "restored whole: this PC has ${#INTERNAL[@]} internal disk(s), and the healthy layout needs $need"
+            say "a disk for each missing member: this PC has ${#INTERNAL[@]} internal disk(s), and the healthy layout needs $need"
         else
             NEWDISK=()
             echo
@@ -2385,7 +2416,7 @@ for line in "${DISKS[@]}"; do
             while IFS= read -r d; do twins+=("/dev/$d"); done < <(serial_hits "$serial")
         fi
         if [[ -n ${NEWDISK[$name]+x} ]]; then
-            echo "The disk $(printable "$name") ($(hsize "$bytes")) takes ${NEWDISK[$name]}: missing when the backup was made, made new."
+            echo "The disk $(printable "$name") ($(hsize "$bytes")) replaces one with ${NEWDISK[$name]}, missing when the backup was made."
         elif [[ ${#twins[@]} -gt 1 ]]; then
             # (serial_disk names none: which of them it was can't be told.)
             echo "The backup's disk $(src_words "$name" "$bytes" "$serial" "$model") may be any of the ${#twins[@]} disks here with that serial (${twins[*]}): which one can't be told from it."
@@ -2598,6 +2629,7 @@ for d in "${others[@]}"; do
     fi
 done
 
+[[ $HEALED == no ]] || pools_less "$WORK/plan.txt"
 STEP="waiting for confirmation"
 {
     echo
@@ -2609,7 +2641,7 @@ STEP="waiting for confirmation"
     for x in ${EMPTIED_WORDS[@]+"${EMPTIED_WORDS[@]}"}; do echo "$x"; done
     [[ -z $PARTIAL_N ]] || echo "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made; they don't come back as they were."
     for x in ${DEG_LINES[@]+"${DEG_LINES[@]}"}; do echo "${x^}."; done
-    [[ $HEALED == no ]] || echo "It is restored whole: each missing member gets a disk of its own (below), filled from the others."
+    [[ $HEALED == no ]] || healed_words before
     [[ $BUILT_DEGRADED == no ]] || echo "It is restored DEGRADED, from the members the backup has: add disks to it later."
     [[ $BUILT_DEGRADED == no ]] || esp_words
     if [[ ${#KEYSAID[@]} -gt 0 ]]; then
@@ -2639,7 +2671,7 @@ STEP="waiting for confirmation"
         for x in ${OTHER[@]+"${OTHER[@]}"}; do
             [[ ${x%% *} == "$t" ]] || continue
             case ${x#* } in
-                NEW:*) x=${x#* }; echo "  It takes ${x#NEW:}: missing when the backup was made, made new here." ;;
+                NEW:*) x=${x#* }; echo "  It replaces a disk with ${x#NEW:}, missing when the backup was made." ;;
                 TWIN:*) x=${x#* }; echo "  This backup was made on ${x#TWIN:}, and more than one disk here has that serial: it may have been made on another disk." ;;
                 *) echo "  This backup was made on another disk: ${x#* }." ;;
             esac

@@ -926,7 +926,11 @@ it, python) does the layout work.  In the order the restore runs:
   one-leaf mirror becomes a plain disk vdev).  A raidz short a member can't
   be built degraded: refused.  When every group heals and the PC has enough
   internal disks, the healthy layout is used, and each added disk is asked
-  for in the disk menu ("missing when the backup was made").  Otherwise the
+  for in the disk menu ("missing when the backup was made").  The added disk's
+  partition for a ZFS mirror stays empty, though: the leaf still says
+  `not_present`, and load makes the mirror without it (`without_gone`), one
+  disk where one is left.  The screen and the result say that (`healed_words`);
+  md arrays do come back whole.  Otherwise the
   restore says why and asks for `DEGRADED`.
 - **D4, kept headers.**  A layout with `storage.luks_headers` has them
   fetched into RAM (`bko-holt luks-headers ... --snapshot ID`, the backup's
@@ -981,7 +985,8 @@ Written, to run later (farm, then the user's OK), in stick-backup-qemu.py:
   - `bs1-manifest --compare` against the source's manifest: nothing
     unexpected.
 - Q41: degraded ubuntu26-raid and ubuntu26-zfsmirror, restored whole (and
-  booted healthy), then built degraded after `DEGRADED`.
+  booted healthy; zfsmirror's pool as one disk, not a mirror), then built
+  degraded after `DEGRADED`.
 - Q42: a stand-in TPM2 token beside the passphrase.  The backup passes, and
   the restore names the enrolment.
 

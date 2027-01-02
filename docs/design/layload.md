@@ -1390,8 +1390,11 @@ them too, last.
   superblock (its UUID).  A member that the kernel put out of the array during
   the restore, after a write error say, still has it, so close reads done and
   doesn't name it; nor one that is behind the others.  The open stage leaves
-  out and names one that is behind, `cat /proc/mdstat` shows `(F)` while the
-  array runs, and `mdadm --detail` on the restored system shows both.
+  out and names one that is behind.  `cat /proc/mdstat` shows a member that was
+  put out with `(F)`, but only while the array runs on: after a restart it isn't
+  in the array, and isn't listed by name.  `mdadm --detail` on the restored
+  system then shows only that the array is degraded, with `removed` in that
+  place.
 - **What counts are the array's places** (`raid_disks` of them), not its
   members.  RAID 1 can do without all but one of them, RAID 4 and 5 without
   one, RAID 6 without two; RAID 0 and linear need all.  If too few are left,

@@ -3,6 +3,7 @@
 #
 # Usage: bko-stick-backup [--password-file FILE] [--key-file NAME=FILE]... [--exclude PATH]...
 #                         [--leave-empty PARTITION]... [--leave-out VG/LV]... [--try-anyway]
+#                         [--accept-unconfirmed]
 #                         [--wipe-old-backups] [--poweroff] [--dry-run]
 #        (as root, from the stick's shell; docs/design/stick-backup.md)
 #
@@ -50,6 +51,10 @@
 #   --try-anyway          goes ahead when the estimate says it may not fit,
 #                         without asking what to leave out (on a terminal the
 #                         list offers it too)
+#   --accept-unconfirmed  goes on with a stick that gives no clear answer when
+#                         it is asked, before the first write, to write out its
+#                         own memory; a terminal asks (stick-backup.md, "How
+#                         the stick is asked")
 #   --wipe-old-backups    formats partition 4 over what an earlier partition 4
 #                         left where it would go (a stick the image was written
 #                         to again): the only way past that refusal
@@ -176,14 +181,16 @@ STICK_SEQ=                          # the kernel's number of the stick (stick_go
 # flush_stick's: no: the stick says that it has no command to write out its own
 # memory, so it can't say that it has everything.  FLUSH_WHY: its error.
 # MARK_LOST: the backup was marked as checked, and the stick didn't confirm that.
-FLUSHES=yes FLUSH_WHY='' MARK_LOST=no
+# FLUSH_CLEAN: it said so at the first try.  UNCLEAR: what it answers instead,
+# which the person agreed to before the first write (ACCEPT: by the option).
+FLUSHES=yes FLUSH_WHY='' FLUSH_CLEAN=yes UNCLEAR='' ACCEPT=no MARK_LOST=no
 STORING=no                          # whether the store may hold something of this run's
 # A switched-off deepin 25 (deepin_root), and what it mounts over its own root
 # (source_view's JSON; empty for every other system): resolve_in_src.
 DEEPIN=no SRC_VIEW=
 declare -A CAND=()                  # folder it may leave out -> its bytes
 
-usage() { echo "usage: bko-stick-backup [--password-file FILE] [--key-file NAME=FILE]... [--exclude PATH]... [--leave-empty PARTITION]... [--leave-out VG/LV]... [--try-anyway] [--wipe-old-backups] [--poweroff] [--dry-run]" >&2; exit 2; }
+usage() { echo "usage: bko-stick-backup [--password-file FILE] [--key-file NAME=FILE]... [--exclude PATH]... [--leave-empty PARTITION]... [--leave-out VG/LV]... [--try-anyway] [--accept-unconfirmed] [--wipe-old-backups] [--poweroff] [--dry-run]" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --password-file) [[ $# -ge 2 ]] || usage; PW=$2; shift 2 ;;
@@ -208,6 +215,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --try-anyway) TRY=yes; shift ;;
+        --accept-unconfirmed) ACCEPT=yes; shift ;;
         --wipe-old-backups) WIPE=yes; shift ;;
         --poweroff) POWEROFF=yes; shift ;;
         --dry-run) DRY=yes; shift ;;
@@ -1415,22 +1423,29 @@ mount_p4() {
     die "$(failed_words mount -t btrfs -o noatime "$P4" "$BK")"
 }
 
+# p4_free: nothing of this PC holds partition 4 any more, a console's look for
+# backups taken off; false if something still does after some seconds.
+p4_free() {
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10 11; do
+        release_store_mounts "$P4"
+        part_held "$P4" || return 0
+        [[ $i -eq 11 ]] || sleep 0.5
+    done
+    return 1
+}
+
 # reopen: partition 4 off and on again, so that what follows is read from the
 # stick, not from this PC's memory; nor, where the stick can say that it wrote
 # that out, from the stick's own.  The log is in RAM meanwhile.
 reopen() {
-    local on=$LOG i
+    local on=$LOG
     cp "$LOG" "$WORK/run.log" || die "can't keep the log in RAM"
     LOG=$WORK/run.log ON_STICK=no
     run btrfs filesystem sync "$BK" || die "the stick didn't take all that was written to it.  $(stick_advice)"
     run umount "$BK" || die "the stick's partition $PARTNO can't be taken off: a program or a shell uses it"
     release_mnt "$BK"
-    for i in 1 2 3 4 5 6 7 8 9 10 11; do
-        release_store_mounts "$P4"
-        part_held "$P4" || break
-        [[ $i -lt 11 ]] || die "a program still holds the stick's partition $PARTNO, so the check could read this PC's memory and not the stick.  Start the stick again, and try again"
-        sleep 0.5
-    done
+    p4_free || die "a program still holds the stick's partition $PARTNO, so the check could read this PC's memory and not the stick.  Start the stick again, and try again"
     flush_stick all || die "$FLUSH_WHY.  $(stick_advice)"
     [[ $FLUSHES == yes ]] || sleep 10       # Time to write it: the check then reads less from its memory.
     run blockdev --flushbufs "/dev/$STICK" || die "this PC's memory of the stick can't be emptied, so the check could read that and not the stick"
@@ -1588,45 +1603,94 @@ mark_lost() {
 }
 
 # flush_stick ask|all: the stick writes out its own memory (all: after this
-# PC's).  FLUSHES=no where it says that it hasn't that command.  False with
-# FLUSH_WHY: its error, or no answer; 5 is its error (bko-store flush).
+# PC's).  FLUSHES=no where it says that it hasn't that command, or gives the
+# answer that the person agreed to (UNCLEAR).  False with FLUSH_WHY, its words
+# (FLUSH_SAYS) in it: its error, or no clear answer (bko-store flush).
 flush_stick() {
     local why rc
-    why=$("$STOREPY" flush "/dev/$STICK" "$1" 2>&1)
-    rc=$?
-    say "the stick is told to write out its own memory (SYNCHRONIZE CACHE): exit $rc${why:+, $why}"
+    # (File descriptor 3: the screen, where it has to wait.)
+    { why=$("$STOREPY" flush "/dev/$STICK" "$1" 2>&1); rc=$?; } 3>&1
+    say "the stick is told to write out its own memory (SYNCHRONIZE CACHE): exit $rc${why:+, ${why//$'\n'/; }}"
+    FLUSH_SAYS=${why%%$'\n'*} FLUSH_CLEAN=no
     case $rc in
-        0 | 4) FLUSHES=yes ;;
+        0 | 4) FLUSHES=yes FLUSH_CLEAN=yes ;;
+        7) FLUSHES=yes ;;
         3) FLUSHES=no ;;
         *)
-            FLUSH_WHY="the stick didn't say that it has all that was written to it${why:+ ($why)}"
+            [[ $rc -eq 8 && -n $UNCLEAR && $FLUSH_SAYS == "$UNCLEAR" ]] && { FLUSHES=no; return 0; }
+            FLUSH_WHY="the stick didn't say that it has all that was written to it${FLUSH_SAYS:+ ($FLUSH_SAYS)}"
             return "$rc"
             ;;
     esac
 }
 
-# ask_flush: before the first write: a stick that reports an error of its own
-# now would do so later too, or not any more.  One that gives no clear answer
-# is asked again after the saving and at the end: an error is a FAIL there.
+# ask_flush: before the first write: a stick with an error is found before the
+# long saving, not after it.  One that gives the same unclear answer each time
+# may be good all the same: the person says whether to go on.
 ask_flush() {
-    flush_stick ask || [[ $? -ne 5 ]] || die "the stick reports an error of its own ${FLUSH_WHY##*that was written to it }.  $(stick_advice)"
+    local a rc
+    flush_stick ask
+    rc=$?
+    case $rc in
+        0) return 0 ;;
+        8) ;;
+        5) die "the stick reports an error of its own: $FLUSH_SAYS.  $(stick_advice)" ;;
+        *) die "the stick doesn't answer as it should: $FLUSH_SAYS.  $(stick_advice)" ;;
+    esac
+    [[ $ACCEPT == yes || -t 0 ]] ||
+        die "this stick can't confirm that it has saved everything: $FLUSH_SAYS.  Use another stick, or add --accept-unconfirmed: the backup is then still read back and checked"
+    tell "This stick can't confirm that it has saved everything: $FLUSH_SAYS.  The backup will still be read back and checked."
+    if [[ $ACCEPT == no ]]; then
+        drop_typed
+        read -r -p "Go on?  y: go on   Enter: stop: " a || die "no answer"
+        say "answer: $a"
+        [[ $a == [yY] ]] || die "you chose to stop, as this stick can't confirm that it has saved everything"
+    fi
+    UNCLEAR=$FLUSH_SAYS FLUSHES=no
 }
 
-# waits_for_stick: whether a good backup is on a stick that can't say that it has it.
-waits_for_stick() { [[ $FLUSHES == no && ($RESULT == PASS || $RESULT == PARTIAL || $SNAP_CHECKED == yes) ]]; }
+# kept: whether there is a good backup to say something of.
+kept() { [[ $RESULT == PASS || $RESULT == PARTIAL || $SNAP_CHECKED == yes ]]; }
+# waits_for_stick: whether it is on a stick that can't say that it has it.
+waits_for_stick() { [[ $FLUSHES == no ]] && kept; }
 
-# confirm_stick: that the stick has all that was written to it, as far as it can say.
+# late_files: what this run wrote to partition 4 since the check (its mark,
+# restorable.json, the log...): each file's sum, and the snapshots there are.
+late_files() {
+    find "$MDIR/repo/snapshots" -type f | sort || return 1
+    { find "$BK" -maxdepth 1 -type f -cnewer "$WORK/checked" -print0 && find "$MDIR" -type f -cnewer "$WORK/checked" -print0; } |
+        sort -z | xargs -0r sha256sum
+}
+
+# read_late: those read again, from the stick, are as they were (late.txt).
+read_late() {
+    local rc=1
+    if (p4_free) >/dev/null && run blockdev --flushbufs "/dev/$STICK" && run mount -t btrfs -o ro,noatime "$P4" "$BK"; then
+        late_files >"$WORK/late-read.txt" 2>>"$LOG" && run cmp "$WORK/late.txt" "$WORK/late-read.txt" && rc=0
+        run umount "$BK"
+        release_mnt "$BK"
+    fi
+    return "$rc"
+}
+
+# confirm_stick: that the stick has all that was written to it, as far as it
+# can say.  Where it didn't say so at once, what was written since the check is
+# read back too: after a reset a good answer says nothing of what was lost.
 confirm_stick() {
     local was=$FLUSHES
     [[ -n $STICK && $WROTE == yes ]] || return 0
     LOG=$WORK/run.log
     flush_stick all || stick_gone || unconfirmed "$FLUSH_WHY"
     [[ $FLUSHES == "$was" ]] || last_again
-    LOG=/dev/null
     if ! stick_gone && waits_for_stick; then
         echo "This stick can't confirm that it has everything: waiting 10 seconds for it." | to_screen
         sleep 10
     fi
+    LOG=$WORK/run.log
+    if [[ $FLUSH_CLEAN == no ]] && kept && ! stick_gone; then
+        read_late || stick_gone || unconfirmed "what was written last doesn't read back from the stick as it was"
+    fi
+    LOG=/dev/null
     ! stick_gone || unconfirmed "the stick was taken out before it said that it has all that was written to it"
 }
 
@@ -1715,6 +1779,7 @@ finish() {
     LOG=/dev/null
     if [[ $OWN_MNT == yes ]]; then
         if findmnt -rn "$BK" >/dev/null; then
+            ! kept || late_files >"$WORK/late.txt" 2>>"$WORK/run.log"
             why=$(btrfs filesystem sync "$BK" 2>&1 | tail -n 1; exit "${PIPESTATUS[0]}") ||
                 unconfirmed "the stick didn't take all that was written to it${why:+ (${why##*: })}"
             if ! umount "$BK" 2>"$WORK/umount.err"; then
@@ -2837,6 +2902,7 @@ else
     say "this stick's bko-holt has no snapshot-layout: the byte compare only"
 fi
 
+: >"$WORK/checked" || die "can't write $WORK/checked"       # late_files: what comes after the check
 # A tag change saves the snapshot anew, and every later copy keeps the first
 # ID as its "original" (rustic's tag --add and --remove can't go in one call):
 # each lookup is by the ID the backup saved.

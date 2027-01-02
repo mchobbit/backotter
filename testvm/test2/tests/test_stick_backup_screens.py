@@ -99,13 +99,13 @@ class Split(stacks.LibBase):
 class Base(stacks.LibBase):
     FNS = ("left_text", "vol_size", "gaps_words", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
            "restore_whys", "excl_text", "listed", "rows_of", "show_confirm", "confirm_again", "confirm_main", "confirm_screen", "holt_kept", "choose", "why_in", "failed_words", "far_run", "time_words",
-           "how_long", "reopen", "release_store_mounts", "mount_p4", "part_held", "unconfirmed", "mark_lost", "flush_stick", "ask_flush", "stick_advice", "last_again", "waits_for_stick", "confirm_stick", "excl_bytes", "stopped", "stop_traps",
+           "how_long", "reopen", "release_store_mounts", "mount_p4", "part_held", "unconfirmed", "mark_lost", "flush_stick", "ask_flush", "stick_advice", "last_again", "kept", "late_files", "read_late", "p4_free", "waits_for_stick", "confirm_stick", "excl_bytes", "stopped", "stop_traps",
            "stick_gone", "stick_full", "no_metadata_room", "log_end", "log_to_ram", "why_fail", "result_lines", "finish")
     STATE = f"""PLAIN=yes ENDS=$$ OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=() LEFT_EMPTY=()
 SNAP_ID= SNAP_CHECKED=no PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=BKOBACKUP
 STAMP=s MDIR= WROTE=no STORING=no RESULT=FAIL NEW_PART=no NEW_REPO=no HALF= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= OLD_AT= OLD_WHAT=
 OLD_BKO=no PARTNO=4 P4=/dev/sdb4 STICK_ID=x mid=m TAGQ=() INTERNAL=(vda nvme0n1) EXTERNALS=() RAWS=() RAW_ALL=0 HDR_FILES=() SRC_DOC=doc
-FLUSHES=yes MARK_LOST=no SYSFS=/sys LOG_REST= BK=/b STICK_SEQ= AWAY=() NEVER=()
+FLUSHES=yes FLUSH_WHY= FLUSH_CLEAN=yes UNCLEAR= ACCEPT=no MARK_LOST=no SYSFS=/sys LOG_REST= BK=/b STICK_SEQ= AWAY=() NEVER=()
 host=love os="Ubuntu 26.04" used={10 * GIB} room={50 * GIB} GIB={GIB} STOREPY={stacks.BIN}/bko-store
 declare -A CAND=([/home]={2 * GIB})
 sync() {{ :; }}
@@ -346,30 +346,66 @@ STOREPY=store; store() {{ echo "$*" >>$WORK/store; echo "its words"; return $(se
         wrote = "ask_flush; WROTE=yes STORING=yes SNAP_CHECKED=yes SNAP_ID=abc ON_STICK=yes"
         says, waits = "This stick can't confirm that it has everything. This run waited 10 seconds for it at the end.", "waiting 10 seconds for it."
         for rcs, result, end, wait in (("3 3", "PASS", 0, True), ("3 3", "PARTIAL", 3, True), ("0 0", "PASS", 0, False), ("4 4", "PASS", 0, False),
-                                       # No clear answer after YES, and then it is known.
-                                       ("6 0", "PASS", 0, False), ("6 3", "PASS", 0, True),
+                                       # Good at a later try, and what was written last reads back.
+                                       ("7 7", "PASS", 0, False), ("7 0", "PASS", 0, False),
                                        # An error at the end is never a PASS, whatever it said after YES.
-                                       ("0 5", "PASS", 1, False), ("3 5", "PASS", 1, False), ("6 5", "PARTIAL", 1, False), ("6 6", "PASS", 1, False), ("3 6", "PASS", 1, False)):
-            got, out = self.end(f"RCS='{rcs}'; {state}{wrote}; RESULT={result}; exit 0")
+                                       ("0 5", "PASS", 1, False), ("3 5", "PASS", 1, False), ("7 5", "PARTIAL", 1, False), ("0 6", "PASS", 1, False), ("3 6", "PASS", 1, False), ("0 8", "PASS", 1, False), ("3 8", "PASS", 1, False)):
+            got, out = self.end(f"RCS='{rcs}'; {state}{wrote}; RESULT={result}; read_late() {{ echo READ >>$WORK/slept; }}; exit 0")
             out = " ".join(out.split())
             self.assertEqual(got, end, (rcs, out))
-            self.assertEqual((says in out, waits in out, (self.t / "work" / "slept").read_text()), (True, True, "10\n") if wait else (False, False, ""), (rcs, out))
+            self.assertEqual((says in out, waits in out, (self.t / "work" / "slept").read_text()),
+                             (wait, wait, ("10\n" if wait else "") + ("READ\n" if rcs[-1] in "37" else "")), (rcs, out))
             self.assertEqual("Don't rely on this backup: the stick didn't say that it has all that was written to it (its words). Try again" in out, end == 1, (rcs, out))
             self.assertEqual((self.t / "work" / "store").read_text(), "flush /dev/sdb ask\nflush /dev/sdb all\n")
         # The stick's own error after YES: nothing is written to such a stick.
         got, out = self.end(f"RCS='5 0'; {state}{wrote}; RESULT=PASS; exit 0")
         self.assertEqual(got, 1)
-        self.assertIn("STOPPED: the stick reports an error of its own (its words).  Try again, and use another stick if it happens again.\nNothing was written", out)
+        self.assertIn("STOPPED: the stick reports an error of its own: its words.  Try again, and use another stick if it happens again.\nNothing was written", out)
+        self.assertIn("STOPPED: the stick doesn't answer as it should: its words.  Try again", self.end(f"RCS='6 0'; {state}{wrote}; RESULT=PASS; exit 0")[1])
+        # What was written last isn't on the stick after a reset, or not as it was.
+        for end, want in (("exit 0", "Don't rely on this backup: what was written last doesn't read back from the stick as it was. Try again"),
+                          ("REASON=x; exit 1", "Don't rely on this backup: x. And then what was written last doesn't read back")):
+            got, out = self.end(f"RCS='0 7'; {state}{wrote}; RESULT=PASS; read_late() {{ return 1; }}; {end}")
+            self.assertEqual(got, 1)
+            self.assertIn(want, " ".join(out.split()))
+        # The same unclear answer each time: without a terminal it stops before the first write,
+        # unless it is told not to; that very answer then counts as no such command, no other.
+        out = " ".join(self.end(f"RCS='8 0'; {state}{wrote}; RESULT=PASS; exit 0")[1].split())
+        self.assertIn("STOPPED: this stick can't confirm that it has saved everything: its words. Use another stick, or add --accept-unconfirmed: "
+                      "the backup is then still read back and checked. Nothing was written", out)
+        for rcs, unclear, end in ("8 8", None, 0), ("8 8", "its other words", 1), ("8 5", None, 1), ("8 6", None, 1), ("8 0", None, 0):
+            got, out = self.end(f"RCS='{rcs}'; ACCEPT=yes; {state}{wrote}; {f'UNCLEAR={chr(34)}{unclear}{chr(34)};' if unclear else ''} RESULT=PASS; read_late() {{ :; }}; exit 0")
+            out = " ".join(out.split())
+            self.assertIn("This stick can't confirm that it has saved everything: its words. The backup will still be read back and checked.", out)
+            self.assertEqual((got, says in out, "RESULT: PASS" in out), (end, (rcs, end) == ("8 8", 0), end == 0), (rcs, out))
         # A dry run writes nothing, and asks nothing.
         self.assertNotIn("waiting", self.end(f"RCS=3; {state}RESULT=DRY; exit 0")[1])
         # A failure after the mark: with such a stick nothing says that the backup is good.
-        out = " ".join(self.end(f"RCS='3 3'; {state}{wrote}; REASON=x; exit 1")[1].split())
+        out = " ".join(self.end(f"RCS='3 3'; {state}{wrote}; read_late() {{ :; }}; REASON=x; exit 1")[1].split())
         self.assertIn("RESULT: FAIL, after the backup was read back and marked as checked. What failed: x. Nothing was written to this PC's disks. " + says, out)
         self.assertNotIn("good", out)
         out = self.end(f"RCS='3 3'; {state}{wrote} SNAP_CHECKED=no REASON=x; exit 1")[1]
         self.assertNotIn("can't confirm", out)
         self.assertLess(TEXT.index("|| die \"YES wasn't typed\""), TEXT.index("\nask_flush\n"))
         self.assertLess(TEXT.index("\nask_flush\n"), TEXT.index("# ---- 5. The stick, first run only"))
+
+    def test_what_was_written_last_is_read_again(self):
+        b = self.t / "bk"
+        (b / "m" / "repo" / "snapshots").mkdir(parents=True)
+        for f in "m/repo/snapshots/old", "m/repo/packs":
+            (b / f).write_text("x")
+        make = f"BK={b} MDIR={b}/m P4=/dev/sdb4 STICK=sdb; : >$WORK/checked; sleep 0.1; echo a >$BK/restorable.json; echo b >$MDIR/run.log; echo c >$MDIR/repo/snapshots/new; late_files >$WORK/late.txt"
+        again = "blockdev() { echo \"blockdev $*\" >>$WORK/seen; }; mount() { echo \"mount $*\" >>$WORK/seen; %s; }; umount() { echo umount >>$WORK/seen; }; part_held() { return %d; }; release_store_mounts() { :; }; release_mnt() { :; }; sleep() { :; }; : >$WORK/seen; read_late; echo RC=$?"
+        self.assertIn("RC=0", self.go(f"{make}; " + again % (":", 1)).stdout)
+        late = (self.t / "work" / "late.txt").read_text()
+        self.assertEqual([x in late for x in ("restorable.json", "run.log", "snapshots/new", "snapshots/old", "packs")], [True] * 4 + [False])
+        self.assertEqual((self.t / "work" / "seen").read_text(), f"blockdev --flushbufs /dev/sdb\nmount -t btrfs -o ro,noatime /dev/sdb4 {b}\numount\n")
+        for lost in "echo z >$BK/restorable.json", "rm $MDIR/repo/snapshots/new", ": >$MDIR/run.log", "return 32":
+            self.assertIn("RC=1", self.go(f"{make}; " + again % (lost, 1)).stdout, lost)
+        # A program that holds the partition: that would read this PC's memory.
+        self.assertIn("RC=1", self.go(f"{make}; " + again % (":", 0)).stdout)
+        self.assertRegex(TEXT, r"(?s)\nfar_run check .*?\n: >\"\$WORK/checked\".*?FIRST_ID=.*?tag --add .*?tag --remove bko-unchecked")
+        self.assertRegex(function(TEXT, "finish"), r"(?s)LOG=/dev/null\n.*! kept \|\| late_files >\"\$WORK/late.txt\".*?\n *why=\$\(btrfs filesystem sync")
 
     def test_the_first_write_counts_as_one(self):
         # BACKOTTER mounted to write to it: no "Nothing was written" from there on.
@@ -623,7 +659,8 @@ whole "${EXCL[@]}"; confirm_screen | to_screen""").replace("what is in ", ""))
         """What is on a screen of ROWS lines when YES is asked."""
         return "\n".join(out[:out.index("Type YES")].split("\n")[-rows:])
 
-    ASK = between("\nshow_confirm\n", '[[ ${#EXCL[@]} -eq 0 ]] || say "LEAVING')
+    # (The stick there is none: its flush is asked for elsewhere.)
+    ASK = "ask_flush() { :; }\n" + between("\nshow_confirm\n", '[[ ${#EXCL[@]} -eq 0 ]] || say "LEAVING')
 
     def test_a_long_confirm_screen(self):
         out = self.tty("trap finish EXIT\n" + self.ASK + "\necho WENT ON", state=self.SIX, keys=[("Type YES to start: ", "YES\n")])
@@ -690,6 +727,15 @@ whole "${EXCL[@]}"; confirm_screen | to_screen""").replace("what is in ", ""))
             self.assertIn("ECHO: echo", out)
         self.assertIn("echo_on\n", function(TEXT, "stopped"))
         self.assertIn("""trap 'echo_on; die "interrupted during: $STEP"' INT TERM HUP QUIT\ntrap '' TSTP""", (SCRIPT.parent / "bko-stick-restore").read_text())
+
+    def test_a_stick_that_gives_no_clear_answer(self):
+        # Asked before the first write; keys typed ahead aren't the answer.
+        ask = "STOREPY=store; store() { echo words >&3; echo WORDS; return 8; }; STICK=sdb WROTE=no; trap finish EXIT; ask_flush; RESULT=DRY; echo WENT ON $UNCLEAR"
+        for ahead, key, on in ("y\n", "\n", False), ("n\n", "y\n", True), ("", "no\n", False):
+            out = self.tty(ask, typed=ahead, keys=[("Enter: stop: ", key)])
+            self.assertIn("words\n", out, "what it waits for is on the screen")
+            self.assertIn("This stick can't confirm that it has saved everything: WORDS.  The backup will\nstill be read back and checked.\nGo on?  y: go on   Enter: stop: ", out)
+            self.assertEqual(("WENT ON WORDS" in out, "STOPPED: you chose to stop" in out), (on, not on), out)
 
     def test_keys_typed_ahead_answer_no_question(self):
         # The restore's ERASE, its menus and its y/Enter questions too.
@@ -979,10 +1025,10 @@ reopen; echo "AFTER $LOG $ON_STICK" """)
         state = f"""BK={b} LOG={b}/run.log STICK=sdb MARK=mark ON_STICK=yes WROTE=yes STORING=yes; trap finish EXIT; SYSFS={self.t}/sys; mkdir -p $SYSFS/class/block/sdb
 umount() {{ :; }}; mount() {{ :; }}; btrfs() {{ :; }}; json_get() {{ echo x; }}; STOREPY=store; sleep() {{ echo "SLEPT $*"; }}
 """
-        for rc in 0, 3, 4, 5, 6:
+        for rc in 0, 3, 4, 7, 5, 6, 8:
             r = self.go(f"{state}store() {{ echo words; return {rc}; }}; reopen; echo WENT ON")
-            self.assertEqual(("WENT ON" in r.stdout, "SLEPT 10" in r.stdout), (rc < 5, rc == 3), (rc, r.stdout))
-            if rc > 4:
+            self.assertEqual(("WENT ON" in r.stdout, "SLEPT 10" in r.stdout), (rc in (0, 3, 4, 7), rc == 3), (rc, r.stdout))
+            if rc in (5, 6, 8):
                 self.assertIn("RESULT: FAIL.  Don't rely on this backup: the stick didn't say that it has all that was written to it (words).  Try again, and use another stick", r.stdout)
         r = self.go(f"{state}btrfs() {{ return 1; }}; store() {{ :; }}; reopen; echo WENT ON")
         self.assertNotIn("WENT ON", r.stdout)

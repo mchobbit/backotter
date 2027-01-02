@@ -258,40 +258,56 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
   stick that is gone; after an error: "Try again, and use another stick if it
   happens again".
 - **How the stick is asked.**  Three times the stick gets the SCSI command to
-  write out its own memory (SYNCHRONIZE CACHE; `bko-store flush`): after YES;
-  after the saving, once partition 4 is unmounted and before the check reads it
-  back; and at the end.  Linux itself sends that only to a disk that says it has
-  such a memory, and many sticks say nothing.  Its answer:
-  - Done: the run goes on.
-  - **No such command** (ILLEGAL REQUEST, code 20h or 24h, and nothing else): the
-    run waits 10 seconds by itself before the check and at the end.  The result,
-    still PASS, has the line "This stick can't confirm that it has everything.
-    This run waited 10 seconds for it at the end."  If such a stick says it has a
-    memory, Linux would fail each flush of a filesystem on it with an I/O error,
-    so `bko-store flush` also turns those off (`queue/write_cache`), until the
-    stick is unplugged.
-  - **What passes** (it was reset, it is busy or not ready, the command was
-    aborted, an error on the bus): it is asked again, five times in all, a second
-    apart.  No good answer then is a FAIL, but not after YES: nothing is written
-    yet, and it is asked again later.
-  - **Its own error** (medium, hardware, or any error of an earlier write): a
-    FAIL at once.  It isn't asked again, as a stick says that only once, and its
-    next answer could be good with the data lost.  After YES the run stops, and
-    nothing is written.
+  write out its own memory (SYNCHRONIZE CACHE; `bko-store flush`): after YES,
+  before the first write; after the saving, once partition 4 is unmounted and
+  before the check reads it back; and at the end.  Linux itself sends that only
+  to a disk that says it has such a memory, and many sticks say nothing.  Its
+  answer:
+  - **Done**: the run goes on.
+  - **No such command** (any ILLEGAL REQUEST, but not one of an earlier
+    command): the run waits 10 seconds by itself before the check and at the
+    end.  The result, still PASS, has the line "This stick can't confirm that it
+    has everything.  This run waited 10 seconds for it at the end."
+  - **No clear answer**: it was reset, it is busy or not ready, the command was
+    aborted, an error on the bus, no answer in time, or a refusal with no reason
+    given.  (usb-storage makes that last one host error 7 with a hardware error
+    of its own.)  The stick is asked again, five times in all, a second apart.
+    - After YES: the same answer each time may be a good stick's that hasn't the
+      command.  The run says "This stick can't confirm that it has saved
+      everything" with the answer, and asks whether to go on; Enter stops.
+      Without a terminal it stops, unless it has `--accept-unconfirmed`.  Where
+      it goes on, that very answer counts as "no such command" from then on, and
+      no other.  Answers that differ stop the run.
+    - Later: a FAIL.
+  - **The stick's own error** (medium, hardware, or any error of an earlier
+    command): the run stops at once, with a FAIL if it wrote something.  The
+    stick isn't asked again, as it says that only once, and its next answer could
+    be good with the data lost.
 
-  An SD card in a card slot takes no SCSI commands: the kernel flushes it.
+  An answer may take a while.  After YES the run asks for about 2 minutes at
+  most, later for about 5; after 3 seconds the screen says what it waits for.
+
+  A stick that says it has a memory and refuses the command would make each flush
+  of a filesystem on it an I/O error.  So `bko-store flush` tells the kernel to
+  send it none (`queue/write_cache`), until the stick is unplugged.  An SD card in
+  a card slot takes no SCSI commands: the kernel flushes it.
 - **What is guaranteed.**
   - Where the stick has that command, a backup is marked as checked only after
-    the stick said that it has all of it, and all of it was then read back.  The README, `backups.txt`,
-    `restorable.json` and the PASS in the log on the stick come after that mark.
+    the stick said that it has all of it, and all of it was then read back.  The
+    README, `backups.txt`, `restorable.json` and the PASS in the log on the stick
+    come after that mark.
   - PASS and PARTIAL on the screen say also that the stick then confirmed the
-    mark and the rest.  If that last confirmation fails, the screen says FAIL
-    and the exit status is 1.  The mark and the log's PASS may be on the stick
-    all the same.  They are then true of the backup itself, which was confirmed
-    and read back before; what was written after it isn't confirmed.
-  - Of a stick without the command, or an SD card in a slot, the run has only
-    what the kernel reports and the read-back.  A read-back may come from the
-    stick's own memory.
+    mark and the rest.  Where it didn't say so at the first try, or can't, what
+    was written since the check (the mark, `restorable.json`, the README, the
+    log) is read back from the stick as well, and must be the same: a stick that
+    was reset may have lost it, and say "done" all the same.
+  - If that last confirmation fails, the screen says FAIL and the exit status is
+    1.  The mark and the log's PASS may be on the stick all the same.  They are
+    then true of the backup itself, which was confirmed and read back before;
+    what was written after it isn't confirmed.
+  - Of a stick without the command, one whose unclear answer the person agreed
+    to, or an SD card in a slot, the run has only what the kernel reports and
+    what it reads back.  That may come from the stick's own memory.
   - Nothing can say what a stick doesn't report, or what it loses later.
 - After a run the whole log is also in RAM, in
   `/run/backotter/stick-backup/<stamp>/run.log`.

@@ -919,7 +919,6 @@ esac
 
     def test_flush(self):
         import errno
-        from unittest import mock
         M, d = store, self.t / "disk"
         d.write_bytes(b"x")
         wc = self.t / "sys" / "class" / "block" / "disk" / "queue" / "write_cache"
@@ -929,36 +928,44 @@ esac
             wc.write_text(cache)
             a = list(answers)
 
-            def one(fd):
+            def one(fd, seconds):
                 x = a.pop(0)
                 if isinstance(x, OSError):
                     raise x
                 return x
-            with mock.patch.object(M, "sync_cache", one), mock.patch.object(M.time, "sleep"), \
-                    mock.patch.object(M.flush_disk, "__defaults__", (lambda s: None,)):
+            real = M.flush_disk
+            with mock.patch.object(M, "sync_cache", one), \
+                    mock.patch.object(M, "flush_disk", lambda fd, *v: real(fd, *v, wait=lambda s: None)):
                 rc = M.flush(str(d), what, str(self.t / "sys"))[0]
             return rc, wc.read_text().strip(), len(a)
-        def a(key=None, asc=0, status=2, host=0, deferred=False):
-            return status, host, key, asc, deferred
+
+        def a(key=None, code=0, status=2, host=0, deferred=False):
+            return status, host, key, code, deferred
         ok = a(status=0)
-        self.assertEqual(go(ok), (0, "write back", 0))
-        self.assertEqual(go(a(1)), (0, "write back", 0), "recovered")
-        # It hasn't the command: the kernel stops sending it.
-        for asc in 0x20, 0x24:
-            self.assertEqual(go(a(5, asc))[0::2], (3, 0))
-            self.assertTrue(go(a(5, asc), what="all")[1].startswith("write through"))
-        self.assertEqual(go(a(5, 0x20), cache="write through\n"), (3, "write through", 0))
+        for good in ok, a(0, 0x1d, status=0), a(1, status=0), a(1):
+            self.assertEqual(go(good), (0, "write back", 0), good)
+        # It hasn't the command, whatever the code or none: the kernel stops sending it.
+        for code in 0x2000, 0x2400, 0, 0x2500, 0x2600, None:
+            self.assertEqual(go(a(5, code))[0::2], (3, 0))
+            self.assertTrue(go(a(5, code), what="all")[1].startswith("write through"))
+        self.assertEqual(go(a(5, 0x2000), cache="write through\n"), (3, "write through", 0))
         # No SCSI disk.
         self.assertEqual(go(OSError(errno.ENOTTY, "x"))[0], 4)
-        # What passes is asked again, five times in all: busy, reset, not ready, aborted, the bus.
-        self.assertEqual(go(a(status=8), a(6, 0x29), a(2, 4), a(11), ok)[0::2], (0, 0))
-        self.assertEqual(go(a(status=0, host=8), a(0), ok)[0::2], (0, 0))
-        for passing in a(6, 0x29), a(11), a(status=0, host=3), a(2, 4), a(status=8), a(0):
-            self.assertEqual(go(*[passing] * 6)[0::2], (6, 1), passing)
-        # The disk's own error, or one of an earlier write, counts at once, whatever it would say next.
-        for bad in (a(3, 0x0c), a(4), a(7), a(5, 0x21), a(5, 0x20, deferred=True), a(3, deferred=True), a(11, deferred=True), a(6, deferred=True)):
+        # What passes is asked again, five times in all; done then, but not at the first try.
+        made_up, cut = a(4, 0, status=0, host=7), a(4, None, status=0, host=7)
+        self.assertEqual(go(a(status=8), a(6, 0x2900), a(2, 0x0401), a(11), ok)[0::2], (7, 0))
+        for passing in a(6, 0x2900), a(11), a(status=0, host=3), a(2, 0x0401), a(status=8), a(0), a(None), made_up, cut, a(0, deferred=True), a(6, 0x2900, status=0):
+            self.assertEqual(go(passing, ok)[0::2], (7, 0), passing)
+            # The same each time, or not.
+            self.assertEqual(go(*[passing] * 6)[0::2], (8, 1), passing)
+            self.assertEqual(go(*[passing] * 4, a(2, 0x3a00), ok)[0::2], (6, 1), passing)
+        self.assertTrue(go(*[made_up] * 5)[1].startswith("write through"))
+        # The disk's own error, or one of an earlier command, counts at once, whatever it would say
+        # next, and whatever the status or the host's error beside it.
+        for bad in (a(3, 0x0c00), a(4), a(4, 0x4400), a(7), a(5, 0x2000, deferred=True), a(3, deferred=True), a(11, deferred=True), a(6, deferred=True),
+                    a(3, 0x0c00, status=0), a(4, 0x4400, status=0), a(3, 0, status=0, host=7), a(4, 0x4400, status=0, host=7), a(4, 0, status=0, host=7, deferred=True)):
             self.assertEqual(go(bad, ok)[0::2], (5, 1), bad)
-            self.assertEqual(go(a(6, 0x29), bad, ok)[0::2], (5, 1), bad)
+            self.assertEqual(go(a(6, 0x2900), bad, ok)[0::2], (5, 1), bad)
         self.assertEqual(go(OSError(errno.ENODEV, "gone"))[0], 6)
         r = subprocess.run([sys.executable, str(STOREPY), "flush", str(self.t / "none"), "all"], capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout), (6, "No such file or directory\n"))
@@ -966,19 +973,46 @@ esac
             with self.assertRaises(OSError):
                 go(ok, what="all")
 
+    def test_a_stick_that_hangs(self):
+        # ask: about 2 minutes at most, whatever the kernel adds to each try; the screen says so.
+        now, seconds = [0.0], []
+
+        def hangs(fd, s):
+            seconds.append(s)
+            now[0] += s + 15
+            return 0, 3, None, None, False
+
+        def wait(s):
+            now[0] += s
+        real, slow = store.flush_disk, mock.Mock()
+        with mock.patch.object(store, "sync_cache", hangs), mock.patch.object(store.threading, "Timer", slow), \
+                mock.patch.object(store, "flush_disk", lambda fd, *v: real(fd, *v, wait=wait, clock=lambda: now[0])):
+            (self.t / "d").write_bytes(b"")
+            for what, most, words in ("ask", 130, b"up to 2 minutes"), ("all", 300, b"up to 5 minutes"):
+                now[0] = 0.0
+                r, w = os.pipe()
+                with mock.patch.object(store.os, "dup", lambda fd: w if fd == 3 else None):
+                    rc, why = store.flush(str(self.t / "d"), what, str(self.t / "sys"))
+                self.assertEqual((rc, why.split("\n")[0]), (8, "no answer in time (status 0, host 3, sense none)"))
+                self.assertLessEqual(now[0], most)
+                self.assertEqual(slow.call_args[0][0], 3)
+                slow.call_args[0][1]()
+                os.close(w)
+                with os.fdopen(r, "rb") as f:
+                    self.assertIn(words, f.read())
+
     def test_what_a_flushs_answer_says(self):
-        # The sense data, fixed and descriptor format, of this command and of an earlier one.
+        # The sense data, fixed and descriptor format, whole and cut off, of this command and of an earlier one.
         import ctypes
-        from unittest import mock
         fixed = bytes([0x70, 0, 5, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0])
-        for sense, want in ((fixed, (5, 0x20, False)), (b"\xf1\0\3" + fixed[3:12] + b"\x0c", (3, 0x0c, True)),
-                            (b"\x72\5\x24\0", (5, 0x24, False)), (b"\x73\4\1", (4, 1, True)), (b"", (None, None, False))):
+        for sense, want in ((fixed, (5, 0x2000, False)), (b"\xf1\0\3" + fixed[3:12] + b"\x0c\1", (3, 0x0c01, True)), (fixed[:8], (5, None, False)),
+                            (b"\x72\5\x24\0", (5, 0x2400, False)), (b"\x73\4\1\2", (4, 0x0102, True)), (b"\x72\5", (5, None, False)), (b"", (None, None, False))):
             def ioctl(fd, what, h):
-                self.assertEqual(ctypes.string_at(h.cmdp, 10), b"\x35" + bytes(9))
+                self.assertEqual((ctypes.string_at(h.cmdp, 10), h.timeout), (b"\x35" + bytes(9), 20000))
                 ctypes.memmove(h.sbp, sense, len(sense))
                 h.status, h.sb_len_wr = 2, len(sense)
             with mock.patch.object(store.fcntl, "ioctl", ioctl):
-                self.assertEqual(store.sync_cache(0), (2, 0) + want)
+                self.assertEqual(store.sync_cache(0, 20), (2, 0) + want)
 
 
 class Scripts(unittest.TestCase):

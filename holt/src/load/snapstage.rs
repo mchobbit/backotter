@@ -24,14 +24,16 @@ pub(crate) const PRINT_LIST: &str = r#"mount -n -t btrfs -o ro,subvolid=5,noatim
 f=/run/.bko-holt-state
 if [ -L "$f" ]; then echo; elif [ -f "$f" ]; then cat "$f"; elif [ -e "$f" ]; then echo; fi"#;
 
-fn list_on(dev: &str, sys: &Sys) -> Result<Option<List>, String> {
+/// The list on DEV; else why it can't be read, and whether there is one.
+fn list_on(dev: &str, sys: &Sys) -> Result<Option<List>, (String, bool)> {
     let said = sys.run_code("unshare", &["-m", "sh", "-c", PRINT_LIST, "sh", dev]);
     match said {
         Some((text, 0)) if text.is_empty() => Ok(None),
-        Some((text, 0)) => List::parse(&text)
-            .map(Some)
-            .ok_or_else(|| format!("{dev}: what is in {} can't be read", super::state::NAME)),
-        _ => Err(format!("{dev}: it can't be mounted to look")),
+        Some((text, 0)) => List::parse(&text).map(Some).ok_or_else(|| {
+            let why = format!("{dev}: what is in {} can't be read", super::state::NAME);
+            (why, true)
+        }),
+        _ => Err((format!("{dev}: it can't be mounted to look"), false)),
     }
 }
 
@@ -54,10 +56,12 @@ pub(crate) struct Seen {
     pub unseen: Option<String>,
     /// The backup that a list there is of, where that is another one.
     pub other: Option<String>,
-    /// What a btrfs of them is in isn't open.
-    is_closed: bool,
-    /// A list couldn't be read for another reason than that.
-    is_odd: bool,
+    /// What a btrfs of them is in isn't open, or isn't there.
+    pub is_closed: bool,
+    /// One of them is there, and can't be looked into.
+    pub is_unread: bool,
+    /// A list is there, of whatever backup, readable or not.
+    pub has_list: bool,
     /// Why it isn't known whether it is another one.
     unsure: Option<String>,
 }
@@ -93,7 +97,7 @@ impl Seen {
                 true => format!("the btrfs {fs} isn't there, or not open"),
                 false => "not root, so this can't be seen".into(),
             };
-            let node = nodes.next().ok_or_else(closed);
+            let node = nodes.next().ok_or_else(|| (closed(), false));
             if node.is_err() && had_none && sys.privileged {
                 continue;
             }
@@ -101,18 +105,21 @@ impl Seen {
                 .filesystems
                 .iter()
                 .filter(|x| x.2.as_deref() == Some(fs));
+            let is_gone = node.is_err();
             let is_closed =
-                node.is_err() && its.any(|x| !sys.exists(&crate::other::node_path(sys, &x.0)));
+                is_gone && its.any(|x| !sys.exists(&crate::other::node_path(sys, &x.0)));
             let list = match node.and_then(|(node, ..)| list_on(node, sys)) {
                 Ok(Some(list)) => list,
                 Ok(None) => continue,
-                Err(why) => {
+                Err((why, is_list)) => {
                     out.is_closed |= is_closed;
-                    out.is_odd |= !is_closed;
+                    out.is_unread |= !is_gone;
+                    out.has_list |= is_list;
                     out.unseen = Some(why);
                     continue;
                 }
             };
+            out.has_list = true;
             // (Without --repo, OPTS name no backup: `status::other_onto`.)
             let is_same = match &opts.repo {
                 Some(_) => snapid::same(&list.backup, opts, sys),
@@ -162,30 +169,54 @@ impl Seen {
         !self.is_listed && self.unseen.is_none()
     }
 
-    /// Whether nothing there tells of a restore, and only as what it is in is closed.
-    pub fn is_only_closed(&self) -> bool {
-        self.is_closed && !self.is_listed && !self.is_odd
+    /// Whether the lists were all read, are of the backup asked for, and don't say that
+    /// the system is complete.
+    pub fn is_unsaid(&self) -> bool {
+        self.is_listed() && !self.may_be_used && self.unseen.is_none()
+    }
+
+    /// What the lists say is older than what this session's load made there.
+    pub fn forget(&mut self) {
+        self.is_due = false;
+        self.is_booted = false;
     }
 
     /// Why a restore or a boot stage could go over a system that is complete, and in use
     /// since.
     pub fn doubt(&self) -> Option<String> {
         if let Some(of) = &self.other {
-            let of = status::short_snapshot(of);
-            return Some(format!(
-                "the restore on these disks is of another backup ({of}), and isn't finished"
-            ));
+            return Some(Self::of_another(of));
         }
-        let why = self.unseen.as_ref()?;
-        Some(format!(
-            "whether the system there is complete, and in use since, can't be seen: {why}"
-        ))
+        self.unseen.as_ref().map(|why| Self::cant_tell(why))
+    }
+
+    /// That the restore there is of OF, another backup than the one asked for.
+    pub fn of_another(of: &str) -> String {
+        let of = status::short_snapshot(of);
+        format!("the restore on these disks is of another backup ({of}), and isn't finished")
+    }
+
+    fn cant_tell(why: &str) -> String {
+        format!("whether the system there is complete, and in use since, can't be seen: {why}")
+    }
+
+    /// Why that can't be told from lists that don't say it (`is_unsaid`): boot's start
+    /// takes the word out, and only the snapshots stage writes it.  `IS_BOOT_CUT`: this
+    /// session's boot stage did so and didn't end.
+    pub fn unsaid(is_boot_cut: bool) -> String {
+        Self::cant_tell(if is_boot_cut {
+            "this session's boot stage began on it, and didn't end"
+        } else {
+            "the list of snapshots still to be made doesn't say that it is, as after a copy that was cut short, or after a boot stage with a restart before the snapshots stage"
+        })
     }
 
     /// The same where all was looked into and there is no list: load deletes them once all
     /// snapshots are made.
     pub fn no_list(&self) -> String {
-        "whether the system there is complete, and in use since, can't be seen: no list of snapshots still to be made is there, as after a restore that ended, or before a copy began".into()
+        Self::cant_tell(
+            "no list of snapshots still to be made is there, as after a restore that ended, or before a copy began",
+        )
     }
 
     /// What to say while the system is complete and not all its snapshots are made.

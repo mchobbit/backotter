@@ -276,9 +276,10 @@ fn erase_given_to_status_changes_nothing() {
     r.t.file(MOUNTINFO, MOUNTS);
     files(&r);
     assert_eq!(stage(&r, &more), "snapshots");
-    // Where the list says that the system isn't complete, all is as it was.
+    // Where the list doesn't say so, the boot stage may have ended all the same.
     r.has("/dev/vdb3", Some(&list("1a2b3c4d", false, &[])));
-    assert_eq!(stage(&r, &more), "partition");
+    let (said, text, _) = next(&r, &more);
+    assert!(said == "restore" && text.contains(CAREFUL), "{text}");
 }
 
 /// A disk that is blank, or has only its partitions, or whose first restore stopped before
@@ -345,16 +346,21 @@ fn after_a_restart_by_the_list() {
             assert!(said == "snapshots" && !text.contains(CAREFUL), "{text}");
         }
     }
-    let text = list("1a2b3c4d", false, &["@s/1"]);
-    let (said, text, _) = of(Some(&text), MOUNTS, &REPO);
-    assert!(
-        said == "restore"
-            && !text.contains(CAREFUL)
-            && text.contains("--only restore copies what is missing"),
-        "{text}"
-    );
-    let text = list("1a2b3c4d", false, &["@s/1"]);
-    assert_eq!(of(Some(&text), MOUNTS, &[]).0, "boot");
+    // A list says the same of a copy that was cut short and of a boot stage that ended
+    // just before the restart.  Go on is offered all the same.
+    let unsaid = list("1a2b3c4d", false, &["@s/1"]);
+    for (more, want) in [(&REPO[..], "restore"), (&[], "boot")] {
+        let (said, text, v) = of(Some(&unsaid), MOUNTS, more);
+        assert_eq!(said, want, "{text}");
+        for x in [
+            CAREFUL,
+            "a copy that was cut short",
+            "leave the restore out: --only boot",
+        ] {
+            assert!(text.contains(x), "{x}: {text}");
+        }
+        assert!(goes_on(&v).contains("restore"), "{}", v.compact());
+    }
 }
 
 /// RULE 2.  The list can't be read, or is another backup's: status says that the system
@@ -542,9 +548,10 @@ fn a_closed_container_beside_it_after_a_restart() {
         said == "close" && text.contains(KEPT) && text.contains("/dev/vdb1"),
         "{text}"
     );
-    // Where the list says that it isn't complete, it is as it was.
+    // So where the list doesn't say that it is complete, which it may be all the same.
     r.has("/dev/vdb3", Some(&list("1a2b3c4d", false, &[])));
-    assert_eq!(stage(&r, &REPO), "partition");
+    let (said, text, _) = next(&r, &REPO);
+    assert!(said == "close" && text.contains(KEPT), "{text}");
 }
 
 /// Two btrfs's after a restart: their lists differ, or one is gone as close was killed.
@@ -561,7 +568,7 @@ fn two_lists() {
     for (one, two, want, is_doubt) in [
         (of(true), of(true), ["snapshots"; 2], false),
         (of(true), String::new(), ["snapshots"; 2], false),
-        (of(false), of(false), ["restore", "boot"], false),
+        (of(false), of(false), ["restore", "boot"], true),
         (of(true), of(false), ["restore", "boot"], true),
         (of(false), of(true), ["restore", "boot"], true),
     ] {
@@ -575,18 +582,17 @@ fn two_lists() {
             let (said, text, _) = next(&r, more);
             assert_eq!(said, want, "{text}");
             assert_eq!(text.contains(CAREFUL), is_doubt, "{text}");
-            assert_eq!(text.contains("some don't"), is_doubt, "{text}");
+            assert_eq!(
+                text.contains("some don't"),
+                is_doubt && one != two,
+                "{text}"
+            );
         }
-        // Where they differ and something is gone, one of them speaks for a system.
+        // Something is gone: whatever they say, the system may be complete.
         r.t.file(MOUNTINFO, "");
         let boot = std::fs::read(r.t.p("/dev/vdb1")).unwrap();
         gone(&r, "/dev/vdb1");
-        let want = if one == two && one == of(false) {
-            "format"
-        } else {
-            "close"
-        };
-        assert_eq!(stage(&r, &REPO), want);
+        assert_eq!(stage(&r, &REPO), "close");
         r.t.file("/dev/vdb1", boot);
     }
 }
@@ -725,6 +731,65 @@ fn nothing_that_erases_what_boot_ran_on() {
     // Not where this session's own copy was cut off before: nothing there is complete.
     r.t.file(&status::restore_started_marker(), mark_of(&r));
     assert_eq!(stage(&r, &REPO), "format");
+}
+
+/// RULE 1 where this session restored a system, and a newer backup of it is asked for,
+/// which has a layout of its own: none of the marks is that layout's.
+#[test]
+fn a_newer_backups_layout_in_the_same_session() {
+    let mut r = sweep_tests::restored_here();
+    r.lay.v.put("generated", "2027-01-02T00:00:00Z");
+    r.lay = Layout::from_json(r.lay.v.clone()).unwrap();
+    let more = [&REPO[..5], &["99999999"]].concat();
+    for (node, want) in [
+        (None, "restore"),
+        (Some("/dev/vdb1"), "close"),
+        (Some("/dev/vdb3"), "close"),
+    ] {
+        if let Some(node) = node {
+            gone(&r, node);
+        }
+        let (said, text, _) = next(&r, &more);
+        assert!(said == want && text.contains(CAREFUL), "{node:?}: {text}");
+    }
+}
+
+/// This session made the partitions and what is on them anew, and what was there before
+/// shows again: a list there that says the system is complete says it of an older one.
+#[test]
+fn a_list_from_before_the_partition_stage() {
+    let r = sweep_tests::assembled_over();
+    let (said, text, _) = next(&r, &REPO);
+    assert!(
+        said == "format" && !text.contains(KEPT) && !text.contains(CAREFUL),
+        "{text}"
+    );
+}
+
+/// A partition stage that failed before it changed anything, over a system of an earlier
+/// session's; then the open stage takes the disk, and records it.
+#[test]
+fn a_partition_stage_that_changed_nothing() {
+    let mut r = Restore::new("next-not-begun", chain());
+    r.lay = known(chain());
+    r.restart();
+    r.fails = &["/dev/vdb"];
+    let code = r.load(&["--only", "partition", "--erase", "/dev/vdb"]).0;
+    assert_ne!(code, EXIT_OK);
+    r.fails = &[];
+    for opens in [false, true] {
+        if opens {
+            assert_eq!(r.load(&["--only", "open"]).0, EXIT_OK);
+        }
+        for booted in [true, false] {
+            r.has("/dev/vdb3", Some(&list("1a2b3c4d", booted, &["@s/1"])));
+            r.t.file(MOUNTINFO, MOUNTS);
+            files(&r);
+            let (said, text, _) = next(&r, &REPO);
+            assert!(said == "close" && text.contains(KEPT), "{opens}: {text}");
+            r.t.file(MOUNTINFO, "");
+        }
+    }
 }
 
 /// RULE 1 there with two btrfs's, where the one that is gone is one of them: the list on

@@ -1441,7 +1441,21 @@ pub(crate) fn read_as<'a>(
     let is_live = has_booted && restore_complete(layout, &mapping, &system, opts, sys);
     let had_none = has_booted && sys.read(&boot_marker()).as_deref() == Some(NO_LIST);
     let is_done = snapshots_done(layout, &mapping, &system, opts, sys);
-    let snapshots = Seen::of(&built, &made, (is_done, is_live, had_none), opts, sys);
+    let mut snapshots = Seen::of(&built, &made, (is_done, is_live, had_none), opts, sys);
+    let wrote = |(src, tgt): &(String, String)| {
+        let disks = layout.disk(src).zip(system.disk(tgt));
+        // (The open stage writes a record too, also after a partition stage that failed.)
+        disks.is_some_and(|(d, t)| {
+            target::load_wrote(layout, d, t, sys) && !partition_unfinished_on(layout, src, t, sys)
+        })
+    };
+    let is_partitioned = mapping.pairs.iter().all(wrote);
+    let is_remade = { snapshots.as_ref() }.is_some_and(|seen| {
+        anew::is_remade(seen, is_partitioned, layout, &mapping, &system, &built, sys)
+    });
+    if let Some(seen) = snapshots.as_mut().filter(|_| is_remade) {
+        seen.forget();
+    }
     if let Some(seen) = &snapshots {
         missing = seen.missing(missing);
     }
@@ -1465,7 +1479,11 @@ pub(crate) fn read_as<'a>(
     .then(|| {
         let why = "opened here, with no record that its copy ended";
         // (A copy over a system in use isn't advised.)
-        let of = |s: &Seen| s.doubt().or_else(|| s.has_none().then(|| s.no_list()));
+        let of = |s: &Seen| {
+            let none = || s.has_none().then(|| s.no_list());
+            let unsaid = || s.is_unsaid().then(|| Seen::unsaid(false));
+            s.doubt().or_else(none).or_else(unsaid)
+        };
         if let Some(doubt) = snapshots.as_ref().and_then(of) {
             let st = if opts.repo.is_some() {
                 State::Partly
@@ -1706,7 +1724,7 @@ pub(crate) fn read_as<'a>(
         for p in &d.parts {
             is_any |= check_raw(&p.name, commands::part_node(layout, d, tgt, p.number));
         }
-        made_on.extend(is_any.then_some((d, tgt)));
+        made_on.extend(is_any.then_some(src));
     }
     // An array that can do without a member: so does the open stage.  Said all
     // the same, as nothing else tells that the array lacks it.
@@ -1787,22 +1805,44 @@ pub(crate) fn read_as<'a>(
         .into_iter()
         .filter(|s| unfinished_here(*s, layout, &mapping, sys))
         .collect();
-    let is_this_ones = copy_marked(&restore_started_marker(), layout, &mapping, sys);
+    let is_earlier = is_earlier(layout, &mapping, &system, sys) && !is_remade;
     let by_hand = anew::left(&mapping, &system, sys).booted;
+    let mark = restore_mark_text(layout, &mapping);
+    let is_marked = |path: String| sys.read(&path).is_some_and(|t| t == mark);
+    let is_boot_cut = !has_booted && is_earlier && is_marked(boot_started_marker());
+    // This session's restore of another backup, and its boot stage, ended.
+    let other = other_snapshot(&mapping, &system, opts, sys).filter(|_| {
+        has_booted
+            && copy_marked(&restore_done_marker(), layout, &mapping, sys)
+            && !is_marked(snapshots_done_marker())
+    });
     let target = |tgt: &str| system.disk(tgt).filter(|t| target::is_erased(opts, t, sys));
-    let may_be_source = !made_on.is_empty()
-        && made_on.iter().all(|(d, tgt)| {
-            target(tgt.as_str()).is_some_and(|t| {
-                !target::other_disk(d, &t.b) && !target::load_wrote(layout, d, t, sys)
-            })
+    // (Where a btrfs of the snapshots belongs, its disk may have lost all of it.)
+    let late = { built.filesystems.iter() }.filter(|(_, _, uuid)| {
+        let uuid = uuid.as_deref().unwrap_or_default();
+        { built.late.iter() }.any(|l| l.fs.eq_ignore_ascii_case(uuid))
+    });
+    let late_on: Vec<_> = late
+        .map(|(node, ..)| anew::disks_of(&built, node))
+        .collect();
+    let is_late_on = |src: &String| late_on.iter().any(|on| on.is_empty() || on.contains(src));
+    let may_be_source = mapping.pairs.iter().all(|(src, tgt)| {
+        let is_any = made_on.contains(&src) || is_late_on(src);
+        let disks = layout.disk(src).zip(target(tgt));
+        let is_it = disks.is_some_and(|(d, t)| {
+            !target::other_disk(d, &t.b) && !target::load_wrote(layout, d, t, sys)
         });
+        !is_any || is_it
+    });
     let found = Found::of(&Facts {
         seen: snapshots.as_ref(),
         is_root: sys.privileged,
         is_any_made: !made_on.is_empty(),
-        is_earlier: is_earlier(layout, &mapping, &system, sys),
+        is_earlier,
+        other: other.map(|(snap, _)| snap),
         has_booted,
-        has_booted_alone: has_booted && !by_hand && !is_this_ones,
+        has_booted_alone: has_booted && !by_hand && is_earlier,
+        is_boot_cut,
         has_files: tree_up.then_some(restored),
         may_be_source,
     });
@@ -2154,7 +2194,9 @@ fn doubt_shown(r: &Reading<'_>, marks: &Marks, next: Option<Stage>) -> Option<St
     const GOES_OVER: &str = "a restore or a boot stage over it undoes what was changed there since";
     let (why, does) = match &r.found {
         _ if marks.finished => return None,
-        Found::MayBe(why) => (why, GOES_OVER),
+        Found::Other(why) | Found::MayBe(why) | Found::Unsaid(why) | Found::BootCut(why) => {
+            (why, GOES_OVER)
+        }
         Found::MayBeSource(why) if next == Some(Stage::Partition) => {
             (why, "the partition stage erases it")
         }
@@ -2185,7 +2227,16 @@ fn doubt_text(r: &Reading<'_>, doubt: &str, next: Option<Stage>, sys: &Sys) -> S
     } else {
         "then --through close"
     };
+    if matches!(r.found, Found::Other(_)) && next != Some(Stage::Close) {
+        return format!(
+            "Careful: {doubt}.  To go on with that one, name it with --snapshot.  Only if nothing there is needed, restore the one you asked for: --only partition with --erase, then --through close"
+        );
+    }
     let (ended, over) = match (&r.found, next) {
+        (Found::Unsaid(_) | Found::BootCut(_), _) => (
+            "  If all files are there, leave the restore out: --only boot, --only snapshots with --repo, then --only close.",
+            "go on with a copy that was cut short, or to restore over it all the same",
+        ),
         (Found::MayBeEnded(_), None) => (
             "  If the restore had ended, nothing is left to do.",
             "go on with a copy that was cut short, or to restore over it all the same",
@@ -2196,10 +2247,15 @@ fn doubt_text(r: &Reading<'_>, doubt: &str, next: Option<Stage>, sys: &Sys) -> S
         ),
         _ => ("", "restore over it all the same"),
     };
+    let again = if matches!(r.found, Found::Unsaid(_) | Found::BootCut(_)) {
+        ".  Only if nothing there is needed, start again: --only partition with --erase, then --through close"
+    } else {
+        ""
+    };
     let to_do = match next {
         _ if !sys.privileged => ".  Run status as root".to_string(),
         // (`kept_text` comes next.)
-        Some(Stage::Close) => String::new(),
+        Some(Stage::Close) => ".".to_string(),
         Some(Stage::Partition) => {
             ".  If you restored it before, don't run that: leave --erase out, run --only open, then ask status again".to_string()
         }
@@ -2208,10 +2264,10 @@ fn doubt_text(r: &Reading<'_>, doubt: &str, next: Option<Stage>, sys: &Sys) -> S
             ".  Run --only open first, then ask status again".to_string()
         }
         Some(Stage::Restore | Stage::Boot) => {
-            format!(".  Look at it in the tree first.{ended}  To {over}: --only restore with --repo, {then}")
+            format!(".  Look at it in the tree first.{ended}  To {over}: --only restore with --repo, {then}{again}")
         }
         _ => {
-            format!(".{ended}  To look at it: --only mount.  To {over}: --only mount, --only restore with --repo, {then}")
+            format!(".{ended}  To look at it: --only mount.  To {over}: --only mount, --only restore with --repo, {then}{again}")
         }
     };
     format!("Careful: {doubt}{to_do}")
@@ -2745,6 +2801,9 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         && ok
         && refused.is_empty()
         && !finished;
+    if let Found::BootCut(doubt) = &r.found {
+        why.extend(ok.then(|| doubt.clone()));
+    }
     let is_other = seen.is_some_and(|s| s.other.is_some());
     why.extend(seen.filter(|_| is_other || is_unseen && !opening).and_then(Seen::doubt));
     why.extend(r.untold_paths().iter().map(|path| {

@@ -13,6 +13,7 @@ use super::codes::{Problem, ProblemCode};
 use super::commands::{Built, Cmd, Names, lv_ends, md_layout_name};
 use super::layout::{Disk, Layout};
 use super::plan::WouldRun;
+use super::snapstage::Seen;
 use super::status::{self, disk_says};
 use super::target::{self, Mapping, System};
 use super::{Options, Stage};
@@ -51,6 +52,11 @@ const DUE: &str = "due";
 /// they are mounted.
 const BY_HAND: &str = "by-hand";
 const BOOTED: &str = "booted";
+/// Two more, for `is_remade`; they stay until the next partition stage begins.  An
+/// assemble stage has ended, and no file system showed in what it made; and a format
+/// stage has ended, so every file system there is this session's.
+const ASSEMBLED: &str = "assembled";
+const FORMATTED: &str = "formatted";
 
 /// What the `LEFT` marks of a run's targets say, all of them together: a
 /// content is known on whichever disk it is.
@@ -64,6 +70,9 @@ pub(crate) struct Left {
     /// So with `BY_HAND` and `BOOTED`.
     by_hand: bool,
     pub(crate) booted: bool,
+    /// `ASSEMBLED` and `FORMATTED`, in every target's mark, each surely its own.
+    assembled: bool,
+    formatted: bool,
     /// The SHA-256 of each content, by what its line calls it.
     older: BTreeSet<String>,
     made: BTreeSet<String>,
@@ -77,7 +86,14 @@ pub(crate) fn left(mapping: &Mapping, system: &System, sys: &Sys) -> Left {
     // autorewritten
     let mut out = Left::default();
     let targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
-    for (says, sure) in targets.filter_map(|t| disk_says(LEFT, t, system, sys)) {
+    let says: Vec<_> = targets.map(|t| disk_says(LEFT, t, system, sys)).collect();
+    let in_all = |line: &str| {
+        let has = |x: &(String, bool)| x.1 && x.0.lines().any(|l| l == line);
+        !says.is_empty() && says.iter().all(|x| x.as_ref().is_some_and(has))
+    };
+    out.assembled = in_all(ASSEMBLED);
+    out.formatted = in_all(FORMATTED);
+    for (says, sure) in says.into_iter().flatten() {
         out.here |= sure;
         for line in says.lines() {
             match line.split_once(' ') {
@@ -102,6 +118,49 @@ pub(crate) fn here(mapping: &Mapping, system: &System, sys: &Sys) -> bool {
     targets.any(|t| disk_says(LEFT, t, system, sys).is_some())
 }
 
+/// Whether nothing that an earlier session restored can be on the targets any more: this
+/// session's load made anew what that was in, and nothing was copied there since.  SEEN:
+/// the lists on the btrfs's; `IS_PARTITIONED`: its partition stage ended on each target.
+/// (Not where a stage stopped and what may hold that system is there still.)
+pub(crate) fn is_remade(
+    seen: &Seen,
+    is_partitioned: bool,
+    layout: &Layout,
+    mapping: &Mapping,
+    system: &System,
+    built: &Built,
+    sys: &Sys,
+) -> bool {
+    let left = left(mapping, system, sys);
+    let mut targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    if !left.here
+        || left.by_hand
+        || left.booted
+        || targets.any(|t| disk_says(status::COPIED, t, system, sys).is_some())
+    {
+        return false;
+    }
+    if left.formatted || left.due && is_partitioned {
+        return true;
+    }
+    if seen.has_list || seen.is_unread {
+        return false;
+    }
+    // (Else each btrfs is there and has no list, or is gone.)
+    !seen.is_closed || left.assembled || {
+        let of = looked_at(&[Stage::Assemble], layout, mapping, system, built, sys);
+        of.iter()
+            .all(|(_, f)| f.is_of(&left.begun) || f.is_of(&left.made))
+    }
+}
+
+/// The source disks that the file system on NODE is on, where the format stage makes it.
+pub(crate) fn disks_of(built: &Built, node: &str) -> BTreeSet<String> {
+    let commands = built.stage(Stage::Format).iter();
+    let making = commands.filter(|c| names_node(c, node));
+    making.flat_map(|c| c.on.clone()).collect()
+}
+
 impl Left {
     /// Whether F is load's own, to wipe or make anew.  (What is only `HELD`
     /// isn't.)
@@ -116,6 +175,8 @@ impl Left {
             (DUE, self.due),
             (BY_HAND, self.by_hand),
             (BOOTED, self.booted),
+            (ASSEMBLED, self.assembled),
+            (FORMATTED, self.formatted),
         ];
         let contents = [
             (OLDER, &self.older),
@@ -1096,13 +1157,21 @@ impl Before {
         // autorewritten
         let mut left = match s {
             Stage::Partition => self.wiped(),
-            Stage::Format if ended => Left::default(),
+            Stage::Format if ended => Left {
+                formatted: true,
+                ..Left::default()
+            },
             _ => self.known.clone(),
         };
         if ended || s == Stage::Format {
             left.begun.clear();
         }
-        for (p, f) in looked_at(&TAKING, layout, mapping, system, built, sys) {
+        let now = looked_at(&TAKING, layout, mapping, system, built, sys);
+        // (What an array or a volume holds may be what it held.)
+        let mut inside = now.iter().filter(|(p, _)| p.stage == Stage::Format);
+        let is_empty = inside.all(|(p, _)| plain(system, &p.node));
+        left.assembled |= s == Stage::Assemble && ended && is_empty;
+        for (p, f) in now {
             // (What an earlier place has added counts: two may hold the same.)
             let new = !left.knows(&f) && !self.unknown.contains(&f.sha);
             let Some(sha) = f.sha else { continue };
@@ -1208,6 +1277,8 @@ pub(crate) fn settled(
     let now = Left {
         by_hand,
         booted: by_hand && (s == Stage::Boot || was.booted),
+        assembled: was.assembled,
+        formatted: was.formatted,
         ..Left::default()
     };
     // (A mark for each of these targets, in their order.)
@@ -2002,7 +2073,7 @@ mod tests {
                 Assemble,
                 true,
                 ["c", "a", "md:b", ""],
-                &["due", "held md:b", "older b", "older c"],
+                &["assembled", "due", "held md:b", "older b", "older c"],
             ),
             (
                 &["due", "begun a"],
@@ -2019,6 +2090,23 @@ mod tests {
                 true,
                 ["a", "", "", "b"],
                 &["made a", "older b"],
+            ),
+            // Nothing shows in what it made.  (Kept while a later stage is under way.)
+            (
+                &["formatted", "made a"],
+                ["a", "", "", ""],
+                Assemble,
+                true,
+                ["a", "", "md:b", ""],
+                &["assembled", "formatted", "held md:b", "made a", "older b"],
+            ),
+            (
+                &["assembled"],
+                NONE,
+                Format,
+                false,
+                ["a", "", "", ""],
+                &["assembled", "made a"],
             ),
             // (What is no array's member isn't held.)
             (&[], NONE, Assemble, false, ["", "", "a", ""], &["begun a"]),
@@ -2055,7 +2143,7 @@ mod tests {
                 Format,
                 true,
                 ["a", "c", "md:b", "b"],
-                &["made a", "made b", "made c"],
+                &["formatted", "made a", "made b", "made c"],
             ),
             (
                 &[],
@@ -2063,7 +2151,7 @@ mod tests {
                 Format,
                 true,
                 ["", "a", "md:b", "c"],
-                &["made c"],
+                &["formatted", "made c"],
             ),
         ] {
             r.marked(marks);
@@ -2600,6 +2688,12 @@ mod tests {
                 &["booted", "by-hand"],
             ),
             (&["booted"], Stage::Close, false, &[]),
+            (
+                &["assembled", "formatted", "made a"],
+                Stage::Mount,
+                false,
+                &["assembled", "formatted"],
+            ),
         ] {
             r.marked(marks);
             let marks = settle(s, found);

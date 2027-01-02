@@ -1,10 +1,13 @@
 //! What status advises in every state that a restore with snapshots of their own stage
 //! can be left in.  Each state is built from facts: how far a restore came, in which
-//! session, what is open, what is gone, and how status is asked.  What status should say
-//! comes from those facts, never from the code that decides it (load/found.rs).
+//! session, what is open, what is gone, and how status is asked.  A session's marks are
+//! those that load's own stages leave, run here with a stand-in for their commands.  What
+//! status should say comes from those facts, never from the code that decides it
+//! (load/found.rs).
 
 use super::*;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 /// What the disks are.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -23,14 +26,21 @@ enum On {
 #[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
 enum Past {
     Blank,
+    /// The partition stage had wiped the disks when it failed.
+    Wiped,
     Partitioned,
     Assembled,
+    /// The format stage failed as it came to a btrfs.
+    HalfFormatted,
     Formatted,
     /// The copy began: the lists are there.
     Cut,
     /// It ended, and the boot stage hasn't run.
     Copied,
-    /// Only the boot stage ran in this session, on a copy of an earlier one.
+    /// On a complete system of an earlier session's only the boot stage ran in this one,
+    /// and failed.
+    BootCut,
+    /// The same, and it ended.
     BootAlone,
     /// The boot stage ended, and no list says so yet.
     Booted,
@@ -45,6 +55,13 @@ enum Past {
 enum Session {
     /// It did it all.
     Same,
+    /// It did it all, after it had restored the same and run its boot stage (in text
+    /// mode, where the partition stage leaves more marks).
+    Again,
+    /// The machine had restarted after the partition stage; this session did the rest.
+    Rest,
+    /// It did it all; the containers were closed, and then `--only open` ran.
+    Reopened,
     /// The machine has restarted since.
     Later,
     /// The same, and then `--only open` ran.
@@ -65,6 +82,7 @@ enum Look {
     Fine,
     Unread,
     Garbled,
+    /// It is fine, and status is asked for another backup.
     OtherBackup,
     /// The second btrfs's list says something else.
     Differs,
@@ -121,42 +139,58 @@ impl State {
         let has_btrfs = s.past >= Past::Formatted;
         let has_list = s.past >= Past::Cut && s.past != Past::Ended;
         let is_open = !s.is_luks() || s.up != Up::Shut;
+        let is_half = matches!(s.past, Past::Wiped | Past::HalfFormatted);
         let is_there = match s.gone {
             Gone::Nothing => true,
-            Gone::Second | Gone::Boot => s.past >= Past::Formatted,
-            Gone::System => s.past >= Past::Formatted,
-            Gone::Table => s.past >= Past::Partitioned,
-            Gone::Nodes => s.past >= Past::Partitioned && s.up == Up::Shut,
+            Gone::Second | Gone::Boot | Gone::System => has_btrfs,
+            Gone::Table => s.past >= Past::Partitioned && !is_half,
+            Gone::Nodes => s.past >= Past::Partitioned && !is_half && s.up == Up::Shut,
             Gone::OtherDisk => {
-                s.on == On::Disks && s.past >= Past::Partitioned && s.up != Up::Mounted
+                s.on == On::Disks && s.past >= Past::Partitioned && !is_half && s.up != Up::Mounted
             }
         };
-        is_there
+        let is_alone = matches!(s.past, Past::BootAlone | Past::BootCut);
+        let is_earlier = matches!(s.session, Session::Later | Session::Opened);
+        let can_be = match s.session {
+            Session::Same => s.past > Past::Blank,
+            Session::Again => s.past > Past::Blank && s.past <= Past::Formatted,
+            Session::Rest => s.past > Past::Partitioned,
+            Session::Reopened => s.past >= Past::Assembled && !is_half && is_open,
+            Session::Later => s.past != Past::Wiped,
+            Session::Opened => has_btrfs && is_open && !s.is_own[0] && !s.is_own[1],
+        };
+        can_be
+            && is_there
+            && (!is_alone || is_earlier)
             && (s.past != Past::Assembled || s.is_luks())
             && (s.up != Up::Open || s.is_luks() && s.past >= Past::Assembled)
             && (s.up != Up::Mounted || has_btrfs)
-            && (s.look == Look::Fine || has_btrfs && is_open && s.gone != Gone::System)
+            && (matches!(s.look, Look::Fine | Look::OtherBackup)
+                || has_btrfs && is_open && s.gone != Gone::System)
             && (!matches!(s.look, Look::OtherBackup | Look::Garbled) || has_list)
-            && (s.look != Look::OtherBackup || s.has_repo && s.session != Session::Same)
+            && (s.look != Look::OtherBackup || s.has_repo)
             && (s.look != Look::Differs || s.on == On::Two && s.past == Past::Listed && s.gone != Gone::Second)
-            // (After a restart the list of both says what that of a cut copy says.)
-            && (s.past != Past::Booted || s.session == Session::Same)
-            && (s.past != Past::BootAlone || s.session == Session::Later && s.look != Look::OtherBackup)
-            && (s.past != Past::Blank || s.session == Session::Later)
-            && (s.session != Session::Opened || has_btrfs && is_open && !s.is_own[0] && !s.is_own[1])
             && (s.on == On::Disks || !s.is_own[1] && !s.erase[1])
             // (This session's marks are for root alone to read.)
-            && (s.is_root || s.session == Session::Later && s.past != Past::BootAlone)
+            && (s.is_root || s.session == Session::Later && !is_alone)
     }
 
     /// Whether the system was complete, and snapshots were still to come.
     fn is_complete(&self) -> bool {
-        matches!(self.past, Past::BootAlone | Past::Booted | Past::Listed)
+        matches!(
+            self.past,
+            Past::BootAlone | Past::BootCut | Past::Booted | Past::Listed
+        )
     }
 
     /// Whether this session's own marks tell how far the restore came.
     fn has_marks(&self) -> bool {
-        self.session == Session::Same || self.past == Past::BootAlone
+        !matches!(self.session, Session::Later | Session::Opened) || self.past == Past::BootAlone
+    }
+
+    /// Whether all there is is of this session's restore, which hasn't begun to copy.
+    fn is_first(&self) -> bool {
+        self.past <= Past::Partitioned || self.has_marks() && self.past <= Past::Formatted
     }
 
     /// Of each disk: whether a part of what a restore makes is still on it.
@@ -182,24 +216,50 @@ impl State {
             && !(s.is_luks() && s.up == Up::Shut)
     }
 
-    /// Whether status can't know if a system there is complete.
-    fn is_unknown(&self) -> bool {
-        let is_any = self.traces().contains(&true) || !self.is_root;
-        !self.has_marks() && is_any && !self.is_seen()
+    /// Whether what each list says is that the system is complete.
+    fn is_told(&self) -> bool {
+        self.is_seen() && self.past == Past::Listed
     }
 
-    /// The one exception to rule 1: --erase names each disk that has something of a
-    /// restore, each of them may be the source machine's own, and the system is closed.
+    /// Whether a list can be seen there, readable or not.
+    fn shows_list(&self) -> bool {
+        let s = self;
+        let first = s.look != Look::Unread
+            && (s.gone != Gone::System || s.is_luks())
+            && (!s.is_luks() || s.up != Up::Shut);
+        s.past >= Past::Cut
+            && s.past != Past::Ended
+            && s.gone != Gone::Nodes
+            && (first || s.on == On::Two && s.gone != Gone::Second)
+    }
+
+    /// Whether status can't know if a system there is complete.  (A list says the same of
+    /// a copy that was cut short and of a boot stage that ended just before a restart.)
+    fn is_unknown(&self) -> bool {
+        let is_any = self.traces().contains(&true) || !self.is_root;
+        let tells = self.is_told() || self.is_seen() && !self.shows_list();
+        !self.has_marks() && is_any && !tells
+    }
+
+    /// The one exception to rule 1: no list shows that a restore was there, and --erase
+    /// names the disk the system belongs on and each that has something of a restore, and
+    /// each of them may be the source machine's own.
     fn may_be_old(&self) -> bool {
         let of = self.traces();
-        let mut all = (0..2).filter(|i| of[*i]);
         self.is_root
             && !self.has_marks()
-            && self.is_luks()
-            && self.up == Up::Shut
+            && self.past != Past::BootCut
             && of.contains(&true)
-            && all.all(|i| self.is_own[i] && self.erase[i])
+            && !self.shows_list()
+            && (0..2).all(|i| !(i == 0 || of[i]) || self.is_own[i] && self.erase[i])
     }
+}
+
+/// What load's stages left: the files in `RUN_DIR`, and what each node holds (None: it
+/// isn't there).
+struct Made {
+    run: Vec<(String, Vec<u8>)>,
+    nodes: Vec<(&'static str, Option<Vec<u8>>)>,
 }
 
 /// A machine for the states of one kind.
@@ -210,6 +270,11 @@ struct Machine {
     images: BTreeMap<&'static str, Vec<u8>>,
     /// The answers of `refuses`.
     asked: BTreeMap<String, Option<String>>,
+    /// What the assemble stage opens holds what it held before, as an array's or a
+    /// volume's may that lie where they lay.
+    keeps: bool,
+    /// Those of `made`.
+    made: BTreeMap<String, Rc<Made>>,
 }
 
 /// V, and an ext4 on /data that is on a disk of its own.
@@ -285,13 +350,14 @@ impl Machine {
             r,
             images,
             asked: BTreeMap::new(),
+            keeps: false,
+            made: BTreeMap::new(),
         }
     }
 
-    /// Makes S of it.
-    fn make(&mut self, s: &State) {
-        let r = &mut self.r;
-        // The records and marks of an earlier state, and what its run left.
+    /// No record or mark of an earlier state is there, nor what its run left.
+    fn forget(&self) {
+        let r = &self.r;
         for e in std::fs::read_dir(r.t.p(RUN_DIR)).unwrap() {
             let at = e.unwrap().path();
             if at.is_dir() && !at.ends_with("btrfs") {
@@ -300,6 +366,15 @@ impl Machine {
                 std::fs::remove_file(at).unwrap();
             }
         }
+        r.t.file(MOUNTINFO, "");
+        for f in ["fstab", "os-release"] {
+            let _ = std::fs::remove_file(r.t.p(&format!("{TREE}/etc/{f}")));
+        }
+    }
+
+    /// The disks are S's, and have what PAST left on them; IS_OPEN: the container is.
+    fn put(&mut self, s: &State, past: Past, is_open: bool) {
+        let r = &mut self.r;
         // Who the disks are.
         let mut v = r.lay.v.clone();
         for (i, serial) in ["BKOSRC-1", "BKOSRC-2"].iter().enumerate().take(s.disks()) {
@@ -314,7 +389,6 @@ impl Machine {
         }
         r.lay = Layout::from_json(v).unwrap();
         // What is on them, as the restore left it.
-        let is_open = s.up != Up::Shut;
         let blank = || vec![0u8; 8192];
         for (node, image) in &self.images {
             let from = match *node {
@@ -324,55 +398,239 @@ impl Machine {
             };
             let is_disk = from == Past::Partitioned;
             let is_mapper = node.starts_with("/dev/mapper/");
-            if s.past == Past::Blank && !is_disk || is_mapper && !is_open {
+            if past == Past::Blank && !is_disk || is_mapper && !is_open {
                 let _ = std::fs::remove_file(r.t.p(node));
-            } else if s.past >= from {
+            } else if past >= from {
                 r.t.file(node, image.clone());
             } else {
                 r.t.file(node, if is_disk { vec![0u8; 512] } else { blank() });
             }
         }
-        let _ = std::fs::remove_file(r.t.p(MOUNTINFO));
-        r.t.file(MOUNTINFO, "");
-        r.s = Sys::new(r.t.root(), Box::new(FakeRunner::default()), true);
-        // This session's records of that.
-        let o = opts_of(&self.maps());
-        let r = &mut self.r;
-        let mapping = crate::load::target::prepare(&r.lay, &o, &r.s).mapping;
-        let mark = status::restore_mark_text(&r.lay, &mapping);
-        if s.session != Session::Later && s.past >= Past::Partitioned {
-            for (path, text) in &mapping.records {
-                r.t.file(path, text.as_str());
+    }
+
+    /// What is mounted in S, all of the tree.
+    fn mounts(&self) {
+        let more = match self.on {
+            On::Two => format!("41 36 253:18 / {TREE}/srv rw,relatime - btrfs /dev/vdb2 rw\n"),
+            On::Disks => format!("41 36 253:33 / {TREE}/data rw,relatime - ext4 /dev/vdc1 rw\n"),
+            _ => String::new(),
+        };
+        self.r.t.file(MOUNTINFO, format!("{MOUNTS}{more}"));
+    }
+
+    /// The machine's commands: each btrfs's list is LISTS's, None: it can't be read.
+    fn lists(&mut self, lists: [Option<String>; 2], is_root: bool) {
+        let first_on = if matches!(self.on, On::Luks | On::Disks) {
+            "/dev/mapper/cryptroot"
+        } else {
+            "/dev/vdb3"
+        };
+        let mut runner = FakeRunner::default().with(
+            "/usr/sbin/rustic-bko --version",
+            "rustic 0.12.0+backotter.4\n",
+        );
+        for (dev, text) in [first_on, "/dev/vdb2"].iter().zip(lists) {
+            if let Some(text) = text {
+                runner = runner.with(&format!("unshare -m sh -c {PRINT_LIST} sh {dev}"), &text);
             }
         }
-        let is_same = s.session == Session::Same;
-        if s.session == Session::Opened {
-            r.t.file(&status::opened_marker(), mark.as_str());
+        self.r.s = Sys::new(self.r.t.root(), Box::new(runner), is_root);
+    }
+
+    /// Runs STAGE as S's session did, with a stand-in for its commands: the first with
+    /// FAILS in it fails.
+    fn run(&mut self, s: &State, stage: Stage, fails: Option<&str>) {
+        // (The backup that is there is the one that this session restored.)
+        let s = State {
+            look: Look::Fine,
+            ..*s
+        };
+        let mut a = self.args(&s, stage.name());
+        a.extend(["--commit", "--only", stage.name()]);
+        let has_failed = std::cell::Cell::new(false);
+        let step: Step<'_> = &|c, _, _, _, _| {
+            let (t, text) = (&self.r.t, c.shell());
+            match stage {
+                Stage::Partition => {
+                    for (node, image) in &self.images {
+                        match *node {
+                            // (It writes the table last.)
+                            "/dev/vdb" | "/dev/vdc" if fails.is_some() => {
+                                t.file(node, vec![0u8; 512])
+                            }
+                            "/dev/vdb" | "/dev/vdc" => t.file(node, image.clone()),
+                            "/dev/mapper/cryptroot" => continue,
+                            _ => t.file(node, vec![0u8; 8192]),
+                        };
+                    }
+                }
+                Stage::Assemble if s.is_luks() => {
+                    t.file("/dev/vdb3", self.images["/dev/vdb3"].clone());
+                    let inside = self.images["/dev/mapper/cryptroot"].clone();
+                    let inside = if self.keeps { inside } else { vec![0u8; 8192] };
+                    t.file("/dev/mapper/cryptroot", inside);
+                }
+                Stage::Mount => self.mounts(),
+                Stage::Restore => files(&self.r),
+                _ => {}
+            }
+            if fails.is_some_and(|x| text.contains(x)) {
+                has_failed.set(true);
+                return Err(StepFail::of_text("no such luck".into()));
+            }
+            let tool = c.argv.first().map_or("", String::as_str);
+            if stage == Stage::Format && tool.starts_with("mk") {
+                let is_it = |node: &&&str| c.argv.iter().any(|a| a == **node);
+                if let Some(node) = self.images.keys().find(is_it) {
+                    t.file(node, self.images[node].clone());
+                }
+            }
+            Ok(Vec::new())
+        };
+        let o = opts_of(&a);
+        let (code, _, err) = events_with(&self.r.lay, &a, &self.r.s, &o.stages(), step, &|| false);
+        assert_eq!(code == EXIT_OK, fails.is_none(), "{stage:?} {s:?}: {err}");
+        assert_eq!(has_failed.get(), fails.is_some(), "{stage:?} {s:?}: {err}");
+    }
+
+    /// What load's own stages, run one by one, leave of S's past and session.
+    fn made(&mut self, s: &State) -> Rc<Made> {
+        let key = format!("{:?}", (s.past, s.session, s.is_own));
+        if let Some(known) = self.made.get(&key) {
+            return known.clone();
         }
-        let boots = is_same && s.past > Past::Copied || s.past == Past::BootAlone;
-        for (is_it, marker, text) in [
-            (
-                is_same && s.past >= Past::Cut,
-                status::restore_started_marker(),
-                mark.as_str(),
-            ),
-            (
-                is_same && s.past >= Past::Copied,
-                status::restore_done_marker(),
-                &mark,
-            ),
-            (boots, status::boot_started_marker(), &mark),
-            (boots, status::boot_marker(), ""),
-            (
-                is_same && s.past == Past::Ended,
-                status::snapshots_done_marker(),
-                &mark,
-            ),
-        ] {
-            if is_it {
-                r.t.file(&marker, text);
+        // (The fewest options that the stages need.)
+        let s = State {
+            erase: [false, false],
+            ..*s
+        };
+        let past = s.past;
+        let is_alone = matches!(past, Past::BootAlone | Past::BootCut);
+        self.forget();
+        let all = [
+            (Stage::Partition, Past::Partitioned),
+            (Stage::Assemble, Past::Assembled),
+            (Stage::Format, Past::Formatted),
+            (Stage::Mount, Past::Cut),
+            (Stage::Restore, Past::Copied),
+            (Stage::Boot, Past::Booted),
+        ];
+        let not_yet = || list("1a2b3c4d", false, &["@s/1"]);
+        self.put(&s, Past::Blank, false);
+        self.lists([Some(not_yet()), Some(not_yet())], true);
+        let mut from = Stage::Partition;
+        match s.session {
+            Session::Again => {
+                // (A disk with partitions has their nodes.)
+                self.put(&s, Past::Partitioned, false);
+                for (stage, _) in all {
+                    self.run(&s, stage, None);
+                }
+                self.r.t.file(MOUNTINFO, "");
+                let _ = std::fs::remove_file(self.r.t.p("/dev/mapper/cryptroot"));
+            }
+            Session::Rest => {
+                self.put(&s, Past::Partitioned, false);
+                from = Stage::Assemble;
+            }
+            Session::Later | Session::Opened => {
+                self.put(&s, past, s.session == Session::Later);
+                if s.session == Session::Opened {
+                    self.open(&s);
+                }
+                if is_alone {
+                    self.mounts();
+                    files(&self.r);
+                    let fails = (past == Past::BootCut).then_some("grub-install");
+                    self.run(&s, Stage::Boot, fails);
+                }
+            }
+            _ => {}
+        }
+        for (stage, to) in all.iter().filter(|(x, _)| *x >= from) {
+            if matches!(s.session, Session::Later | Session::Opened) {
+                break;
+            }
+            match (stage, past) {
+                (Stage::Partition, Past::Wiped) => {
+                    self.run(&s, *stage, Some("vdb"));
+                    break;
+                }
+                (Stage::Format, Past::HalfFormatted) => {
+                    self.run(&s, *stage, Some("mkfs.btrfs"));
+                    break;
+                }
+                (Stage::Restore, Past::Cut) => {
+                    self.run(&s, *stage, Some("/srv/r"));
+                    break;
+                }
+                _ if past >= *to => self.run(&s, *stage, None),
+                _ => break,
             }
         }
+        if s.session == Session::Reopened {
+            self.r.t.file(MOUNTINFO, "");
+            self.open(&s);
+        }
+        if s.past == Past::Ended && s.session != Session::Later && s.session != Session::Opened {
+            let o = opts_of(&self.maps());
+            let mapping = crate::load::target::prepare(&self.r.lay, &o, &self.r.s).mapping;
+            let mark = status::restore_mark_text(&self.r.lay, &mapping);
+            self.r.t.file(&status::snapshots_done_marker(), mark);
+        }
+        let read = |node: &&'static str| (*node, std::fs::read(self.r.t.p(node)).ok());
+        let mut run = Vec::new();
+        files_in(&self.r.t.p(RUN_DIR), RUN_DIR, &mut run);
+        let made = Rc::new(Made {
+            run,
+            nodes: self.images.keys().map(read).collect(),
+        });
+        self.made.insert(key, made.clone());
+        made
+    }
+
+    /// The container is closed, and `--only open` opens it again.
+    fn open(&mut self, s: &State) {
+        let node = self.r.t.p("/dev/mapper/cryptroot");
+        let inside = std::fs::read(&node).ok();
+        let inside = inside.or_else(|| {
+            let is_made = s.past >= Past::Formatted;
+            is_made.then(|| self.images.get("/dev/mapper/cryptroot").cloned())?
+        });
+        let _ = std::fs::remove_file(&node);
+        let mut a = self.args(s, "open");
+        a.extend(["--commit", "--only", "open"]);
+        let step: Step<'_> = &|c, _, _, _, _| {
+            if let Some(inside) = inside
+                .as_ref()
+                .filter(|_| c.shell().contains("cryptsetup open"))
+            {
+                self.r.t.file("/dev/mapper/cryptroot", inside.clone());
+            }
+            Ok(Vec::new())
+        };
+        let o = opts_of(&a);
+        let (code, _, err) = events_with(&self.r.lay, &a, &self.r.s, &o.stages(), step, &|| false);
+        assert_eq!(code, EXIT_OK, "{s:?}: {err}");
+    }
+
+    /// Makes S of it.
+    fn make(&mut self, s: &State) {
+        let made = self.made(s);
+        self.forget();
+        let is_open = s.up != Up::Shut;
+        self.put(s, s.past, is_open);
+        for (path, bytes) in &made.run {
+            self.r.t.file(path, bytes.clone());
+        }
+        for (node, bytes) in &made.nodes {
+            let is_shut = node.starts_with("/dev/mapper/") && !is_open;
+            match bytes.as_ref().filter(|_| !is_shut) {
+                Some(bytes) => _ = self.r.t.file(node, bytes.clone()),
+                None => _ = std::fs::remove_file(self.r.t.p(node)),
+            }
+        }
+        let r = &self.r;
         // What happened to them since.
         match s.gone {
             Gone::Nothing => {}
@@ -394,54 +652,30 @@ impl Machine {
         }
         // What is mounted, and the system's files there.
         if s.up == Up::Mounted {
-            let more = match s.on {
-                On::Two => format!("41 36 253:18 / {TREE}/srv rw,relatime - btrfs /dev/vdb2 rw\n"),
-                On::Disks => {
-                    format!("41 36 253:33 / {TREE}/data rw,relatime - ext4 /dev/vdc1 rw\n")
-                }
-                _ => String::new(),
-            };
-            r.t.file(MOUNTINFO, format!("{MOUNTS}{more}"));
-        }
-        for f in ["fstab", "os-release"] {
-            let _ = std::fs::remove_file(r.t.p(&format!("{TREE}/etc/{f}")));
-        }
-        if s.up == Up::Mounted && s.past >= Past::Cut {
-            files(r);
+            self.mounts();
+            if s.past >= Past::Cut {
+                files(r);
+            }
         }
         // The lists.
         let text = |booted| list("1a2b3c4d", booted, &["@s/1"]);
         let its = match s.past {
-            Past::Cut | Past::Copied | Past::BootAlone | Past::Booted => text(false),
             Past::Listed => text(true),
+            Past::Ended => String::new(),
+            past if past >= Past::Cut => text(false),
             _ => String::new(),
         };
         let first = match s.look {
-            Look::Fine | Look::Differs => Some(its.clone()),
+            Look::Fine | Look::Differs | Look::OtherBackup => Some(its.clone()),
             Look::Unread => None,
             Look::Garbled => Some("x\n".into()),
-            Look::OtherBackup => Some(its.replace("1a2b3c4d", "99999999")),
         };
         let second = if s.look == Look::Differs {
             text(false)
         } else {
             its
         };
-        let mut runner = FakeRunner::default().with(
-            "/usr/sbin/rustic-bko --version",
-            "rustic 0.12.0+backotter.4\n",
-        );
-        let first_on = if s.is_luks() {
-            "/dev/mapper/cryptroot"
-        } else {
-            "/dev/vdb3"
-        };
-        for (dev, text) in [(first_on, first), ("/dev/vdb2", Some(second))] {
-            if let Some(text) = text {
-                runner = runner.with(&format!("unshare -m sh -c {PRINT_LIST} sh {dev}"), &text);
-            }
-        }
-        r.s = Sys::new(r.t.root(), Box::new(runner), s.is_root);
+        self.lists([first, Some(second)], s.is_root);
     }
 
     fn maps(&self) -> Vec<&'static str> {
@@ -454,6 +688,10 @@ impl Machine {
         let mut a = self.maps();
         if s.has_repo || stage != "status" {
             a.extend(REPO);
+        }
+        if s.look == Look::OtherBackup {
+            a.pop();
+            a.push("99999999");
         }
         if s.is_luks() {
             a.extend(KEY);
@@ -494,6 +732,21 @@ impl Machine {
     }
 }
 
+/// The files in DIR and below, but for the bench's own and the logs, by their paths
+/// under AT.
+fn files_in(dir: &std::path::Path, at: &str, out: &mut Vec<(String, Vec<u8>)>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let at = format!("{at}/{name}");
+        if !path.is_dir() {
+            out.push((at, std::fs::read(&path).unwrap()));
+        } else if name != "btrfs" && name != "log" {
+            files_in(&path, &at, out);
+        }
+    }
+}
+
 /// After a restart, a system in a closed container on vdb whose snapshots are to come;
 /// the second disk, vdc, has lost its table.  `IS_OWN`: as `State` has it.
 pub(super) fn two_disks_closed(is_own: [bool; 2]) -> Restore {
@@ -510,6 +763,47 @@ pub(super) fn two_disks_closed(is_own: [bool; 2]) -> Restore {
         has_repo: true,
         is_root: true,
     });
+    m.r
+}
+
+/// In the session that restored it, a mounted system whose boot stage ended.
+pub(super) fn restored_here() -> Restore {
+    let mut m = Machine::new(On::Plain, "restored-here");
+    m.make(&State {
+        on: On::Plain,
+        past: Past::Booted,
+        session: Session::Same,
+        up: Up::Mounted,
+        look: Look::Fine,
+        gone: Gone::Nothing,
+        is_own: [false, false],
+        erase: [false, false],
+        has_repo: true,
+        is_root: true,
+    });
+    m.r
+}
+
+/// This session made the partitions and the container anew over a system whose snapshots
+/// were to come, and in it what was there before shows again, its list too.
+pub(super) fn assembled_over() -> Restore {
+    let mut m = Machine::new(On::Luks, "assembled-over");
+    let s = State {
+        on: On::Luks,
+        past: Past::Listed,
+        session: Session::Later,
+        up: Up::Shut,
+        look: Look::Fine,
+        gone: Gone::Nothing,
+        is_own: [false, false],
+        erase: [true, false],
+        has_repo: true,
+        is_root: true,
+    };
+    m.make(&s);
+    m.keeps = true;
+    m.run(&s, Stage::Partition, None);
+    m.run(&s, Stage::Assemble, None);
     m.r
 }
 
@@ -592,10 +886,10 @@ fn wrongs(m: &mut Machine, s: &State) -> Vec<String> {
             !lacks && kept,
             "RULE 1: something is said to be gone".into(),
         );
-        let can_tell = s.has_marks() || s.is_seen();
+        let can_tell = s.has_marks() || s.is_told() || s.past == Past::BootCut;
         let copies = goes.iter().any(|x| ["restore", "boot"].contains(x));
         wrong(
-            can_tell && copies,
+            copies && (can_tell || careful.is_none()),
             "Go on restores over a complete system".into(),
         );
     }
@@ -607,29 +901,39 @@ fn wrongs(m: &mut Machine, s: &State) -> Vec<String> {
     // RULE 2.
     let goes_over = next == Some("restore") || next == Some("boot");
     let is_unlisted = s.past == Past::Ended && !s.has_marks();
+    let is_other = s.look == Look::OtherBackup;
+    let is_over = s.is_unknown() || is_unlisted || is_other && s.is_complete();
     wrong(
-        goes_over && (s.is_unknown() || is_unlisted) && careful.is_none(),
+        goes_over && is_over && careful.is_none(),
         "RULE 2: no word of the doubt".into(),
     );
     wrong(
-        is_end && !(s.past == Past::Ended && s.session == Session::Same),
+        is_end && !(s.past == Past::Ended && s.has_marks()),
         "not every stage is done".into(),
     );
-    let is_known = s.has_marks() && s.look != Look::OtherBackup
-        || s.is_seen() && matches!(s.past, Past::Cut | Past::Copied | Past::Listed);
+    let is_known = s.has_marks() && !is_other || s.is_told();
     wrong(
         is_known && s.is_root && careful.is_some(),
         "it is in doubt of what it can see".into(),
     );
 
     // A first restore.
-    if s.is_root && s.past <= Past::Partitioned {
+    if s.is_root && s.is_first() {
         wrong(
             careful.is_some() || kept,
             "a first restore is warned".into(),
         );
-        wrong(!erases, "a first restore isn't begun".into());
+        let begins = s.past <= Past::Partitioned;
+        wrong(
+            next.is_none() || next == Some("close") || begins && !erases,
+            "a first restore can't go on".into(),
+        );
     }
+    // One in place: what is there may be the source machine's own.
+    wrong(
+        s.may_be_old() && next != Some("partition"),
+        "a restore in place can't go on".into(),
+    );
 
     // A way to go on.
     let ways = ["--only open", "--only mount", "Run status as root"];
@@ -637,7 +941,7 @@ fn wrongs(m: &mut Machine, s: &State) -> Vec<String> {
         next.is_none() && !is_end && !ways.iter().any(|x| text.contains(x)),
         "no way on".into(),
     );
-    let ends = s.past == Past::Ended && s.session == Session::Same;
+    let ends = s.past == Past::Ended && s.has_marks();
     wrong(
         next == Some("close") && !ends && !kept,
         "close alone leads nowhere".into(),
@@ -647,13 +951,15 @@ fn wrongs(m: &mut Machine, s: &State) -> Vec<String> {
         "no Go on, and no reason".into(),
     );
 
-    // What is named can be run.
+    // What is named can be run.  (But no copy goes over this session's own of another
+    // backup, and load says so.)
+    let is_wrong = |said: &String| !(is_other && s.has_marks() && said.contains("1a2b3c4d"));
     let stage = { Stage::WRITING.iter() }
         .map(|x| x.name())
         .chain(["open"])
         .find(|x| Some(*x) == next);
     if let (Some(stage), true) = (stage, s.is_root) {
-        let said = m.refuses(s, stage, false);
+        let said = m.refuses(s, stage, false).filter(is_wrong);
         wrong(
             said.is_some(),
             format!("load refuses {stage}: {}", said.unwrap_or_default()),
@@ -679,15 +985,19 @@ fn wrongs(m: &mut Machine, s: &State) -> Vec<String> {
 /// Every state of ON.
 fn states(on: On) -> Vec<State> {
     use Past::{
-        Assembled, Blank, BootAlone, Booted, Copied, Cut, Ended, Formatted, Listed, Partitioned,
+        Assembled, Blank, BootAlone, BootCut, Booted, Copied, Cut, Ended, Formatted, HalfFormatted,
+        Listed, Partitioned, Wiped,
     };
     let pasts = [
         Blank,
+        Wiped,
         Partitioned,
         Assembled,
+        HalfFormatted,
         Formatted,
         Cut,
         Copied,
+        BootCut,
         BootAlone,
         Booted,
         Listed,
@@ -709,7 +1019,14 @@ fn states(on: On) -> Vec<State> {
         Gone::Nodes,
         Gone::OtherDisk,
     ];
-    let sessions = [Session::Same, Session::Later, Session::Opened];
+    let sessions = [
+        Session::Same,
+        Session::Again,
+        Session::Rest,
+        Session::Reopened,
+        Session::Later,
+        Session::Opened,
+    ];
     let both = [[false, false], [true, false], [false, true], [true, true]];
     let mut out = Vec::new();
     for past in pasts {
@@ -748,48 +1065,249 @@ fn states(on: On) -> Vec<State> {
 fn is_quick(s: &State) -> bool {
     let is_bare = s.is_own == [false, false] && s.erase == [false, false];
     let is_usual = s.has_repo && s.is_root;
-    // (Like another state: a copy that ended is one that was cut off but for boot, and on
-    // plain partitions the swap is as /boot.)
-    let is_twin = s.past == Past::Copied && s.session != Session::Same
+    let is_earlier = matches!(s.session, Session::Later | Session::Opened);
+    // (Like another state: on plain partitions the swap is as /boot; after a restart a
+    // copy that ended is one that was cut short; and a session that went on after a
+    // restart, or opened its own, is like any once it has copied.)
+    let is_twin = s.past == Past::Copied && is_earlier
         || s.gone == Gone::Second && s.on != On::Two
-        || s.up == Up::Open && s.session == Session::Same;
+        || s.up == Up::Open && s.session == Session::Same
+        || matches!(s.session, Session::Rest | Session::Reopened)
+            && s.past > Past::Formatted
+            && s.past != Past::Booted;
     let is_looked_at = matches!(
         s.past,
-        Past::Cut | Past::BootAlone | Past::Listed | Past::Ended
+        Past::Cut | Past::BootCut | Past::BootAlone | Past::Booted | Past::Listed | Past::Ended
     );
     let may_look = s.look == Look::Fine
+        || s.look == Look::OtherBackup && s.past == Past::Booted && is_usual && !is_earlier
         || is_bare
             && is_looked_at
             && s.session == Session::Later
             && matches!(s.gone, Gone::Nothing | Gone::Boot);
     // Whose disk it is, and --erase.
     let is_named = is_bare
-        || s.session == Session::Later
-            && is_usual
+        || (s.session == Session::Later || s.session == Session::Rest && s.past == Past::Booted)
+            && (is_usual || !s.is_root)
             && s.up != Up::Open
             && matches!(
                 s.past,
-                Past::Blank | Past::Partitioned | Past::Assembled | Past::Cut | Past::Listed
+                Past::Blank
+                    | Past::BootCut
+                    | Past::Partitioned
+                    | Past::Assembled
+                    | Past::Formatted
+                    | Past::Cut
+                    | Past::Booted
+                    | Past::Listed
             )
             && matches!(
                 s.gone,
-                Gone::Nothing | Gone::System | Gone::Nodes | Gone::OtherDisk
+                Gone::Nothing | Gone::Second | Gone::System | Gone::Nodes | Gone::OtherDisk
             );
     // Two disks are as one, but for what only one of them has lost or --erase names.
     let is_apart = s.on != On::Disks
         || s.up == Up::Shut
             && is_usual
+            && s.session == Session::Later
             && matches!(s.past, Past::Partitioned | Past::Listed)
-            && matches!(s.gone, Gone::Nothing | Gone::System | Gone::OtherDisk);
+            && matches!(
+                s.gone,
+                Gone::Nothing | Gone::System | Gone::Nodes | Gone::OtherDisk
+            );
     let is_asked =
         is_usual || s.look == Look::Fine && matches!(s.gone, Gone::Nothing | Gone::System);
     !is_twin && may_look && is_named && is_apart && is_asked
 }
 
-fn sweep(on: On, name: &str, is_wanted: fn(&State) -> bool) {
+/// States that reviews found, each with what status is to name, whether it is careful, and
+/// whether it says what not to run.
+#[test]
+fn what_reviews_found() {
+    use Past::{Assembled, BootCut, Booted, HalfFormatted, Listed, Partitioned, Wiped};
+    let of = |on, past, session, up, gone| State {
+        on,
+        past,
+        session,
+        up,
+        look: Look::Fine,
+        gone,
+        is_own: [false, false],
+        erase: [false, false],
+        has_repo: true,
+        is_root: true,
+    };
+    let other = |s: State| State {
+        look: Look::OtherBackup,
+        ..s
+    };
+    let on_disk = |s: State, is_own, erase| State { is_own, erase, ..s };
+    let (plain, two, luks, disks) = (On::Plain, On::Two, On::Luks, On::Disks);
+    let (shut, open, mounted) = (Up::Shut, Up::Open, Up::Mounted);
+    let (none, boot) = (Gone::Nothing, Gone::Boot);
+    let (again, rest, later) = (Session::Again, Session::Rest, Session::Later);
+    let (first, second) = ([true, false], [false, true]);
+    let all = [
+        // Started again in the session that had restored it and run its boot stage.
+        (
+            of(plain, Wiped, again, shut, none),
+            "partition",
+            false,
+            false,
+        ),
+        (
+            of(plain, Partitioned, again, shut, none),
+            "format",
+            false,
+            false,
+        ),
+        (
+            of(two, Partitioned, again, shut, none),
+            "format",
+            false,
+            false,
+        ),
+        (
+            of(luks, Partitioned, again, shut, none),
+            "assemble",
+            false,
+            false,
+        ),
+        (
+            of(luks, Assembled, again, open, none),
+            "format",
+            false,
+            false,
+        ),
+        (
+            of(plain, HalfFormatted, again, shut, none),
+            "format",
+            false,
+            false,
+        ),
+        // Another backup is asked for than the one this session restored.
+        (
+            other(of(plain, Booted, Session::Same, shut, boot)),
+            "close",
+            true,
+            true,
+        ),
+        (
+            other(of(luks, Booted, Session::Same, mounted, boot)),
+            "close",
+            true,
+            true,
+        ),
+        (
+            other(of(plain, Booted, Session::Same, mounted, none)),
+            "restore",
+            true,
+            false,
+        ),
+        (
+            on_disk(
+                other(of(plain, Booted, rest, mounted, none)),
+                [false; 2],
+                first,
+            ),
+            "restore",
+            true,
+            false,
+        ),
+        // The boot loader was to be repaired, and that failed.
+        (
+            of(plain, BootCut, later, mounted, none),
+            "restore",
+            true,
+            false,
+        ),
+        (
+            of(luks, BootCut, Session::Opened, mounted, none),
+            "restore",
+            true,
+            false,
+        ),
+        (of(plain, BootCut, later, shut, boot), "close", true, true),
+        // The disk that held the system isn't the source's, and has lost its table.
+        (
+            on_disk(of(disks, Listed, later, shut, Gone::Nodes), second, second),
+            "close",
+            true,
+            true,
+        ),
+        // A first restore that went on after a restart, or opened its own container.
+        (
+            of(luks, Assembled, rest, open, none),
+            "format",
+            false,
+            false,
+        ),
+        (
+            of(plain, HalfFormatted, rest, shut, none),
+            "format",
+            false,
+            false,
+        ),
+        (
+            of(two, HalfFormatted, rest, shut, none),
+            "format",
+            false,
+            false,
+        ),
+        (
+            of(luks, HalfFormatted, rest, open, none),
+            "format",
+            false,
+            false,
+        ),
+        (
+            of(luks, Assembled, Session::Reopened, open, none),
+            "format",
+            false,
+            false,
+        ),
+        // In place, and the btrfs itself is gone.
+        (
+            on_disk(of(plain, Listed, later, shut, Gone::System), first, first),
+            "partition",
+            true,
+            false,
+        ),
+        // The boot stage ended, and a restart came before the snapshots stage.
+        (of(plain, Booted, later, shut, boot), "close", true, true),
+        (of(luks, Booted, later, mounted, boot), "close", true, true),
+        (
+            of(two, Booted, later, mounted, none),
+            "restore",
+            true,
+            false,
+        ),
+    ];
+    let mut wrong = String::new();
+    for (i, (s, want, is_careful, is_kept)) in all.into_iter().enumerate() {
+        assert!(s.can_be(), "{s:?}");
+        let mut m = Machine::new(s.on, &format!("found-{i}"));
+        for x in wrongs(&mut m, &s) {
+            wrong += &format!("{x}\n");
+        }
+        m.make(&s);
+        let a = [&m.args(&s, "status")[..], &["--only", "status"]].concat();
+        let text = status::run(&m.r.lay, &opts_of(&a), &m.r.s).1;
+        let is_it = text.ends_with(&format!("next: {want}\n"))
+            && text.contains(CAREFUL) == is_careful
+            && text.contains(KEPT) == is_kept;
+        if !is_it {
+            wrong += &format!("{s:?}: not {want} {is_careful} {is_kept}:\n{text}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Checks each OF-th state, from the PART-th on, of those that `IS_WANTED` takes.
+fn sweep_part(on: On, name: &str, is_wanted: fn(&State) -> bool, (part, of): (usize, usize)) {
     let mut m = Machine::new(on, name);
-    let mut all = states(on);
-    all.retain(is_wanted);
+    let all = states(on).into_iter().filter(is_wanted);
+    let all: Vec<State> = all.skip(part).step_by(of).collect();
     let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for s in &all {
         for w in wrongs(&mut m, s) {
@@ -803,6 +1321,10 @@ fn sweep(on: On, name: &str, is_wanted: fn(&State) -> bool) {
         .collect();
     println!("{on:?}: {} states", all.len());
     assert!(n == 0, "{} states, {n} faults\n{text}", all.len());
+}
+
+fn sweep(on: On, name: &str, is_wanted: fn(&State) -> bool) {
+    sweep_part(on, name, is_wanted, (0, 1));
 }
 
 #[test]
@@ -831,7 +1353,10 @@ fn on_two_disks() {
 fn every_state() {
     std::thread::scope(|all| {
         for on in [On::Plain, On::Two, On::Luks, On::Disks] {
-            all.spawn(move || sweep(on, &format!("every-{on:?}"), |_| true));
+            for part in 0..4 {
+                let name = format!("every-{on:?}-{part}");
+                all.spawn(move || sweep_part(on, &name, |_| true, (part, 4)));
+            }
         }
     });
 }

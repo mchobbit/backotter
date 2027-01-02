@@ -529,8 +529,10 @@ fn run(pc: &mut dyn Pc, o: &Opts) -> End {
 impl Run<'_> {
     fn go_on(&self) -> R<()> {
         match self.pc.stopped() {
-            Some("SIGINT") => Err("stopped by you (Ctrl-C)".into()),
-            Some(s) => Err(format!("stopped by {s}")),
+            Some(s) => Err(match key_of(s) {
+                Some(k) => format!("stopped by you ({k})"),
+                None => format!("stopped by {s}"),
+            }),
             None => Ok(()),
         }
     }
@@ -1670,7 +1672,7 @@ impl Run<'_> {
         self.marked = true;
         // It is done, but for the texts on the stick.  A stop comes too late.
         if let Some(s) = self.pc.stopped() {
-            let s = if s == "SIGINT" { "Ctrl-C" } else { s };
+            let s = key_of(s).unwrap_or(s);
             self.warnings.push(format!(
                 "{s} came when the backup was already checked and marked: it counts"
             ));
@@ -1834,7 +1836,7 @@ impl Run<'_> {
             error = format!(" ({e})");
         }
         if flushed == Ok(false) && good && !self.pc.stick_gone() {
-            self.pc.say(&format!("This stick can't say when it has written everything out of its own memory: waiting {WAIT_S} seconds"));
+            self.pc.say(&format!("This stick can't confirm that it has everything: waiting {WAIT_S} seconds for it."));
             self.pc.wait(WAIT_S);
         }
         let why = if self.pc.stick_gone() {
@@ -1846,19 +1848,18 @@ impl Run<'_> {
             if flushed == Ok(false) {
                 // (Nor has it confirmed the mark, where something failed after that.)
                 self.marked = false;
-                self.notes.push("This stick can't confirm that it has written everything out of its own memory.".into());
+                self.notes.push(format!("This stick can't confirm that it has everything.  This run waited {WAIT_S} seconds for it at the end."));
             }
             return end;
         };
         self.marked = false;
-        let why = |error: &str| {
-            format!("{why}{error}.  Put it back in, start the PC from it, and back up again")
-        };
+        let why =
+            format!("{why}{error}.  Put it back in, start the PC from it, and back up again");
         let end = End::Fail(match end {
             // (A command to type stays a line of its own.)
-            End::Fail(w) if w.contains('\n') => format!("{w}\nAlso: {}.", why(&error)),
-            End::Fail(w) => format!("{}.  Also: {}", bare(&w), why(&error)),
-            _ => why(""),
+            End::Fail(w) if w.contains('\n') => format!("{w}\nAnd then {why}."),
+            End::Fail(w) => format!("{}.  And then {why}", bare(&w)),
+            _ => why,
         });
         // (The log has the other result until here, and the one on the stick
         // keeps it: the one in memory is named.)
@@ -2011,6 +2012,15 @@ impl Found {
 /// Whether S is the snapshot first saved as FIRST: a tag change saves it anew.
 fn of(s: &Snapshot, first: &str) -> bool {
     s.id == first || s.original.as_deref() == Some(first)
+}
+
+/// The key that gives the signal SIG.
+fn key_of(sig: &str) -> Option<&'static str> {
+    match sig {
+        "SIGINT" => Some("Ctrl-C"),
+        "SIGQUIT" => Some("Ctrl-\\"),
+        _ => None,
+    }
 }
 
 fn words(s: &str) -> Vec<String> {

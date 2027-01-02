@@ -54,6 +54,7 @@ struct Lab {
     typed_in: Vec<(&'static str, &'static str)>,
     /// What is typed doesn't show.
     quiet: bool,
+    stop_by: &'static str,
     /// The stick is pulled out once this is done.
     pulled_after: Option<&'static str>,
     /// What may be refused or fail, by the call's name.
@@ -139,6 +140,7 @@ impl Lab {
             ahead: VecDeque::new(),
             typed_in: Vec::new(),
             quiet: false,
+            stop_by: "SIGINT",
             pulled_after: None,
             fails: Vec::new(),
             stop_in: None,
@@ -379,7 +381,7 @@ impl Pc for Lab {
         self.console
     }
     fn stopped(&self) -> Option<&'static str> {
-        self.stopped.then_some("SIGINT")
+        self.stopped.then_some(self.stop_by)
     }
     fn wait(&mut self, secs: u64) {
         self.did.push(format!("wait {secs}"));
@@ -2019,8 +2021,8 @@ fn w3_a_backup_that_is_marked_counts() {
     assert!(l.said("the backup itself is good") && !l.said("Don't rely"));
     // But not where the stick hasn't confirmed the mark: an error, or it is
     // pulled out, or it can't say.
-    let out = "Also: the stick was taken out before it said that it has all that was written to it.  Put it back in, start the PC from it, and back up again.";
-    let error = "Also: the stick didn't say that it has all that was written to it (Input/output error (os error 5)).  Put it back in, start the PC from it, and back up again.";
+    let out = "And then the stick was taken out before it said that it has all that was written to it.  Put it back in, start the PC from it, and back up again.";
+    let error = "And then the stick didn't say that it has all that was written to it (Input/output error (os error 5)).  Put it back in, start the PC from it, and back up again.";
     for (pulled, fails, why) in [
         (None, Some("Input/output error (os error 5)"), error),
         (Some("flush"), None, out),
@@ -2151,18 +2153,22 @@ fn w3_the_stick_writes_out_its_own_memory() {
     let n = l
         .did
         .iter()
-        .filter(|d| d.contains("its own memory"))
+        .filter(|d| d.contains("This stick can't confirm that it has everything"))
         .count();
     assert_eq!(n, 2, "{:#?}", l.did);
     // The program waits, before the result; then it says only what is true.
     let at = |w: &str| l.at(w).unwrap();
     assert!(
-        at(
-            "say This stick can't say when it has written everything out of its own memory: waiting 10 seconds"
-        ) < at("wait 10")
+        at("say This stick can't confirm that it has everything: waiting 10 seconds for it.")
+            < at("wait 10")
     );
     assert!(at("wait 10") < at("say RESULT: PASS"));
-    assert!(at("say RESULT: PASS") < at("say This stick can't confirm that"));
+    assert!(
+        at("say RESULT: PASS")
+            < at(
+                "say This stick can't confirm that it has everything.  This run waited 10 seconds for it at the end."
+            )
+    );
     assert!(l.said("You can turn this PC off now") && !l.said("Leave it in"));
     // Pulled out while it waits.
     let mut l = Lab::new("w3flush5");
@@ -2573,7 +2579,7 @@ fn w1_once_more_fits_with_many_disks_and_long_names() {
 #[test]
 fn w3_no_pass_for_a_stick_that_isnt_there_at_the_end() {
     let out = "the stick was taken out before it said that it has all that was written to it";
-    let error = "the stick didn't say that it has all that was written to it";
+    let error = "the stick didn't say that it has all that was written to it (Input/output error (os error 5))";
     for (pulled, fails, why) in [
         (Some("close_stick"), None, out),
         (Some("flush"), None, out),
@@ -2602,5 +2608,19 @@ fn w3_no_pass_for_a_stick_that_isnt_there_at_the_end() {
             assert!(l.log.contains("RESULT: FAIL.") && l.said("(in memory: gone at shutdown)"));
             assert!(fails.is_none_or(|e| l.log.contains(e)));
         }
+    }
+}
+
+#[test]
+fn w9_ctrl_backslash_is_a_stop_as_ctrl_c_is() {
+    for (by, words) in [
+        ("SIGQUIT", "stopped by you (Ctrl-\\)"),
+        ("SIGINT", "stopped by you (Ctrl-C)"),
+        ("SIGTERM", "stopped by SIGTERM"),
+    ] {
+        let mut l = Lab::new("w9-key");
+        (l.stop_by, l.stop_in) = (by, Some("speed"));
+        assert!(matches!(l.go(&[]), End::Fail(_)));
+        assert!(l.said(words), "{:#?}", l.did);
     }
 }

@@ -885,7 +885,8 @@ first unmounts and closes what that one left.
   too early, nor while a wrong one is being tried.  (With `--password-file`
   nothing is hidden.)  The terminal is put back as it was before the confirm
   screen, and however the run ends before that: an error, a stop, a second
-  Ctrl-C, `Ctrl-\`, a panic in the program.  Ctrl-Z does nothing until then.
+  Ctrl-C, a panic in the program.  `Ctrl-\` stops the run as Ctrl-C does, and
+  Ctrl-Z does nothing, in the whole run: a stopped one would hold the disks.
   Only the signals that no program can act on (`kill -9`, `kill -STOP`) leave
   it; `stty sane`, or the stick's own menu, then puts it back.  The menu hides
   what is typed from the choice on, until the program takes over.
@@ -1130,8 +1131,8 @@ each is the choice that protects the data best.
   same with the branch `feat/linux-stick-screens` (`9ae761ff9`); without it, it
   ends with PASS and a warning.  A stick that has no such command is no FAIL:
   the program waits 10 seconds before the result and before it turns the PC
-  off, and then says in one line, not as a warning, that this stick can't
-  confirm it.
+  off, and then says so in one line, not as a warning, in the Linux stick's
+  words.
 - **D20.** The stick's speed is measured with a 64 MiB file, right after the
   `YES`; the first write to partition 4 but for making it.
 - **D21.** Left out, and still a PASS: `/.bko-holt` (a restore makes its own),

@@ -39,18 +39,11 @@ const ECHO: u8 = 0x08;
 const TCIFLUSH: c_int = 0;
 #[cfg(not(target_os = "linux"))]
 const TCIFLUSH: c_int = 1;
-const SIGQUIT: c_int = 3;
-#[cfg(target_os = "linux")]
-const SIGTSTP: c_int = 20;
-#[cfg(not(target_os = "linux"))]
-const SIGTSTP: c_int = 18;
-const SIG_IGN: usize = 1;
 
 unsafe extern "C" {
     fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int;
     fn tcsetattr(fd: c_int, when: c_int, t: *const Termios) -> c_int;
     fn tcflush(fd: c_int, queue: c_int) -> c_int;
-    fn signal(sig: c_int, handler: usize) -> usize;
 }
 
 fn is_terminal(fd: i32) -> bool {
@@ -85,22 +78,14 @@ pub(crate) fn put_back() {
     }
 }
 
-/// Ctrl-\ while `Quiet` lives: the terminal as it was, and then its usual end.
-extern "C" fn on_quit(sig: c_int) {
-    put_back();
-    crate::sys::die_of_raw(sig);
-}
-
 /// What is typed on a terminal doesn't show while this lives.  Dropping it
-/// puts the terminal back as it was, in a panic too; so do a second Ctrl-C
-/// (`sys::HeldSignals`) and Ctrl-\, which end the process.  Ctrl-Z does nothing
-/// meanwhile: a shell would come back whose commands don't show.  One at a time.
+/// puts the terminal back as it was, in a panic too; so does a second Ctrl-C,
+/// which ends the process.  The other keys that could leave it so are
+/// `sys::HeldSignals::hold_keys`'s.  One at a time.
 #[must_use]
 pub(crate) struct Quiet {
     fd: i32,
     was: &'static Termios,
-    quit: usize,
-    stop: usize,
 }
 
 impl Quiet {
@@ -118,16 +103,7 @@ impl Quiet {
         let was: &'static Termios = Box::leak(Box::new(was));
         FD.store(fd, SeqCst);
         WAS.store(std::ptr::from_ref(was).cast_mut(), SeqCst);
-        // SAFETY: on_quit only calls async-signal-safe functions.
-        let quit = unsafe { signal(SIGQUIT, on_quit as extern "C" fn(c_int) as usize) };
-        // SAFETY: SIG_IGN has no precondition.
-        let stop = unsafe { signal(SIGTSTP, SIG_IGN) };
-        let q = Self {
-            fd,
-            was,
-            quit,
-            stop,
-        };
+        let q = Self { fd, was };
         q.echo(false);
         Some(q)
     }
@@ -147,14 +123,6 @@ impl Drop for Quiet {
     fn drop(&mut self) {
         put_back();
         WAS.store(std::ptr::null_mut(), SeqCst);
-        for (sig, old) in [(SIGQUIT, self.quit), (SIGTSTP, self.stop)] {
-            if old != usize::MAX {
-                // SAFETY: OLD is the action signal(2) said SIG had.
-                unsafe {
-                    signal(sig, old);
-                }
-            }
-        }
     }
 }
 
@@ -268,26 +236,39 @@ mod tests {
     const CHILD: &str = "BKO_HOLT_TEST_TTY_CHILD";
 
     /// In a process of its own (`quiet_and_signals`), with a terminal: it
-    /// hides what is typed, and reads a line.
+    /// hides what is typed until a stop signal (`stop`) or a line (`line`).
     #[test]
     fn quiet_child() {
-        if std::env::var_os(CHILD).is_none() {
+        use crate::sys::{HeldSignals, stop_signal_name, stop_taken};
+        let Ok(how) = std::env::var(CHILD) else {
             return;
-        }
-        let _held = crate::sys::HeldSignals::hold();
+        };
+        let _held = HeldSignals::hold_keys();
         let q = Quiet::hold(0, false).unwrap();
         println!("QUIET");
-        let mut l = String::new();
-        // (A first Ctrl-C is only recorded.)
-        while std::io::stdin().read_line(&mut l).is_err() {}
+        if how == "line" {
+            let mut l = String::new();
+            std::io::stdin().read_line(&mut l).unwrap();
+            drop(q);
+            println!("READ {l}");
+            return;
+        }
+        while !stop_taken() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if how == "stuck" {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+        }
         drop(q);
-        println!("READ {l}");
+        println!("STOPPED by {}", stop_signal_name());
     }
 
-    /// Ctrl-C twice and Ctrl-\ end the process and put the echo back; Ctrl-Z
-    /// does nothing.  Each typed on the process's own terminal.
+    /// Ctrl-C twice ends the process, and Ctrl-\ is a stop as Ctrl-C is: both
+    /// put the echo back.  Ctrl-Z does nothing.  The first two are typed on
+    /// the process's own terminal.
     #[test]
     fn quiet_and_signals() {
+        use crate::sys::{SIGINT, SIGQUIT, SIGTSTP, send_signal};
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::{CommandExt, ExitStatusExt};
         use std::process::{Command, Stdio};
@@ -295,18 +276,20 @@ mod tests {
         const TIOCSCTTY: std::os::raw::c_ulong = 0x540e;
         unsafe extern "C" {
             fn setsid() -> c_int;
+            fn signal(sig: c_int, handler: usize) -> usize;
             fn ioctl(fd: c_int, what: std::os::raw::c_ulong, ...) -> c_int;
         }
-        let start = |own: bool| {
+        let start = |how: &str| {
             let (a, b) = pty();
             let mut c = Command::new(std::env::current_exe().unwrap());
             c.args(["--exact", "tty::tests::quiet_child", "--nocapture"]);
-            c.env(CHILD, "1").stdin(b.try_clone().unwrap());
+            c.env(CHILD, how).stdin(b.try_clone().unwrap());
             c.stdout(Stdio::piped());
+            let own = how != "line";
             // SAFETY: only async-signal-safe calls, in the child.
             unsafe {
                 c.pre_exec(move || {
-                    for sig in [2, SIGQUIT, SIGTSTP] {
+                    for sig in [SIGINT, SIGQUIT, SIGTSTP] {
                         signal(sig, 0);
                     }
                     if own {
@@ -329,8 +312,11 @@ mod tests {
             assert!(!shows(&b));
             (a, b, c, out)
         };
-        for (keys, by) in [(&b"\x03\x03"[..], 2), (b"\x1c", SIGQUIT)] {
-            let (mut a, b, mut c, _out) = start(true);
+        for (how, keys, by) in [
+            ("stuck", &b"\x03\x03"[..], Some(SIGINT)),
+            ("stop", b"\x1c", None),
+        ] {
+            let (mut a, b, mut c, mut out) = start(how);
             for k in keys {
                 a.write_all(&[*k]).unwrap();
                 std::thread::sleep(Duration::from_millis(200));
@@ -345,24 +331,20 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             };
-            assert_eq!(end.signal(), Some(by), "{keys:?}");
+            assert_eq!(end.signal(), by, "{keys:?}");
             assert!(shows(&b), "{keys:?} left the echo off");
+            let mut rest = String::new();
+            out.read_to_string(&mut rest).unwrap();
+            assert_eq!(rest.contains("STOPPED by SIGQUIT"), by.is_none(), "{rest}");
         }
         // (Not with a session of its own: the kernel drops a Ctrl-Z where no
         // shell could start the process again.)
-        let (mut a, b, mut c, mut out) = start(false);
-        assert!(crate::sys::send_signal(
-            i32::try_from(c.id()).unwrap(),
-            SIGTSTP
-        ));
+        let (mut a, b, mut c, mut out) = start("line");
+        assert!(send_signal(i32::try_from(c.id()).unwrap(), SIGTSTP));
         std::thread::sleep(Duration::from_millis(300));
         let stat = std::fs::read_to_string(format!("/proc/{}/stat", c.id())).unwrap();
-        let stopped = stat
-            .rsplit(')')
-            .next()
-            .unwrap()
-            .trim_start()
-            .starts_with('T');
+        let state = stat.rsplit(')').next().unwrap().trim_start();
+        let stopped = state.starts_with('T');
         if stopped {
             c.kill().unwrap();
         }

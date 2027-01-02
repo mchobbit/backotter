@@ -2487,8 +2487,16 @@ fn parse_df_pk(text: &str) -> Option<(u64, u64, u64)> {
 /// signal.h's SIGKILL is 9).
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
 pub const SIGKILL: i32 = 9;
 pub const SIGTERM: i32 = 15;
+pub const SIGTSTP: i32 = if cfg!(any(target_os = "linux", target_os = "android")) {
+    20
+} else if cfg!(any(target_os = "illumos", target_os = "solaris")) {
+    24
+} else {
+    18
+};
 
 /// The signals that stop a `load --json` (holt-json.md, J7 and open
 /// question 6): SIGTERM, and SIGHUP and SIGINT taken the same way.
@@ -2594,6 +2602,7 @@ pub fn signal_name(sig: i32) -> &'static str {
     match sig {
         SIGHUP => "SIGHUP",
         SIGINT => "SIGINT",
+        SIGQUIT => "SIGQUIT",
         _ => "SIGTERM",
     }
 }
@@ -2648,11 +2657,26 @@ extern "C" fn on_held_signal(sig: std::os::raw::c_int) {
 /// ignored stays ignored (`nohup`, a script's background job).  Dropping
 /// this puts back what was.
 #[must_use]
-pub struct HeldSignals([(i32, usize); 3]);
+pub struct HeldSignals(Vec<(i32, usize)>);
 
 impl HeldSignals {
     pub fn hold() -> Self {
-        Self(STOP_SIGNALS.map(|sig| {
+        Self::hold_these(&STOP_SIGNALS)
+    }
+
+    /// The same for Ctrl-\ (SIGQUIT), which then is a stop as Ctrl-C is; and
+    /// Ctrl-Z (SIGTSTP) does nothing, for the commands it runs too: a stopped
+    /// run would hold the disks, and leave the terminal as it has it.
+    pub fn hold_keys() -> Self {
+        let mut held = Self::hold_these(&[SIGTERM, SIGHUP, SIGINT, SIGQUIT]);
+        // SAFETY: SIG_IGN has no precondition.
+        held.0
+            .push((SIGTSTP, unsafe { signal(SIGTSTP, SIG_IGN) }));
+        held
+    }
+
+    fn hold_these(signals: &[i32]) -> Self {
+        let hold = signals.iter().map(|&sig| {
             // SAFETY: on_held_signal only uses atomics, signal(2) and
             // kill(2), all async-signal-safe; it lives for the whole
             // program.
@@ -2669,13 +2693,14 @@ impl HeldSignals {
                 }
             }
             (sig, old)
-        }))
+        });
+        Self(hold.collect())
     }
 }
 
 impl Drop for HeldSignals {
     fn drop(&mut self) {
-        for (sig, old) in self.0 {
+        for &(sig, old) in &self.0 {
             if old != usize::MAX {
                 // SAFETY: OLD is the action signal(2) said SIG had.
                 unsafe {

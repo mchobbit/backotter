@@ -645,6 +645,17 @@ def bsd_case(shell):
                 _, log = lib.run(pre + 'run_backup', stdin="\n")
                 order(log, "stty -echo", "holt store release --all", "stty sane")
 
+        def test_ctrl_backslash_ends_the_backup_and_not_the_menu(self):
+            # Typed on the terminal, it goes to the script too.
+            for sig in ("INT", "QUIT"):
+                lib = self.lib()
+                pre = self.fbsd(lib)
+                with open(os.path.join(lib.dir, "bko-stick-backup"), "w") as f:
+                    f.write(f"#!/bin/sh\nkill -{sig} $PPID\nexit 1\n")
+                r, log = lib.run(pre + 'run_backup; echo BACK', stdin="\n")
+                self.assertIn("BACK", r.stdout, (sig, r.stderr))
+                self.assertIn("stty sane", log, sig)
+
         def test_the_note_on_the_loaders_question_is_for_bios_pcs(self):
             for boot, said in (("BIOS", True), ("UEFI", False), ("", False)):
                 lib = self.lib()

@@ -724,7 +724,7 @@ def case_letgo(b: Bench) -> None:
     is pulled out at that moment (QEMU stops the PC at the error, until the stick is out)."""
     conf = b.work / "letgo.blkdebug"
     conf.write_text('[inject-error]\nevent = "flush_to_disk"\nerrno = "5"\nonce = "off"\n')
-    for name, why in (("error", "the stick didn't say that it has all that was written to it"),
+    for name, why in (("error", "the stick didn't say that it has all that was written to it (Input/output error (os error 5))"),
                       ("pulled", "the stick was taken out before it said that it has all that was written to it")):
         pc, s = b.planted("freebsd15-ufs", f"letgo-{name}"), b.stick(f"letgo-{name}")
         policy = ",werror=stop" if name == "pulled" else ""
@@ -767,23 +767,25 @@ def case_stops(b: Bench) -> None:
     points = {"source": "Opening this PC", "ask": "Opening this PC.s backups", "write": "Saving this PC.s files", "check": "Checking the backup"}
     good = 1
     with b.vm(s, [pc], bps=20 << 20) as v:
-        for how in ("INT", "KILL", "TERM", "KILL", "HUP", "KILL", "INT", "KILL"):
+        keys = {"INT": ("\x03", "Ctrl-C"), "QUIT": ("\x1c", "Ctrl-\\")}
+        for how in ("INT", "KILL", "TERM", "KILL", "HUP", "KILL", "INT", "KILL", "QUIT"):
             where, delay = rng.choice(list(points)), rng.random() * 4
-            kill = "" if how == "INT" else f"sh /tmp/t/kill.sh {how} '{points[where]}' {delay:.1f} </dev/null >/dev/null 2>&1 &"
+            kill = "" if how in keys else f"sh /tmp/t/kill.sh {how} '{points[where]}' {delay:.1f} </dev/null >/dev/null 2>&1 &"
             t = Talk(v, first=kill)
             if where != "source":
                 t.answer(ASK, PW)
             if where in ("write", "check"):
                 t.answer(YES, "YES")
-            if how == "INT":
+            if how in keys:
                 t.wait(points[where])
                 time.sleep(delay)
-                v.con.send("\x03")
+                v.con.send("\x1a")      # (Ctrl-Z does nothing.)
+                v.con.send(keys[how][0])
             rc, out = t.end(240)
             print(f"== {how} at {where}: {rc}\n{tail(out, 700)}", flush=True)
             check(rc != 0, f"{how} at {where} ended with 0")
-            if how == "INT":
-                check("stopped by you (Ctrl-C)" in out, tail(out))
+            if how in keys:
+                check(f"stopped by you ({keys[how][1]})" in out, tail(out))
             if how != "KILL":
                 check("RESULT" in out or "Nothing was written" in out, tail(out))
                 closed(v)

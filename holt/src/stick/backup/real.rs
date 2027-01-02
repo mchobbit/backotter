@@ -78,7 +78,7 @@ pub(super) fn main(o: &Opts) -> u8 {
     if crate::load::jsonout::no_commit().is_some() {
         o.dry = true;
     }
-    let held = sys::HeldSignals::hold();
+    let held = sys::HeldSignals::hold_keys();
     let _ = std::fs::remove_file(LOG);
     if let Err(e) = kept {
         pc.log(&format!("this program can't be kept in memory: {e}"));

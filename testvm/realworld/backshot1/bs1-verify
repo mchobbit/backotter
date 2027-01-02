@@ -435,6 +435,27 @@ boot_finished() {
     return 1
 }
 
+# no_user_bus UNIT: whether UNIT is elementary OS 8's daily firmware check, and
+# failed in this boot for its own standing fault.  It is a system service that
+# runs "busctl --user call io.elementary.settings-daemon ...", and no system
+# service has a user's bus, so it fails each time its timer starts it (the
+# farm's elementary8 and elementary8-luks say so after an ordinary update too).
+# The timer is OnCalendar=daily with Persistent=true: a source installed the
+# day of its backup hasn't had it start yet, and a restore booted on a later
+# day has it start at once, overdue (elementary-8-20261118-082412 on a100,
+# 2027-01-02).  Only this unit, and only with busctl's own words for it in
+# this boot's journal: failed for another reason, it is a failure.
+NO_USER_BUS_UNIT=io.elementary.settings-daemon.check-for-firmware-updates.service
+# shellcheck disable=SC2016 # busctl's words, the names unexpanded
+NO_USER_BUS='Failed to set bus address: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined'
+no_user_bus() {
+    local said
+    [[ $1 == "$NO_USER_BUS_UNIT" ]] || return 1
+    [[ $(systemctl show -P Result "$1" 2>/dev/null) == exit-code ]] || return 1
+    said=$(journalctl -b -u "$1" -o cat --no-pager 2>/dev/null) || return 1
+    [[ $'\n'$said == *$'\n'"$NO_USER_BUS"* ]]
+}
+
 # A --boot visit's failed units, by name and by whose doing.  visit_before: the
 # system state and the failed units while nothing is stopped or masked yet.
 # visit_units, once all is: says each unit failed by now, and leaves in
@@ -638,6 +659,21 @@ failed_units >"$ATTEMPT/failed-units-after.txt"
 # boots isn't the restore's.
 new_failed=$(comm -13 "$RUN/baseline/failed-units.txt" "$ATTEMPT/failed-units-after.txt")
 [[ -z $new_failed ]] || say "failed since the backup: $new_failed"
+if [[ -n $new_failed && $(failed_units_by) == systemd ]]; then
+    # Each unit's last words, or a failure can't be explained once the
+    # testbed has gone on to its next row.
+    unexplained=
+    while read -r u; do
+        if no_user_bus "$u"; then
+            say "  allowed: $u fails whenever its daily timer starts it: a system service that asks for a user's bus"
+            continue
+        fi
+        unexplained+="${unexplained:+$'\n'}$u"
+        say "  $u, the end of its journal in this boot:"
+        { journalctl -b -u "$u" -n 8 -o cat --no-pager 2>&1 || true; } | sed 's/^/        /' | tee -a "$LOG"
+    done <<<"$new_failed"
+    new_failed=$unexplained
+fi
 if ! by=$(failed_units_by); then
     # A baseline from before is_systemd_booted (bs1-common) may say systemd
     # for a stand-in systemctl with no systemd (Nitrux's OpenRC): what it

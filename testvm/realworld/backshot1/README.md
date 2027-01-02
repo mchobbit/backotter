@@ -618,6 +618,15 @@ A check that can't look is `n/a`, counted in RESULT and not as passed.  So are
 Slackware, PCLinuxOS, Puppy, EasyOS and MX Linux's sysvinit have the first
 alone, Shepherd the second alone, systemd, dinit and FreeBSD both.
 
+Under systemd, "no unit fails" prints the end of the journal of each unit that
+failed and hadn't before the backup.  It allows one such failure: elementary OS
+8's `io.elementary.settings-daemon.check-for-firmware-updates.service`, if this
+boot's journal has busctl's "Failed to set bus address" for it.  It is a system
+service that asks for a user's bus, so it fails each time its daily timer
+starts it, restored or not; a restore booted a day or more after the backup
+starts it at once.  The same unit failing with any other words, and any other
+unit, still fails the check.
+
 On an ostree system, then the rollback, as below:
 
     backshot1 --on x13 check-boot NAME       the deployment this boot started, against the baseline

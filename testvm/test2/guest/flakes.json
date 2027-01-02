@@ -7,6 +7,18 @@
  },
  {
   "guest": "*",
+  "pattern": "^\\s*E: The repository '\\S+ \\S+ Release' (no longer has|does not have) a Release file\\.",
+  "why": "a mirror that answered apt with an error for a repository's InRelease and Release alike: not the guest's fault, and no check of the guest ran into it",
+  "ref": "apt's message in place of \"Failed to fetch\" when Release fails too (GuestTest2 t2v-20261231T1624-089d, neon24: archive.neon.kde.org answered 502 to all 60 tries of apt-get update); a repository that is really gone fails attempt 2 as well, which stays a FAIL"
+ },
+ {
+  "guest": "*",
+  "pattern": "^in-guest: the binhost's index couldn't be fetched\\b",
+  "why": "Gentoo's binhost, or the resolver, that didn't answer emerge: not the guest's fault, and no check of the guest ran into it",
+  "ref": "in-guest.sh's Linux.portage, after 10 tries 60 s apart (GuestTest2 t2v-20261231T1624-089d, gentoo-systemd: \"Name or service not known\")"
+ },
+ {
+  "guest": "*",
   "pattern": "\\b(Get|Post|Head) \"https://([^\"/]*\\.)?(snapcraft\\.io|snapcraftcontent\\.com)/[^\"]*\": ",
   "why": "the Snap Store or its CDN that didn't answer snap: not the guest's fault, and no check of the guest ran into it",
   "ref": "Go's url.Error (METHOD \"URL\": why: a timeout, a connection reset) as snap prints it; in-guest.sh retries snap refresh (Linux.apt) and Ubuntu Core's snap refresh --list and --no-wait 10 times 30 s apart: this tail is the last try's"

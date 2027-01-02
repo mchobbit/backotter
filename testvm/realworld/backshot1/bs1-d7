@@ -269,6 +269,12 @@ need_serial() {
 
 # --- the conf and the lock ---------------------------------------------------
 load_conf() {
+    # Ready by g3.conf of now: CONF is a copy, perhaps from before g3 was taken
+    # out of use.  A lent key may still be taken back.
+    case $WORD in conf|status|restore-label) ;; *)
+        (unset TESTBED_READY; . "$G3_CONF" && [[ ${TESTBED_READY-yes} == yes ]]) ||
+            refuse "testbed g3 isn't ready (TESTBED_READY; the reason is in $G3_CONF)" ;;
+    esac
     [[ -s $CONF ]] || refuse "no $CONF: bs1-d7 conf first"
     local SOURCE_HOST= FORMER_NAMES= INTERNAL_SERIAL= BACKUP_LABEL= BACKUP_FSTYPE= STICK_SERIAL= USB_MACS_NONE= ONBOARD_MACS= out
     # shellcheck disable=SC1090
@@ -538,6 +544,10 @@ drive_key() {
 # install stages it on the drive for plan and phase2 (stage_key).  Exit 3
 # when no key here is the backup's, before g3 is asked anything.
 ROWKEY_STAGE=no
+# TYPE_KEY: that key for backshot1's BS1_TYPE_KEY, should the lent key not open
+# the restored system: the Pi then types it, late, so that g3 comes up and the
+# lent key is taken back with nobody there.  UNLOCK=drive is asked all the same.
+TYPE_KEY=drive
 row_key() {
     [[ -s $DKEY && $DRIVE_SUM =~ ^[0-9a-f]{64}$ ]] || die "internal: row_key before drive_key"
     local rec=$RUNS_ROOT/$ORIGIN/$RUNNAME f out res k sum cands=()
@@ -555,7 +565,7 @@ row_key() {
     fi
     [[ -n $k && $sum =~ ^[0-9a-f]{64}$ && -s $out ]] || { rm -f "$out"; die "internal: ROWKEY named no key"; }
     rm -f "$DKEY"
-    DKEY=$out DKEY_SUM=$sum ROWKEY_STAGE=yes
+    DKEY=$out DKEY_SUM=$sum ROWKEY_STAGE=yes TYPE_KEY=${k##*/}
     say "$ROW's key: $k (sha256 ${sum:0:8}...), not the drive's (${DRIVE_SUM:0:8}...): staged on the drive for phase2"
 }
 # stage_key: from the stick, before plan (install, ROWKEY_STAGE=yes): the
@@ -739,7 +749,7 @@ print(" ".join(v) if isinstance(v, list) else ("" if v is None else v))' "$ROWS_
 RUNNAME= ORIGIN= XCHECKS= KEYNAMES=()
 row_facts() {
     RUNNAME=$(row_field "$ROW" run) ORIGIN=$(row_field "$ROW" origin_serial) XCHECKS=$(row_field "$ROW" extra_checks)
-    [[ $(row_field "$ROW" unlock) == mybig512-label ]] || die "$ROW's unlock isn't mybig512-label: not D7's"
+    [[ $(row_field "$ROW" unlock) == mybig512-@(label|xfs) ]] || die "$ROW's unlock isn't mybig512-label or mybig512-xfs: not D7's"
     [[ $RUNNAME =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ && $ORIGIN =~ ^[A-Za-z0-9]+$ ]] || die "$ROW has no run or origin_serial in rows.json"
     local rec=$RUNS_ROOT/$ORIGIN/$RUNNAME
     [[ -s $rec/baseline/unlock.txt ]] || die "no $rec/baseline/unlock.txt: the row's record isn't here"
@@ -2562,7 +2572,7 @@ install)
     key_check
     lend
     bs1 reboot </dev/null || die "reboot failed"
-    BS1_WAIT_HOST=${BS1_WAIT_HOST:-900} bs1 wait-host </dev/null || die "the restored $ROW didn't come up (an unlock prompt?)"
+    BS1_TYPE_KEY=$TYPE_KEY BS1_TYPE_LATE=yes BS1_WAIT_HOST=${BS1_WAIT_HOST:-900} bs1 wait-host </dev/null || die "the restored $ROW didn't come up (an unlock prompt?)"
     locate
     [[ $WHERE == host ]] || die "g3 isn't up on the restored system"
     scrub_here || die "the key partition couldn't be zeroed (above): bs1-d7 restore-label"
@@ -2726,7 +2736,7 @@ roundtrip)
     snaps before-lend
     lend
     bs1 reboot </dev/null || die "reboot failed"
-    BS1_WAIT_HOST=${BS1_WAIT_HOST:-900} bs1 wait-host </dev/null || die "the restored $ROW didn't come up (an unlock prompt?)"
+    BS1_TYPE_KEY=$TYPE_KEY BS1_TYPE_LATE=yes BS1_WAIT_HOST=${BS1_WAIT_HOST:-900} bs1 wait-host </dev/null || die "the restored $ROW didn't come up (an unlock prompt?)"
     locate
     [[ $WHERE == host ]] || die "g3 isn't up on the restored system"
     scrub_here || die "the key partition couldn't be zeroed (above): bs1-d7 restore-label"

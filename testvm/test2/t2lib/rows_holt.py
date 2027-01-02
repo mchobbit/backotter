@@ -247,7 +247,7 @@ NEEDS = [
     (r"load dry-partition", "dry-run"),
     (r"(nothing written without --commit|written without --commit)", "no-write-without-commit"),
     (r"(first and last MiB as they were|a refusal or the dry run wrote)", "first-last-mib"),
-    (r"load (partition|assemble|format|mount|restore|boot|close|oneshot)\b", "stage:{1}"),
+    (r"load (partition|assemble|format|mount|restore|boot|snapshots|close|oneshot)\b", "stage:{1}"),
     (r"status after the one-command rebuild", "status:oneshot"),
     (r"status after (\w+)", "status:{1}"),
     (r"the decoy (lost its filesystem|changed)", "decoy"),

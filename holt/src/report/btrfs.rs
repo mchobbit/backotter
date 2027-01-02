@@ -514,7 +514,8 @@ fn entry_json(
     }
     let mut space = None;
     if let Some(m) = asked.filter(|_| sizes) {
-        space = sizes_json(sys, ctx, uuid, m, &reach, &mut subvolumes);
+        let default = default.get_u64("id");
+        space = sizes_json(sys, ctx, uuid, m, &reach, default, &mut subvolumes);
         if let Some(space) = &mut space {
             let metadata = metadata_bytes(sys, &sysfs);
             space.put_some("metadata_bytes", metadata.filter(|_| ours));
@@ -707,20 +708,21 @@ fn metadata_bytes(sys: &Sys, sysfs: &str) -> Option<u64> {
 
 /// How much the subvolumes of the btrfs UUID hold (`crate::btrfs_sizes`),
 /// read at the mount AT: each one's into its entry of SUBVOLS (`space`), and
-/// the whole's, as it goes into the btrfs's own `space`.  None where nothing
-/// measures (`Sys::btrfs_trees`).
+/// the whole's, as it goes into the btrfs's own `space`.  DEFAULT is the default
+/// subvolume's ID.  None where nothing measures (`Sys::btrfs_trees`).
 fn sizes_json(
     sys: &Sys,
     ctx: &Ctx<'_>,
     uuid: &str,
     at: &Mount,
     reach: &[&Mount],
+    default: Option<u64>,
     subvols: &mut Value,
 ) -> Option<Obj> {
     // autorewritten
     use crate::btrfs_sizes::{Bytes, Measured, measure};
     let open = sys.btrfs_trees?;
-    let work = to_measure(ctx, reach, subvols);
+    let work = to_measure(ctx, reach, default, subvols);
 
     let left = sys.sizes_left.get();
     let began = std::time::Instant::now();
@@ -787,6 +789,7 @@ fn held_json(subject: &crate::btrfs_sizes::Subject, held: &crate::btrfs_sizes::H
         .set("adds_disk_bytes", held.adds.disk)
         .set("adds_most_bytes", held.adds_most.data)
         .set("adds_most_disk_bytes", held.adds_most.disk)
+        .set("made_from", subject.base)
 }
 
 /// A subvolume to measure.
@@ -798,19 +801,20 @@ struct Work {
     subject: crate::btrfs_sizes::Subject,
 }
 
-/// What to measure of a btrfs with the subvolumes SUBVOLS, in this order.
+/// What to measure of a btrfs with the subvolumes SUBVOLS, DEFAULT the default one's
+/// ID, in this order.
 /// First what the main restore writes in any case: what the mounts REACH show
 /// but for snapshots.  Then the snapshots that load makes after it
 /// (`crate::load::shared`), in its order, each by what it hasn't from what it
 /// is made from; then what no mount shows.
-fn to_measure(ctx: &Ctx<'_>, reach: &[&Mount], subvols: &Value) -> Vec<Work> {
+fn to_measure(ctx: &Ctx<'_>, reach: &[&Mount], default: Option<u64>, subvols: &Value) -> Vec<Work> {
     // autorewritten
     // (Not all of the list's lines give one: the place in the list goes along.)
     let listed = subvols.as_array().into_iter().flatten().enumerate();
     let (places, all): (Vec<usize>, Vec<_>) = listed
         .filter_map(|(i, v)| Some((i, crate::load::space::sub_of(v)?)))
         .unzip();
-    let restore = Restore::new(ctx, reach, &all);
+    let restore = Restore::new(ctx, reach, default, &all);
 
     let mut work = Vec::new();
     let top = restore.subject(crate::btrfs_sizes::TOP_LEVEL, "");
@@ -848,7 +852,12 @@ struct Restore<'a> {
 }
 
 impl<'a> Restore<'a> {
-    fn new(ctx: &'a Ctx<'a>, reach: &'a [&'a Mount], all: &'a [crate::load::shared::Sub]) -> Self {
+    fn new(
+        ctx: &'a Ctx<'a>,
+        reach: &'a [&'a Mount],
+        default: Option<u64>,
+        all: &'a [crate::load::shared::Sub],
+    ) -> Self {
         // autorewritten
         use crate::load::shared;
         let mounts: Vec<shared::Mount> = reach
@@ -860,7 +869,11 @@ impl<'a> Restore<'a> {
             })
             .collect();
         let others: Vec<String> = ctx.mounts.iter().map(|m| m.target.clone()).collect();
-        // As load plans it, which may restore some in full after all.
+        // As load plans it, which may restore some in full after all, and knows more of
+        // what the system needs (fstab, the boot entries): then the order is another, and
+        // what each adds an estimate.
+        let started = all.iter().filter(|s| s.id.is_some() && s.id == default);
+        let started = started.map(|s| s.path.clone()).collect();
         let facts = shared::Facts {
             all,
             is_needed: &|at| crate::load::elsewhere::for_the_boot(&Value::Null, at),
@@ -868,6 +881,9 @@ impl<'a> Restore<'a> {
             is_part: &|_| false,
             needs_id: &|_| None,
             line_ids: &BTreeSet::new(),
+            is_live: &|path, readonly| shared::is_live(&started, path, readonly),
+            // (Load finds that out from these figures.)
+            is_short: false,
         };
         let after = shared::plan_mounted(all, &mounts, &others, &facts);
         Self {
@@ -2147,11 +2163,12 @@ mod tests {
         f
     }
 
-    /// The `space` of a subvolume restored after the live ones, in KiB.
-    fn later(seen: bool, full: u64, adds: u64, adds_most: u64) -> String {
+    /// The `space` of a subvolume restored after the live ones, in KiB; `MADE_FROM` is an
+    /// ID, or null.
+    fn later(seen: bool, full: u64, adds: u64, adds_most: u64, made_from: &str) -> String {
         let [full, adds, most] = [full, adds, adds_most].map(|n| n * KIB);
         format!(
-            r#"{{"live":false,"seen":{seen},"full_bytes":{full},"full_disk_bytes":{full},"has_files":true,"adds_bytes":{adds},"adds_disk_bytes":{adds},"adds_most_bytes":{most},"adds_most_disk_bytes":{most}}}"#
+            r#"{{"live":false,"seen":{seen},"full_bytes":{full},"full_disk_bytes":{full},"has_files":true,"adds_bytes":{adds},"adds_disk_bytes":{adds},"adds_most_bytes":{most},"adds_most_disk_bytes":{most},"made_from":{made_from}}}"#
         )
     }
 
@@ -2177,10 +2194,10 @@ mod tests {
             )
         };
         let expected = [
-            later(false, 256, 0, 256),
-            later(false, 768, 256, 768),
-            later(true, 3584, 512, 512),
-            later(true, 4096, 2048, 2048),
+            later(false, 256, 0, 256, "null"),
+            later(false, 768, 256, 768, "null"),
+            later(true, 3584, 512, 512, "261"),
+            later(true, 4096, 2048, 2048, "256"),
             "no such key".into(),
             live(128, 4, true),
             live(1024, 1024, true),
@@ -2219,7 +2236,7 @@ mod tests {
         assert_eq!(text(&v, &["space", "live_bytes"]), live);
         assert_eq!(text(&v, &["space", "live_compressed"]), "false");
         let hidden = text(&v, &["subvolumes", "1", "space"]);
-        assert_eq!(hidden, later(false, 80, 16, 80));
+        assert_eq!(hidden, later(false, 80, 16, 80, "null"));
     }
 
     /// The sums are null where a live one isn't measured; one that is

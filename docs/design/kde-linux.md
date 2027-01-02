@@ -1381,6 +1381,10 @@ Run 2026-12-12 by the linux-og controller: HoltTest1 (1Obscure), bko-holt
   both sides, had a subvolume after it on the source, is past every other ID
   here, and the moved ones keep their source order; it prints which moved.
   `k7a`'s and `k7b`'s dumps pass with it; `k7e`-`k7g` ran with it.
+  Since load makes the live snapshots first (live-first.md), the dumps alone
+  no longer say which ID each gets (262 became 266, and 267 stayed): judge.py
+  takes them from load's plan (`--plan logs/rebuild-plan.txt`), and each must
+  be the very one it announced. Without a plan the rule above stands.
 - **Peaks** (ram-sizes.tsv, from `peaks.tsv`): `kdelinux` 28.1 GiB (`k7e`) and
   28.0 GiB (`k7f`) of disk on `/bkoscratch` (HT_RAM=0, DISK_OVER=1: over every
   host's RAM-disk ceiling, as the estimate said), memory 2.6 GiB anon;

@@ -92,6 +92,20 @@ fn snapshots(v: &mut Value, l: &[(&str, u64, u64)]) {
     }
 }
 
+/// The snapshots that B fills after the boot stage, in order.
+fn order(b: &Built) -> Vec<&str> {
+    let all = b.stage(crate::load::Stage::Snapshots).iter();
+    let all = all.filter(|c| c.argv.get(2).is_some_and(|v| v == "fill"));
+    all.map(|c| &*c.argv[4]).collect()
+}
+
+/// Those that the note N names in its field.
+fn named(n: &Note) -> Vec<&str> {
+    let (_, f) = n.fields.iter().find(|(k, _)| *k == "snapshots").unwrap();
+    let all = f.as_array().unwrap().iter();
+    all.filter_map(Value::as_str).collect()
+}
+
 fn opts(args: &[&str]) -> Options {
     let mut a: Vec<String> = vec!["l.json".into()];
     a.extend(args.iter().map(ToString::to_string));
@@ -102,10 +116,16 @@ fn opts(args: &[&str]) -> Options {
 }
 
 fn built(v: &Value, args: &[&str]) -> Built {
+    built_on(v, args, vec![])
+}
+
+/// The same, where the targets of some disks have so many bytes.
+fn built_on(v: &Value, args: &[&str], target_bytes: Vec<(String, u64)>) -> Built {
     let l = Layout::from_json(v.clone()).unwrap();
     let to = |d: &str| (d.to_string(), d.replace("vd", "vt"));
     let m = Mapping {
         pairs: l.disks.iter().map(|d| to(&d.name)).collect(),
+        target_bytes,
         ..Mapping::default()
     };
     commands::build(&l, &opts(args), &m)
@@ -413,7 +433,7 @@ fn a_tenth_stays_free_but_never_more_than_half_of_what_was() {
 }
 
 #[test]
-fn snapshots_that_dont_fit_are_named_in_the_sources_order() {
+fn snapshots_that_dont_fit_are_named() {
     let mut v = fedora();
     let size = size(&v);
     let meta = 200 * MIB;
@@ -428,40 +448,48 @@ fn snapshots_that_dont_fit_are_named_in_the_sources_order() {
     );
     let b = built(&v, &REPO);
     assert!(b.space.is_empty(), "{:?}", b.space);
+    assert_eq!(order(&b), ["root/new", "root/big", "root/old"]);
     let n = notes(&b, NoteCode::SnapshotsMayNotFit);
     assert_eq!(n.len(), 1, "{:?}", b.coded_notes());
     let t = &n[0].text;
-    // Once big finds no room, no newer one is made either.
+    // The newest first, which may have what the dump counted for the others: up to all
+    // that it holds.
     assert!(
-        t.contains(&format!(
-            "root/big (won't be there: {}), root/new (won't be there: {} to {})",
-            human(9 * GIB),
-            human(2 * GIB),
-            human(3 * GIB)
-        )),
-        "{t}"
-    );
-    assert!(
-        !t.contains("root/old") && !t.contains("deleted again"),
+        t.contains("root/new (up to 8 GiB), root/big (up to 9 GiB), root/old (up to 1 GiB)."),
         "{t}"
     );
     assert!(t.contains("ends with exit status 7"), "{t}");
     assert!(!t.contains("before the system can start"), "{t}");
-    let paths: Vec<&str> = {
-        let f = n[0].fields.iter().find(|(k, _)| *k == "snapshots").unwrap();
-        f.1.as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect()
-    };
-    assert_eq!(paths, ["root/big", "root/new"]);
+    assert_eq!(named(&n[0]), ["root/new", "root/big", "root/old"]);
+    // (The sum has each file once.)
+    let mut all = n[0].fields.iter();
+    let (_, all) = all.find(|(k, _)| *k == "needed_bytes").unwrap();
+    assert_eq!(all.as_u64(), Some(size / 10 * 9 + 10 * GIB));
+    // A file that all three have, and only the oldest was counted with.
+    let mut v = fedora();
+    live(&mut v, size / 10 * 9 - meta - 3 * GIB, 0, 0);
+    snapshots(&mut v, &[("1", 7 * GIB, 7 * GIB), ("2", 0, 0), ("3", 0, 0)]);
+    let n = notes(&built(&v, &REPO), NoteCode::SnapshotsMayNotFit);
+    assert_eq!(named(&n[0]), ["root/3", "root/2", "root/1"]);
+    // Those of another subvolume that come first, and fit.
+    let subs = btrfs(&mut v).get_mut("subvolumes").unwrap();
+    for s in subs.as_array_mut().unwrap() {
+        if s.get_str("path").is_some_and(|p| p.ends_with("/3")) {
+            s.put("parent_uuid", "bc000000-0000-4000-8000-000000000007");
+        }
+    }
+    let n = notes(&built(&v, &REPO), NoteCode::SnapshotsMayNotFit);
+    assert_eq!(named(&n[0]), ["root/2", "root/1"]);
 
     // They fit: no warning.
     let mut v = fedora();
     live(&mut v, GIB, GIB, 0);
+    snapshots(&mut v, &[("older", MIB, MIB), ("old", MIB, MIB)]);
+    let b = built(&v, &REPO);
+    assert!(notes(&b, NoteCode::SnapshotsMayNotFit).is_empty());
+    assert_eq!(order(&b), ["root/older", "root/old"]);
+    let mut v = fedora();
     snapshots(&mut v, &[("old", MIB, MIB)]);
-    assert!(notes(&built(&v, &[]), NoteCode::SnapshotsMayNotFit).is_empty());
     // As copies each takes all that it holds, and the live system with them.
     live(&mut v, size / 10 * 9 - meta - 7 * GIB, 0, 0);
     assert!(notes(&built(&v, &[]), NoteCode::SnapshotsMayNotFit).is_empty());
@@ -504,6 +532,63 @@ fn snapshots_that_dont_fit_are_named_in_the_sources_order() {
             .contains("how much 1 of its snapshots hold isn't known")),
         "{all:?}"
     );
+}
+
+/// Where the live system was measured and not all snapshots were, and the source had more
+/// in use than fits, there is the same warning, with the names of those known.
+#[test]
+fn snapshots_that_werent_measured_may_not_fit() {
+    let mut v = fedora();
+    let size = size(&v);
+    live(&mut v, GIB, GIB, 0);
+    snapshots(&mut v, &[("1", MIB, MIB), ("2", MIB, MIB)]);
+    let subs = btrfs(&mut v).get_mut("subvolumes").unwrap();
+    for s in subs.as_array_mut().unwrap() {
+        if s.get_u64("id") >= Some(300) {
+            set_at(s, &["space"], Value::Null);
+        }
+    }
+    let of = |used: u64| {
+        let re = |k: &str| {
+            let t = v.compact();
+            let at = t.find(&format!("\"{k}\":")).unwrap() + k.len() + 3;
+            let end = at + t[at..].find([',', '}']).unwrap();
+            format!("{}{used}{}", &t[..at], &t[end..])
+        };
+        let b = built(&crate::json::parse(&re("bytes_used")).unwrap(), &REPO);
+        let n = notes(&b, NoteCode::SnapshotsMayNotFit);
+        (order(&b).join(" "), n)
+    };
+    let (order, n) = of(size);
+    assert_eq!((&*order, n.len()), ("root/2 root/1", 1));
+    assert!(named(&n[0]).is_empty(), "{n:?}");
+    let t = &n[0].text;
+    for said in [
+        "Which will be missing isn't known",
+        "how much 2 of its snapshots hold isn't known",
+    ] {
+        assert!(t.contains(said), "{t}");
+    }
+    let (order, n) = of(GIB);
+    assert_eq!((&*order, n.len()), ("root/1 root/2", 0));
+}
+
+/// Where the live system leaves less than what stays free, every other snapshot is named.
+#[test]
+fn a_live_system_that_takes_all_leaves_no_room_for_snapshots() {
+    let mut v = fedora();
+    let size = size(&v);
+    live(&mut v, size / 10 * 9, 0, 0);
+    let b = built(&v, &REPO);
+    assert_eq!(notes(&b, NoteCode::LiveMayNotFit).len(), 1);
+    assert!(notes(&b, NoteCode::SnapshotsMayNotFit).is_empty());
+    snapshots(&mut v, &[("1", MIB, MIB), ("2", MIB, MIB)]);
+    let b = built(&v, &REPO);
+    assert_eq!(notes(&b, NoteCode::LiveMayNotFit).len(), 1);
+    let n = notes(&b, NoteCode::SnapshotsMayNotFit);
+    assert_eq!(named(&n[0]), ["root/2", "root/1"]);
+    let said = "there is no room for any of them: root/2, root/1.";
+    assert!(n[0].text.contains(said), "{n:?}");
 }
 
 /// `mounted_tests::layout`'s btrfs, with what the dump says of it: the live
@@ -572,11 +657,11 @@ fn a_mounted_snapshot_counts_by_what_it_adds() {
     assert!(d[0].globs.contains(&"!/mnt/old/**".to_string()), "{d:?}");
 }
 
-/// What the live system needs comes after an old snapshot that takes its room: that
-/// is deleted for it, and named.
+/// What the live system needs is made before an older snapshot: so that is what may be
+/// missing, and is named.
 #[cfg(target_os = "linux")]
 #[test]
-fn an_old_snapshot_goes_for_a_live_one() {
+fn an_old_snapshot_takes_no_live_ones_room() {
     use crate::load::shared::mounted_tests::layout;
     let v = |old: u64, work: u64| {
         let v = layout(
@@ -607,17 +692,220 @@ fn an_old_snapshot_goes_for_a_live_one() {
     assert!(said(&v(GIB / 2, 2 * GIB)).is_empty());
     let n = said(&v(5 * GIB / 2, 2 * GIB));
     let t = &n[0].text;
-    assert!(
-        t.contains("the oldest of the others are deleted again for it"),
-        "{t}"
-    );
-    assert!(
-        t.contains("@s/1 (") && t.contains("@s/2 (") && !t.contains("@work ("),
-        "{t}"
-    );
+    let is_named = ["@s/1", "@s/2", "@work"].map(|s| t.contains(&format!("{s} (")));
+    // (The newest old one may have what was counted for the other.)
+    assert_eq!(is_named, [true, true, false], "{t}");
     // The live one alone is too much: no other can help.
     let b = built(&v(0, 4 * GIB), &REPO);
     assert_eq!(notes(&b, NoteCode::LiveMayNotFit).len(), 1);
+}
+
+/// The plan tells the step that fills a snapshot how much stays free.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_late_snapshots_step_has_what_stays_free() {
+    use crate::load::shared::mounted_tests::layout;
+    let v = layout(
+        &[(257, "@home", 0, false), (258, "@s/1", 257, true)],
+        &[("/home", "@home"), ("/mnt/top", "")],
+        &[("/home", "subvol=@home")],
+    );
+    let size = size(&v);
+    let keep = |used: Option<u64>, available: Option<u64>| {
+        let mut v = v.clone();
+        if let Some(used) = used {
+            let at = ["storage", "disks", "0", "partitions", "2", "content"];
+            let sb = v.at_mut(&at).unwrap();
+            set_at(sb, &["bytes_used"], Value::from(used));
+            set_at(sb, &["total_bytes"], Value::from(size));
+        }
+        let mounts = v.at_mut(&["storage", "mounts"]).unwrap();
+        for m in mounts.as_array_mut().unwrap() {
+            match available {
+                Some(n) => set_at(m, &["available_bytes"], Value::from(n)),
+                None => set_at(m, &["available_bytes"], Value::Null),
+            }
+        }
+        let b = built(&v, &REPO);
+        let all = b.stage(crate::load::Stage::Snapshots).iter();
+        let mut all = all.flat_map(|c| c.argv.windows(2));
+        let said = all.find(|w| w[0] == "--keep-free");
+        said.map(|w| w[1].parse::<u64>().unwrap())
+    };
+    let tenth = Some(size / 10);
+    assert_eq!(keep(Some(0), None), tenth);
+    assert_eq!(keep(Some(0), Some(size / 2)), tenth);
+    // Half of what was free on the source, by whichever figure is less.
+    assert_eq!(keep(Some(size - GIB), None), Some(GIB / 2));
+    assert_eq!(keep(Some(size - GIB), Some(GIB / 2)), Some(GIB / 4));
+    assert_eq!(keep(Some(size - GIB), Some(2 * GIB)), Some(GIB / 2));
+    // But never so little that the watch comes too late.
+    for free in [0, 9, GIB / 2] {
+        assert_eq!(keep(Some(size - GIB), Some(free)), Some(256 * MIB));
+    }
+}
+
+/// On a whole disk it goes by the size of the target; also of a second one in the btrfs.
+#[cfg(target_os = "linux")]
+#[test]
+fn some_space_stays_free_on_a_whole_disk() {
+    use crate::load::shared::mounted_tests::layout;
+    let v = layout(
+        &[(257, "@home", 0, false), (258, "@s/1", 257, true)],
+        &[("/home", "@home"), ("/mnt/top", "")],
+        &[("/home", "subvol=@home")],
+    );
+    let size = size(&v);
+    let keep = |v: &Value, bytes: u64| {
+        let b = built_on(v, &REPO, vec![("vdc".into(), bytes)]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let all = b.stage(crate::load::Stage::Snapshots).iter();
+        let mut all = all.flat_map(|c| c.argv.windows(2));
+        let said = all.find(|w| w[0] == "--keep-free");
+        said.map(|w| w[1].parse::<u64>().unwrap())
+    };
+    let disks = |v: &mut Value, content: Value| {
+        let all = v.at_mut(&["storage", "disks"]).unwrap();
+        let all = all.as_array_mut().unwrap();
+        let mut disk = all[0].clone();
+        disk.put("name", "vdc");
+        disk.put("partitions", Value::Arr(vec![]));
+        disk.put("partition_table", Value::Null);
+        disk.put("content", content);
+        all.push(disk);
+    };
+    let at = ["storage", "disks", "0", "partitions", "2", "content"];
+    let mut whole = text(&v, &[("vda3", "vdc")]);
+    let content = whole.at(&at).unwrap().clone();
+    let parts = whole.at_mut(&["storage", "disks", "0", "partitions"]);
+    parts.unwrap().as_array_mut().unwrap().pop();
+    disks(&mut whole, content);
+    assert_eq!(keep(&whole, 20 * GIB), Some(2 * GIB));
+
+    let both = "\"devices\":[\"vda3\",\"vdc\"]";
+    let mut two = text(&v, &[("\"devices\":[\"vda3\"]", both)]);
+    let mut content = two.at(&at).unwrap().clone();
+    content.put("devid", 2u64);
+    disks(&mut two, content);
+    assert_eq!(keep(&two, 20 * GIB), Some((size + 20 * GIB) / 10));
+}
+
+/// A btrfs on a whole disk and on LUKS on another: each counts by its own target's size.
+#[test]
+fn whole_disks_count_by_their_targets_in_luks_too() {
+    let mut v = text(
+        &corpus_dump("pikaos4-luks"),
+        &[(r#""devices":["dm-0"]"#, r#""devices":["vdc","dm-0"]"#)],
+    );
+    let dm = v.at_mut(&["storage", "dm_devices", "0"]).unwrap();
+    dm.put("slaves", vec!["vdd".to_string()]);
+    let mapped = dm.get_u64("size_bytes").unwrap();
+    let mut its = dm.get("content").unwrap().clone();
+    its.at_mut(&["device"]).unwrap().put("devid", 2u64);
+    let disks = v.at_mut(&["storage", "disks"]).unwrap();
+    let disks = disks.as_array_mut().unwrap();
+    let parts = disks[0].get_mut("partitions").unwrap();
+    let luks = parts.as_array_mut().unwrap().pop().unwrap();
+    let old = disks[0].get_u64("size_bytes").unwrap();
+    for (name, content) in [("vdc", &its), ("vdd", luks.get("content").unwrap())] {
+        let mut disk = disks[0].clone();
+        disk.put("name", name);
+        disk.put("partitions", Value::Arr(vec![]));
+        disk.put("partition_table", Value::Null);
+        disk.put("content", content.clone());
+        disks.push(disk);
+    }
+    let most = |need: u64| {
+        let mut v = v.clone();
+        live(&mut v, need, need, need);
+        let to = vec![("vdc".into(), 10 * GIB), ("vdd".into(), 100 * GIB)];
+        let b = built_on(&v, &[], to);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        b.space.first().map(|d| d.most)
+    };
+    // (LUKS's header is as big as it was.)
+    assert_eq!(most(200 * GIB), Some(10 * GIB + mapped + (100 * GIB - old)));
+    assert_eq!(most(60 * GIB), None);
+}
+
+/// With the newest first, one that something goes by the ID of is made before those.  If
+/// it finds no room, the newest must write itself what the two share.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_made_first_for_its_id_may_be_missing_for_the_newest() {
+    use crate::load::shared::mounted_tests::layout;
+    for (line, want) in [
+        (None, ["@s/3", "@s/2", "@s/1"]),
+        (Some("subvolid=258,noauto"), ["@s/1", "@s/3", "@s/2"]),
+    ] {
+        let mut lines = vec![("/home", "subvol=@home")];
+        lines.extend(line.map(|l| ("/mnt/old", l)));
+        let v = layout(
+            &[
+                (257, "@home", 0, false),
+                (258, "@s/1", 257, true),
+                (259, "@s/2", 258, true),
+                (260, "@s/3", 259, true),
+            ],
+            &[("/home", "@home"), ("/mnt/top", "")],
+            &lines,
+        );
+        // (A tenth stays free, and the metadata.)
+        let left = size(&v) / 10 * 9 - 200 * MIB;
+        let subs = [
+            ("@s/1", false, 5 * GIB, 5 * GIB, 5 * GIB),
+            ("@s/2", false, 5 * GIB, 0, 0),
+            ("@s/3", false, 5 * GIB, 0, 0),
+        ];
+        let b = built(&held(v, left - GIB, 0, &subs), &REPO);
+        assert_eq!(order(&b), want);
+        let n = notes(&b, NoteCode::SnapshotsMayNotFit);
+        assert_eq!(named(&n[0]), want, "{n:?}");
+        assert_eq!(n[0].text.matches("(up to 5 GiB)").count(), 3, "{n:?}");
+    }
+}
+
+/// What the dump took a live snapshot to be made from may be made after it here: then
+/// that one's files are its own to write, but no more than it holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_live_snapshot_counts_by_what_it_is_made_from_here() {
+    use crate::load::shared::mounted_tests::layout;
+    let need = |full: u64, made_from: Option<u64>| {
+        let v = layout(
+            &[
+                (257, "@home", 0, false),
+                (258, "@s/1", 257, true),
+                (259, "@s/2", 258, true),
+                (260, "@work", 259, false),
+            ],
+            &[("/home", "@home"), ("/mnt/top", "")],
+            &[("/home", "subvol=@home")],
+        );
+        let size = size(&v);
+        let subs = [
+            ("@s/1", false, 5 * GIB, 2 * GIB, 2 * GIB),
+            ("@s/2", false, 5 * GIB, GIB, GIB),
+            ("@work", false, full, 0, MIB),
+        ];
+        let mut v = held(v, size - size / 10 - GIB, 0, &subs);
+        if let Some(id) = made_from {
+            let all = btrfs(&mut v).get_mut("subvolumes").unwrap();
+            let mut all = all.as_array_mut().unwrap().iter_mut();
+            let work = all.find(|s| s.get_u64("id") == Some(260)).unwrap();
+            set_at(work, &["space", "made_from"], Value::from(id));
+        }
+        let n = notes(&built(&v, &REPO), NoteCode::LiveMayNotFit);
+        n.first().map(|n| n.text.clone())
+    };
+    // An older dump doesn't say, and had it made from @s/2.
+    for from in [None, Some(259)] {
+        let t = need(5 * GIB, from).unwrap();
+        assert!(t.contains("restored with it 3 GiB more"), "{t}");
+    }
+    let t = need(2 * GIB, None).unwrap();
+    assert!(t.contains("restored with it 2 GiB more"), "{t}");
+    assert_eq!(need(5 * GIB, Some(257)), None);
 }
 
 /// The corpus's Debian on ZFS, the pool uncompressed, with LOGICAL bytes in
@@ -852,7 +1140,8 @@ fn the_dump_records_what_each_subvolume_holds() {
 }
 
 /// Snapshots are measured in the order in which load makes them, a mounted one too,
-/// each by what it hasn't from the one it is made from.
+/// each by what it hasn't from the one it is made from.  So a live one comes first: the
+/// default subvolume, here a copy of an older snapshot, and a writable copy.
 #[test]
 fn the_dump_measures_in_the_order_that_load_makes_them_in() {
     fn trees(_: &Path) -> std::io::Result<Box<dyn Trees>> {
@@ -866,7 +1155,11 @@ fn the_dump_measures_in_the_order_that_load_makes_them_in() {
             .file(261, 302, 0, &[X::Plain(3 * A, 2048)])
             .file(262, 301, 0, &[X::Plain(2 * A, 1024)])
             .file(262, 303, 0, &[X::Plain(4 * A, 4096)])
-            .file(263, 304, 0, &[X::Plain(5 * A, 8192)]);
+            .file(263, 304, 0, &[X::Plain(5 * A, 8192)])
+            .file(264, 300, 0, &[X::Plain(A, 1024)])
+            .file(264, 301, 0, &[X::Plain(2 * A, 1024)])
+            .file(265, 300, 0, &[X::Plain(A, 1024)])
+            .file(265, 302, 0, &[X::Plain(3 * A, 2048)]);
         Ok(Box::new(f))
     }
     let line = |id: u32, parent: u32, of: &str, path: &str| {
@@ -881,10 +1174,21 @@ fn the_dump_measures_in_the_order_that_load_makes_them_in() {
         line(261, 256, root, "@rootfs/s2"),
         line(262, 5, root, "<FS_TREE>/@old"),
         line(263, 5, "-", "<FS_TREE>/@lone"),
+        line(265, 256, root, "@rootfs/next"),
+        line(
+            264,
+            256,
+            "6c8a1b2c-0000-4000-8000-000000000260",
+            "@rootfs/work",
+        ),
     ];
     let r = super::bios_btrfs_runner()
         .with("btrfs subvolume list -a -p -u -q /", &l.concat())
-        .with("btrfs subvolume list -a -r /", &l[1..].concat());
+        .with("btrfs subvolume list -a -r /", &l[1..6].concat())
+        .with(
+            "btrfs subvolume get-default /",
+            "ID 265 gen 99 top level 256 path @rootfs/next\n",
+        );
     let t = super::bios_btrfs();
     let mounted = "26 1 0:25 /@rootfs / rw,relatime shared:1 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=256,subvol=/@rootfs\n27 26 0:25 /@old /mnt/old rw,relatime shared:2 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=262,subvol=/@old\n28 26 0:25 /@lone /mnt/lone ro,relatime shared:3 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=263,subvol=/@lone\n";
     t.file("/proc/self/mountinfo", mounted);
@@ -903,9 +1207,32 @@ fn the_dump_measures_in_the_order_that_load_makes_them_in() {
         let v = l.find(|v| s(v, &["path"]).ends_with(name)).unwrap();
         ["adds_bytes", "adds_most_bytes"].map(|x| u(v, &["space", x]) / k)
     };
-    assert_eq!([adds("s1"), adds("s2")], [[1024, 1024], [2048, 2048]]);
+    assert_eq!([adds("work"), adds("next")], [[1024, 1024], [2048, 2048]]);
+    assert_eq!([adds("s1"), adds("s2")], [[0, 0], [0, 2048]]);
     // (Made from the live system, which hasn't what s1 has.)
     assert_eq!(adds("@old"), [4096, 5120]);
+    let from = |name: &str| {
+        let mut l = arr(fs, &["subvolumes"]).iter();
+        let v = l.find(|v| s(v, &["path"]).ends_with(name)).unwrap();
+        v.at(&["space", "made_from"]).and_then(Value::as_u64)
+    };
+    let all = ["work", "next", "s1", "s2", "@old", "@lone"].map(from);
+    assert_eq!(
+        all,
+        [256, 256, 264, 260, 256, 0].map(|id| Some(id).filter(|id| *id > 0))
+    );
+    // Load's own order.  (@old, which no line of fstab mounts, may be mounted by its ID,
+    // which it can't have here: so that is filled in place.)
+    let b = built(&v, &REPO);
+    let both = [crate::load::Stage::Restore, crate::load::Stage::Snapshots].into_iter();
+    let all = both.flat_map(|s| b.stage(s));
+    let all = all.filter(|c| c.argv.get(2).is_some_and(|v| v == "fill"));
+    let all: Vec<&str> = all.map(|c| &*c.argv[4]).collect();
+    let made = ["work", "next", "s1", "s2"].map(|s| format!("@rootfs/{s}"));
+    assert_eq!(
+        (all[2], [&all[..2], &all[3..]].concat()),
+        ("@old", made.each_ref().map(|s| &**s).to_vec())
+    );
 }
 
 /// Reflinks, which a restore writes as files of their own (a real Fedora, 2026-12-26):
@@ -993,11 +1320,9 @@ fn a_warning_gives_both_ends_where_something_compresses() {
     live(&mut v, 2 * GIB, GIB, 0);
     snapshots(&mut v, &[("big", 2 * size, 2 * size)]);
     let n = notes(&built(&v, &REPO), NoteCode::SnapshotsMayNotFit);
-    let said = format!(
-        "root/big (won't be there: {} to {})",
-        human(size),
-        human(2 * size)
-    );
+    let said = format!("the snapshots need {} to {}", human(size), human(2 * size));
+    assert!(n[0].text.contains(&said), "{}", n[0].text);
+    let said = format!("root/big (up to {})", human(2 * size));
     assert!(n[0].text.contains(&said), "{}", n[0].text);
 }
 
@@ -1264,7 +1589,7 @@ fn a_shrink_is_refused_only_if_the_backup_says_so_too() {
     snapshots(&mut v, &[("old", 7 * GIB, 7 * GIB)]);
     let (p, n, asked) = to(&v, 6 * GIB, 10 * GIB, &[]);
     assert_eq!((p.len(), asked), (0, 0), "{p:?}");
-    assert!(n.contains("root/old (won't be there: 7 GiB)"), "{n}");
+    assert!(n.contains("root/old (up to 7 GiB)"), "{n}");
 
     // Smaller than mkfs.btrfs makes: refused, and no switch.
     let most = size(&fedora()) - 80 * MIB;
@@ -1290,6 +1615,36 @@ fn the_plan_has_the_refusal() {
         .filter(|p| p.code == ProblemCode::LiveWontFit)
         .count();
     assert_eq!((mine, asked), (1, 1), "{problems:?}");
+}
+
+/// Without figures the newest come first where the source had more in use than fits, and
+/// the warning says that which will be missing isn't known.
+#[test]
+fn without_figures_the_newest_come_first_where_it_may_not_fit() {
+    let size = size(&fedora());
+    let of = |total: u64, used: u64| {
+        let mut v = fedora();
+        snapshots(&mut v, &[("old", 0, 0), ("new", 0, 0)]);
+        crate::load::layout::for_each_device_mut(&mut v, |d| {
+            if d.get_str("name") == Some("vda3") {
+                let c = d.get_mut("content").unwrap();
+                set_at(c, &["device", "total_bytes"], Value::from(total));
+                c.put("bytes_used", Value::from(used));
+            }
+        });
+        built(&v, &REPO)
+    };
+    let b = of(2 * size, size + GIB);
+    assert_eq!(order(&b), ["root/new", "root/old"]);
+    let n = notes(&b, NoteCode::SnapshotsMayNotFit);
+    assert!(n.len() == 1 && named(&n[0]).is_empty(), "{n:?}");
+    let said = "Which will be missing isn't known (the dump is older";
+    assert!(n[0].text.contains(said), "{}", n[0].text);
+    for (total, used) in [(2 * size, size / 2), (size, size - GIB)] {
+        let b = of(total, used);
+        assert_eq!(order(&b), ["root/old", "root/new"]);
+        assert!(notes(&b, NoteCode::SnapshotsMayNotFit).is_empty());
+    }
 }
 
 #[test]

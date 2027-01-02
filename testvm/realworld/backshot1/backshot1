@@ -99,9 +99,25 @@
 #   backshot1 claim release       give the testbed's claim back before it runs
 #                                 out; not while a backup or restore is seen
 #                                 running on it, nor under another driver here
-#   backshot1 drive-label mybig512|own|status
+#   backshot1 drive-label mybig512|mybig512-xfs|own|status
 #                                 with the testbed's own conf: relabel its drive
-#                                 mybig512 (and its key mybig512's), or back
+#                                 mybig512 (and its key mybig512's), or back;
+#                                 mybig512-xfs: the key alone, the drive's label
+#                                 as it is: the old run finds LABEL=mybig512 on
+#                                 the stick's key partition (key-part)
+#   backshot1 drive-label own KEYFILE
+#                                 its own label, but the key KEYFILE of
+#                                 ~/.ssh/backshot1 (x13-disk-passphrase) lent
+#                                 to it, for a backup whose kept LUKS2 header
+#                                 has an older passphrase; "own" takes it back
+#   backshot1 key-part plan|make --stick-serial SERIAL
+#                                 from the stick: make partition 5 on it, in
+#                                 free space: 512 MiB of XFS labelled mybig512
+#                                 that holds mybig512's key alone, for old runs
+#                                 whose unlock mounts the drive as XFS.  No
+#                                 partition is moved, shrunk or erased.  plan:
+#                                 say where, and write nothing
+#   backshot1 key-part status     KEYPART=DEVICE|none, KEY=ok|differs|none|unread
 #   backshot1 put-run --if-missing NAME
 #                                 put-run, unless the drive has the run already
 #   backshot1 bootstrap ROWID SCRIPT --erase-serial SERIAL [--with PATH]...
@@ -167,7 +183,25 @@
 # UNLOCK=attended, or the run phase2 restored has an attended baseline (the
 # controller's copy, when there is one); BS1_ATTENDED=no says it isn't.  Then
 # to-stick and wait-host wait 1800 s, unless BS1_WAIT_STICK or BS1_WAIT_HOST
-# says otherwise.  cycle and cycle-offline are never attended.
+# says otherwise.  cycle and cycle-offline are never attended: cycle takes a
+# run with an attended baseline only where the Pi (next) can type.
+#
+# Typed by a Raspberry Pi (README.md, "The Pi that types"): on a testbed whose
+# conf has TYPIST, the Pi types the passphrase that a restored or newly
+# installed volume has, the drive's keys/disk-passphrase: from the file in
+# ~/.ssh/backshot1 named *disk-passphrase or *-recovery-key with the same
+# bytes, found just before the restart; with no such file it types nothing.
+# So in wait-host, restart, cycle, reboot-other, and reboot of the installed
+# system, if the system that restarted had a LUKS volume or ZFS encryption.
+# BS1_TYPE_KEY=drive: that, whatever the disk looked like; =NAME: the file NAME
+# there, whatever the drive has; =no: nothing is typed.
+# It types 60 s into wait-host's wait where a prompt is expected (BS1_TYPE_KEY
+# set, or an attended run), else, as where the drive's key should open the
+# volumes, after 210 s (BS1_TYPE_LATE=yes says so with BS1_TYPE_KEY too); then
+# every 120 s, 5 times at most, and never while the system answers
+# (TYPIST_DELAY, TYPIST_EVERY, TYPIST_TRIES).  Only if the last restart here
+# saw the Pi on that PC.  It prints TYPIST=typed N, TYPIST=failed N WHY or
+# TYPIST=gave-up WHY (a person types then).
 #
 # --on names the testbed: a100, x13 or g3, for a100.conf and so on beside
 # this, or a conf's path; BS1_CONF in the environment is the same.  With
@@ -218,7 +252,7 @@ if [[ ! -e $conf && $(dirname "$conf") -ef $here ]]; then
 fi
 [[ -r $conf ]] || die "no conf $conf (BS1_CONF)"
 # The conf's alone, never the environment's.
-unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY STICK_SWITCH USB_MACS_NONE SSH_CONNECT_TIMEOUT
+unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY STICK_SWITCH USB_MACS_NONE SSH_CONNECT_TIMEOUT TYPIST TYPIST_SERIAL
 # shellcheck disable=SC1090
 . "$conf"
 [[ -n ${SOURCE_HOST:-} ]] || die "$conf has no SOURCE_HOST"
@@ -250,6 +284,13 @@ esac
 : "${SSH_CONNECT_TIMEOUT:=10}"
 [[ $SSH_CONNECT_TIMEOUT =~ ^[1-9][0-9]*$ && $SSH_CONNECT_TIMEOUT -le 300 ]] ||
     die "$conf's SSH_CONNECT_TIMEOUT is seconds, 1 to 300, not \"$SSH_CONNECT_TIMEOUT\""
+# TYPIST=USER@HOST: the Raspberry Pi that is a USB keyboard on this testbed
+# (typist_turn), and TYPIST_SERIAL, its serial number as a USB device there.
+: "${TYPIST:=}" "${TYPIST_SERIAL:=}"
+if [[ -n $TYPIST ]]; then
+    [[ $TYPIST =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "$conf's TYPIST is USER@HOST, not \"$TYPIST\""
+    [[ $TYPIST_SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "$conf sets TYPIST, and its TYPIST_SERIAL isn't a plain USB serial number: \"$TYPIST_SERIAL\""
+fi
 
 # HOSTS: the names the installed system may answer to, its own first, then
 # FORMER_NAMES' (a machine not adopted since it was renamed, or a backup
@@ -1168,6 +1209,197 @@ host_up() {
     on_host "test ! -e $marker" </dev/null
 }
 
+# The typist (README.md, "The Pi that types"): the conf's TYPIST, a Raspberry
+# Pi that is a USB keyboard on this testbed, types the passphrase that a boot
+# asks for.  Nothing here sees the screen, so it goes by time, and by what
+# answers.  Its keys go to whatever PC it is plugged into, so:
+#
+# typist_look WHERE: just before a restart, while the installed system (host)
+# or the stick (rescue) still answers: is TYPIST_SERIAL among its USB devices?
+# STATE/typist-seen then holds the time, TYPIST_KEY (- for none), the address
+# it answered at (- for none) and "crypt" if TYPIST_CRYPT saw any encryption,
+# so that a prompt may come.  Run it as `typist_look WHERE || true`: no answer, or
+# a no, only means that nobody but a person types.  FreeBSD has no such sysfs: always a no.
+# TYPIST_CRYPT: prints CRYPT=yes if the machine has a LUKS volume, or a ZFS
+# dataset of an imported pool is encrypted (the stick has none imported).
+# shellcheck disable=SC2016  # expanded on the machine
+TYPIST_CRYPT='if lsblk -rno FSTYPE 2>/dev/null | grep -qx crypto_LUKS || zfs get -H -o value -t filesystem,volume encryption 2>/dev/null | grep -qvxE "off|-"; then echo CRYPT=yes; fi'
+typist_look() {
+    local cmd out at crypt=''
+    rm -f "$STATE/typist-seen"
+    [[ -n $TYPIST ]] || return 0
+    # shellcheck disable=SC2016  # expanded on the machine
+    cmd='echo "AT=${SSH_CONNECTION% *}"; cat /sys/bus/usb/devices/*/serial 2>/dev/null; '"$TYPIST_CRYPT; true"
+    out=$(if [[ $1 == host ]]; then on_host "$cmd"; else on_rescue "$cmd"; fi 2>/dev/null </dev/null)
+    if ! grep -qxF -- "$TYPIST_SERIAL" <<<"$out"; then
+        echo "backshot1: the typist $TYPIST_SERIAL isn't seen on $SOURCE_HOST's USB: it won't type at this boot" >&2
+        return 0
+    fi
+    at=$(sed -n 's/^AT=.* \([0-9][0-9.]*\)$/\1/p' <<<"$out")
+    ! grep -qx CRYPT=yes <<<"$out" || crypt=' crypt'
+    echo "$(date +%s) ${TYPIST_KEY:--} ${at:--}$crypt" >"$STATE/typist-seen"
+}
+# typist_key WHERE: before typist_look, while the drive is still there to
+# mount (reboot_host lets go of it): TYPIST_KEY, the name of the first file
+# *disk-passphrase or *-recovery-key in KEYS with the bytes of the drive's keys/disk-passphrase,
+# which a volume restored or installed from the drive opens with.  Empty:
+# no such file, or the drive's key can't be read; never a reason not to
+# restart.  Only hashes are compared, here in the shell: neither they nor the
+# key are in an argument, a log or a file.  Run it as typist_look is.
+TYPIST_KEY=
+typist_key() {
+    local sum f
+    TYPIST_KEY=
+    [[ -n $TYPIST ]] || return 0
+    sum=$(as_root "$1" "$DRIVE; sha256sum <\"\$d/backshot1/keys/disk-passphrase\"" 2>/dev/null </dev/null) || return 0
+    sum=${sum%% *}
+    [[ $sum =~ ^[0-9a-f]{64}$ ]] || return 0
+    for f in "$KEYS"/*disk-passphrase "$KEYS"/*-recovery-key; do
+        [[ ${f##*/} != *[!A-Za-z0-9._-]* && -f $f && -r $f && -s $f ]] || continue
+        if [[ $(sha_in <"$f") == "$sum" ]]; then TYPIST_KEY=${f##*/}; return 0; fi
+    done
+}
+# typist_key_due WHERE: typist_key, where the next boot may have the Pi type
+# the drive's key.  Where nobody said so (no BS1_TYPE_KEY), only on a system
+# with encryption: typist_key may mount the drive, which others (ZimaOS) mustn't.
+typist_key_due() {
+    TYPIST_KEY=
+    [[ -n $TYPIST ]] || return 0
+    case ${BS1_TYPE_KEY:-} in
+    drive) ;;
+    '') [[ $(if [[ $1 == host ]]; then on_host "$TYPIST_CRYPT"; else on_rescue "$TYPIST_CRYPT"; fi 2>/dev/null </dev/null) == CRYPT=yes ]] || return 0 ;;
+    *) return 0 ;;
+    esac
+    typist_key "$1"
+}
+# typist_ready: cycle, before it wipes for a run that asks at each boot: would
+# the Pi type, as things are on the installed system?  Else TYPIST_WHY.
+typist_ready() {
+    local key=${BS1_TYPE_KEY:-drive} seen=$STATE/typist-seen
+    TYPIST_WHY=
+    if [[ $key == no ]]; then TYPIST_WHY="BS1_TYPE_KEY=no"
+    elif [[ -z $TYPIST ]]; then TYPIST_WHY="${conf##*/} has no TYPIST"
+    else
+        if [[ $key == drive ]]; then typist_key host || true; key=$TYPIST_KEY; fi
+        typist_look host || true
+        if [[ ! -e $seen ]]; then TYPIST_WHY="the Pi $TYPIST_SERIAL isn't seen on $SOURCE_HOST's USB"
+        elif [[ -z $key ]]; then TYPIST_WHY="no passphrase file in $KEYS matches the key on $SOURCE_HOST's drive"
+        elif [[ ! -s $KEYS/$key ]]; then TYPIST_WHY="no passphrase in $KEYS/$key"; fi
+        rm -f "$seen"
+    fi
+    [[ -z $TYPIST_WHY ]]
+}
+# typist_args: BS1_TYPE_KEY, BS1_TYPE_LATE and the three times checked, before
+# anything changes.
+typist_args() {
+    local v
+    [[ -n ${BS1_TYPE_KEY:-}$TYPIST ]] || return 0
+    [[ -z ${BS1_TYPE_KEY:-} || $BS1_TYPE_KEY =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "BS1_TYPE_KEY is \"drive\", \"no\" or the plain name of a file in $KEYS, not \"$BS1_TYPE_KEY\""
+    [[ ${BS1_TYPE_LATE:-no} =~ ^(yes|no)$ ]] || die "BS1_TYPE_LATE is yes or no, not \"$BS1_TYPE_LATE\""
+    : "${TYPIST_EVERY:=120}" "${TYPIST_TRIES:=5}"
+    for v in TYPIST_DELAY TYPIST_EVERY; do
+        [[ ${!v:-0} =~ ^(0|[1-9][0-9]{0,5})$ ]] || die "$v is seconds, not \"${!v}\""
+    done
+    [[ $TYPIST_TRIES =~ ^[1-9][0-9]{0,2}$ ]] || die "TYPIST_TRIES is a number of tries, not \"$TYPIST_TRIES\""
+}
+# typist_here: the Pi is plugged into this controller (BS1_USB_DEVICES: the
+# tests'; a Mac: ioreg).
+typist_here() {
+    local d=${BS1_USB_DEVICES:-/sys/bus/usb/devices}
+    if [[ -d $d ]]; then grep -qsxF -- "$TYPIST_SERIAL" "$d"/*/serial
+    else [[ $(ioreg -p IOUSB -l -w 0 2>/dev/null) == *"\"$TYPIST_SERIAL\""* ]]; fi
+}
+# typist_start: at wait-host's start: may the Pi type in this wait?  With no
+# BS1_TYPE_KEY, if the restart saw encryption.  TYPIST_LATE=yes: no prompt is
+# expected, so the first try comes late, once a boot that opens by itself is up
+# (35 to 110 s in BackShot1All's run of 2026-12-31).  A no where one is
+# expected is said at once, as TYPIST=gave-up; else only on stderr.  typist-seen counts for
+# one wait, typed or not, and for 15 min (a restart takes up to 5 to be seen).
+# TYPIST_FILE: what the Pi is to type.
+TYPIST_SEEN_FOR=900
+typist_start() {
+    local seen=$STATE/typist-seen key=${BS1_TYPE_KEY:-} found='' t='' age='' why='' crypt='' f
+    TYPIST_AT='' TYPIST_LATE=${BS1_TYPE_LATE:-no}
+    if [[ -e $seen ]]; then
+        read -r t found TYPIST_AT crypt <"$seen" || true
+        rm -f "$seen" || t=''
+        TYPIST_AT=${TYPIST_AT#-}
+    fi
+    [[ $key != no ]] || return 1
+    if [[ -z $key ]]; then
+        [[ -n $TYPIST && $crypt == crypt ]] || return 1
+        key=drive
+        attended || TYPIST_LATE=yes
+    fi
+    [[ $key != drive ]] || key=${found#-}
+    f=$KEYS/$key
+    [[ ! $t =~ ^[1-9][0-9]*$ ]] || age=$(( $(date +%s) - t ))
+    if [[ -z $TYPIST ]]; then why="${conf##*/} has no TYPIST"
+    elif [[ ! $age =~ ^[0-9]+$ || $age -gt $TYPIST_SEEN_FOR ]]; then
+        why="$TYPIST_SERIAL wasn't seen on $SOURCE_HOST's USB by a restart just before this wait"
+    elif typist_here; then why="$TYPIST_SERIAL is plugged into this controller, not $SOURCE_HOST"
+    elif [[ -z $key ]]; then why="no passphrase file in $KEYS matches the key on $SOURCE_HOST's drive, or that key couldn't be read"
+    elif [[ ! -f $f || ! -r $f || ! -s $f ]]; then why="no passphrase in $f"
+    elif ! printable "$f"; then why="$f has a byte that isn't printable ASCII (a newline?)"
+    fi
+    if [[ -n $why ]]; then
+        if [[ $TYPIST_LATE == yes ]]; then echo "backshot1: should $SOURCE_HOST ask for a passphrase, the Pi won't type it: $why" >&2
+        else echo "TYPIST=gave-up $why"; fi
+        return 1
+    fi
+    controller_os    # PING
+    TYPIST_FILE=$f TYPIST_TRY=0
+}
+# typist_up: host_up, as wait_for's COMMAND, and after each no a try that is
+# due.  Its words are on stdout: wait_for keeps stderr for host_up's.
+typist_up() {
+    ! host_up || return 0
+    typist_turn
+    return 1
+}
+# typist_turn: one try, if it is due (TYPIST_NEXT; empty: no more).  Not where
+# ping or sshd answers, at the system's own name or the address it had before
+# the restart: a system that is up, its sshd not yet or never ours, would take
+# the keys on its desktop.  Ctrl+U first, for a line half typed.  The
+# passphrase goes on ssh's stdin, never in a command; what usbkbd says isn't
+# repeated.  A try that fails is a try: the PC powers the Pi, which may still
+# be booting itself.
+typist_turn() {
+    local now a rc=0 why='' cap=() err=$STATE/typist.err
+    now=$(date +%s)
+    [[ -n $TYPIST_NEXT && $now -ge $TYPIST_NEXT ]] || return 0
+    if (( TYPIST_TRY >= TYPIST_TRIES )); then
+        TYPIST_NEXT=''
+        echo "TYPIST=gave-up after $TYPIST_TRY tries; the last: $TYPIST_LAST"
+        return 0
+    fi
+    TYPIST_NEXT=$((now + TYPIST_EVERY))
+    TYPIST_TRY=$((TYPIST_TRY + 1))
+    for a in "${HOSTS[0]}" $TYPIST_AT; do
+        if "${PING[@]}" "$a" >/dev/null 2>&1 || [[ -n $(ssh-keyscan -T 3 "$a" 2>/dev/null </dev/null) ]]; then
+            why="$a answers, so a system is up: not typed"
+            break
+        fi
+    done
+    if [[ -z $why ]]; then
+        # macOS has no timeout(1): ssh's own limits alone there.
+        ! command -v timeout >/dev/null || cap=(timeout -k 5 60)
+        ${cap[@]+"${cap[@]}"} ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o StrictHostKeyChecking=yes \
+            "$TYPIST" 'usbkbd key ctrl+u && usbkbd type --enter' <"$TYPIST_FILE" >/dev/null 2>"$err" 9>&- || rc=$?
+        case $rc in
+        0) ;;
+        1) why="the PC doesn't take $TYPIST's keys" ;;
+        2) why="$TYPIST's usbkbd refused the request" ;;
+        124|137) why="$TYPIST took over 60 s" ;;
+        255) why="no connection to $TYPIST: $(tail -n 1 "$err" | tr -d '\r')" ;;
+        *) why="usbkbd on $TYPIST: exit $rc" ;;
+        esac
+        rm -f "$err"
+    fi
+    TYPIST_LAST=${why:-typed, and no system came up}
+    if [[ -n $why ]]; then echo "TYPIST=failed $TYPIST_TRY $why"; else echo "TYPIST=typed $TYPIST_TRY"; fi
+}
+
 # lane WHERE ARGS...: bs1-lane ARGS (its guard, D3, or format) as root on the
 # installed system (WHERE host) or the stick (rescue).  The conf goes ahead
 # of the script on stdin, so it works before the drive is staged.  On the
@@ -1500,7 +1732,9 @@ reboot_host() {
     boot=$(on_host "$idcmd" </dev/null) && [[ -n $boot ]] || unrestarted "${2:-}" "can't read $HOST's boot id: not restarted"
     wait=${BS1_RELEASE_WAIT:-60}
     [[ $wait =~ ^[0-9]+$ ]] || unrestarted "${2:-}" "BS1_RELEASE_WAIT is seconds, not \"$wait\""
+    typist_key_due host || true
     on_host "sh -s -- '$BACKUP_LABEL' $wait" <"$here/bs1-release" || unrestarted "${2:-}" "the drive isn't let go (above): not restarted"
+    typist_look host || true
     on_host "$1" </dev/null || true
     end=$(( $(date +%s) + 300 ))
     while now=$(on_host "$idcmd" 2>/dev/null </dev/null) && [[ $now == "$boot" ]]; do
@@ -1819,6 +2053,32 @@ claim_job() {
 as_root() {
     if [[ $1 == host ]]; then on_host "$2"; else on_rescue "sudo -n sh -c '$2'"; fi
 }
+# own_drive_conf WORD: WORD is for a Linux lane's own ext4 drive, by its own conf.
+own_drive_conf() {
+    [[ -z $BSD ]] || die "$1 is the Linux lanes'"
+    [[ $BACKUP_LABEL != mybig512 ]] ||
+        usage_err "$1 runs with the testbed's own conf (--on a100, x13 or g3), never one whose BACKUP_LABEL is mybig512 ($conf)"
+    [[ $BACKUP_LABEL =~ ^[A-Za-z0-9._-]+$ ]] || die "$conf's BACKUP_LABEL \"$BACKUP_LABEL\" isn't a plain label"
+}
+# mybig512_pass: mybig512's passphrase is here and the drive is ext4, or exit 4.
+mybig512_pass() {
+    local f=$KEYS/mybig512-disk-passphrase
+    [[ -s $f ]] || { echo "backshot1: no $f (mybig512's passphrase; bs1-import-library copies it): nothing changed" >&2; exit 4; }
+    printable "$f" || { echo "backshot1: $f has a byte that isn't printable ASCII (a final newline?): nothing changed" >&2; exit 4; }
+    [[ $BACKUP_FSTYPE == ext4 ]] || { echo "backshot1: $conf's drive is $BACKUP_FSTYPE: only an ext4 drive is relabelled: nothing changed" >&2; exit 4; }
+}
+# key_part_state OUT: "DEVICE|none ok|differs|none|unread", from LANE_SH key-sum's OUT.
+key_part_state() {
+    local part sum
+    part=$(sed -n 's/^KEYPART=//p' <<<"$1") sum=$(sed -n 's/^KEYSUM=//p' <<<"$1")
+    case $sum in
+    ''|none) sum=none ;;
+    unread) ;;
+    "$(sha_in <"$KEYS/mybig512-disk-passphrase")") sum=ok ;;
+    *) sum=differs ;;
+    esac
+    echo "${part:-none} $sum"
+}
 # LANE_SH, by sh -s -- WORD OWN STICK_SERIAL|- (as root, wherever the testbed
 # is): the lane's drive, the one partition labelled OWN (the conf's
 # BACKUP_LABEL) or mybig512 on the testbed's own stick, the disk holding its
@@ -1830,8 +2090,16 @@ as_root() {
 #             and bs1.conf to .own (once each), bs1.conf's BACKUP_LABEL
 #             mybig512; prints D=MOUNTPOINT.  The passphrase and label-mode
 #             come after, from the controller
+#   mybig512-xfs  the drive keeps (or gets back) its own label and bs1.conf;
+#             keys/disk-passphrase to .own (once), as for mybig512; prints
+#             D=MOUNTPOINT.  For a stick with a key partition
+#   key-sum   KEYPART=DEVICE|none KEYSUM=SHA256|none|unread: the key on it
+#             (unread: this system can't mount XFS).  Changes nothing
 #   own       the reverse
-# Exit 4: refused (another device labelled so, not ext4); 1 failed.
+# The key partition (key-part): the stick's XFS labelled mybig512.  It is never
+# the drive, which is ext4; status and info name it in KEYPART=.
+# Exit 4: refused (another device labelled so, not ext4, a key partition where
+# mybig512 would make a second LABEL=mybig512, none for mybig512-xfs); 1 failed.
 read -r -d '' LANE_SH <<'LANE_SH_EOF' || true
 set -u
 word=$1 own=$2 stickser=$3 my=mybig512
@@ -1861,13 +2129,15 @@ for k in $bk; do
     stick=$k n=$((n + 1))
 done
 [ "$n" -eq 1 ] || { say "$n BackOtter sticks here (disks with a BACKOTTER partition${stickser:+, serial $stickser}):${bk:- none}"; exit 1; }
-p= plabel= pfs= others_my= others_own= c=0
+p= plabel= pfs= others_my= others_own= c=0 kp= kc=0
 while IFS= read -r l; do
     [ -n "$l" ] || continue
     NAME= LABEL= FSTYPE= PKNAME= TYPE= SERIAL=
     eval "$l"
     [ "$LABEL" = "$own" ] || [ "$LABEL" = "$my" ] || continue
-    if [ "${PKNAME##*/}" = "$stick" ]; then
+    if [ "${PKNAME##*/}" = "$stick" ] && [ "$LABEL" = "$my" ] && [ "$FSTYPE" = xfs ]; then
+        [ "$NAME" = "$kp" ] || { kp=$NAME kc=$((kc + 1)); }
+    elif [ "${PKNAME##*/}" = "$stick" ]; then
         [ "$NAME" = "$p" ] && continue
         p=$NAME plabel=$LABEL pfs=$FSTYPE c=$((c + 1))
     elif [ "$LABEL" = "$my" ]; then
@@ -1879,6 +2149,7 @@ done <<EOF
 $all
 EOF
 [ "$c" -eq 1 ] || { say "$c partitions labelled $own or $my on the stick /dev/$stick"; exit 1; }
+[ "$kc" -le 1 ] || { say "$kc XFS partitions labelled $my on the stick /dev/$stick"; exit 1; }
 # As DRIVE does: never a key mount systemd-cryptsetup left, read-only.
 m=$(findmnt -nro TARGET -S "$p" 2>/dev/null)
 d=$(printf '%s\n' "$m" | grep -Ev "^/run/(systemd/cryptsetup/|cryptsetup-)keydev-" | head -n 1)
@@ -1912,12 +2183,42 @@ mode() {
     [ ! -s "$d/backshot1/keys/label-mode" ] || m=$(cat "$d/backshot1/keys/label-mode")
     echo "$m"
 }
+# The drive's own passphrase kept beside the one the controller writes next.
+keep_key() {
+    [ ! -e "$k/disk-passphrase.own" ] || return 0
+    [ -s "$k/disk-passphrase" ] || { say "$p has no keys/disk-passphrase of its own to keep"; return 1; }
+    mv "$k/disk-passphrase" "$k/disk-passphrase.own"
+}
+staged() { [ -e "$b/bs1.conf" ] || [ -e "$b/bs1.conf.own" ] || { say "nothing is staged on $p (no backshot1/bs1.conf): stage first"; return 1; }; }
+key_sum() {
+    f=/backshot1/keys/disk-passphrase t= sum=unread
+    at=$(findmnt -nro TARGET -S "$kp" 2>/dev/null | head -n 1)
+    if [ -z "$at" ]; then
+        modprobe -q xfs 2>/dev/null
+        t=$(mktemp -d /run/bs1-keypart.XXXXXX) || return 1
+        if mount -t xfs -o ro,norecovery "$kp" "$t" 2>/dev/null; then at=$t; fi
+    fi
+    if [ -n "$at" ]; then
+        sum=none
+        [ ! -s "$at$f" ] || sum=$(sha256sum <"$at$f" | cut -c1-64)
+    fi
+    if [ -n "$t" ]; then
+        [ "$at" != "$t" ] || umount "$t" || return 1
+        rmdir "$t"
+    fi
+    echo "KEYSUM=$sum"
+}
 b= k=
 case $word in
 status)
     mount_it || exit 1
     echo "LABEL=$(label_now)"
     echo "MODE=$(mode)"
+    [ -z "$kp" ] || echo "KEYPART=$kp"
+    ;;
+key-sum)
+    echo "KEYPART=${kp:-none}"
+    [ -z "$kp" ] || key_sum || exit 1
     ;;
 info)
     mount_it || exit 1
@@ -1932,21 +2233,33 @@ info)
         echo "${x#*:}_SHA256=$s"
     done
     if [ -e "$b/bs1-hold" ] && [ -e "$b/bs1-xcheck" ]; then echo STAGED=yes; else echo STAGED=no; fi
+    [ -z "$kp" ] || echo "KEYPART=$kp"
     ;;
 mybig512)
     [ "$pfs" = ext4 ] || { say "$p is $pfs: only an ext4 drive is relabelled"; exit 4; }
     [ -z "$others_my" ] || { say "another device is labelled $my already:$others_my (unplug it): nothing changed"; exit 4; }
+    [ -z "$kp" ] || { say "the stick's key partition $kp is labelled $my already: drive-label mybig512-xfs: nothing changed"; exit 4; }
     relabel "$my" || exit 1
     mount_it || exit 1
     b=$d/backshot1 k=$d/backshot1/keys
-    [ -e "$b/bs1.conf" ] || [ -e "$b/bs1.conf.own" ] || { say "nothing is staged on $p (no backshot1/bs1.conf): stage first"; exit 1; }
-    if [ ! -e "$k/disk-passphrase.own" ]; then
-        [ -s "$k/disk-passphrase" ] || { say "$p has no keys/disk-passphrase of its own to keep"; exit 1; }
-        mv "$k/disk-passphrase" "$k/disk-passphrase.own" || exit 1
-    fi
+    staged || exit 1
+    keep_key || exit 1
     [ -e "$b/bs1.conf.own" ] || mv "$b/bs1.conf" "$b/bs1.conf.own" || exit 1
     { grep -v '^BACKUP_LABEL=' "$b/bs1.conf.own"; echo "BACKUP_LABEL=$my"; } >"$b/bs1.conf.tmp" &&
         mv -f "$b/bs1.conf.tmp" "$b/bs1.conf" || exit 1
+    sync
+    echo "D=$d"
+    ;;
+mybig512-xfs)
+    [ -n "$kp" ] || { say "the stick has no key partition (XFS labelled $my): backshot1 key-part make first: nothing changed"; exit 4; }
+    [ -z "$others_my" ] || { say "another device is labelled $my already:$others_my (unplug it): nothing changed"; exit 4; }
+    [ -z "$others_own" ] || { say "another device is labelled $own already:$others_own (unplug it): nothing changed"; exit 4; }
+    relabel "$own" || exit 1
+    mount_it || exit 1
+    b=$d/backshot1 k=$d/backshot1/keys
+    staged || exit 1
+    keep_key || exit 1
+    [ ! -e "$b/bs1.conf.own" ] || mv -f "$b/bs1.conf.own" "$b/bs1.conf" || exit 1
     sync
     echo "D=$d"
     ;;
@@ -1959,6 +2272,7 @@ own)
     [ ! -e "$b/bs1.conf.own" ] || mv -f "$b/bs1.conf.own" "$b/bs1.conf" || exit 1
     rm -f "$k/label-mode" || exit 1
     sync
+    echo "D=$d"
     ;;
 *) say "LANE_SH: no word $word"; exit 2 ;;
 esac
@@ -2142,18 +2456,25 @@ efi_entry_count() {
         l=$(ls $v) || exit 1; echo "$l" | grep -c "^Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-8be4df61-93ca-11d2-aa0d-00e098032b8c" || true' </dev/null
 }
 
+# BS1_TYPE_KEY is for the steps that wait for the installed system's next boot.
+# The others that do (the ZimaOS lane's words) restart an unencrypted system.
+case ${1:-} in
+wait-host|restart|reboot|reboot-other|cycle) typist_args ;;
+*) export BS1_TYPE_KEY=no ;;
+esac
+
 # What each step needs first.  find-rescue, wait-host, where and find-host
 # only look, so a testbed that isn't ready has them; list, plan, preflight,
-# unlock, entries, drive-info, xcheck and the status words of hold and
-# drive-label read the drive or the system, but change nothing a second driver
+# unlock, entries, drive-info, xcheck and the status words of hold, drive-label
+# and key-part read the drive or the system, but change nothing a second driver
 # would mind.  reboot and bootstrap are the stick's alone, wait-install looks
 # for both by itself, and find-rescue wants the installed system only for a
 # network nobody saved: no tries as root there (stick_wait says why), nor a
 # sweep for the installed system.
 case ${1:-} in
-stage|adopt|tools|format-lane|phase1|save-run|put-run|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other|restart|bootstrap|wait-install|hold|drive-label|\
+stage|adopt|tools|format-lane|phase1|save-run|put-run|to-stick|release-drive|phase2|reboot|cycle|verify|check-boot|reboot-other|restart|bootstrap|wait-install|hold|drive-label|key-part|\
 drive-guard|phase1-offline|verify-disk|boot-check|cycle-offline)
-    if [[ ( $1 == hold || $1 == drive-label ) && ${2:-} == status ]]; then
+    if [[ ( $1 == hold || $1 == drive-label || $1 == key-part ) && ${2:-} == status ]]; then
         ready_check
         find_host
     else
@@ -2539,14 +2860,22 @@ phase2)
             note_attended ""
         fi
     fi
+    # The stick's boot, before the restore: a stick that restarts takes the
+    # restore and its restore.exit with it, so the wait below ends at once.
+    # Not by FreeBSD's kern.boottime, which moves when its clock is set; a
+    # stick that can't say has the limit alone.
+    bootcmd='echo "BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boot_id 2>/dev/null)"'
+    boot=$(again on_rescue "$bootcmd" </dev/null) || die "can't ask the stick for its boot id: not restoring: nothing changed"
+    boot=$(sed -n 's/^BOOT=//p' <<<"$boot")
+    [[ -n $boot ]] || echo "backshot1: warning: the stick has no boot id: if it restarts during the restore, only the limit ends the wait" >&2
     # Detached: a dropped connection must not stop a restore halfway.  Sent
     # once (no AGAIN): it erases the disk.
     # BS1_STRICT_NOTE: in the environment, as cycle and bs1-d7 call this.
     note=()
     [[ ${BS1_STRICT_NOTE:-} != 1 ]] || note=(--strict-note)
     run_on_drive bs1-restore --erase-serial "$INTERNAL_SERIAL" --detach ${note[@]+"${note[@]}"} "${@:3}" "$run"
-    # Bounded, so that a stick that hangs, loses its network or reboots
-    # doesn't keep a cycle waiting for ever.
+    # Bounded, so that a stick that hangs or loses its network doesn't keep a
+    # cycle waiting for ever.
     limit=${BS1_RESTORE_LIMIT:-300}    # minutes
     [[ $limit =~ ^[1-9][0-9]*$ ]] || die "BS1_RESTORE_LIMIT is minutes, not \"$limit\""
     end=$(( $(date +%s) + limit * 60 ))
@@ -2554,8 +2883,11 @@ phase2)
     until [[ -n $status ]]; do
         sleep 20
         # The remote side always succeeds, so a failure here is ssh's.
-        if out=$(on_rescue "$SUDO cat $RUNDIR/restore.exit 2>/dev/null; true" 2>/dev/null </dev/null); then
-            status=$out misses=0
+        if out=$(on_rescue "$bootcmd; $SUDO cat $RUNDIR/restore.exit 2>/dev/null; true" 2>/dev/null </dev/null); then
+            now=$(sed -n 's/^BOOT=//p' <<<"$out")
+            [[ -z $boot || -z $now || $now == "$boot" ]] ||
+                die "the stick restarted during the restore (its boot id changed), which ended it: $SOURCE_HOST's internal disk may be half restored. The attempt's logs are on the drive, in runs/$run/restores"
+            status=$(sed '/^BOOT=/d' <<<"$out") misses=0
         elif (( ++misses >= 30 )); then
             die "the stick stopped answering (30 tries, 10 min) during the restore"
         fi
@@ -2591,14 +2923,25 @@ reboot)
     fi
     # 255 from ssh too: Linux's systemctl may take the session down first.
     # Sent once, whatever comes back.
+    # For a wait-host apart from this, whatever that is told: always.
+    typist_key rescue || true
+    typist_look rescue || true
     on_rescue "$STICK_RESTART" </dev/null || true
     # The stick's address may be the installed system's next (host_sweep).
     stick_left
     ;;
 wait-host)
     limit=$(wait_limit BS1_WAIT_HOST 600) || exit 1
+    up=host_up
+    if typist_start; then
+        up=typist_up
+        : "${TYPIST_DELAY:=$([[ $TYPIST_LATE == yes ]] && echo 210 || echo 60)}"
+        # All five tries fit, and the boot after them.
+        [[ -n ${BS1_WAIT_HOST:-} || $limit -ge 1200 ]] || limit=1200
+    fi
     sleep 30
-    wait_for "the restored system" "$limit" "it may be at an unlock prompt, or hung; it needs a person" host_up
+    [[ $up == host_up ]] || TYPIST_NEXT=$(( $(date +%s) + TYPIST_DELAY ))
+    wait_for "the restored system" "$limit" "it may be at an unlock prompt, or hung; it needs a person" "$up"
     if [[ -n $BSD ]]; then
         on_host 'hostname -s; sed -n "s/^PRETTY_NAME=//p" /etc/os-release | tr -d "\""; efibootmgr 2>/dev/null | grep "^BootCurrent"' </dev/null || true
         exit
@@ -2658,8 +3001,14 @@ $PY3 -c 'import json, sys; print("firmware", json.load(open(sys.argv[1])).get("f
 EOF
     ) || die "can't read $run's baseline and layout"
     case $(awk '$1 == "unlock" { print $2 }' <<<"$info") in
-        drive|own|none) ;;
-        attended) die "$run is attended (someone types a passphrase at the restored system's boot): restore it by hand (README, \"Attended runs go first\")" ;;
+        # Its boots should open by themselves: the Pi types late, if at all.
+        drive|own) [[ -z $TYPIST || ${BS1_TYPE_KEY:-} == no ]] || export BS1_TYPE_KEY=${BS1_TYPE_KEY:-drive} BS1_TYPE_LATE=${BS1_TYPE_LATE:-yes} ;;
+        none) export BS1_TYPE_KEY=no ;;
+        attended)
+            typist_ready ||
+                die "$run is attended (someone types a passphrase at the restored system's boot), and no Pi can type it ($TYPIST_WHY): restore it by hand (README, \"Attended runs go first\")"
+            export BS1_TYPE_KEY=${BS1_TYPE_KEY:-drive} BS1_TYPE_LATE=${BS1_TYPE_LATE:-no}
+            ;;
         *) die "$run has no baseline/unlock.txt (a backup older than unlocking from the drive): restore it by hand, or take a new backup" ;;
     esac
     ! grep -q '^ostree yes' <<<"$info" || die "$run is an ostree system: its rollback visit needs the console; restore it by hand (README, ostree)"
@@ -2818,37 +3167,116 @@ drive-info)
 drive-label)
     # The drive relabelled mybig512 for an old run whose LUKS boot looks for
     # that label (bs1-all.md, "Old runs and their unlock"), and back.
-    [[ $# -eq 2 && ( ${2:-} == mybig512 || ${2:-} == own || ${2:-} == status ) ]] || usage_err "usage: backshot1 drive-label mybig512|own|status"
-    [[ -z $BSD ]] || die "drive-label is the Linux lanes'"
-    [[ $BACKUP_LABEL != mybig512 ]] ||
-        usage_err "drive-label runs with the testbed's own conf (--on a100, x13 or g3), never one whose BACKUP_LABEL is mybig512 ($conf)"
-    [[ $BACKUP_LABEL =~ ^[A-Za-z0-9._-]+$ ]] || die "$conf's BACKUP_LABEL \"$BACKUP_LABEL\" isn't a plain label"
+    # mybig512-xfs: the label is the stick's key partition's (key-part).
+    # own KEYFILE: the drive's own label, with KEYFILE's key in place of its own.
+    lent=
+    if [[ $# -eq 3 && $2 == own && $3 =~ ^[a-z0-9][a-z0-9-]*-(disk-passphrase|recovery-key)$ ]]; then lent=$3
+    else
+        [[ $# -eq 2 && ( ${2:-} == mybig512 || ${2:-} == mybig512-xfs || ${2:-} == own || ${2:-} == status ) ]] ||
+            usage_err "usage: backshot1 drive-label mybig512|mybig512-xfs|own [KEYFILE]|status"
+    fi
+    own_drive_conf drive-label
     pass=$KEYS/mybig512-disk-passphrase
-    if [[ $2 == mybig512 ]]; then
-        [[ -s $pass ]] || { echo "backshot1: no $pass (mybig512's passphrase; bs1-import-library copies it): nothing changed" >&2; exit 4; }
+    [[ $2 != mybig512* ]] || mybig512_pass
+    if [[ -n $lent ]]; then
+        pass=$KEYS/$lent
+        [[ -s $pass ]] || { echo "backshot1: no $pass: nothing changed" >&2; exit 4; }
         printable "$pass" || { echo "backshot1: $pass has a byte that isn't printable ASCII (a final newline?): nothing changed" >&2; exit 4; }
-        [[ $BACKUP_FSTYPE == ext4 ]] || { echo "backshot1: $conf's drive is $BACKUP_FSTYPE: only an ext4 drive is relabelled: nothing changed" >&2; exit 4; }
     fi
     at=$(testbed_at) || exit 1
+    if [[ $2 == mybig512-xfs ]]; then
+        # Before anything changes: a key partition without mybig512's key
+        # would leave the restored system at its prompt.
+        out=$(as_root_sh "$at" key-sum "$BACKUP_LABEL" "${STICK_SERIAL:--}" <<<"$LANE_SH") || die "can't look for the stick's key partition (above): nothing changed"
+        case $(key_part_state "$out") in
+        "none "*) echo "backshot1: the stick has no key partition (XFS labelled mybig512): key-part make first: nothing changed" >&2; exit 4 ;;
+        *" ok") ;;
+        *" unread") echo "backshot1: this system can't mount the key partition, so its key isn't checked here (key-part status, from the stick, does)" >&2 ;;
+        *) echo "backshot1: the stick's key partition doesn't hold mybig512's key: key-part make again: nothing changed" >&2; exit 4 ;;
+        esac
+    fi
     rc=0
     out=$(as_root_sh "$at" "$2" "$BACKUP_LABEL" "${STICK_SERIAL:--}" <<<"$LANE_SH") || rc=$?
     [[ $rc -ne 4 ]] || exit 4
     [[ $rc -eq 0 ]] || die "drive-label $2 failed (above; exit $rc): run it again, each part is skipped once done"
     case $2 in
     status) printf '%s\n' "$out" ;;
-    own) echo "backshot1: the drive is $BACKUP_LABEL again, with its own key and bs1.conf" >&2 ;;
-    mybig512)
+    own)
+        echo "backshot1: the drive is $BACKUP_LABEL again, with its own key and bs1.conf" >&2
+        if [[ -n $lent ]]; then
+            d=$(sed -n 's/^D=//p' <<<"$out" | tail -n 1)
+            [[ $d =~ ^/[A-Za-z0-9._/+-]*$ ]] || die "the drive's mount point \"$d\" isn't one this writes to"
+            # As mybig512's below; the own key is kept as .own (once), which
+            # the next "own" puts back, however far this got.
+            key="umask 077; k=$d/backshot1/keys; { [ -e \$k/disk-passphrase.own ] || { [ -s \$k/disk-passphrase ] && mv \$k/disk-passphrase \$k/disk-passphrase.own; }; } && cat >\$k/disk-passphrase.tmp && chmod 600 \$k/disk-passphrase.tmp && mv -f \$k/disk-passphrase.tmp \$k/disk-passphrase && echo own+$lent >\$k/label-mode.tmp && mv -f \$k/label-mode.tmp \$k/label-mode && sync"
+            if [[ $at == host ]]; then as_root host "$key" <"$pass"; else again -i cat "$pass" -- as_root rescue "$key"; fi ||
+                die "$lent isn't on the drive (has it a keys/disk-passphrase of its own?): drive-label own $lent again"
+            echo "backshot1: the drive has the key $lent for now (its own kept as keys/disk-passphrase.own; drive-label own puts it back)" >&2
+        fi
+        ;;
+    mybig512*)
         d=$(sed -n 's/^D=//p' <<<"$out" | tail -n 1)
         [[ $d =~ ^/[A-Za-z0-9._/+-]*$ ]] || die "the drive's mount point \"$d\" isn't one this writes to"
         # mybig512's passphrase in place of the drive's own (kept as .own):
         # made 600 before a byte is in it, over SSH's stdin, never an
         # argument; label-mode last, once all of it is done.
-        key="umask 077; k=$d/backshot1/keys; cat >\$k/disk-passphrase.tmp && chmod 600 \$k/disk-passphrase.tmp && mv -f \$k/disk-passphrase.tmp \$k/disk-passphrase && echo mybig512 >\$k/label-mode.tmp && mv -f \$k/label-mode.tmp \$k/label-mode && sync"
+        key="umask 077; k=$d/backshot1/keys; cat >\$k/disk-passphrase.tmp && chmod 600 \$k/disk-passphrase.tmp && mv -f \$k/disk-passphrase.tmp \$k/disk-passphrase && echo $2 >\$k/label-mode.tmp && mv -f \$k/label-mode.tmp \$k/label-mode && sync"
         if [[ $at == host ]]; then as_root host "$key" <"$pass"; else again -i cat "$pass" -- as_root rescue "$key"; fi ||
-            die "the drive is labelled mybig512, but its key isn't mybig512's yet: drive-label mybig512 again"
-        echo "backshot1: the drive is mybig512 now, with mybig512's key (its own kept as keys/disk-passphrase.own) and BACKUP_LABEL=mybig512 in bs1.conf" >&2
+            die "the drive's key isn't mybig512's yet: drive-label $2 again"
+        if [[ $2 == mybig512 ]]; then
+            echo "backshot1: the drive is mybig512 now, with mybig512's key (its own kept as keys/disk-passphrase.own) and BACKUP_LABEL=mybig512 in bs1.conf" >&2
+        else
+            echo "backshot1: the drive is $BACKUP_LABEL, with mybig512's key (its own kept as keys/disk-passphrase.own); the stick's key partition is LABEL=mybig512" >&2
+        fi
         ;;
     esac
+    ;;
+key-part)
+    # The stick's key partition, for old runs whose unlock mounts mybig512 as
+    # the XFS it was (bs1-all.md, "The key partition"): bs1-key-part, sent to
+    # the stick's own system, makes it; then mybig512's passphrase on it, over
+    # SSH's stdin, read back by its hash.  make again only writes the key.
+    usage="usage: backshot1 key-part plan|make --stick-serial SERIAL, or key-part status"
+    case $#:${2:-}:${3:-} in
+    2:status:) ;;
+    4:plan:--stick-serial|4:make:--stick-serial) ;;
+    *) usage_err "$usage" ;;
+    esac
+    own_drive_conf key-part
+    mybig512_pass
+    pass=$KEYS/mybig512-disk-passphrase
+    if [[ $2 == status ]]; then
+        at=$(testbed_at) || exit 1
+        out=$(as_root_sh "$at" key-sum "$BACKUP_LABEL" "${STICK_SERIAL:--}" <<<"$LANE_SH") || exit 1
+        read -r part state <<<"$(key_part_state "$out")"
+        echo "KEYPART=$part"
+        [[ $part == none ]] || echo "KEY=$state"
+        [[ $state == ok ]] || exit 1
+        exit 0
+    fi
+    serial=$4
+    [[ $serial =~ ^[A-Za-z0-9._-]+$ && $serial != "$INTERNAL_SERIAL" ]] || usage_err "--stick-serial is the stick's, not \"$serial\""
+    [[ -z ${STICK_SERIAL:-} || $serial == "$STICK_SERIAL" ]] || { echo "backshot1: $conf's stick is $STICK_SERIAL, not $serial: nothing done" >&2; exit 4; }
+    at=$(testbed_at) || exit 1
+    [[ $at == rescue ]] || { echo "backshot1: $SOURCE_HOST is on its installed system: to-stick first: nothing done" >&2; exit 4; }
+    rc=0
+    out=$(as_root_sh rescue "$2" "$serial" "$BACKUP_LABEL" <"$here/bs1-key-part") || rc=$?
+    table=$(sed -n 's/^T //p' <<<"$out")
+    if [[ -n $table ]]; then
+        t=$STATE/stick-table-$(date -u +%Y%m%dT%H%M%SZ).sfdisk
+        printf '%s\n' "$table" >"$t"
+        echo "backshot1: the stick's partition table from before: $t" >&2
+    fi
+    grep -v '^T ' <<<"$out" || true
+    [[ $rc -ne 4 ]] || exit 4
+    [[ $rc -eq 0 ]] || die "key-part $2 failed (above; exit $rc)"
+    [[ $2 == make ]] || exit 0
+    p=$(sed -n 's/^KEY_PART=//p' <<<"$out" | tail -n 1)
+    [[ $p =~ ^/dev/[a-z0-9]+$ ]] || die "the key partition \"$p\" isn't one this writes to"
+    key="umask 077; m=/run/bs1-keypart; f=\$m/backshot1/keys/disk-passphrase; mkdir -p \$m && mount -t xfs $p \$m || exit 1; rc=1; mkdir -p \$m/backshot1/keys && cat >\$f.tmp && chmod 600 \$f.tmp && mv -f \$f.tmp \$f && sync && sha256sum <\$f && rc=0; umount \$m && rmdir \$m || rc=1; exit \$rc"
+    sum=$(again -i cat "$pass" -- as_root rescue "$key") || die "the key isn't on $p (above): key-part make again"
+    [[ ${sum%% *} == "$(sha_in <"$pass")" ]] || die "the key on $p doesn't read back as mybig512's: key-part make again"
+    echo "backshot1: $p of the stick $serial is LABEL=mybig512 (XFS) with mybig512's key: old runs find it there (drive-label mybig512-xfs)" >&2
     ;;
 restart)
     # The installed system restarted: the drive let go first, as before any

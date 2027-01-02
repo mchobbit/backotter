@@ -1,0 +1,176 @@
+#!/bin/sh
+# bs1-key-part: the key partition of a testbed's rescue stick (`backshot1
+# key-part`, which sends this to the stick's own system, as root, by sh -s).
+#
+#   plan|make STICK_SERIAL DRIVE_LABEL
+#
+# Partition 5, named bs1-key: KEY_MIB MiB of XFS labelled mybig512, for the old
+# runs whose unlock looks for LABEL=mybig512 and mounts it as XFS
+# (docs/design/bs1-all.md, "The key partition").  It goes in free space: the
+# end of the last gap after partition 3 that holds it, so before the drive on a
+# stick whose partition 4 starts at 16 GiB, after it on one whose partition 4
+# leaves room at the stick's end.  Partitions 1-4 stay as they are: none is
+# moved, shrunk, formatted or mounted.  Only the free space it takes is
+# overwritten.
+#
+# plan writes nothing.  make writes the GPT entry and the file system, and goes
+# on from wherever an earlier make stopped; backshot1 puts the key on it after.
+# Prints the table from before as "T LINE", KEY_START=, KEY_SECTORS= (512-byte
+# sectors), then, by make, KEY_PART=.  Exit: 0; 1 failed; 2 usage; 4 refused,
+# nothing changed.
+#
+# The features are mkfs.xfs's lts_5.10 ones: the old systems' kernels and
+# Guix's GRUB read the file system (bs1-d7's lent key was made so too).
+#
+# BS1_KEY_PART_ROOT: a directory standing in for / (/sys, /cdrom, /run,
+# /usr/share), for the unit tests only.
+set -u
+export LC_ALL=C
+KEY_MIB=512 NAME=bs1-key LABEL=mybig512 LINUXFS=0FC63DAF-8483-4772-8E79-3D69D8477DE4
+R=${BS1_KEY_PART_ROOT:-}
+W=$R/run/bs1-key-part
+CONF=$R/usr/share/xfsprogs/mkfs/lts_5.10.conf
+say() { echo "bs1-key-part: $*" >&2; }
+fail() { say "$*"; exit 1; }
+refuse() { say "$*: nothing changed"; exit 4; }
+
+[ $# -eq 3 ] || { say "usage: plan|make STICK_SERIAL DRIVE_LABEL"; exit 2; }
+word=$1 serial=$2 own=$3
+case $word in plan|make) ;; *) say "no word $word"; exit 2 ;; esac
+[ -e "$R/cdrom/.disk/backotter.json" ] || refuse "this isn't the rescue stick's system"
+for c in lsblk blkid sfdisk blockdev partx mkfs.xfs cmp dd; do
+    command -v "$c" >/dev/null 2>&1 || refuse "no $c here"
+done
+[ -r "$CONF" ] || refuse "no $CONF: mkfs.xfs's own features may be too new for the old systems"
+mkdir -p "$W" && chmod 700 "$W" || fail "can't make $W"
+
+# --- the stick, and what is on it
+d=$(lsblk -dnpro NAME,SERIAL,TYPE,TRAN | awk -v s="$serial" '$2 == s && $3 == "disk" && $4 == "usb" { print $1 }')
+[ -n "$d" ] || refuse "no USB disk has serial $serial"
+[ "$(echo "$d" | wc -l)" -eq 1 ] || refuse "two disks have serial $serial"
+[ "$(blockdev --getss "$d")" = 512 ] || refuse "$d's sectors aren't 512 bytes"
+# node N: the kernel's partition N of the stick.
+node() {
+    for x in "$R/sys/block/${d##*/}/${d##*/}"*; do
+        [ -r "$x/partition" ] && [ "$(cat "$x/partition")" = "$1" ] && { echo "/dev/${x##*/}"; return 0; }
+    done
+    return 1
+}
+tag() { blkid -c /dev/null -p -s "$1" -o value "$2" 2>/dev/null; }
+# By what the partitions hold, read anew: a BACKOTTER partition, and as
+# partition 4 the testbed's own drive.
+n=1 backotter=
+while [ "$n" -le 3 ]; do
+    if p=$(node "$n") && [ "$(tag LABEL "$p")" = BACKOTTER ]; then backotter=$p; fi
+    n=$((n + 1))
+done
+[ -n "$backotter" ] || refuse "$d has no BACKOTTER partition: not a rescue stick"
+p4=$(node 4) || refuse "$d has no partition 4"
+[ "$(tag TYPE "$p4")" = ext4 ] || refuse "$p4 isn't ext4: not the testbed's drive"
+case $(tag LABEL "$p4") in
+"$own") ;;
+"$LABEL") refuse "the drive $p4 is labelled $LABEL now: drive-label own first" ;;
+*) refuse "$p4 isn't labelled $own: not this testbed's drive" ;;
+esac
+
+# --- the table: N START SIZE NAME
+table() {
+    sfdisk -d "$d" >"$W/table" 2>"$W/table.err" || { cat "$W/table.err" >&2; return 1; }
+    grep -q '^label: gpt' "$W/table" || { say "$d has no GPT"; return 1; }
+    grep -q '^last-lba:' "$W/table" || { say "$d's table names no last sector"; return 1; }
+    awk '/^\// {
+        n = $1; sub(/.*[^0-9]/, "", n)
+        st = $0; sub(/.*start= */, "", st); sub(/,.*/, "", st)
+        sz = $0; sub(/.*size= */, "", sz); sub(/,.*/, "", sz)
+        nm = "-"; if ($0 ~ /name="/) { nm = $0; sub(/.*name="/, "", nm); sub(/".*/, "", nm) }
+        print n, st, sz, nm }' "$W/table" | sort -n >"$W/parts"
+}
+table || refuse "$d's partition table can't be used"
+[ "$(awk '$1 <= 4' "$W/parts" | wc -l)" -eq 4 ] || refuse "$d doesn't have partitions 1 to 4"
+later=$(awk '$1 > 4 { print $1 " \"" $4 "\"" }' "$W/parts")
+made=
+if [ -n "$later" ]; then
+    [ "$later" = "5 \"$NAME\"" ] || refuse "$d has a partition after 4 that isn't the key's: $later"
+    made=yes
+fi
+# Another file system labelled mybig512 would be found in its place.
+p5=$(node 5) || p5=
+for x in $(blkid -c /dev/null -o device -t "LABEL=$LABEL" 2>/dev/null); do
+    [ -n "$made" ] && [ "$x" = "$p5" ] || refuse "$x is labelled $LABEL already"
+done
+
+if [ -n "$made" ]; then
+    read -r start size <<EOF
+$(awk '$1 == 5 { print $2, $3 }' "$W/parts")
+EOF
+    say "$d has its key partition already"
+else
+    # The gaps after partition 3, by start; the last one that holds it.
+    size=$((KEY_MIB * 2048))
+    start=$(sort -n -k 2 "$W/parts" | awk -v want="$size" -v last="$(sed -n 's/^last-lba: *//p' "$W/table")" '
+        function gap(from, to,   s) {    # free sectors from .. to-1
+            s = to - want; s -= s % 2048
+            if (s >= from) at = s
+        }
+        $1 <= 3 && $2 + $3 > lo { lo = $2 + $3 }
+        { st[NR] = $2; en[NR] = $2 + $3 }
+        END {
+            pos = lo
+            for (i = 1; i <= NR; i++) {
+                if (en[i] <= pos) continue
+                if (st[i] > pos) gap(pos, st[i])
+                pos = en[i]
+            }
+            gap(pos, last + 1)
+            print at
+        }')
+    [ -n "$start" ] || refuse "$d has no $KEY_MIB MiB of free space after partition 3"
+fi
+sed 's/^/T /' "$W/table"
+echo "KEY_START=$start"
+echo "KEY_SECTORS=$size"
+[ "$word" = make ] || exit 0
+
+# --- the GPT entry
+sector0() { dd if="$d" bs=512 count=1 iflag=direct status=none; }
+old() { grep -E '^/[^ ]*[^0-9][1-4] :' "$1" | sed 's/  */ /g'; }
+if [ -z "$made" ]; then
+    { cat "$W/table"; echo "${d}5 : start=$start, size=$size, type=$LINUXFS, name=\"$NAME\""; } >"$W/script"
+    old "$W/table" >"$W/old-before"
+    sector0 >"$W/sector0" && [ "$(wc -c <"$W/sector0" | tr -d ' ')" = 512 ] || fail "can't read $d's first sector: nothing changed"
+    # sfdisk rewrites sector 0, the hybrid MBR that BIOS boots through: it
+    # goes back byte for byte, as bko-stick-backup does it.
+    rc=0
+    trap '' INT TERM HUP
+    sfdisk --no-reread --no-tell-kernel --wipe never --wipe-partitions never -q "$d" <"$W/script" >"$W/sfdisk.out" 2>&1 || rc=$?
+    blockdev --flushbufs "$d"
+    if ! sector0 | cmp -s "$W/sector0" -; then
+        dd if="$W/sector0" of="$d" bs=512 count=1 conv=notrunc,fsync oflag=direct status=none
+        blockdev --flushbufs "$d"
+    fi
+    trap - INT TERM HUP
+    sector0 | cmp -s "$W/sector0" - || fail "sector 0 of $d doesn't read back as it was: dd if=$W/sector0 of=$d bs=512 count=1 conv=notrunc,fsync"
+    [ "$rc" -eq 0 ] || { cat "$W/sfdisk.out" >&2; fail "sfdisk failed (exit $rc)"; }
+    sfdisk -V "$d" >"$W/sfdisk.out" 2>&1 || { cat "$W/sfdisk.out" >&2; fail "sfdisk -V finds $d's table wrong"; }
+    table || fail "$d's new table can't be read"
+    old "$W/table" >"$W/old-after"
+    cmp -s "$W/old-before" "$W/old-after" || { diff "$W/old-before" "$W/old-after" >&2; fail "$d's partitions 1-4 changed"; }
+    [ "$(awk '$1 == 5 { print $2, $3, $4 }' "$W/parts")" = "$start $size $NAME" ] || fail "$d's partition 5 isn't as asked for"
+fi
+if [ -z "$p5" ]; then
+    partx -a --nr 5 "$d" || fail "the kernel doesn't take partition 5"
+    udevadm settle 2>/dev/null
+    p5=$(node 5) || fail "the kernel doesn't see partition 5"
+fi
+# The kernel's own word on where it is, before anything is written there.
+s5=$R/sys/block/${d##*/}/${p5##*/}
+[ "$(cat "$s5/start")" = "$start" ] && [ "$(cat "$s5/size")" = "$size" ] || fail "the kernel has $p5 elsewhere than the table ($start+$size)"
+
+# --- the file system
+if [ "$(tag TYPE "$p5")" != xfs ] || [ "$(tag LABEL "$p5")" != "$LABEL" ]; then
+    mkfs.xfs -q -f -c "options=$CONF" -L "$LABEL" "$p5" >&2 || fail "mkfs.xfs $p5"
+    sync
+    udevadm settle 2>/dev/null
+    [ "$(tag TYPE "$p5")" = xfs ] && [ "$(tag LABEL "$p5")" = "$LABEL" ] || fail "$p5 isn't XFS labelled $LABEL"
+fi
+echo "KEY_PART=$p5"

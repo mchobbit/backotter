@@ -541,6 +541,11 @@ def test_schema_checker():
         f.write("\n".join(sn) + "\n")
     p = run(path)
     check(p.returncode == 0, "holt_schema: a run that lacks two btrfs snapshots passes (%s)" % p.stdout.strip()[-800:])
+    # The same of the stage that makes them after boot.
+    with open(path, "w") as f:
+        f.write("\n".join(x.replace('"restore"', '"snapshots"') for x in sn) + "\n")
+    p = run(path)
+    check(p.returncode == 0, "holt_schema: the same in the snapshots stage passes (%s)" % p.stdout.strip()[-800:])
     # app-rec-snapshots is built: its words are load's, and bko-rescue's its.
     repo = os.path.join(HERE, "..", "..")
     late, exec_, strings = (open(os.path.join(repo, p)).read() for p in ("holt/src/load/late.rs", "holt/src/load/exec.rs", "rescue/src/app/strings.rs"))
@@ -558,8 +563,27 @@ def test_schema_checker():
         "another failure with names": sn[:-2] + [sn[-2].replace("snapshots_failed", "cmd_failed"), sn[-1].replace('"exit":7', '"exit":1')],
         "snapshots_failed while the stage is going": sn[:-3] + sn[-2:],
         "a snapshot_failed of another command": sn[:5] + [sn[5].replace('"n":2', '"n":1')] + sn[6:],
-        "a snapshot_failed outside the restore stage": sn[:5] + [sn[5].replace('"stage":"restore"', '"stage":"boot"')] + sn[6:],
+        "a snapshot_failed outside the stages that make snapshots": sn[:5] + [sn[5].replace('"stage":"restore"', '"stage":"boot"')] + sn[6:],
     })
+    # A plan's boot stage that can't see the restored files yet.
+    with open(path, "w") as f:
+        f.write("\n".join([start.replace('"stages":["assemble"]', '"stages":["boot"]').replace('"commit":true', '"commit":false'),
+                           '{"event":"stage","stage":"boot","commands":0,"unseen":"not there yet"}',
+                           '{"event":"stage_done","stage":"boot","secs":0.1,"checked":false}', '{"event":"end","exit":0,"stopped":false,"secs":0.1}']) + "\n")
+    p = run(path)
+    check(p.returncode == 0, "holt_schema: a stage's `unseen` passes (%s)" % p.stdout.strip()[-800:])
+    # Status after a reboot: the snapshots stage, open as the next one, Go on that is asked
+    # for again, and that the system there may be in use.
+    with open(os.path.join(HERE, "scenarios", "app-rec-reboot", "15-status", "stdout")) as f:
+        st = json.load(f)
+    st["stages"].insert(-1, {"name": "snapshots", "state": "unknown", "why": "not open"})
+    st.update(next="open", all_done=False, doubt="it can't be seen", resume={"go_on": True, "why": [], "stages": ["open"], "ask_again": True})
+    for what, more, want in (("passes", {}, 0), ("fails one whose next no stage has", {"next": "erase"}, 1), ("fails one whose doubt is no text", {"doubt": True}, 1)):
+        doc = os.path.join(TMP, "status.json")
+        with open(doc, "w") as f:
+            json.dump(dict(st, **more), f)
+        p = run(doc)
+        check(p.returncode == want, "holt_schema: status with `next` open, `doubt` and `ask_again`: %s (%s)" % (what, p.stdout.strip()[-800:]))
     for what, lines in bad_cases.items():
         path = os.path.join(TMP, "bad.events")
         with open(path, "w") as f:

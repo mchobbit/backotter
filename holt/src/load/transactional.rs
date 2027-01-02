@@ -227,12 +227,12 @@ const SUBVOL_FNS: &str = r#"subid() { btrfs subvolume show "$1" 2>/dev/null | aw
 issub() { [ -n "$(subid "$1")" ]; }"#;
 
 /// `check_script`'s own.  `lacks SUBVOLUME FILE`: whether SUBVOLUME, which FILE
-/// boots, is one of `$old` and isn't there or is empty, which it warns of.
+/// boots, is one of `$old` and isn't there or is empty: it is made after boot.
 /// `uuids FILE`: those of its `search --fs-uuid`, `root=UUID=` and
 /// `rd.luks.uuid=`.  `chk_uuids FILE`: each of them is one of `$kept`.
 const CHECK_FNS: &str = r#"lacks() {
   issub "$top/$1" && [ -n "$(ls -A "$top/$1")" ] && return 1
-  case $old in *" $1 "*) echo "warning: transactional: $2 boots $1, a snapshot that isn't restored" >&2 ;; *) return 1 ;; esac
+  case $old in *" $1 "*) echo "transactional: $2 boots $1, a snapshot that isn't there yet: that entry starts once it is made" ;; *) return 1 ;; esac
 }
 uuids() { awk '
   $1 == "search" { for (i = 2; i < NF; i++) if ($i == "--fs-uuid" || $i == "-u") { print $NF; break } }
@@ -267,7 +267,7 @@ fn word_list(words: &[String]) -> String {
 /// (`/@/.snapshots/N/snapshot`) is a subvolume.  BLS: each
 /// loader/entries/*.conf on the ESP has a linux line, its linux and initrd
 /// files are on the ESP, and its rootflags=subvol= is a subvolume.  One of OLD
-/// (`Builder::old_slots`) that isn't there, or is empty, is only a warning.
+/// (`Builder::old_slots`) that isn't there, or is empty, is only said.
 /// Every other mismatch is said and fails the stage (the errors last, with a
 /// count, so the last lines of a failure name what failed): nothing is
 /// regenerated to cover it.
@@ -424,8 +424,10 @@ echo "transactional: {HC_STATE}: LAST_WORKING_BTRFS_ID $old -> $new ($p's ID her
 /// GRUB's snapshot menu then hit AVC denials on them (systemd-sysctl's
 /// getattr of /var, run aeon1c).  The label is the same directory's in
 /// another slot (restored through /.snapshots, with its own), else the
-/// mounted file system's root's at TARGET.  Nothing when the slot's root
-/// itself has none (no `SELinux`).
+/// mounted file system's root's at TARGET, else the directory's above it, as
+/// a new directory gets (/boot/efi: a vfat has no labels, and the old slots
+/// are made only after boot).  Nothing when the slot's root itself has none
+/// (no `SELinux`).
 pub const MP_LABEL_PY: &str = r#"import glob, os, re, sys
 slot, t, mps = sys.argv[1], sys.argv[2], sys.argv[3:]
 K = "security.selinux"
@@ -446,6 +448,8 @@ for m in mps:
     src = next((o for o in sorted(glob.glob(others + m)) if o != d and os.path.isdir(o) and get(o) is not None), None)
     if src is None and get(t + m) is not None:
         src = t + m
+    if src is None and get(os.path.dirname(d)) is not None:
+        src = os.path.dirname(d)
     if src is None:
         print(f"transactional: {m} in the booted slot has no label, and no other slot or mount has one for it")
         continue
@@ -488,8 +492,8 @@ impl Builder<'_> {
         })
     }
 
-    /// The snapshots of the btrfs UUID that the restore stage may go on without:
-    /// a boot entry for one that isn't there starts nothing, and that is all.
+    /// The snapshots of the btrfs UUID that are made only after boot: a boot entry for
+    /// one that isn't there starts nothing, and that is all.
     fn old_slots(&self, uuid: &str) -> Vec<String> {
         // autorewritten
         let is_it = |u: &str| u.eq_ignore_ascii_case(uuid);
@@ -946,7 +950,7 @@ impl Builder<'_> {
         }
         let mut argv = vec!["python3", "-c", MP_LABEL_PY, &slot, &self.opts.target];
         argv.extend(mount_points);
-        Some(Cmd::new(&argv).why("the SELinux label of each mount point in the booted slot, which the backup's / hides under its mounts and load made bare: another slot's, else the mounted file system's root's"))
+        Some(Cmd::new(&argv).why("the SELinux label of each mount point in the booted slot, which the backup's / hides under its mounts and load made bare: another slot's, else the mounted file system's root's, else that of the directory above"))
     }
 
     /// A disk that boots by BIOS too (`MicroOS`'s kvm-and-xen image: GRUB's
@@ -1059,6 +1063,11 @@ mod tests {
 
     fn boot(b: &Built) -> String {
         stage(b, Stage::Boot)
+    }
+
+    /// The restore stage, and the snapshots stage.
+    fn restores(b: &Built) -> String {
+        stage(b, Stage::Restore) + &stage(b, Stage::Snapshots)
     }
 
     /// PATH, as "boot.esps.0", set to X, or added.
@@ -1282,15 +1291,16 @@ mod tests {
         assert_atimes_by_bash(&bt);
         let t = top();
         holds(&bt, &format!("kept='\\'' bc00-0001 {UUID} '\\''"));
-        // Slot 1 is the only one that the restore stage may go on without.
+        // Slot 1 is the only one that is made after this stage.
         holds(&bt, &format!("old='\\'' {S1} '\\''"));
         // The image boots by BIOS too: its own boot.img and core.img,
         // restored in the writable @/boot/grub2/i386-pc, written to the MBR
         // and BIOS boot partition by its own grub2-bios-setup (run by its
         // own loader, no chroot) or else the rescue's, after the checks.
         let bios = "d=/mnt/bko-target/boot/grub2/i386-pc; t=/mnt/bko-target; [ -f \"$d/boot.img\" ] && [ -f \"$d/core.img\" ]";
+        // (First the list of the snapshots to come.)
         in_order(
-            &bt,
+            bt.split_once(&format!("umount {t}\n")).unwrap().1,
             &[
                 "atimes.before",
                 &format!("mkdir -p {t}\n"),
@@ -1318,7 +1328,7 @@ mod tests {
         // Its only NVRAM entry has no file (the firmware's own for the
         // disk): the restored disk boots EFI/BOOT's shim, as the source.
         lacks(&bt, "efibootmgr");
-        // Slot 1, shared, is made read-only in the restore stage; 2 last.
+        // Slot 1, shared, is made read-only in the snapshots stage; 2 last.
         lacks(&bt, "@/.snapshots/1/snapshot ro true");
         // The check's warnings show, and the rescue may lack its own GRUB.
         let step = |part: &str| {
@@ -1358,6 +1368,47 @@ mod tests {
             &b.notes,
             "into the restored root: /var/log/bko-holt (this restore's log), both",
         );
+    }
+
+    /// Where a mount point's label comes from: another slot, the mounted file system, or,
+    /// where neither has one (a vfat, with the old slots not made yet), the directory above.
+    #[test]
+    fn a_mount_points_label() {
+        let t = crate::testutil::TempDir::new("mp-label");
+        let at = |p: &str| t.path().join(p).to_str().unwrap().to_string();
+        let (slot, other, tree) = (at("@/.snapshots/3/snapshot"), at("@/.snapshots/2/snapshot"), at("t"));
+        for d in [&slot, &other, &tree] {
+            for m in ["/boot/efi", "/var"] {
+                std::fs::create_dir_all(format!("{d}{m}")).unwrap();
+            }
+        }
+        // (Labels of its own: only root may set one.)
+        let labels = r#"import os, sys
+L = dict(a.split("=") for a in sys.argv.pop(1).split(","))
+def one(p, *_, **__):
+    if p not in L: raise OSError(95, "no")
+    return L[p].encode()
+def put(p, k, v, **_): print("SET", p, v.decode())
+os.getxattr, os.setxattr = one, put
+"#;
+        let said = |labels_of: &[String]| {
+            let script = format!("{labels}{MP_LABEL_PY}");
+            let args = ["-c", &script, &labels_of.join(","), &slot, &tree, "/boot/efi", "/var"];
+            let o = std::process::Command::new("python3").args(args).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            let out = String::from_utf8(o.stdout).unwrap();
+            let set = out.lines().filter_map(|l| l.strip_prefix("SET "));
+            set.map(|l| l.replace(&slot, "")).collect::<Vec<_>>()
+        };
+        let mut all = vec![
+            format!("{slot}=root_t"),
+            format!("{slot}/boot=boot_t"),
+            format!("{tree}/var=var_t"),
+        ];
+        assert_eq!(said(&all), ["/boot/efi boot_t", "/var var_t"]);
+        all.push(format!("{other}/boot/efi=efi_t"));
+        assert_eq!(said(&all), ["/boot/efi efi_t", "/var var_t"]);
+        assert!(said(&all[1..]).is_empty());
     }
 
     /// The label step's mount points: fstab's, but for swap, `none`, a bind
@@ -1505,7 +1556,7 @@ mod tests {
                 b.notes
             );
         }
-        let r = stage(&b, Stage::Restore);
+        let r = restores(&b);
         holds(
             &r,
             "!/.snapshots/2/snapshot/**\n!/.snapshots/1/snapshot/**\n",
@@ -1524,15 +1575,18 @@ mod tests {
                 &slot,
                 &child,
                 &exact,
-                &format!(" btrfs-snapshot place {t} {S1} 258\n"),
+                &format!(" btrfs-snapshot place {t} {S1} 258 --late\n"),
                 &format!("btrfs property set -ts {t}/{S1} ro true\n"),
             ],
         );
         let after = |part: &str| r.split_once(part).unwrap().1;
-        holds(after(&slot), &format!(" 258 --new-id 273 --base {S2}\n"));
+        holds(
+            after(&slot),
+            &format!(" 258 --late --new-id 273 --base {S2}\n"),
+        );
         holds(
             after(&child),
-            &format!(" 258 etc --new-id 274 --base {S2}/etc\n"),
+            &format!(" 258 etc --late --new-id 274 --base {S2}/etc\n"),
         );
         holds(
             after(&exact),
@@ -1616,7 +1670,7 @@ mod tests {
 
     /// A pending update: slot 3 the default, 2 booted.  / is still 2 (what
     /// the backup's / holds); 3 is made after the restore, from 2, before the
-    /// old 1, and made the default then; the plan says
+    /// old 1, as it starts next, and made the default then; the plan says
     /// the restored machine boots 3.
     #[test]
     fn microos_pending_update() {
@@ -1639,19 +1693,18 @@ mod tests {
         lacks(&f, "set-default");
         lacks(&f, S3);
         let t = top();
-        let r = stage(&b, Stage::Restore);
+        let r = restores(&b);
         holds(
             &r,
-            "!/.snapshots/2/snapshot/**\n!/.snapshots/1/snapshot/**\n!/.snapshots/3/snapshot/**\n",
+            "!/.snapshots/2/snapshot/**\n!/.snapshots/3/snapshot/**\n!/.snapshots/1/snapshot/**\n",
         );
-        // (What starts next too is made in the source's order.)
         in_order(
             &r,
             &[
-                &format!("# {S1}: a snapshot of "),
-                &format!("# {S3}: a snapshot of {S1} (ID "),
+                &format!("# {S3}: a snapshot of {S2} (ID 273, as on the source)"),
                 &format!("btrfs property set -ts {t}/{S3} ro true\n"),
                 &format!("btrfs subvolume set-default {t}/{S3}\n"),
+                &format!("# {S1}: a snapshot of {S2} (ID 27"),
             ],
         );
         // The boot stage may miss 1, not 3, which starts next.
@@ -1830,9 +1883,11 @@ mod tests {
             &bt,
             &["atimes.before", "# transactional-update: no initramfs"],
         );
-        lacks(&bt, &format!("{RUN_DIR}/btrfs/"));
+        // (After the list of the snapshots to come.)
+        let (_, bt) = bt.split_once(&format!("umount {}\n", top())).unwrap();
+        lacks(bt, &format!("{RUN_DIR}/btrfs/"));
         for no in ["umount ", " log-copy ", "atimes-back"] {
-            lacks(&bt, no);
+            lacks(bt, no);
         }
         let upper = UUID.to_uppercase();
         let b = with(&upper);
@@ -2147,7 +2202,7 @@ mod tests {
     /// where a mount left an empty subvolume in its place.  A live one's still
     /// fails, and so does an old one's that is there without its files.
     #[test]
-    fn an_old_slot_that_isnt_there_is_a_warning() {
+    fn an_old_slot_that_isnt_there_is_said() {
         // autorewritten
         let r = grub_tree();
         let t = &r.tree;
@@ -2187,22 +2242,27 @@ mod tests {
                 t.file("/fakebin/btrfs", fake.replacen("#!/bin/sh\n", named, 1));
                 executable(t.p("/fakebin/btrfs"));
             }
-            let warning = |by: &str| {
-                format!("warning: transactional: {by} boots {S1}, a snapshot that isn't restored\n")
+            let said = |by: &str| {
+                format!(
+                    "transactional: {by} boots {S1}, a snapshot that isn't there yet: that entry starts once it is made\n"
+                )
             };
             for (mode, want) in [
-                ("grub", warning(".snapshots/1/grub-snapshot.cfg")),
-                ("bls", warning("a-1.conf")),
+                ("grub", said(".snapshots/1/grub-snapshot.cfg")),
+                ("bls", said("a-1.conf")),
                 ("slots", String::new()),
             ] {
                 let (ok, out, err) = check(mode, &[S1]);
-                assert_eq!((ok, err), (true, want), "{mode} {empty}: {out}");
+                assert!(
+                    ok && err.is_empty() && out.contains(&want),
+                    "{mode} {empty}: {out}{err}"
+                );
                 // It is live, or it is another that is old.  (bls only asks for a
                 // subvolume, slots for what is in it.)
                 for old in [&[][..], &[S2]] {
                     let (ok, _, err) = check(mode, old);
                     assert_eq!(ok, empty && mode == "bls", "{mode} {old:?}: {err}");
-                    lacks(&err, "warning");
+                    lacks(&err, "isn't there yet");
                 }
             }
         }
@@ -2948,7 +3008,7 @@ mod tests {
             let mut v = microos();
             subvolume(&mut v, S1).put("readonly", slot_is_ro);
             subvolume(&mut v, &child).put("readonly", true);
-            let r = stage(&plan(&v, &REPO), Stage::Restore);
+            let r = restores(&plan(&v, &REPO));
             holds(
                 &r,
                 &format!("btrfs property set -ts {}/{child} ro true\n", top()),

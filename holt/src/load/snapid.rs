@@ -68,6 +68,13 @@ pub(crate) fn same(there: &str, opts: &Options, sys: &Sys) -> Same {
     }
 }
 
+/// Whether A and B, each as `named` gives them, are known to be two snapshots.
+pub(crate) fn differ(a: &str, b: &str) -> bool {
+    let ((a, a_path), (b, b_path)) = (parts(a), parts(b));
+    let is_one = a.starts_with(b) || b.starts_with(a);
+    a_path != b_path || is_id(a) && is_id(b) && !is_one
+}
+
 /// OPTS's snapshot by its ID, with the path as given, or why it isn't known.
 pub(crate) fn named(opts: &Options, sys: &Sys) -> Result<String, String> {
     let (word, _) = parts(&opts.snapshot);
@@ -83,7 +90,12 @@ fn id_now(opts: &Options, sys: &Sys) -> Result<String, String> {
     }
     // Runs that copy nothing come here too, for status's rows (`--only
     // mount`), but only these stages are worth a question.
-    let asks = |s: &Stage| matches!(s, Stage::Plan | Stage::Status | Stage::Restore);
+    let asks = |s: &Stage| {
+        matches!(
+            s,
+            Stage::Plan | Stage::Status | Stage::Restore | Stage::Snapshots
+        )
+    };
     if !opts.stages().iter().any(asks) {
         return Err("this run copies nothing".into());
     }

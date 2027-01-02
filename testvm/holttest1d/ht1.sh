@@ -124,7 +124,8 @@
 # /bkoscratch/holttest1d/bin/bko-holt is used only this way; whichever it is
 # is copied as the run starts, and that copy serves the whole run);
 # HT_QUICK=1 leaves out rebuild's refusals, dry
-# run and edge checks; HT_THROUGH=STAGE ends rebuild after that load stage;
+# run and edge checks; HT_THROUGH=STAGE ends rebuild after that load stage
+# (snapshots, after boot, only where the plan has it);
 # HT_RESUME=1 (holt-json.md's J14, RT10o) closes after the restore stage:
 # `status --json` must offer Go on by opening (resume.go_on, resume.stages
 # from open), and rebuild goes on with those stages, each --only STAGE
@@ -135,7 +136,8 @@
 # --disk-serials, else bkosrcI) never the same string as the rescuer's
 # targets' (bkotgtI), so each is known to be another disk than the
 # source's.  `--only open --json --commit` must exit 0, and rebuild goes on
-# with the stages after open (logs rebuild-STAGE-3);
+# with the stages after open (logs rebuild-STAGE-3), asking status again first
+# where it says so (resume.ask_again);
 # HT_OVERLAP=0 has backup's and verify's two parts run in turn;
 # HT_KEEP=1 leaves the rescuer running after rebuild, its disks and load's
 # state as they are, for a look inside.  A rebuild first stops a rescuer
@@ -382,6 +384,29 @@ fi
 # by each FILE, with the main dump's flags, into dumps/src-NAME.json; ":off" turns the
 # source prep's fault off first (/run/bko-fault/off).
 ht_redump_parse
+# t2-only-end
+# t2-only: late
+# The snapshots that load makes after boot, when something goes wrong
+# (docs/design/live-first.md, section 6; README "Late snapshots"), on a source
+# with HT_SOURCE_PREP=prep/late-snaps.sh or prep/late-big.sh, whose LATE lines
+# (logs/source-prep.txt) have the paths:
+# HT_LACKS="PATH ...": the snapshots stage must end with 7, and status --json
+# name these snapshots, by their paths in the btrfs, as missing and no other.
+# HT_LATE_DAMAGE=FILE: before the rebuild, a pack of the backup that holds only
+# contents of FILE is cut short (late-pack.py); once the stage has ended so,
+# the pack is put back, and the stage, run again, must make what was missing.
+# HT_LATE_CUT=N: the rescuer resets itself, nothing synced, while the stage
+# fills its Nth snapshot (late-cut.sh).  Go on must then open, and finish
+# without restore or boot.
+# (No Test2 cell sets these: the blocks key no cell.)
+if [[ -n ${HT_LACKS:-}${HT_LATE_DAMAGE:-}${HT_LATE_CUT:-} ]]; then
+    [[ $VARIANT =~ ^(smaller)?$ && -z $RF_VARIANT && -z $JSON_RUN && -z $RESCUE && -z $ROLOG && -z $LUNREAD && -z ${HT_REFORMAT:-} && -z ${HT_RESUME:-} && -z ${HT_THROUGH:-} ]] ||
+        { echo "HT_LACKS, HT_LATE_DAMAGE and HT_LATE_CUT go with a plain run or HT_VARIANT=smaller" >&2; exit 2; }
+    [[ -z ${HT_LATE_CUT:-} || $HT_LATE_CUT =~ ^[1-9][0-9]?$ ]] || { echo "HT_LATE_CUT: a snapshot's number, 1 to 99, not $HT_LATE_CUT" >&2; exit 2; }
+    [[ -z ${HT_LATE_DAMAGE:-} || $HT_LATE_DAMAGE == /* && -n ${HT_LACKS:-} && -z ${HT_LATE_CUT:-} ]] ||
+        { echo "HT_LATE_DAMAGE: a file's path from the source's /, with HT_LACKS and without HT_LATE_CUT" >&2; exit 2; }
+    ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_LACKS, HT_LATE_DAMAGE and HT_LATE_CUT are not the plain cell's run)" >&2; }
+fi
 # t2-only-end
 # t2-only: uc24-fde
 # (uc24-fde, HoltTest1's cell c, below: no Test2 cell, so no ledger row.)
@@ -904,8 +929,8 @@ for ((i = 0; i < ${#fw[@]}; i++)); do [[ ${fw[i]} != --disk-bus ]] || SBUS=${fw[
 # and Go on after the rescuer's reboot can tell the targets (bkotgtI,
 # phase_rebuild) from the source's own disks (J14).  A guest's own
 # --disk-serials (aeon, truenas25-mirror) stand as they are; else bkosrcI,
-# for the source's and the restored disks' boots alike.
-if [[ ${HT_RESUME:-} == 1 && " ${fw[*]} " != *" --disk-serials "* ]]; then
+# for the source's and the restored disks' boots alike.  (HT_LATE_CUT too.)
+if [[ (${HT_RESUME:-} == 1 || -n ${HT_LATE_CUT:-}) && " ${fw[*]} " != *" --disk-serials "* ]]; then
     ser=()
     for ((i = 0; i < ${#imgs[@]}; i++)); do ser+=("bkosrc$i"); done
     fw+=(--disk-serials "$(IFS=,; echo "${ser[*]}")")
@@ -1136,6 +1161,9 @@ dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_
 [[ -z $dbg ]] || ht_note "set for debugging or tests:$dbg"
 # t2-only: luksunread
 [[ -z $LUNREAD ]] || ht_note "set for a test:${HT_KEEP_LUKS:+ HT_KEEP_LUKS=1}${HT_LOAD_ARGS:+ HT_LOAD_ARGS=$HT_LOAD_ARGS}"
+# t2-only-end
+# t2-only: late
+[[ -z ${HT_LACKS:-}${HT_LATE_CUT:-} ]] || ht_note "set for a test:${HT_LACKS:+ HT_LACKS=$HT_LACKS}${HT_LATE_DAMAGE:+ HT_LATE_DAMAGE=$HT_LATE_DAMAGE}${HT_LATE_CUT:+ HT_LATE_CUT=$HT_LATE_CUT}"
 # t2-only-end
 # t2-only: redump
 ((${#REDUMP_NAMES[@]} == 0)) || ht_note "set for a test: HT_SOURCE_REDUMP=$HT_SOURCE_REDUMP"
@@ -1520,13 +1548,13 @@ EOF
 # Reboot the guest over SSH and wait for its next boot (a new boot ID: its
 # SSH answers for a while after `systemctl reboot`, so vm_wait can't tell).
 # CMD, when given, is what reboots it (SteamOS's --reboot-other), its output
-# in LOG.
+# in LOG.  REBOOT_SECS: how long it waits.
 vm_reboot() { local key=$1 cmd=${2:-} log=${3:-/dev/null} id now
     id=$(TMO=20 sshk "$key" cat /proc/sys/kernel/random/boot_id) && [[ -n $id ]] || return 1
     # Guix System (Shepherd) has no systemctl: its own reboot.
     [[ -n $cmd ]] || cmd='if command -v systemctl >/dev/null; then systemctl reboot; else reboot; fi'
     TMO=20 sshk "$key" "$cmd" >"$log" 2>&1
-    local end=$((SECONDS + 600))
+    local end=$((SECONDS + ${REBOOT_SECS:-600}))
     while ((SECONDS < end)); do
         now=$(TMO=8 sshk "$key" cat /proc/sys/kernel/random/boot_id 2>/dev/null) && [[ -n $now && $now != "$id" ]] && return 0
         sleep 1
@@ -5030,6 +5058,9 @@ phase_backup() {
 # t2-only: mx254luks
     mx_env || return
 # t2-only-end
+# t2-only: late
+    rm -rf "$R/late-pack"   # (the old backup's)
+# t2-only-end
     rm -rf "$S/repo"; head -c 24 /dev/urandom | base64 > "$S/repo-password"
     mkdir -p "$SRC_MP"
     local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
@@ -5407,7 +5438,7 @@ rescue_rebuild() {
         if ht_status_read "$R/logs/rebuild-status-after-rescue.txt" sshk "$rkey" "$RHOLT load /mnt/share/layout.json ${map[*]} --only status"; then
             local st
             for st in partition format close; do
-                grep -q "^$st  *done" "$R/logs/rebuild-status-after-rescue.txt" || bad "status after bko-rescue's restore: $(grep "^$st " "$R/logs/rebuild-status-after-rescue.txt")"
+                grep -q "^$st  *done" "$R/logs/rebuild-status-after-rescue.txt" || { [[ $st == format ]] && ht_status_closed "$R/logs/rebuild-status-after-rescue.txt"; } || bad "status after bko-rescue's restore: $(grep "^$st " "$R/logs/rebuild-status-after-rescue.txt")"
             done
             grep -q "^next: nothing" "$R/logs/rebuild-status-after-rescue.txt" || bad "status after bko-rescue's restore: $(grep '^next' "$R/logs/rebuild-status-after-rescue.txt")"
         else
@@ -5432,10 +5463,15 @@ phase_rebuild() {
 # t2-only: uc24-fde
     [[ -z ${UCFDE:-} ]] || ucfde_key || return
 # t2-only-end
+# t2-only: late
+    # (Without it, a pack that an earlier rebuild cut short, and ended before its repair.)
+    if [[ -n ${HT_LATE_DAMAGE:-} ]]; then late_pack damage || return
+    elif [[ -d $R/late-pack ]]; then late_pack repair || return; fi
+# t2-only-end
     # (bs2: the preparation's repository bound again for a run from here on, and
     # the chmod kept out of it: read-only, the preparation's; ht1-bs2.sh.)
     if [[ $VARIANT == bs2 ]]; then bs2_repo_again || return; bs2_share_readable; else chmod -R a+rX "$S"; fi
-    rm -f "$R/rescuer.qcow2" "${dst[@]}"
+    rm -f "$R/rescuer.qcow2" "$R/logs/rebuild-plan.txt" "${dst[@]}"   # (verify judges by this rebuild's plan only)
     if [[ $VARIANT == img ]]; then
         qemu-img create -q -f qcow2 -b "$RESCUER_IMG" -F raw "$R/rescuer.qcow2" 16G
         rm -f "$R/img-key" "$R/img-key.pub"; ssh-keygen -q -t ed25519 -N '' -C ht1-img -f "$R/img-key" || { bad "rescue image: no run key"; return; }
@@ -5504,7 +5540,7 @@ phase_rebuild() {
     # the source's (bkotgtI against the guest's or bkosrcI): with the same
     # string on both, J14 would take a target for the machine's own disk.
     local rser=()
-    if [[ ${HT_RESUME:-} == 1 ]]; then
+    if [[ ${HT_RESUME:-} == 1 || -n ${HT_LATE_CUT:-} ]]; then
         local sl=bkoresc j
         for ((j = 0; j < n; j++)); do sl+=,bkotgt$j; done
         rser=(--disk-serials "$sl,bkodecoy")
@@ -5665,10 +5701,12 @@ PY
     # t2-only: json
     [[ -z $JSON_RUN ]] || json_private_args
     # t2-only-end
-    local stages=(partition assemble format mount restore boot close)
+    local stages=()
     # oneshot: the whole rebuild as one command; `status` after it must show
-    # every stage it can see done.
-    [[ $VARIANT == oneshot ]] && stages=(oneshot)
+    # every stage it can see done.  (Its plan is read too: verify's judge.py --plan.)
+    read -ra stages < <(ht_load_stages "$R/logs/rebuild-plan.txt" sshk "$rkey" "$RHOLT load /mnt/share/layout.json ${map[*]} ${repo[*]} --only plan")
+    ((${#stages[@]})) || { harness "load's plan couldn't be read: ssh got no answer (logs/rebuild-plan.txt)"; kept_or_down; return; }
+    [[ $VARIANT != oneshot ]] || stages=(oneshot)
     # HT_RESUME: close after restore, Go on by opening (goon: status's
     # resume.stages, run in its place), then a reboot and Go on by opening
     # again (reboot: open under --json, then the stages after it).
@@ -5697,9 +5735,21 @@ PY
             stages=("${stages[@]:0:k+1}" "${GOON[@]}" "${stages[@]:k+1}")
             resumed=2; continue
         fi
+        if [[ $s == again ]]; then
+            resume_again "${map[@]}" || { kept_or_down; return; }
+            stages=("${stages[@]:0:k+1}" "${GOON[@]}" "${stages[@]:k+1}")
+            continue
+        fi
+# t2-only: late
+        if [[ $s == snapshots && -n ${HT_LACKS:-}${HT_LATE_CUT:-} ]]; then
+            late_stage "${map[@]}" || { kept_or_down; return; }
+            ((${#GOON[@]} == 0)) || stages=("${stages[@]:0:k+1}" "${GOON[@]}") resumed=1
+            continue
+        fi
+# t2-only-end
         local how=(--only "$s") extra=() tag=$s
         ((resumed)) && tag=$s-$((resumed + 1))
-        [[ $s == restore || $s == oneshot ]] && extra=("${repo[@]}")
+        [[ $s == restore || $s == snapshots || $s == oneshot ]] && extra=("${repo[@]}")
         [[ $s == oneshot ]] && how=(--through close)
 # t2-only: key-file-from
         [[ -z $KFF || $s != "$KFF" ]] || map+=("${KFF_KEYS[@]}")
@@ -5717,10 +5767,11 @@ PY
             { harness "the load status after $tag couldn't be read: ssh got no answer (logs/rebuild-status-after-$tag.txt)"; continue; }
         if [[ $s == oneshot ]]; then
             # Once closed, mount, restore and boot can't be seen (status
-            # says so), just as after the staged run's close.
+            # says so), just as after the staged run's close; nor the file
+            # systems in a closed container (ht_status_closed).
             local st
             for st in partition format close; do
-                grep -q "^$st  *done" "$R/logs/rebuild-status-after-$s.txt" || bad "status after the one-command rebuild: $(grep "^$st " "$R/logs/rebuild-status-after-$s.txt")"
+                grep -q "^$st  *done" "$R/logs/rebuild-status-after-$s.txt" || { [[ $st == format ]] && ht_status_closed "$R/logs/rebuild-status-after-$s.txt"; } || bad "status after the one-command rebuild: $(grep "^$st " "$R/logs/rebuild-status-after-$s.txt")"
             done
             grep -q "^next: nothing" "$R/logs/rebuild-status-after-$s.txt" || bad "status after the one-command rebuild: $(grep '^next' "$R/logs/rebuild-status-after-$s.txt")"
         else
@@ -5749,6 +5800,23 @@ PY
     [[ -z $JSON_RUN || -n ${JPASS:-} ]] || json_rebuild
     # t2-only-end
 }
+# goon_of FILE: the resume.stages of the status in FILE, and `again` where
+# more come once open has run (ask_again: what is on a closed container isn't
+# known before).
+goon_of() {
+    python3 -c 'import json, sys
+r = json.load(open(sys.argv[1]))["resume"]
+print(" ".join(r["stages"] + ["again"] * (r.get("ask_again") is True)))' "$1"
+}
+# GOON from status asked once more, after open (logs/rebuild-again-status.json).
+resume_again() {
+    local f=$R/logs/rebuild-again-status.json
+    TMO=600 sshk "$rkey" "$RHOLT load /mnt/share/layout.json $* --only status --json" > "$f" 2> "${f%.json}.err"
+    read -ra GOON < <(goon_of "$f" 2>/dev/null)
+    [[ ${#GOON[@]} -gt 0 && " ${GOON[*]} " != *" open "* && " ${GOON[*]} " != *" again "* ]] ||
+        { bad "status --json, asked again after open, has no stages to go on with: ${GOON[*]:-none} (logs/rebuild-again-status.json; $(tail -n 1 "${f%.json}.err"))"; return 1; }
+    ok "after open, status --json goes on with: ${GOON[*]}"
+}
 # HT_RESUME (J14, RT10o): after close, in the same session, `status
 # --json` with the run's arguments (ARGS) must say Go on, and open first
 # (logs/rebuild-resume-status.json); GOON is its resume.stages.  Exit 1 (a
@@ -5765,7 +5833,7 @@ if r.get("go_on") is not True or (r.get("stages") or [None])[0] != "open":
 PY
 ) || why="its document can't be read ($(tail -n 1 "$R/logs/rebuild-resume-status.err"))"
     [[ -z $why ]] || { bad "status --json after close doesn't go on by opening: $why"; return 1; }
-    read -ra GOON < <(python3 -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["resume"]["stages"]))' "$f")
+    read -ra GOON < <(goon_of "$f")
     ok "after close, status --json goes on by opening: ${GOON[*]}"
 }
 # HT_RESUME (J14, RT10o, open questions 41 and 43): the rescuer rebooted at
@@ -5777,11 +5845,15 @@ PY
 # exit 0 (logs/rebuild-reboot-open.json).  GOON is then the stages after
 # open in its resume.stages.  Exit 1 (a FAIL said) when not.
 resume_reboot() {
-    local f=$R/logs/rebuild-reboot-status.json o=$R/logs/rebuild-reboot-open.json why rc
     sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load-before-reboot.log"
     vm_reboot "$rkey" || { bad "the rescuer's reboot after the rebuild (HT_RESUME)"; return 1; }
+    resume_rebooted "$@"
+}
+# The same, once the rescuer is up again.
+resume_rebooted() {
+    local f=$R/logs/rebuild-reboot-status.json o=$R/logs/rebuild-reboot-open.json why rc
     sshk "$rkey" 'mkdir -p /mnt/share && mount -t 9p -o trans=virtio,version=9p2000.L,ro bkoshare /mnt/share' >> "$R/logs/rescuer-setup.log" 2>&1 ||
-        { bad "the share after the rescuer's reboot (HT_RESUME)"; return 1; }
+        { bad "the share after the rescuer's reboot"; return 1; }
     TMO=600 sshk "$rkey" "$RHOLT load /mnt/share/layout.json $* --only status --json" > "$f" 2> "${f%.json}.err"
     why=$(python3 - "$f" <<'PY'
 import json, sys
@@ -5793,11 +5865,80 @@ if r.get("go_on") is not True or (r.get("stages") or [None])[0] != "open" or not
 PY
 ) || why="its document can't be read ($(tail -n 1 "${f%.json}.err"))"
     [[ -z $why ]] || { bad "after the rescuer's reboot, status --json doesn't go on by opening: $why"; return 1; }
-    read -ra GOON < <(python3 -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["resume"]["stages"][1:]))' "$f")
-    TMO=600 sshk "$rkey" "$RHOLT load /mnt/share/layout.json $* --only open --json --commit" > "$o" 2> "${o%.json}.err"; rc=$?
+    read -ra GOON < <(goon_of "$f"); GOON=("${GOON[@]:1}")
+    # (With --json every run but status wants a key file nobody else can read: a copy of the
+    # share's.  The stages without --json take the share's own.)
+    local keys=/run/ht1-reopen args
+    args=("${@//=\/mnt\/share\/passphrase/=$keys/passphrase}")
+    TMO=600 sshk "$rkey" "{ [ ! -f /mnt/share/passphrase ] || { install -d -m 700 $keys && install -m 600 /mnt/share/passphrase $keys/passphrase; }; } && $RHOLT load /mnt/share/layout.json ${args[*]} --only open --json --commit; r=\$?; rm -rf $keys; exit \$r" > "$o" 2> "${o%.json}.err"; rc=$?
     ((rc == 0)) || { bad "after the rescuer's reboot, --only open --json --commit exits $rc (logs/rebuild-reboot-open.json: $(grep -o '"code":"[a-z_]*"' "$o" | sort -u | tr '\n' ' '))"; return 1; }
     ok "after the rescuer's reboot, status --json goes on by opening (every target resumable, all_done false), open ran; then ${GOON[*]}"
 }
+# t2-only: late
+# late_pack damage|repair: HT_LATE_DAMAGE's pack.
+late_pack() {
+    local said
+    if ! said=$(python3 -I "$HERE/late-pack.py" "$1" "$S/repo" "$R/late-pack" "$RUSTIC" "$S/repo-password" "$SRC_MP${HT_LATE_DAMAGE:-}" 2>&1); then
+        harness "late-pack.py $1: $(tail -n 1 <<<"$said")"; return 1
+    fi
+    say "note: $(tail -n 1 <<<"$said")"
+}
+# late_missing PATH...: status --json names these snapshots as missing, and no
+# other (but those that the backup hasn't got).
+late_missing() {
+    local f=$R/logs/rebuild-late-status.json why
+    TMO=600 sshk "$rkey" "$RHOLT load /mnt/share/layout.json ${map[*]} --only status --json" > "$f" 2> "${f%.json}.err"
+    why=$(python3 - "$f" "$@" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+got = {str(x["path"]) for x in d.get("snapshots_missing") or [] if x["state"] != "not-in-backup"}
+if got != set(sys.argv[2:]):
+    print("it names " + (", ".join(sorted(got)) or "none"))
+PY
+) || why="its document can't be read ($(tail -n 1 "${f%.json}.err"))"
+    [[ -z $why ]] || { bad "status --json after the snapshots stage: missing should be ${*:-none}: $why"; return 1; }
+    ok "status --json after the snapshots stage: missing: ${*:-none}"
+}
+# Runs the stage under late-cut.sh until the machine has restarted.  (Not vm_reboot, which
+# would wait the whole hour too where load has ended without the cut.)
+late_cut() {
+    local id now end
+    id=$(TMO=20 sshk "$rkey" cat /proc/sys/kernel/random/boot_id) && [[ -n $id ]] || { harness "the rescuer doesn't answer before the cut"; return 1; }
+    TMO=20 sshk "$rkey" "setsid -f sh /root/late-cut.sh $HT_LATE_CUT $RHOLT load /mnt/share/layout.json $* ${repo[*]} --only snapshots --commit </dev/null >/run/late-cut.log 2>&1"
+    # (As long as the whole stage may take: the snapshots before the Nth are made in full.)
+    end=$((SECONDS + 3600))
+    while ((SECONDS < end)); do
+        now=$(TMO=8 sshk "$rkey" 'cat /proc/sys/kernel/random/boot_id; grep "^late-cut: load ended" /run/late-cut.log' 2>/dev/null)
+        [[ -z $now || ${now%%$'\n'*} == "$id" ]] || return 0
+        [[ $now != *"late-cut: load ended"* ]] || break
+        sleep 1
+    done
+    bad "the cut in snapshot $HT_LATE_CUT never came: $(TMO=20 sshk "$rkey" 'tail -n 2 /run/late-cut.log' | tr '\n' ' ')"
+    return 1
+}
+# The snapshots stage of a run with HT_LACKS or HT_LATE_CUT (phase_rebuild's
+# map and repo).  GOON: the stages that finish the rebuild after the cut, else
+# none.
+late_stage() {
+    GOON=()
+    if [[ -n ${HT_LATE_CUT:-} ]]; then
+        gput "$rkey" "$HERE/late-cut.sh" /root/late-cut.sh || { harness "late-cut.sh didn't get into the rescuer"; return 1; }
+        late_cut "$@" || return 1
+        HT_LATE_CUT=
+        resume_rebooted "$@" || return 1
+        [[ ${GOON[*]} != again ]] || resume_again "$@" || return 1
+        [[ " ${GOON[*]} " == *" snapshots "* && " ${GOON[*]} " != *" restore "* && " ${GOON[*]} " != *" boot "* ]] ||
+            { bad "after the cut, Go on should make the other snapshots, without restore or boot: ${GOON[*]}"; return 1; }
+        return 0
+    fi
+    TMO=3600 load_step 7 snapshots "$@" "${repo[@]}" --only snapshots --commit || return 1
+    # shellcheck disable=SC2086  # its words are the paths
+    late_missing $HT_LACKS || return 1
+    [[ -n ${HT_LATE_DAMAGE:-} ]] || return 0
+    late_pack repair || return 1
+    TMO=3600 load_step 0 snapshots-again "$@" "${repo[@]}" --only snapshots --commit && late_missing
+}
+# t2-only-end
 # HT_KEEP=1: the rescuer stays up, as the stage left it; else it goes down.
 kept_or_down() {
     if [[ ${HT_KEEP:-} == 1 ]]; then
@@ -5922,6 +6063,8 @@ verify_tree() {
         # (EasyOS: a running one's dump, so load's reset of its running
         # flags is expected, and required: judge.py's easyos_flags.)
         ((easyos)) && kdl+=(--easyos-dump "$R/dumps/src.json")
+        # (Load's plan: with snapshots made after boot, grub-btrfs's menu is the source's.)
+        [[ ! -s $R/logs/rebuild-plan.txt ]] || kdl+=(--plan "$R/logs/rebuild-plan.txt")
         if python3 "$HERE/judge.py" fs "$T/compare/fsmeta.py" "$(ht_meta src)" "$(ht_meta dst)" "${BS2_FSJUDGE[@]}" "${REFORMAT[@]}" "${swapsof[@]}" "${thdump[@]}" "${kdl[@]}" > "$R/logs/fsjudge.txt" 2>&1; then
             ok "fsmeta: the files agree but for the boot stage's ($(tail -1 "$R/logs/fsjudge.txt"))"
         else
@@ -6144,8 +6287,11 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
     local preboot=()
     ! steamos_is || [[ ! -s $R/logs/restored-steamos-origins.json ]] || preboot=(--steamos-preboot "$R/logs/restored-steamos-origins.json")
     ! steamos_is || [[ ! -s $R/logs/source-steamos-origins.json ]] || preboot+=(--steamos-source "$R/logs/source-steamos-origins.json")
+    # The IDs load's plan gives the btrfs snapshots it makes after the restore.
+    # (None with bko-rescue, whose restore is no stage of ours.)
+    local plan=(); [[ ! -s $R/logs/rebuild-plan.txt ]] || plan=(--plan "$R/logs/rebuild-plan.txt")
     # (--reformat first: --degraded has to come right before the dumps.)
-    if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
+    if python3 "$HERE/judge.py" "${REFORMAT[@]}" "${preboot[@]}" "${plan[@]}" "${how[@]}" "$jsrc" "$R/dumps/dst.json" > "$R/logs/judge.txt" 2>&1; then
         ok "the dumps agree ($(tail -1 "$R/logs/judge.txt"))"
     else
         bad "the dumps differ: $(grep -c '^DIFF' "$R/logs/judge.txt") fields (logs/judge.txt)"

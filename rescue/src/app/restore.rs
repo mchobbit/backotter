@@ -58,7 +58,7 @@ use crate::text::{cap, Clean};
 use crate::ui::{Act, Answer, Button, Chrome, Message, Progress, Question, TextView, Tick, Ui};
 
 use super::holt_args::{HoltCmd, Load, Stage};
-use super::plan::{self, Plan, STAGES};
+use super::plan::{self, Plan, SNAPSHOTS, STAGES};
 use super::strings as s;
 use super::sys::{self, Cmd, How, Running, Sys};
 use super::{time, wait, write_new, App, Go, Step};
@@ -295,6 +295,12 @@ pub struct Row {
     pub would_restore: Option<demo::WouldRestore>,
 }
 
+impl Row {
+    fn new(name: &str, mark: Mark) -> Row {
+        Row { name: name.to_string(), mark, took_ms: None, would: 0, would_restore: None }
+    }
+}
+
 /// How the runs ended.
 #[derive(Clone, Debug)]
 pub enum End {
@@ -395,7 +401,7 @@ impl Run {
 pub(crate) struct Warned {
     n: usize,
     kept: Vec<Warning>,
-    /// The snapshots the last run that restores left out, and whether it left
+    /// The snapshots the last run that makes some left out, and whether it left
     /// something of one.
     missing: Vec<Warning>,
     has_kept: bool,
@@ -413,7 +419,7 @@ impl Warned {
             }
         }
         self.n += f.warnings.saturating_sub(f.warned.len());
-        let restores = f.stages.iter().any(|x| x.name.as_str() == "restore" && x.state == State::Done);
+        let restores = f.stages.iter().any(|x| matches!(x.name.as_str(), "restore" | SNAPSHOTS) && x.state == State::Done);
         if restores || f.missing.is_some() {
             self.missing = f.missing.clone().unwrap_or_default();
             self.has_kept = f.kept;
@@ -611,7 +617,7 @@ impl Attached {
     fn was_last(&self, run: Option<&Follow>) -> bool {
         match self.steps_left {
             Some(n) => n == 0,
-            None => run.and_then(Follow::named).is_some_and(|n| STAGES.iter().all(|x| n.contains(x))),
+            None => run.and_then(Follow::named).is_some_and(|n| plan::stages_of(false).all(|x| n.contains(&x))),
         }
     }
 }
@@ -645,6 +651,9 @@ fn other(sys: &dyn Sys, r: &Restore) -> Other {
 pub struct Restore {
     pub runs: Vec<Load>,
     pub next: usize,
+    /// More runs may come after them: bko-holt's status says which, once they
+    /// are through (`Status::ask_again`).
+    pub ask_again: bool,
     pub run: Option<Run>,
     pub rows: Vec<Row>,
     pub t0: Instant,
@@ -674,13 +683,12 @@ impl Restore {
     /// Its runs, and the stages as they were before them (`before`: a
     /// resume's, Try again's): the rest wait.
     pub fn new(runs: Vec<Load>, before: &[(String, Mark)]) -> Restore {
-        let rows = STAGES
-            .iter()
-            .map(|n| Row { name: n.to_string(), mark: before.iter().find(|(d, _)| d == n).map_or(Mark::Waiting, |x| x.1), took_ms: None, would: 0, would_restore: None })
-            .collect();
+        let mark = |n: &str| before.iter().find(|(d, _)| d == n).map(|x| x.1);
+        let rows = plan::stages_of(mark(SNAPSHOTS).is_some()).map(|n| Row::new(n, mark(n).unwrap_or(Mark::Waiting))).collect();
         Restore {
             runs,
             next: 0,
+            ask_again: false,
             run: None,
             rows,
             t0: Instant::now(),
@@ -738,6 +746,23 @@ impl Restore {
         self.events.as_ref() != Some(&f.events) || self.unit != f.unit || f.pid.or_else(|| load_of(sys, f).0).is_some_and(|p| pid.is_some_and(|l| l != p))
     }
 
+    fn mark(&self, stage: &str) -> Option<Mark> {
+        self.rows.iter().find(|r| r.name == stage).map(|r| r.mark)
+    }
+
+    /// The system starts, and only its other snapshots aren't all made.
+    fn lacks_only_snapshots(&self) -> bool {
+        let rows = self.merged();
+        let is = |stage: &str, done: bool| rows.iter().any(|r| r.name == stage && (r.mark == Mark::Done) == done);
+        is("restore", true) && is("boot", true) && is(SNAPSHOTS, false)
+    }
+
+    /// The stage that makes the other snapshots hasn't begun here.  Only its
+    /// start puts on the disks that the system is complete.
+    fn snapshots_wait(&self) -> bool {
+        self.merged().iter().any(|r| r.name == SNAPSHOTS && r.mark == Mark::Waiting)
+    }
+
     /// The rows, with the running run's stages over them.
     fn merged(&self) -> Vec<Row> {
         let mut rows = self.rows.clone();
@@ -776,8 +801,18 @@ impl Restore {
     }
 }
 
+/// The row of the stage `snapshots`, which not every plan has, added.
+fn add_snapshots(rows: &mut Vec<Row>) {
+    if !rows.iter().any(|r| r.name == SNAPSHOTS) {
+        rows.insert(rows.len().saturating_sub(1), Row::new(SNAPSHOTS, Mark::Waiting));
+    }
+}
+
 /// A Follow's stages over the rows: what it ran, skipped or failed.
-fn merge(rows: &mut [Row], f: &Follow, ms: u64) {
+fn merge(rows: &mut Vec<Row>, f: &Follow, ms: u64) {
+    if f.stages.iter().any(|st| st.name.as_str() == SNAPSHOTS) {
+        add_snapshots(rows);
+    }
     for st in &f.stages {
         let Some(r) = rows.iter_mut().find(|r| r.name == row_of(st.name.as_str())) else { continue };
         let mark = match st.state {
@@ -810,15 +845,28 @@ fn merge(rows: &mut [Row], f: &Follow, ms: u64) {
 /// The stages before status's `next`, as a resume's runs leave them:
 /// done where status says `done`, else not ticked (Principle 6).
 pub fn before_next(st: &plan::Status, next: &str) -> Vec<(String, Mark)> {
-    STAGES.iter().take_while(|x| **x != next).map(|x| (x.to_string(), if st.done(x) { Mark::Done } else { Mark::Skipped })).collect()
+    let at = st.plan_stages().position(|x| x == next).unwrap_or(usize::MAX);
+    marks(st, |i, _| i >= at)
 }
 
 /// The rows Go on's runs (status's `resume.stages`) don't run, as they
 /// leave them: done where status says `done`, else not ticked.  `open`
-/// runs on assemble's row (it opens what assemble made).
+/// runs on assemble's row (it opens what assemble made).  Where more may
+/// come after them (`ask_again`), those not done still wait.
 pub fn before_go_on(st: &plan::Status) -> Vec<(String, Mark)> {
     let runs = |x: &str| st.resume_stages.iter().any(|r| r == x || (r == "open" && x == "assemble"));
-    STAGES.iter().filter(|x| !runs(x)).map(|x| (x.to_string(), if st.done(x) { Mark::Done } else { Mark::Skipped })).collect()
+    marks(st, |_, x| runs(x) || st.ask_again && !st.done(x) && !plan::makes_or_wipes(x))
+}
+
+/// The plan's stages, each waiting where WAITS says so, else as status
+/// leaves it.
+fn marks(st: &plan::Status, waits: impl Fn(usize, &str) -> bool) -> Vec<(String, Mark)> {
+    let mark = |i, x: &str| match st.done(x) {
+        _ if waits(i, x) => Mark::Waiting,
+        true => Mark::Done,
+        false => Mark::Skipped,
+    };
+    st.plan_stages().enumerate().map(|(i, x)| (x.to_string(), mark(i, x))).collect()
 }
 
 /// A stage's row: `open`'s is assemble's (it opens what assemble made).
@@ -1076,6 +1124,8 @@ impl App {
                 if g != Go::Stay {
                     return g;
                 }
+            } else {
+                self.no_rest();
             }
         }
         if self.restore.is_none() {
@@ -1091,6 +1141,7 @@ impl App {
             };
             let mut r = Restore::new(self.reviewed.clone(), &before);
             r.began = self.sys.now();
+            r.ask_again = self.resume == Some(true) && self.status.as_ref().is_some_and(|st| st.ask_again);
             self.restore = Some(r);
             // Go on goes on with a restore that may have warned already
             // (a step of it followed here).
@@ -1115,6 +1166,9 @@ impl App {
                 if let Some(g) = self.replan_after_wipe(ui) {
                     return g;
                 }
+                if self.asks_again() {
+                    return self.try_again(ui);
+                }
                 self.start_next();
                 continue;
             }
@@ -1131,7 +1185,8 @@ impl App {
     /// there", RT14 haiku6 rt17e).  The runs left, if any carries a secret,
     /// are made again from a new plan with none (`full_load` after the
     /// wipe), as Try again does: the same disks (`same_disks`), else
-    /// Disks; the keys a plan still asks for, typed again.  None: on.
+    /// Disks; the keys a plan still asks for, typed again.  None: on.  With
+    /// no way on, the restore ends as failed (`no_rest`).
     fn replan_after_wipe(&mut self, ui: &mut dyn Ui) -> Option<Go> {
         if !self.secrets_wiped {
             return None;
@@ -1149,7 +1204,7 @@ impl App {
         pl.removable = removable;
         let p = match self.plan_run(ui, &pl, s::PLANNING_REVIEW) {
             Ok(p) => p,
-            Err(g) => return Some(if g == Go::Back { Go::Stay } else { g }),
+            Err(g) => return Some(self.or_no_rest(g)),
         };
         let duid = matches!(self.wh.os, Os::OpenBsd | Os::NetBsd);
         if let Err(what) = same_disks(&self.confirmed, &p, duid) {
@@ -1164,6 +1219,31 @@ impl App {
         r.runs.truncate(r.next);
         r.runs.extend(runs);
         None
+    }
+
+    /// The runs are through, and status is to be asked which come after them.
+    /// (Not in a dry run: it opened nothing, so the answer would be the same.)
+    fn asks_again(&self) -> bool {
+        let Some(r) = self.restore.as_ref() else { return false };
+        r.ask_again && r.end.is_none() && r.next >= r.runs.len() && !self.opts.dry_run
+    }
+
+    /// The runs still to come can't be made: a restore that hasn't ended ends
+    /// as failed, where the user can try again or leave.  (Without an end, the
+    /// Restore screen would try at once to make them again, for ever.)
+    fn no_rest(&mut self) {
+        let Some(r) = self.restore.as_ref().filter(|r| r.end.is_none() && r.run.is_none()) else { return };
+        let stage = r.stage_at();
+        self.end_with(End::Failed { stage, code: "plan_failed".into(), what: s::NO_REST.into(), failure: None });
+    }
+
+    /// G, but Back to the Restore's own screen: its end.
+    fn or_no_rest(&mut self, g: Go) -> Go {
+        if g != Go::Back {
+            return g;
+        }
+        self.no_rest();
+        Go::Stay
     }
 
     /// The runs through, the restore ends as END.
@@ -1424,7 +1504,8 @@ impl App {
         let other = self.sys.read(&base.join(RUN_JSON), RUN_JSON_MAX).filter(|b| run_file(&base, b).is_some_and(|f| f.dir != self.session.dir));
         let install = self.chosen().map(|m| m.install_id.clone()).unwrap_or_default();
         let r = self.restore.as_ref();
-        let left = r.map_or(0, |r| r.runs.len().saturating_sub(r.next));
+        // (At least one more where status is to be asked: never Done before.)
+        let left = r.map_or(0, |r| r.runs.len().saturating_sub(r.next) + usize::from(r.ask_again));
         let rows = |m: Mark| -> Vec<String> { r.map(|r| r.rows.iter().filter(|x| x.mark == m).map(|x| x.name.clone()).collect()).unwrap_or_default() };
         let me = std::process::id();
         let doc = crate::json::Obj::new()
@@ -1457,7 +1538,13 @@ impl App {
         let dry = self.opts.dry_run;
         let host = self.restore_host();
         let copying = self.restore.as_ref().and_then(|r| r.stage_at()).as_deref() == Some("restore");
-        let (title, text) = if dry { (s::DRY_STOP_TITLE, s::DRY_STOP_TEXT.to_string()) } else { (s::STOP_TITLE, s::stop_text(&host, copying, self.stop_erase())) };
+        let (title, text) = if dry {
+            (s::DRY_STOP_TITLE, s::DRY_STOP_TEXT.to_string())
+        } else if self.restore.as_ref().is_some_and(Restore::lacks_only_snapshots) {
+            (s::STOP_TITLE, format!("{}\n\n{}", s::STOP_SNAPSHOTS, s::BACKUP_SAFE))
+        } else {
+            (s::STOP_TITLE, s::stop_text(&host, copying, self.stop_erase()))
+        };
         let mut m = Message::new(Chrome::ours(s::SCR_RESTORE, title), Clean::text(&text, cap::PROBLEM));
         // Esc is Keep going: it is the Back of this box.
         m.buttons = vec![Button::new(s::BTN_KEEP_GOING, Some('k'), Act::Back), Button::other(s::BTN_STOP, None, B_STOP)];
@@ -1800,7 +1887,7 @@ impl App {
         let mut head = String::new();
         let missing = self.warned.missing.len();
         if missing > 0 {
-            head.push_str(&s::snapshots_missing(missing, self.secrets_wiped));
+            head.push_str(&s::snapshots_missing(missing, self.secrets_wiped, r.mark(SNAPSHOTS).is_some()));
             head.push_str("\n\n");
         }
         if !self.keys.is_empty() {
@@ -1991,7 +2078,10 @@ impl App {
         // The figures where the archiver ran read-only (open question 5);
         // nothing from a stick's bko-holt before it.
         let figures = r.rows.iter().find_map(|x| x.would_restore.as_ref()).and_then(|w| w.figures().map(|x| (x, w.not_run)));
-        let words = s::dry_done(r.would, figures.as_ref().map(|(x, n)| (x.as_str(), *n)));
+        let mut words = s::dry_done(r.would, figures.as_ref().map(|(x, n)| (x.as_str(), *n)));
+        if r.ask_again {
+            words.push_str(&format!("\n\n{}", s::DRY_ASK_AGAIN));
+        }
         let (text, way) = self.end_text(full, &rows, &[words], str::to_string);
         let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&s::dry_done_title(&host), cap::LINE)), text);
         m.buttons = vec![Button::other(s::BTN_SHOW_COMMANDS, Some('l'), B_COMMANDS), Button::other(s::BTN_LEAVE, None, B_LEAVE), Button::shell()];
@@ -2303,7 +2393,7 @@ impl App {
     /// its `resume.stages` when Go on is offered (open first after a reboot,
     /// J14; mount, boot, close when the copy is complete and only the boot
     /// stage failed: audit review P-1), else from its `next` to `close`,
-    /// `--only STAGE --commit`.  `--erase` only when partition runs again,
+    /// one by one (`runs_each`), `--commit`.  `--erase` only when partition runs again,
     /// on disks whose partition stage this session recorded.
     ///
     /// All under a new plan's hash (the plan may change after partition:
@@ -2311,6 +2401,10 @@ impl App {
     /// confirmed on Review, each the same disk (`same_disks`): else Disks,
     /// never a run.  `--erase` only when that Review erased them (not Go
     /// on's).
+    ///
+    /// The runs after Go on's first ones are made here too, where status had
+    /// to be asked again (`asks_again`): by its Go on alone, and never one that
+    /// makes anything anew, as Review said that nothing is erased.
     fn try_again(&mut self, ui: &mut dyn Ui) -> Go {
         // DECISION(try-again-starts-again): until the confirmed erase has ended, Try again starts
         // again from the erase, and asks for the disks anew if they changed. Alternative: go on
@@ -2323,11 +2417,21 @@ impl App {
         if redo && self.elsewhere() {
             return self.unsure_disks();
         }
-        let Some(l) = self.review_load(Stage::Status, false) else { return Go::Stay };
+        let asked = self.asks_again();
+        let Some(l) = self.review_load(Stage::Status, false) else { return self.or_no_rest(Go::Back) };
         let st = match self.status_run(ui, &l) {
             Ok(st) => st,
-            Err(g) => return if g == Go::Back { Go::Stay } else { g },
+            Err(g) => return self.or_no_rest(g),
         };
+        let why: Vec<String> = if st.go_on { Vec::new() } else { st.why_not.iter().take(4).map(|w| Clean::line(w, cap::LINE).as_str().to_string()).collect() };
+        let said = if why.is_empty() { s::NO_GO_ON.to_string() } else { why.join("; ") };
+        let makes = st.resume_stages.iter().any(|x| plan::makes_or_wipes(x));
+        if asked && (!st.go_on || st.ask_again || makes || st.resume_stages.is_empty()) {
+            let what = s::no_go_on(&said);
+            let stage = self.restore.as_ref().and_then(Restore::stage_at);
+            self.end_with(End::Failed { stage, code: "no_go_on".into(), what, failure: None });
+            return Go::Stay;
+        }
         if redo {
             let first = if st.go_on { st.resume_stages.first().or(st.next.as_ref()) } else { st.next.as_ref() };
             let known = self.wipe != Wipe::Unsure || first.is_some_and(|x| x == "partition");
@@ -2339,10 +2443,18 @@ impl App {
         // opens first (J14); with this session's copy complete it leaves
         // the copy out (audit review P-1).  Else from next to close.
         let (stages, before, erase): (Vec<String>, Vec<(String, Mark)>, bool) = if redo {
-            (STAGES.iter().map(|x| x.to_string()).collect(), Vec::new(), true)
+            // (Status has no rows while something else is wrong.)
+            let snapshots = st.has_snapshots() || self.restore.as_ref().is_some_and(|r| r.mark(SNAPSHOTS).is_some());
+            let before = if snapshots { vec![(SNAPSHOTS.to_string(), Mark::Waiting)] } else { Vec::new() };
+            (plan::stages_of(snapshots).map(str::to_string).collect(), before, true)
         } else if st.go_on && !st.resume_stages.is_empty() {
             let erase = !st.opens() && st.resume_stages.first().is_some_and(|x| x == "partition") && self.confirmed_erase;
             (st.resume_stages.clone(), before_go_on(&st), erase)
+        } else if st.has_snapshots() && !st.go_on && (st.next_opens || st.next.as_ref().is_some_and(|x| !plan::makes_or_wipes(x))) {
+            // The system there may be complete, and in use since: nothing goes
+            // over it without bko-holt's Go on.
+            let text = if self.warned.missing.is_empty() { s::go_on_refused(&said) } else { s::snapshots_no_go(&said) };
+            return self.nothing_again(ui, &text);
         } else {
             // (Nor boot on files that bko-holt didn't copy: a person put them
             // there, maybe from another backup, and goes on with them by hand.)
@@ -2354,8 +2466,7 @@ impl App {
                 // `all_done` is true though the copy may not have ended
                 // (audit list A, entry 1); its reasons are shown below.
                 if st.all_done && st.earlier.is_empty() && st.why_not.is_empty() {
-                    let before: Vec<(String, Mark)> = STAGES.iter().map(|x| (x.to_string(), if st.done(x) { Mark::Done } else { Mark::Skipped })).collect();
-                    let mut r = Restore::new(Vec::new(), &before);
+                    let mut r = Restore::new(Vec::new(), &marks(&st, |_, _| false));
                     let now = self.sys.now();
                     r.began = now;
                     // The restore's own time and log, as Failure had them.
@@ -2372,49 +2483,53 @@ impl App {
                 }
                 // Go on refused (a target after a reboot that open can't
                 // take back): bko-holt's reasons, not only the generic text.
-                let why: Vec<String> = if st.go_on { Vec::new() } else { st.why_not.iter().take(4).map(|w| Clean::line(w, cap::LINE).as_str().to_string()).collect() };
-                let text = if why.is_empty() { o(s::NO_NEXT) } else { Clean::text(&s::no_next(&why.join("; ")), cap::PROBLEM) };
-                let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), text);
-                return match ui.message(&m) {
-                    Answer::Ok(()) | Answer::Back | Answer::Button(_) => Go::Stay,
-                    a => Go::of(a),
-                };
+                let text = if why.is_empty() { s::NO_NEXT.to_string() } else { s::no_next(&why.join("; ")) };
+                return self.nothing_again(ui, &text);
             };
-            let from = STAGES.iter().position(|x| *x == next).unwrap_or(0);
-            (STAGES[from..].iter().map(|x| x.to_string()).collect(), before_next(&st, &next), next == "partition" && self.confirmed_erase)
+            (st.plan_stages().skip_while(|x| *x != next).map(str::to_string).collect(), before_next(&st, &next), next == "partition" && self.confirmed_erase)
         };
         // After the wipe only mount, boot and close are left: anything
         // else would read the backup, or make or open the containers
         // again, with secrets this session no longer has.  Mount needs
         // none (bko-holt asks for no key once the copy is complete and the
         // key steps ran: audit review P-1).
+        // To make snapshots, Go on starts from the password again.
         if self.secrets_wiped && stages.iter().any(|x| !matches!(x.as_str(), "mount" | "boot" | "close")) {
-            // The snapshots a restore left out: Go on from the password again.
             let missing = !self.warned.missing.is_empty();
-            if missing && st.go_on {
+            let snapshots = st.ask_again || stages.iter().any(|x| x == SNAPSHOTS);
+            // DECISION(password-again-before-boot): boot failed after the wipe, and snapshots are still
+            // to be made: the backup's password is asked for again at once. Alternative: run boot
+            // first, and ask only for the snapshots, as no_entry does; or keep the password in
+            // memory. User, 2027-01-01.
+            if st.go_on && (missing || snapshots) {
+                // (Done has said so.)
+                if !self.restore.as_ref().is_some_and(|r| matches!(r.end, Some(End::Done))) {
+                    let waits = self.restore.as_ref().is_some_and(Restore::snapshots_wait);
+                    let m = Message::new(Chrome::ours(s::SCR_RESTORE, s::PASSWORD_AGAIN_TITLE), Clean::text(&s::password_again(st.only_snapshots(), waits), cap::PROBLEM));
+                    match ui.message(&m) {
+                        Answer::Ok(()) | Answer::Button(_) => {}
+                        a => return self.or_no_rest(Go::of(a)),
+                    }
+                }
                 self.forget_review();
                 self.resume = None;
                 return Go::BackTo(Step::Repository);
             }
             let text = if missing { s::snapshots_no_go(&st.why_not.join("; ")) } else { s::wiped_no_next(&stages.join(", ")) };
-            let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), Clean::text(&text, cap::PROBLEM));
-            return match ui.message(&m) {
-                Answer::Ok(()) | Answer::Back | Answer::Button(_) => Go::Stay,
-                a => Go::of(a),
-            };
+            return self.nothing_again(ui, &text);
         }
         // The partition stage ended before, and is to run again: only over
         // what it made, and never over a copy.
         if erase && !redo && (self.elsewhere() || st.restore_started || st.restore_complete || !self.map.iter().filter(|m| !self.leave_out.contains(&m.0)).all(|m| st.partitioned.contains(&m.1))) {
             return self.unsure_disks();
         }
-        let Some(mut pl) = self.review_load(Stage::Plan, erase) else { return Go::Stay };
+        let Some(mut pl) = self.review_load(Stage::Plan, erase) else { return self.or_no_rest(Go::Back) };
         if let Some(rm) = self.restore.as_ref().and_then(|r| r.runs.last()) {
             pl.removable = rm.removable;
         }
         let p = match self.plan_run(ui, &pl, s::PLANNING_REVIEW) {
             Ok(p) => p,
-            Err(g) => return if g == Go::Back { Go::Stay } else { g },
+            Err(g) => return self.or_no_rest(g),
         };
         let duid = matches!(self.wh.os, Os::OpenBsd | Os::NetBsd) && !redo && st.done("partition");
         if let Err(what) = same_disks(&self.confirmed, &p, duid) {
@@ -2438,13 +2553,26 @@ impl App {
         let runs: Vec<Load> = if redo && (self.resume.is_some() || st.partitioned.is_empty()) {
             self.runs_of(&pl, &p.plan_sha256, st.open)
         } else {
-            stages.iter().map(|x| pl.run_of(Stage::Only(x.clone()), &p.plan_sha256)).collect()
+            let stages: Vec<&str> = stages.iter().map(String::as_str).collect();
+            App::runs_each(&pl, &p.plan_sha256, &stages)
         };
         self.plan = Some(p);
         let mut r = Restore::new(runs, &before);
-        r.began = self.sys.now();
+        r.ask_again = !redo && st.ask_again;
+        // (Go on's first runs are of the same restore.)
+        let began = self.restore.as_ref().filter(|_| asked).map(|r| r.began);
+        r.began = began.unwrap_or_else(|| self.sys.now());
         self.restore = Some(r);
         Go::Stay
+    }
+
+    /// Try again has nothing to run: TEXT says why, then the restore's end.
+    fn nothing_again(&mut self, ui: &mut dyn Ui, text: &str) -> Go {
+        let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), Clean::text(text, cap::PROBLEM));
+        match ui.message(&m) {
+            Answer::Ok(()) | Answer::Back | Answer::Button(_) => self.or_no_rest(Go::Back),
+            a => Go::of(a),
+        }
     }
 
     /// After the wipe (open question 25): the keys plan P still asks for
@@ -2481,10 +2609,10 @@ impl App {
             todo: s::MOVED_TODO.to_string(),
             fixes: vec![(s::BTN_TO_DISKS.to_string(), Go::BackTo(Step::Disks))],
             again: false,
-            back: Some(Go::Stay),
+            back: Some(Go::Back),
         };
         let g = self.problem(ui, p);
-        if matches!(g, Go::BackTo(_)) { self.confirm_again() } else { g }
+        if matches!(g, Go::BackTo(_)) { self.confirm_again() } else { self.or_no_rest(g) }
     }
 
     /// Nothing shows that the disks are as they were confirmed: Disks, which
@@ -2543,7 +2671,10 @@ impl App {
 
     /// Power off's question.
     fn power_off_text(&self) -> &'static str {
+        let r = self.restore.as_ref().filter(|r| r.lacks_only_snapshots());
         match self.wipe {
+            _ if r.is_some_and(Restore::snapshots_wait) => s::POWER_OFF_SNAPSHOTS_FIRST,
+            _ if r.is_some() => s::POWER_OFF_SNAPSHOTS,
             Wipe::Past => s::POWER_OFF_TEXT,
             _ if self.not_erased() && !self.elsewhere() => s::POWER_OFF_NOT_ERASED,
             _ => s::POWER_OFF_UNSURE,
@@ -2590,8 +2721,8 @@ impl App {
             Disks,
         }
         let (title, what, why, todo, fix, again): (String, String, String, String, Option<Fix>, bool) = if stopped {
-            let copying = matches!(end, End::Stopped { stage: Some(x) } if x == "restore");
-            (s::STOPPED_TITLE.into(), s::STOPPED_WHAT.into(), s::stopped_why(copying), self.todo_due().unwrap_or(s::STOPPED_TODO).into(), None, true)
+            let at = if let End::Stopped { stage } = end { stage.as_deref() } else { None };
+            (s::STOPPED_TITLE.into(), s::STOPPED_WHAT.into(), s::stopped_why(at), self.todo_due().unwrap_or(s::STOPPED_TODO).into(), None, true)
         } else if code == "efi_vars" || (code == "cmd_failed" && stage == "boot" && BOOT_PROGRAMS.contains(&program.as_str())) {
             let (mode, efivars) = plan_here.unwrap_or_default();
             let (why, todo) = boot_why(mode.as_deref(), efivars, &code);
@@ -2708,7 +2839,10 @@ impl App {
     }
 
     /// Install without an entry: the boot stage again with `--removable
-    /// --no-nvram`, then close, under that plan's hash.
+    /// --no-nvram`, then close, under that plan's hash.  Where the other
+    /// snapshots are made after it, they need the backup's password: with
+    /// that, all in one run (`runs_each`); once it was wiped, boot alone, then
+    /// status is asked for the rest (`asks_again`), which asks for it.
     /// The new plan must write only the disks confirmed on Review, as Try
     /// again's.
     fn no_entry(&mut self, ui: &mut dyn Ui) -> Go {
@@ -2719,8 +2853,12 @@ impl App {
             Err(g) => return if g == Go::Back { Go::Stay } else { g },
         };
         // The stages before boot as this restore left them.
-        let before: Vec<(String, Mark)> =
+        let mut before: Vec<(String, Mark)> =
             self.restore.as_ref().map(|r| r.rows.iter().take_while(|x| x.name != "boot").map(|x| (x.name.clone(), x.mark)).collect()).unwrap_or_default();
+        let snapshots = self.restore.as_ref().is_some_and(|r| r.mark(SNAPSHOTS).is_some());
+        if snapshots {
+            before.push((SNAPSHOTS.to_string(), Mark::Waiting));
+        }
         let partitioned = before.iter().any(|(n, m)| n == "partition" && *m == Mark::Done);
         let duid = matches!(self.wh.os, Os::OpenBsd | Os::NetBsd) && partitioned;
         if let Err(what) = same_disks(&self.confirmed, &p, duid) {
@@ -2729,9 +2867,15 @@ impl App {
         if let Some(g) = self.keys_again(&p, Retry::NoEntry) {
             return g;
         }
-        let runs = vec![pl.run_of(Stage::Only("boot".into()), &p.plan_sha256), pl.run_of(Stage::Only("close".into()), &p.plan_sha256)];
+        let stages: &[&str] = match snapshots {
+            false => &["boot", "close"],
+            true if self.secrets_wiped => &["boot"],
+            true => &["boot", SNAPSHOTS, "close"],
+        };
+        let runs = App::runs_each(&pl, &p.plan_sha256, stages);
         self.plan = Some(p);
         let mut r = Restore::new(runs, &before);
+        r.ask_again = snapshots && self.secrets_wiped;
         r.began = self.sys.now();
         self.restore = Some(r);
         Go::Stay
@@ -2899,6 +3043,9 @@ impl App {
             r.began = now;
             r
         });
+        if f.before.iter().any(|(n, _)| n == SNAPSHOTS) {
+            add_snapshots(&mut r.rows);
+        }
         // An older bko-rescue's run.json doesn't say what came before.
         if f.steps_left.is_some() {
             for row in &mut r.rows {
@@ -3145,11 +3292,14 @@ mod tests {
 
     #[test]
     fn two_a_row_with_the_time() {
-        let rows: Vec<Row> = STAGES.iter().map(|n| Row { name: n.to_string(), mark: Mark::Done, took_ms: None, would: 0, would_restore: None }).collect();
+        let rows: Vec<Row> = plan::stages_of(false).map(|n| Row::new(n, Mark::Done)).collect();
         let t = rows_two(&rows, &["cryptsetup".into()], Some("36 min"));
         let l: Vec<&str> = t.lines().collect();
         assert_eq!(l[0], "  [x] Make partitions           [x] Set up encryption");
         assert_eq!(l[3], format!("  [x] Finish{}in 36 min", " ".repeat(51 - 12)));
+        // With the other snapshots.
+        let rows: Vec<Row> = plan::stages_of(true).map(|n| Row::new(n, Mark::Done)).collect();
+        assert_eq!(rows_two(&rows, &[], Some("36 min")).lines().last(), Some("  [x] Make the other snapshots  [x] Finish         in 36 min"));
     }
 
     /// A run whose job is over: only its events matter.

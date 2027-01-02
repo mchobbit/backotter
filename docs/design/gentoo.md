@@ -706,6 +706,11 @@ the user says so.
   update, and the plan is made once more.
   Not covered: a package the binhost stops building altogether is held back
   on every update, and only the `held back` line says so.
+- **The binhost's index not fetched.** `emerge` goes on with the copy it has
+  and exits 0, so nearly every upgrade looks unbuilt (gentoo-systemd,
+  2026-12-31: the guest's resolver had no answer). `in-guest.sh` therefore
+  has the index fetched before the first plan, up to 10 times a minute apart,
+  and stops when it never comes.
 - **Stage3 pruning.** A guest whose rebuild inputs were lost can't be
   rebuilt at its pinned date. The fallback is the newest stage3, with a new
   pin.

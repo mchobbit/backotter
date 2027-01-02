@@ -1,4 +1,4 @@
-//! Readies each btrfs snapshot that load's restore stage makes of a base for
+//! Readies each btrfs snapshot that load makes of a base for
 //! the archiver's exact restore into it (load/snapshots.rs).
 //!
 //! A shared snapshot comes back as a writable snapshot of its base (the

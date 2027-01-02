@@ -232,9 +232,12 @@ class LayersJson(unittest.TestCase):
             # so a dump or a finding added grows no row: its budget is larger (44 KiB since J's merge of
             # top-20 and the 12-14 audit, 2026-12-23: 388 files took 41372 B, the whole row below
             # 50347; each side alone was just under 40 KiB; 50 KiB since load/commands.rs is a file a
-            # subject, 2026-12-30: 76 files more, 49622 B).  gate:selftest's unit tests and fixtures are
-            # two tree: inputs, so a test added grows no row (6.9 KiB, 2026-11-19; one input a file took
-            # 40 KiB).  Each whole row, at the most fails a row holds, still fits a ledger line.
+            # subject, 2026-12-30: 76 files more, 49622 B).  The scenarios, tests alone (lib.rs), are one
+            # tree: input too since 2027-01-01: bko-holt's stage snapshots took the row to 51427 B, and
+            # the whole row below to 60448, near the ledger's 64 KiB a line; now 40734 and 49755.
+            # gate:selftest's unit tests and fixtures are two tree: inputs, so a test added grows no
+            # row (6.9 KiB, 2026-11-19; one input a file took 40 KiB).  Each whole row, at the most
+            # fails a row holds, still fits a ledger line.
             budget = 50 * 1024 if cell == "gate:holt" else 24 * 1024
             self.assertLess(len(canonical(row)), budget, f"{cell}: its inputs alone take {len(canonical(row))} B")
             if cell in ("gate:selftest", "gate:holt"):
@@ -262,6 +265,13 @@ class LayersJson(unittest.TestCase):
         fixtures = "tree:holt/tests/fixtures/**"
         self.assertTrue(h.get(fixtures, "").startswith("dir:"), h.get(fixtures))
         self.assertEqual([p for p in h if p.startswith("holt/tests/fixtures/")], [])
+        # and the scenarios, which only the tests are built with
+        scenarios = "tree:holt/src/scenarios/**"
+        self.assertTrue(h.get(scenarios, "").startswith("dir:"), h.get(scenarios))
+        self.assertEqual([p for p in h if p.startswith("holt/src/scenarios/")], [])
+        with open(os.path.join(REPO, "holt/src/lib.rs"), encoding="utf-8") as f:
+            self.assertIn("#[cfg(test)]\nmod scenarios;", f.read())
+        self.assertIn("holt/src/scenarios.rs", h)
         self.assertIn("holt/tests/common/skip.rs", h)
         self.assertIn("holt/src/boot.rs", h)
         self.assertIn("holt/Cargo.toml", h)

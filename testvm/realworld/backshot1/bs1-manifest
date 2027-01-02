@@ -342,7 +342,7 @@ GONE = [
     ".autorelabel",
     # load's boot stage: grub-install empties its directories of the modules
     # and messages the target's GRUB doesn't have, and update-grub's btrfs
-    # snippet is only there while there are snapshots to boot.
+    # snippet is only there while there are snapshots to boot (snapshot_menu_lost).
     "boot/grub/*/*.mod", "boot/grub2/*/*.mod", "boot/grub/locale/*.mo", "boot/grub2/locale/*.mo", "boot/grub/grub-btrfs.cfg",
     # An entry whose name has systemd-boot's boot counter (ID+LEFT-DONE.conf):
     # each boot renames it, the last to ID.conf.
@@ -1768,6 +1768,13 @@ def logical(rel, ostree=None, abroot=None, steamos=False, puppy=(), deepin=None)
 #     system works those bytes out (deepin_power), and they count only while
 #     each file they come from is the baseline's (deepin_power_known);
 #   - DEEPIN_SECRET: lastore's apt token, another at each boot;
+#   - DEEPIN_INDEX: the file manager's index of file names, a Lucene one
+#     (deepin-anything-index), names its last commit's file segments_N, and the
+#     next commit writes segments_N+1 and removes it.  Gone only with a later
+#     one there (deepin_index_ok).  A backup of a running desktop has the
+#     index's .filename_index_running, which the program takes at its next
+#     start for a crash, and brings the whole index up to date
+#     (deepin-25-20261214-140342, x13, 2027-01-01);
 #   - boot/grub/grubenv, GRUB's; boot/immutable/lock, deepin-immutable-ctl's
 #     empty lock file (its time);
 #   - overlayfs's own <EXT>/{usr,etc,opt,var}-work/work, made again at each
@@ -1796,6 +1803,7 @@ DEEPIN_POWER = tuple(f"tlp.d/30_deepin-power-control_{m}.conf" for m in DEEPIN_M
 DEEPIN_POWER_SRC = "share/deepin-power-control"     # under /usr: configs/*.conf and rules/*.yaml
 DEEPIN_POWER_CONDITIONS = 10                        # more of them aren't tried: 2^10 files a mode
 DEEPIN_SECRET = "apt/apt.conf.d/99lastore-token.conf"
+DEEPIN_INDEX = re.compile(r"(home/[^/]+/\.local/share/deepin/dde-file-manager/filename-index/segments_)([0-9a-z]+)")
 # chattr(1)'s flags: the others (ext4's extents, inline data and the like)
 # are how the filesystem stores a file.
 DEEPIN_FLAGS = 0x13C0FF
@@ -2154,9 +2162,20 @@ def deepin_power_ok(label, rel, old, new, deepin):
     return any(r[3] == b[3] and r[5] == b[5] and stat.S_ISREG(int(r[0], 8)) for p, r in old.items() if p.endswith("/" + name))
 
 
+def deepin_index_ok(label, rel, old, new, deepin):
+    """Whether REL is gone as the file manager's index has a later commit
+    (DEEPIN_INDEX): a file of the same owner whose number, in base 36, is higher."""
+    m = DEEPIN_INDEX.fullmatch(deepin_logical(rel, deepin))
+    if label != "missing" or not m or not stat.S_ISREG(int(old[rel][0], 8)):
+        return False
+    top = rel[:-len(m[2])]
+    return any(p.startswith(top) and re.fullmatch("[0-9a-z]+", p[len(top):]) and int(p[len(top):], 36) > int(m[2], 36)
+               and stat.S_ISREG(int(r[0], 8)) and r[1:3] == old[rel][1:3] for p, r in new.items())
+
+
 def deepin_ok(label, rel, old, new, deepin):
     """Whether LABEL's difference at REL is a boot's on deepin (above)."""
-    if deepin_power_ok(label, rel, old, new, deepin):
+    if deepin_power_ok(label, rel, old, new, deepin) or deepin_index_ok(label, rel, old, new, deepin):
         return True
     if re.fullmatch(re.escape(f"persistent/overlay/data/{deepin.get('ext')}/") + r"(usr|etc|opt|var)-work/work(/.*)?", rel):
         return True
@@ -3678,6 +3697,15 @@ def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False, p
     return any(fnmatch.fnmatch(p, pat) for p in (lrel, rel) for pat in own)
 
 
+def snapshot_menu_lost(old, new):
+    """grub-btrfs's menu, where NEW lacks it and has a snapper snapshot of OLD's
+    (Garuda, openMamba): load keeps the backup's menu for those it makes
+    after its boot stage."""
+    menu = "boot/grub/grub-btrfs.cfg"
+    slot = re.compile(r"(?:.*/)?\.snapshots/[0-9]+/snapshot")
+    return [menu] if menu in old and menu not in new and any(p in new and slot.fullmatch(p) for p in old) else []
+
+
 SNAPSHOT = re.compile(r"(.*?)\.snapshots/([0-9]+)(?:/|$)")
 # snapper's comparison of a snapshot pair, filelist-PRE.txt (or .txt.gz) in
 # the later snapshot's directory beside its info.xml: written whenever
@@ -3924,6 +3952,36 @@ def journal_anew(a, b, moved):
             and (acl is None or acl_rights(acl[0]) == acl_rights(acl[1]) != {}))
 
 
+# A user's journal gone from under its own name.  When journald rotates, it
+# also archives the journals of users it has no open file for
+# (manager_archive_offline_user_journals), renamed to
+# user-UID@SEQNUM-ID-SEQNUM-TIME.journal, or user-UID@TIME-RANDOM.journal~
+# where it can't open one, and makes a user's next one only once that user
+# logs something.  Aeon's user-1000.journal went so at the first boot of a
+# 39-day-old backup, the strict comparison before that boot having found no
+# differences (aeon-20261121-20261123-134515, a100, 2027-01-01; restored the
+# day it was made, it kept its name).  Renamed or copied, the archive keeps
+# CRTIME, the mode, the owner and the other attributes (all 47 journals that
+# the kept runs' boots moved aside), so it can be told from any other file.
+USER_JOURNAL = re.compile(r"(var/log/journal/[0-9a-f]{32}/user-[0-9]+)\.journal")
+
+
+def journal_archived(label, rel, old, new):
+    """The path of the archive journald made of REL, a user's journal the
+    restored system lacks under that name: new there, in the same directory,
+    of the same user, and the same journal by its CRTIME, with its mode, owner
+    and attributes (but for btrfs's compression, a copy's own), and not empty.
+    None without one: then the journal is lost."""
+    m = USER_JOURNAL.fullmatch(rel)
+    if label != "missing" or not m or len(old[rel]) < 7:
+        return None
+    a, name = old[rel], re.compile(re.escape(m[1]) + r"@[0-9a-f]+(?:-[0-9a-f]+)+\.journal~?")
+    if CRTIME not in parse_xattrs(a[6]):
+        return None
+    return next((p for p, b in new.items() if p not in old and name.fullmatch(p) and len(b) > 6 and a[:3] == b[:3] and int(b[3]) > 0
+                 and set(meta_moved("xattrs", a, b)) <= {BTRFS_COMPRESSION}), None)
+
+
 def became(moved, was, now):
     """Whether MOVED is a file's mode alone, from WAS to NOW."""
     return moved == {"mode": (was, now)}
@@ -3952,6 +4010,15 @@ META_EXPECTED = [
     # 0644 till the next (ten runs).
     (r"var/lib/AccountsService/users/[^/]+", "accounts-daemon made its users' files 0600",
      lambda a, b, moved: set(moved) == {"mode"} and b[0] == "0o100600"),
+    # Arch's plocate package (group locate is 21) has the tmpfiles.d line
+    # "f /var/lib/plocate/plocate.db   0750 root locate": each boot makes the
+    # file there 0750, its bytes and times as they were, and updatedb, its
+    # daily run, writes a new one, 0640 (kde-linux-202611270255-20270101-082523:
+    # written 4 minutes before the baseline).
+    (r"var/lib/plocate/plocate\.db", "systemd-tmpfiles made plocate's database 0750 at the boot",
+     lambda a, b, moved: became(moved, "0o100640", "0o100750") and a[1:3] == ["0", "21"]),
+    (r"var/lib/plocate/plocate\.db", "updatedb made plocate's database anew, 0640",
+     lambda a, b, moved: written_again(a, b) and became(moved, "0o100750", "0o100640") and a[1:3] == ["0", "21"]),
     # cupsdCheckPermissions (scheduler/conf.c), at its start (Solus: the
     # package has both 0750).
     (r"var/cache/cups", "cupsd made its cache directory 0770", lambda a, b, moved: set(moved) == {"mode"} and b[0] == "0o40770"),
@@ -3983,6 +4050,14 @@ META_EXPECTED = [
     # installkernel had copied the source's there 0644
     # (gentoo-2.18-20261201-135939; docs/design/gentoo-finish.md).
     (r"boot/initramfs-[^/]+\.img", "load's dracut made the initramfs again, 0600",
+     lambda a, b, moved: written_again(a, b) and became(moved, "0o100644", "0o100600")),
+    # load's log-copy puts this restore's log over the one a source that was
+    # itself restored has: its directory 0700 and the file 0600, where a
+    # bko-holt before 2026-11-22 (a9de440cb) had left 0755 and 0644
+    # (aerynos-2026.11-20261118-165316 and ubuntu-26.10-20261119-061810).
+    (r"var/log/bko-holt", "load's log-copy made its log's directory 0700",
+     lambda a, b, moved: written_again(a, b) and became(moved, "0o40755", "0o40700")),
+    (r"var/log/bko-holt/load\.log", "load's log-copy replaced an older bko-holt's log, 0600",
      lambda a, b, moved: written_again(a, b) and became(moved, "0o100644", "0o100600")),
     # What load's grub-install makes anew has no entry: load gives it back the
     # source's metadata (bko-holt grub-meta), only its content and times move.
@@ -4383,6 +4458,9 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
     if greeter:
         print(f"Parrot: {PARROT_GREETER}, empty in the baseline, which LightDM makes anew for each greeter, is gone: expected "
               "(whether the greeter hangs isn't checked)")
+    archived = {p: q for p in missing if not kept(p, held) and (q := journal_archived("missing", p, old, new))}
+    for p, q in sorted(archived.items()):
+        print(f"journald: {p} is gone under that name, archived as {os.path.basename(q)} (the same {CRTIME}, mode, owner and attributes): expected")
     # A line of a manifest from before the escapes that read couldn't tell
     # a row in: whatever file it was isn't compared.
     bad = [f"unreadable: {path} line {n}: {line!r}" for path, lines in unread for n, line in lines]
@@ -4412,6 +4490,8 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
         # (Where the metadata is all that moved, nothing else is left to judge.)
         rest = [p for p in paths if p not in wrong and not (p in meta and (label == "xattrs" or unchanged(p, old[p][:3] + new[p][3:])))]
         unexpected = sorted(wrong) + [p for p in rest if kept(p, held) and not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ())]
+        # (A reformat leaves the snapshots out, and so their menu.)
+        unexpected += snapshot_menu_lost(old, new) if label == "missing" and not reformatted else []
         unexpected += [p for p in rest if not kept(p, held) and (not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label], label == "missing")
                        and not (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label]))
                        and not (okylin and openkylin_ok(label, p, old, new, okylin, store))
@@ -4436,6 +4516,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
                        and not (alc and alc_ok(label, p, old, new))
                        and not (label == "added" and p in media)
                        and not (label == "missing" and greeter and p == PARROT_GREETER)
+                       and not (label == "missing" and p in archived)
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED)))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")

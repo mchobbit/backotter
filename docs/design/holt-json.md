@@ -148,9 +148,10 @@ Read from the code, so the protocol is built on what's there.
   show it done; a dry run's stages aren't read back.
 - `plan::run` prints every stage's commands even when there are problems;
   `exec::run` stops at the problems before printing any (exit 4).
-- The restore stage isn't only the archiver: after it come the shared
-  btrfs snapshots (placeholders deleted, `btrfs property set ... ro
-  true`), `thin_restore` (raw volumes, LV snapshots) and the atimes'
+- The restore stage isn't only the archiver: after it come the live system's
+  shared btrfs snapshots (placeholders deleted, `btrfs property set ... ro
+  true`; the others have a stage of their own after `boot`, `snapshots`),
+  `thin_restore` (raw volumes, LV snapshots) and the atimes'
   "before" capture that `boot` replays.  The archiver is often not load's
   direct child: the shared snapshots run it inside `sh -c` scripts, some
   of them only on one branch of an `if`, and FreeBSD's msdosfs roots wrap
@@ -614,7 +615,7 @@ Unchanged, plus 5 under `--json` only, 6 on Haiku and 7 with btrfs snapshots:
 | 4 | plan problems: nothing written.  Also when a stage, as its turn comes, would make anew or copy over what a restore or another backup may be in, or mount what is older than the partition stage, which an array or a container showed only once it was open, or what an assemble or format stage that stopped has left (J10, J19): the stages before it ran, and it wrote nothing | the plan with `problems`; for a writing run, `start`, `problems`, `end` (as a stage's turn comes, `problems` after its `stage`) |
 | 5 | stopped on request (SIGTERM, SIGHUP or SIGINT, J7) | `end` with `stopped: true` |
 | 6 | on a system that sees a new table's partitions only once restarted (Haiku; RT14), a committed run came to a stage after partition in the boot a partition stage ran in (its restart mark, `RUN_DIR/partitioned.boot`, names the boot by its identity, kept in rootfs at `/.bko-holt-boot-id`, not by the clock), whatever the run's shape: a `--through` past partition, one that skipped partition as done, an `--only format`.  Restart, then run the same load again, which goes on (partition done, by its records in `RUN_DIR`, which Haiku keeps on the boot volume).  `--only partition` ends 0.  Text mode too, its stderr saying so | `restart_needed`, then `end` |
-| 7 | the live system is restored, but not all of its btrfs snapshots: some failed, or a full disk ended them (btrfs-snapshots.md, "When a snapshot fails").  The run's other stages ran.  A run whose stages have `restore` ends so, also when an earlier run did the restore; `--only boot`, `mount` or `close` only names them and ends 0.  Text mode too | `failed` with `snapshots_failed` and `missing`, then `end` |
+| 7 | the live system is restored, but not all of its btrfs snapshots: some failed, or a full disk ended them (btrfs-snapshots.md, "When a snapshot fails").  The run's other stages ran.  A run ends so if one failed in it (in `snapshots`, or in `close` if a list couldn't be deleted), and if its stages have `restore` and an earlier run left some out; `--only boot`, `mount` or `close` only names those and ends 0.  Text mode too | `failed` with `snapshots_failed` and `missing`, then `end` |
 | 101 | bko-holt panicked (Rust's own status). Text mode too kills the command it ran (of a shell command only the shell, and says so) and records the run for report-bug | `failed` with `internal`, then `end` (the panic hook, new under `--json`) |
 
 ## Versions and schemas
@@ -664,7 +665,7 @@ Unchanged, plus 5 under `--json` only, 6 on Haiku and 7 with btrfs snapshots:
               "snapshot_layout", "open_stage", "fit_per_disk",
               "fit_fill_lv", "layouts_since", "stick_boot_default",
               "only_disk", "wipe_secret", "ssh_key", "repo_file",
-              "loop_mounts"],
+              "loop_mounts", "snapshots_stage"],
  "platform": {"os": "linux", "arch": "x86_64"},
  "run_dir": "/run/bko-holt", "no_commit": false}
 ```
@@ -715,6 +716,10 @@ Unchanged, plus 5 under `--json` only, 6 on Haiku and 7 with btrfs snapshots:
   (`bko-store scan`, `mount -o loop`) counts as mounted, so the disk with
   the backup is refused (`backup_drive`).  The image build stops at a
   bko-holt without it.
+- `snapshots_stage`: a plan may have the stage `snapshots`, between `boot` and
+  `close`, and status may say `resume.ask_again` (live-first.md, 3.4).  A plan
+  has the stage only if it has btrfs snapshots that the system starts without,
+  and a `--repo`.
 - `dump_schemas` lists the dump schemas this bko-holt's `load` reads
   (`layout.rs`'s `DUMP_SCHEMAS`).  An image build copies it into the
   stick's marker (`marker.py --holt-api`), so the backup tool can warn
@@ -1118,15 +1123,33 @@ names resolve): `status::rows`, structured.
   changed what the rows gave in its own way, so after a `close` that failed
   text mode said mount or assemble, and the document `close`.
   - **The copy and the boot stage ran** (`restore_complete` and `boot`, or
-    the boot stage on a copy made by hand): `close`, whatever it left open or
-    didn't find.  Not if the disk's table is gone since: then `partition`.
-    If close's row says "not made", text mode adds that close will fail
-    again until that is there, and how to go on.
+    the boot stage on a copy made by hand), **and no btrfs snapshot is still
+    to be made**, or the stage `snapshots` made them all (`snapshots.done`):
+    `close`, whatever it left open or didn't find.  Not if the disk's table is
+    gone since: then `partition`.  If close's row says "not made", text mode
+    adds that close will fail again until that is there, and how to go on.
+  - **The system is complete, and its other snapshots are still to be made**
+    (by this session's marks, or by the lists on the btrfs's after a reboot):
+    `snapshots` while the tree is mounted; else `mount`, or `open` where what
+    assemble made is closed.  Never `partition`, `assemble` or `format`, which
+    would erase that system (user, 2027-01-02).  If something that the restore
+    made is gone (a file system, or the disk's table), `next` is `close`:
+    close fails until it is there, and erases nothing.  Text mode says before
+    `next:` what is missing and how to go on, and `resume.why` has the same
+    text.  The same holds after a reboot where load can't tell whether the
+    system is complete, but something there speaks for one: a list that can't
+    be read, or that is another backup's, or a closed container with its
+    header.  Not run as root, status can't see any of it: `next` is then null,
+    and `all_done` false, where the rows would give one of those three.
+  - **The boot stage ran on files that no mark tells of, and a list is there**
+    that doesn't say that the system is complete: `snapshots`, and, once the
+    tree is closed, `mount` or `open` (2027-01-02).
   - **What assemble made is there, closed** (`Reading::openable`), and the
     rows give mount: `open`, as mount would fail on a closed container
     (audit review P-2).  `next` under `--json` was mount until 2027-01-01.
   - **The system's files are in the tree, and no mark of this session says
-    who copied them:** `close` if the boot stage ran on them; `boot` if they
+    who copied them:** `snapshots`, if the plan has that stage and it isn't
+    done, else `close`, if the boot stage ran on them; `boot` if they
     were copied by hand onto file systems that load made, or if there is no
     `--repo`; else `restore`, which copies what is missing, as the copy may
     have been cut short.  Text mode's row reads `done` then, and it says why
@@ -1134,7 +1157,9 @@ names resolve): `status::rows`, structured.
   - **Its readers** were looked at on 2027-01-01.  bko-rescue runs
     `resume.stages`, and uses `next` only without them.  It never runs a
     `next` of `open`, nor one of `boot` where Go on is refused and the copy
-    isn't this session's: it shows `why`.  No script reads the document's
+    isn't this session's: it shows `why`.  Where the plan has the stage
+    `snapshots` and Go on is refused, it runs no `next` but one of the three
+    that make the disks anew, and that only as Review confirmed it.  No script reads the document's
     `next`.  The stick's and the test scripts look in the text only for "next:
     nothing" and, with btrfs snapshots missing, "next: mount"; neither changed.
 
@@ -1153,7 +1178,7 @@ names resolve): `status::rows`, structured.
   exec-1 J1, where Try again ended Done with nothing restored).  Else,
   while this session's marks say its restore of this layout onto these
   targets didn't reach the end of its boot stage, `next` is mount (the
-  first of mount, restore and boot not done) even when close's row reads
+  first of mount, restore, boot and snapshots not done) even when close's row reads
   done, in text mode too, so `all_done` is false: `restore.started`
   without `restore.done`, `boot.started` (which holds the copy marks'
   text) without `boot.done`, `opened` without `boot.done`, or this
@@ -1183,6 +1208,22 @@ names resolve): `status::rows`, structured.
   `all_done` is true; `resume.go_on` stays false, and `why` says so.  Text mode
   shows the rows and `next:` in both cases.  If it holds anything else, both
   refuse it.
+  Where the plan has the stage `snapshots`, its row is `done`, `not_done` ("not
+  made yet: " and the names), `partly` ("3 of 14 missing or not complete: " and
+  the names), or `unknown` (the list on the btrfs that tells it can't be read,
+  and `why` says why).  A plan without the stage has no such row.  While these
+  snapshots are all that is left, the rows of `restore` and `boot` are `done`,
+  also after a reboot, `all_done` is false, and `next` is `snapshots` while the
+  tree is mounted, else `mount`, or `open` where what assemble made is closed.
+- `doubt` (2027-01-02; left out where there is none): the system on the disks
+  may be complete, and in use since, and load can't tell: why, in a sentence.
+  Only where the plan has the stage `snapshots`: a list on a btrfs can't be read,
+  two lists differ, or one is of another backup, and this session's restore
+  hasn't begun there.  It is always there when `next` is `restore` or `boot` in
+  such a case, with and without `--repo`.  Text mode prints it as "Careful: ..."
+  before `next:`, with what to do, and then no other line of it says to copy
+  over that system without this warning.  Nothing is said of a disk that is
+  blank or has only its partitions.
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.
@@ -1192,25 +1233,30 @@ names resolve): `status::rows`, structured.
   began on them in this session, or its mark names none (an older
   bko-holt's, or a copy that wrote nothing).  With another `--snapshot`,
   `restore_complete` is false.
-- `snapshots_missing`: the btrfs snapshots that this session's restore couldn't
-  make, or not completely, each with `path`, `at` and `text` as in the
+- `snapshots_missing`: the btrfs snapshots that couldn't be made in this
+  session, or not completely, or are still to be made, each with `path`, `at` and `text` as in the
   `snapshot_failed` event, and:
   - `state`: `incomplete` (files are missing, or all of it), `inexact` (only its
-    read-only flag, its quota, its mount or the ID that a line of fstab goes by), or `not-in-backup` (no failure;
-    one of the live system's may be among these);
-  - `gone`: the files beside it that went with it (snapper's `info.xml`, say), by
-    their places in the restored tree (by their names if no mount shows them);
+    read-only flag, its quota, its mount or the ID that a line of fstab goes by), `not-in-backup` (no failure;
+    one of the live system's may be among these), or `not-made-yet` (the stage
+    `snapshots` is still to make it; its `text` is "PATH: not made yet".  Also
+    after a reboot, by the list on the btrfs);
+  - `gone`: the files beside it that were deleted or renamed with it (snapper's
+    `info.xml`, say), by their places in the restored tree (by their names if no
+    mount shows them);
   - `kept_as`: the temporary name that what there is of it has in the btrfs (null:
     nothing is left of it);
   - `kept_at`: where the restored tree shows `kept_as` (null: nowhere).
 
   Left out when there is none.  A caller that compares the restored tree with the
   backup leaves out each `at`, all below it, each of `gone`, and `kept_at`.  If
-  all are `not-in-backup`, nothing below applies: restore is `done`.  Until
-  `close` has run after `boot`, restore's row is `done`, and its `why` names
-  them: the system must start first.  From then on the row is `partly`,
-  `all_done` is false, `next` is mount, and `resume.stages` is mount, restore,
-  boot, close, as `--through` would run them.
+  all are `not-in-backup`, nothing below applies.  The row of the stage
+  `snapshots` names them, `all_done` is false, and `resume.stages` is mount,
+  snapshots, close.  Text mode says so too, before its `next:` line.
+- `own_files`: load's own files in the restored tree until `close` deletes them, by their
+  places in it (the list of the late snapshots, where a mount shows the btrfs's top level).
+  Left out when there is none.  A caller that compares the tree with the backup leaves
+  these out too.
 - `targets`: per target, `ours` (`TargetDisk::is_ours`), `same_identity`
   and `recorded`, as the plan's.  `ours` alone is no evidence of load's
   work: the source machine's own disk is "ours" too.  `resumable`
@@ -1256,6 +1302,18 @@ names resolve): `status::rows`, structured.
   every target in `--erase` (it wipes, and clears the copy marks), then
   `--through close`, `--erase` kept.  bko-rescue never works this out
   itself.
+  Where the plan has the stage `snapshots`, `stages` has it before `close`,
+  unless it is done and the restore isn't run again.  Where the live system is
+  complete, by this session's marks or by the lists on the btrfs's, `restore`
+  and `boot` are left out: they would undo what was changed in that system
+  since.  After a reboot such a list can't be read while its container is
+  closed.  `stages` is then `["open"]` alone, with `ask_again` true (left out
+  otherwise): run it, ask status again, and take the stages from that answer.
+  If the list still can't be read then, is of another backup, or says something
+  else than the list on another btrfs, there is no Go on, and `why` says so.
+  When it opens, `boot` is in `stages` wherever `restore` is, as restore takes
+  the boot stage's mark away; and neither is where the boot stage ran on files
+  that no mark tells of, as `next` is `snapshots` or `close` then (2027-01-02).
 - `open`: what of the layout is open now (containers, imported pools,
   mounts under the target), for Resume and for "Shell" on Failure.
   `containers`: `{source, node}` objects, each device assemble makes
@@ -1318,17 +1376,17 @@ Every event has `event`.  The rest:
 | `start` | `format`, `schema`, `version`, `generated`, `pid`, `commit`, `dry_run`, `stages` (names, strings, as the demo reads them), `stage_commands` (name to count), `plan_sha256` (this run's, J20), `log` (path, or null without `--commit`), `layout` (`hostname`, `generated`) | Always first.  `pid` is load's own, for a restarted bko-rescue to find it alive; the stop request takes the pid from the lock (J8).  In a dry run bko-rescue stops at once unless `dry_run` is true and `commit` false. |
 | `problems` | `problems` (as the plan's), `exit` 4 | Only when the checks found problems: nothing ran, or, after a `stage`, that stage ran nothing (layload.md, "The marks").  Then `end`. |
 | `stage` | `stage`, `commands`, `unseen` | A stage begins.  `unseen` (since 2027-01-01; only at `boot`, without `--commit`, where the target has no restored system yet): a sentence for people, that the plan can't say what the commands will find in the files, and that the real run stops there if they aren't back.  Text mode prints the same. |
-| `skip` | `stage`, `state` (`done`, `nothing`), `why` | `--through` skipped it as text mode does ("done already"), by status's rows as `--json` reads them (restore needs its mark, J10). |
+| `skip` | `stage`, `state` (`done`, `nothing`), `why` | `--through` skipped it as text mode does ("done already"), by status's rows as `--json` reads them (restore needs its mark, J10).  Also `--only snapshots` where the plan has no such stage (`nothing`; exit 0).  `--through` says nothing of that stage then. |
 | `cmd` | `stage`, `n`, `of` (within the stage), `kind`, `argv`, `env` (pairs, `LC_ALL=C` first), `why`, `path` (write), `dev` (check), `stdin_bytes`, `private`, `archiver` (`part`, `parts`, on a command tagged as running the archiver), `runs_dry` (the dry run's archiver only) | Without `--commit`, the same with `would: true` (false with it), and no `cmd_done`.  In a dry run under `BKO_HOLT_NO_COMMIT`, the restore's archiver command also has `runs_dry: true`: it runs read-only as `restore --dry-run` ("The dry run, end to end", step 6), its `progress` and `warning` events follow it, and it still has no `cmd_done`; `argv` is the plan's, without what load adds to run it dry.  Long argv elements as in "Common rules". |
 | `progress` | `stage`, `n`, `part`, `parts`, `bytes`, `total_bytes` (null until known), `secs`, `errors` | From the archiver's `status` lines on its stdout (through an `sh -c` too), at most once a second for the first hour of the command, counted from the command's own start, then at most once every 5 s (open question 7); the last one always.  `errors` counts the `warning` events of this command so far (rustic's own `error_count` is 0 in a restore). |
 | `warning` | `stage`, `n`, `source` (`archiver`, `cmd`), `text`, `item` (archiver only), `now` (true, or absent) | The archiver's `[WARN] restore PATH: ...` lines on its stderr (colour codes stripped, `item` the PATH); a `warns` command's `warning:` lines, which text mode prints on stderr.  With the boot stage's first command, or the restore stage's next one after its copy (`cmd` too): what an earlier boot stage had kept is discarded, was discarded, or may be of an earlier tree (layload.md, "The marks").  While a command runs, a target disk whose node in /dev is gone (`cmd`, 2026-12-28), with `now`: true, as the run may never end (a ZFS pool waits for its disk): bko-rescue shows it at once, after "Now:".  After close's last `cmd_done` and before its `stage_done` (`cmd`, 2027-01-02), with that command's `n`: one for each md member, spare or journal that close names as missing, with the text that status has in close's `why`. |
-| `snapshot_failed`, `snapshot_skipped` | `stage` (`restore`), `n`, `path`, `at` (or null), `cause`, `kept_as` (or null), `text` | A btrfs snapshot that isn't live failed, or isn't tried as the disk is full.  The stage goes on without it: no `failed`.  `path` is its path in the btrfs (null: a step after all of them failed), `at` its place in the restored tree, as the backup has it (null: its files are there, only its flag or quota isn't), `kept_as` null: what is left of it is settled once all are made, and `failed`'s `missing` has it, `text` all of it as a sentence.  One that was made and is deleted again, as one of the live system's had no room, is `snapshot_skipped` then, in that one's command.  The command's `cmd_done` follows, with its status.  Added at schema 1. |
+| `snapshot_failed`, `snapshot_skipped` | `stage` (`snapshots`; `restore` for one of the live system's that doesn't end the stage, as its ID isn't the one that a line of fstab goes by), `n`, `path`, `at` (or null), `cause`, `kept_as` (or null), `text` | A btrfs snapshot that isn't live failed, or isn't tried as its btrfs's top level couldn't be mounted.  The stage goes on without it: no `failed`.  `path` is its path in the btrfs (null: a step after all of them failed), `at` its place in the restored tree, as the backup has it (null: its files are there, only its flag or quota isn't), `kept_as` null: what is left of it is settled once all are made, and `failed`'s `missing` has it, `text` all of it as a sentence.  The command's `cmd_done` follows, with its status.  Added at schema 1. |
 | `silent` | `stage`, `n`, `secs` | The command now running has written nothing for `secs` seconds: at 5 minutes, then each time as long again (10, 20, 40...).  No sign that it failed: a copy, a mkfs or a dd can be silent for hours, and load leaves it running.  Text mode says it on stderr and in the log. |
 | `cmd_done` | `stage`, `n`, `status` (exit code, or null), `signal` (or null), `secs` | |
-| `stage_done` | `stage`, `secs`, `checked`, `would_restore` (the dry run's `restore` only) | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back.  `would_restore`, when the dry run's archiver ran (open question 5): `files` and `dirs` (to restore, from its `Files:`/`Dirs:` lines; null if it printed none), `bytes` (its `total restore size`, which rustic-bko prints rounded to a tenth of its unit, e.g. `293.0 KiB`, in bytes; null if none), `size` (that text, several joined by ` + `), `ran` (archiver commands run dry), `not_run` (the stage's other archiver commands, a shared btrfs snapshot's script, left as `would`; their content isn't in the figures).  Absent otherwise. |
+| `stage_done` | `stage`, `secs`, `checked`, `would_restore` (the dry run's `restore` only) | `checked`: after the read-back showed it done; false in a dry run, which reads nothing back.  `would_restore`, when the dry run's archiver ran (open question 5): `files` and `dirs` (to restore, from its `Files:`/`Dirs:` lines; null if it printed none), `bytes` (its `total restore size`, which rustic-bko prints rounded to a tenth of its unit, e.g. `293.0 KiB`, in bytes; null if none), `size` (that text, several joined by ` + `), `ran` (archiver commands run dry), `not_run` (the other archiver commands, a shared btrfs snapshot's script, left as `would`: the stage's, and those of `snapshots` if the run has it; their content isn't in the figures).  Absent otherwise. |
 | `restart_needed` | `stage` (`partition`), `next` (the stage the run would have run: the first after partition it doesn't skip), `why` (as text mode's stderr line) | On Haiku only (RT14): it publishes a new table's partitions at boot, so the format stage would find no device for them.  Before any stage after partition of a committed run while the restart mark names this boot (after partition's `stage_done` in a `--through`, or first in an `--only` run); the run ends there, exit 6.  `--only partition` and a dry run don't stop. |
 | `stopping` | `signal` | SIGTERM, SIGHUP or SIGINT was taken (open question 6; the first one's name); the run ends after the command now running (J7). |
-| `keys_done` | `stage` (`boot`), `n` | Open question 25: the boot stage's key steps ran and its wipe of `RUN_DIR/keys` and of every `--wipe-secret` file (command `n`) did; right after that command's `cmd_done` (before keys.done is written, so a failure to write it comes as a `failed` after it), once a run, never in a dry run.  The front end wipes any key and password file of its own it didn't pass as `--wipe-secret`; nothing waits for it.  An older bko-holt writes none. |
+| `keys_done` | `stage` (`boot`; `snapshots` in a run of that stage without `boot`, which wipes the `--wipe-secret` files at its end), `n` | Open question 25: the boot stage's key steps ran and its wipe of `RUN_DIR/keys` and of every `--wipe-secret` file (command `n`) did; right after that command's `cmd_done` (before keys.done is written, so a failure to write it comes as a `failed` after it), once a run, never in a dry run.  In `snapshots`, `n` is the last command that ended; only `stopping`, or events of snapshots that were skipped, may come between.  A `snapshots` stage that is skipped or refused wipes nothing and writes none.  The front end wipes any key and password file of its own it didn't pass as `--wipe-secret`; nothing waits for it.  An older bko-holt writes none. |
 | `failed` | `stage`, `n` (or null), `code`, `program`, `argv` (both null when no step failed: the lock, a mark), `status`, `signal`, `text` (as text mode's stderr line), `tail` (the last 5 lines of the command's stderr, as now; every repository URL's password in them `REDACTED`, "Secrets" 9), `log`, `missing` (with `snapshots_failed` only: a list as status's `snapshots_missing`, those that the backup hasn't got too) | Then `end`.  Codes below. |
 | `end` | `exit`, `stopped`, `secs`, `snapshots_missing` (how many failed; left out when it is 0) | Always last, also after a failure, a stop, problems or a panic (a panic hook writes `failed` with `internal`, then `end` with 101). |
 
@@ -2182,8 +2240,10 @@ in the environment, in a document or in an event.  Only their paths do.
    dry-running), never its own, so a `RUSTIC_PASSWORD` set somewhere can't
    reach the archiver.  Through `systemd-run` that means `--setenv` for
    each (a unit doesn't inherit the caller's environment).  bko-holt
-   itself doesn't scrub the environment (an administrator may rely on it
-   in text mode).
+   itself leaves its environment as it is (an administrator may rely on it
+   in text mode), but only the steps that run the archiver get the
+   repository's variables of it (`RUSTIC_*`, `RESTIC_*`, `AWS_*`...:
+   exec.rs `REPO_VARS`); the boot stage's programs get none.
 9. **The repository URL:** a `--repo` with a password in it
    (`rest:https://user:pass@…`, `sftp://user:pass@…`) is refused under
    `--json`, `repo_has_password`: the password goes in the password file.
@@ -2227,11 +2287,12 @@ in the environment, in a document or in an event.  Only their paths do.
    layout only: any other may be a password.
    The plan text mode prints has it `REDACTED` too: whoever runs its
    commands by hand puts it back.
-10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
-    itself and its children (cryptsetup and the archiver hold keys), and
+10. **Core dumps:** under `--json`, and in text mode for every load but
+    `plan` and `status` alone, bko-holt sets `RLIMIT_CORE` to 0 for itself
+    and its children (cryptsetup and the archiver hold keys), and
     bko-rescue's unit has `-p LimitCORE=0`.  The `luks1-digest` helper,
-    which reads a LUKS1 volume key, sets it in either mode, and wipes the
-    key and its HMAC states when done (ext-audit 006).
+    which reads a LUKS1 volume key, sets it itself too, and wipes the key
+    and its HMAC states when done (ext-audit 006).
 11. **Files written where they're told** (`recovery-key-file OUT`,
     `report-bug -o OUT`): bko-rescue always names a new file in its `k/`
     or its run directory; under `BKO_HOLT_NO_COMMIT` both refuse an OUT
@@ -2352,7 +2413,7 @@ lists every one.
 | `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank (one with a read error, `unread`, never is), not in `--erase`, no record of this session (a target with no serial or WWID: no record, or not the disk the record speaks of, which carries the recorded table or, for a source disk with no table, holds nothing but that disk's content: open-findings-A entry 5, review-today P-8); and one with a record, where `partition` would run and a restore may be on it (layload.md, "The marks"; QA 3) | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
 | `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first.  In text mode too, restore begun or not, unless `--erase` names the target: they would make anew what a restore may be in (layload.md, "The marks"; QA 3).  In text mode too, and with no restore begun (`load/keptwipe.rs`; "No remaking under a restore"): `assemble` would clear a container whose LUKS2 header the backup kept, on a target that nothing says was just emptied | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
 | `other_snapshot` | in text mode too (J10): the run reaches `restore`, on a target this session's copy has begun on from another snapshot, with no `partition` or `format` in the same run making it anew first; it's asked again as `restore`'s turn comes, as `format` may read done by then.  Then also where files are in the tree, or were as a boot or close stage of load's ended, that this session's load didn't copy, on a disk it made something on: a copy made by hand, which the text says how to finish | `disk`, `target`, `snapshot` (that copy's; null where that isn't known: files copied by hand, or another disk there has the target's serial and WWID), `given` (this run's) | Resume's Start again, or that `--snapshot` |
-| `tree_not_targets` | new (audit exec-2-only): `--only restore` or `--only boot`, where the mount a write at `--target` or at a mount point of the tree reaches (the deepest one on top at that place or above it, within `--target`) is on a disk here that is no target, or is a ZFS dataset whose pool's vdevs are on one and on none of the targets (another restore's tree mounted there, over the targets' or with none of theirs mounted; A25's gaps: a ZFS tree, and a place with nothing of the targets' reachable at it): the stage would write into that disk's tree.  A `--through` run isn't refused: its mount row doesn't count such a mount, nor one of the targets' that another mount hides, and its mount stage mounts theirs over it.  Since 2026-12-28 also a restore stage, `--through`'s too, where the mount row isn't done (the mount stage failed, or this system restarted): the copy would go into this system's own memory | `path`, `disk` (the disk the mount, or its pool, is on); for the second cause `target` alone (the target directory) | Start again (close first), or the mount stage before the stage |
+| `tree_not_targets` | new (audit exec-2-only): `--only restore` or `--only boot`, where the mount a write at `--target` or at a mount point of the tree reaches (the deepest one on top at that place or above it, within `--target`) is on a disk here that is no target, or is a ZFS dataset whose pool's vdevs are on one and on none of the targets (another restore's tree mounted there, over the targets' or with none of theirs mounted; A25's gaps: a ZFS tree, and a place with nothing of the targets' reachable at it): the stage would write into that disk's tree.  A `--through` run isn't refused: its mount row doesn't count such a mount, nor one of the targets' that another mount hides, and its mount stage mounts theirs over it.  Since 2026-12-28 also a restore stage, `--through`'s too, where the mount row isn't done (the mount stage failed, or this system restarted): the copy would go into this system's own memory.  Since 2027-01-01 also a restore stage where something that the mount stage didn't mount is at `--target`'s dev, proc, sys or run itself: a boot stage that failed or was killed leaves this system's own there, and the copy would write into them | `path`, `disk` (the disk the mount, or its pool, is on); for the second cause `target` alone (the target directory); for the third `target` and `path` (the first such place; the text has all) | Start again (close first), or the mount stage before the stage; for the third the commands in the text: close, open where there are containers, mount; or, where a container couldn't be opened again once closed (`key_lost`), `umount --recursive` of those places |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
 | `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |
 | `plan_changed` | new, `--expect-plan` (J20): the run's `plan_sha256` isn't the one given | `expected`, `got`, `targets` (the disks whose identity moved) | back to Disks: a new plan and Review |
@@ -2476,10 +2537,10 @@ load/seeds.rs), `live_may_not_fit` (`fstype`, `id`, `needed_bytes`,
 `most_bytes`: the live system may not fit the btrfs or ZFS pool made here, by
 the dump's figures, and the restore goes on; load/space.rs, 2026-12-26),
 `snapshots_may_not_fit` (`fstype`, `id`, `snapshots`: the paths of the btrfs
-snapshots that by those figures will or may be missing at the end;
-`needed_bytes` with all of them, `most_bytes`: the restore goes on, makes them
-in the source's order till the disk is full, and deletes the oldest again for one
-that the live system needs; docs/design/btrfs-snapshots.md), and `other` (among them, audit B5's
+snapshots that by those figures may be missing at the end, often all of them;
+empty if that isn't known; beside a `live_may_not_fit` too; `needed_bytes` with all of them, `most_bytes`: the restore
+goes on, makes those that the live system needs, then the others, the newest first, and
+leaves out each that finds no room; docs/design/live-first.md, 3.9), and `other` (among them, audit B5's
 WARNING notes on BIOS boot code a restore doesn't write back: a disk that
 boots by BIOS too, GRUB in a partition behind another MBR's code, a hybrid
 MBR, a Puppy booted by BIOS; layload.md, "BIOS boot code that isn't
@@ -3551,6 +3612,7 @@ files (those are metadata).
 | `has_files` | whether it holds anything but directories, inline files and links too, which `full_bytes` doesn't count (2026-12-28) |
 | `adds_bytes`, `adds_disk_bytes` | not of a live one: of each file the blocks that neither the live system nor a subvolume measured before it has.  Files of one subvolume that share blocks count each, as load doesn't keep that.  They are measured in the order in which load makes them, then the rest |
 | `adds_most_bytes`, `adds_most_disk_bytes` | the same, of whole files: each but those that load doesn't write, which have the inode and the extents of one in the subvolume that it makes this from, or the extents of any in the live one that it clones from |
+| `made_from` | not of a live one: the ID of the subvolume that the dump takes load to make this from, for `adds_most_bytes`; null where there is none.  Load may make it from another; it then counts more (2026-12-31; an older dump doesn't have it, and went by the source's order) |
 
 `storage.zfs.tools.datasets[].space` (every platform): `logical_referenced_bytes`
 (ZFS's `logicalreferenced`).  `storage.zfs.tools.space_why` says why one is

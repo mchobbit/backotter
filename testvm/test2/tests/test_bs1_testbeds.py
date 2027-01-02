@@ -103,8 +103,15 @@ case $l in
     echo "RUN=$RUN"; if [ -e "$T/hang" ]; then touch "$T/hanging"; exec "$SLEEP" 60; fi ;;
 *'grep -qx STICK_SWITCH'*) [ ! -e "$T/old-stage" ] || exit 1 ;;
 *bs1-to-stick*) [ ! -e "$T/stays" ] || exit 0; mv "$M" "$T/m/192.0.2.54" ;;
+# phase2's: the stick's boot id (T/boots: one line for each time it is asked,
+# the last one's for good; empty, none), alone before the restore, then with
+# restore.exit, which a boot other than the restore's hasn't got.
 # With T/restore-rc, the restore failed, and with T/strict left its strict.txt.
-*restore.exit*) [ ! -e "$T/restore-rc" ] || { cat "$T/restore-rc"; [ ! -e "$T/strict" ] || { n=$T/drive/backshot1/runs/$RUN/restores/stopped; mkdir "$n"; echo "found it" >"$n/strict.txt"; }; exit 0; }
+'echo "BOOT='*) b=b1; [ ! -e "$T/boots" ] || { b=$(head -n 1 "$T/boots"); [ "$(wc -l <"$T/boots")" -lt 2 ] || sed -i.b 1d "$T/boots"; }
+    echo "BOOT=$b"
+    case $l in *restore.exit*) ;; *) exit 0 ;; esac
+    [ ! -e "$T/no-exit" ] || exit 0
+    [ ! -e "$T/restore-rc" ] || { cat "$T/restore-rc"; [ ! -e "$T/strict" ] || { n=$T/drive/backshot1/runs/$RUN/restores/stopped; mkdir "$n"; echo "found it" >"$n/strict.txt"; }; exit 0; }
     echo 0 ;;
 # With T/strict, a round's restore left its strict.txt on the drive.
 *bs1-verify*) [ ! -e "$T/strict" ] || { n=$(ls "$T/drive/backshot1/runs/$RUN/restores" | wc -l | tr -d ' ')
@@ -167,6 +174,11 @@ class Case(unittest.TestCase):
             if f.name not in ("backshot1", "bs1-rustic"):
                 (self.here / f.name).symlink_to(f)
         shutil.copy(BS1 / "backshot1", self.here)
+        # g3 as when it is in use, whether it is out of use today or not.
+        text, n = re.subn(r"(?m)^TESTBED_READY=.*$", "TESTBED_READY=yes", (BS1 / "g3.conf").read_text())
+        self.assertEqual(n, 1, "g3.conf's TESTBED_READY line")
+        (self.here / "g3.conf").unlink()
+        (self.here / "g3.conf").write_text(text)
         exe(self.here / "bs1-rustic", "#!/bin/sh\n")
         # The Linux stick's: what came with it, and whether bs1.conf did.
         (self.here / "bs1-rescue-entry").unlink()
@@ -220,6 +232,16 @@ echo "entry $* with $(cd "$d" && echo *) $(grep -c '^INTERNAL_SERIAL=' "$d/bs1.c
         d.mkdir(exist_ok=True)
         return d
 
+    def reboot(self, conf):
+        """reboot, its log without the two looks for the Pi that types, which all three have (test_bs1_typist.py)."""
+        r, log = self.go("reboot", conf=conf)
+        looks = [ln for ln in log if "/sys/bus/usb/devices/*/serial" in ln]
+        self.assertEqual(len(looks), 1, log)
+        keys = [ln for ln in log if 'sha256sum <"$d/backshot1/keys/disk-passphrase"' in ln]
+        self.assertEqual(len(keys), 1, log)
+        looks += keys
+        return r, [ln for ln in log if ln not in looks]
+
 
 class Confs(unittest.TestCase):
     def read(self, name):
@@ -240,7 +262,8 @@ class Confs(unittest.TestCase):
         self.assertEqual((c["SOURCE_HOST"], c["INTERNAL_SERIAL"], c["BACKUP_LABEL"], c["ONBOARD_MACS"]),
                          ("g3", G3, "bs1-g3", "e0:51:d8:20:b1:d5"))
         self.assertEqual([k["FORMER_NAMES"] for k in (a, x, c)], ["thinkpad", "thinkpad", "choubox"])
-        self.assertEqual([a["TESTBED_READY"], x["TESTBED_READY"], c["TESTBED_READY"]], ["", "", "yes"])
+        self.assertEqual([a["TESTBED_READY"], x["TESTBED_READY"]], ["", ""])
+        self.assertIn(c["TESTBED_READY"], ("yes", "no"))      # said either way: no while g3 is out of use
         for k in (a, x, c):
             self.assertEqual((k["BACKUP_FSTYPE"], k["BACKUP_REPO"]), ("ext4", "rest:http://bs1@192.168.68.197:8432/bs1"))
 
@@ -900,7 +923,7 @@ echo "switched $* with $(cd "$d" && echo *) $(grep -c '^STICK_SWITCH=yes' "$d/bs
 
     def test_reboot(self):
         self.on_stick()
-        r, log = self.go("reboot", conf="g3")
+        r, log = self.reboot("g3")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(log[-3:], ["backotter@192.0.2.54 switch", self.SWITCHED, "backotter@192.0.2.54 sudo -n systemctl reboot"])
         self.assertEqual(list((self.t / "tmp").glob("bs1-switch.*")), [])
@@ -1005,7 +1028,7 @@ class RescueEntry(Case):
         for conf, serial, _ in self.LINUX:
             with self.subTest(conf=conf):
                 self.on_stick(serial)
-                r, log = self.go("reboot", conf=conf)
+                r, log = self.reboot(conf)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertNotIn("warning", r.stderr)
                 self.assertEqual(log[-3:], ["backotter@192.0.2.54 entry", self.ENTRY, "backotter@192.0.2.54 sudo -n systemctl reboot"])
@@ -1016,7 +1039,7 @@ class RescueEntry(Case):
         for conf, serial, _ in self.LINUX:
             with self.subTest(conf=conf):
                 self.on_stick(serial)
-                r, log = self.go("reboot", conf=conf)
+                r, log = self.reboot(conf)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn("STOPPED: no stick here", r.stdout)
                 self.assertIn(f"warning: to-stick's \"BKO rescue\" boot entry may still be in {conf}'s firmware (above): restarting anyway", r.stderr)
@@ -1028,7 +1051,7 @@ class RescueEntry(Case):
         self.on_stick(G3)
         (self.here / "bs1-stick-switch").unlink()     # the link, not the script
         exe(self.here / "bs1-stick-switch", '#!/bin/bash\necho "switched $*" >>"$T/log"\n')
-        r, log = self.go("reboot", conf="g3")
+        r, log = self.reboot("g3")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(log[-2:], ["switched internal", "backotter@192.0.2.54 sudo -n systemctl reboot"])
         self.assertFalse([ln for ln in log if "entry" in ln], log)
@@ -1076,7 +1099,7 @@ class NotReady(Case):
                 self.assertFalse(self.locks.exists())
 
     def test_no(self):
-        """A made-up testbed: none of the three is unready now."""
+        """A made-up testbed, so that it holds whichever real one is out of use."""
         self.machine("spare.local", "SPARE1")
         self.refused("testbed spare isn't ready (TESTBED_READY=no;", self.spare())
 
@@ -1467,6 +1490,28 @@ class Saved(Case):
         self.assertEqual(r.stderr.splitlines()[-1], "backshot1: round 1 of 2 failed at phase2")
         self.assertEqual(self.files(self.copy), {**self.want, "restores/stopped/strict.txt": "found it\n"})
         self.assertEqual([ln for ln in log if "systemctl reboot" in ln or "bs1-verify" in ln], [])
+
+    def test_a_stick_that_restarts_ends_the_wait(self):
+        """At the first answer from another boot, not at BS1_RESTORE_LIMIT; the
+        restore is sent once, and a cycle goes no further."""
+        self.phase1()
+        (self.t / "no-exit").touch()
+        (self.t / "boots").write_text("b1\nb1\nb1\nb2\n")      # before the restore, two polls, restarted
+        r, log = self.cycle(2)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("the stick restarted during the restore (its boot id changed)", r.stderr)
+        self.assertEqual(r.stderr.splitlines()[-1], "backshot1: round 1 of 2 failed at phase2")
+        self.assertEqual(len([ln for ln in log if "restore.exit" in ln]), 3)
+        self.assertEqual(len([ln for ln in log if "--detach" in ln and "bs1-restore" in ln]), 1)
+        self.assertEqual([ln for ln in log if "systemctl reboot" in ln or "bs1-verify" in ln], [])
+
+    def test_a_stick_with_no_boot_id(self):
+        """It is said, and the restore is waited for as before."""
+        self.phase1()
+        (self.t / "boots").write_text("\n")
+        r, _ = self.cycle()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the stick has no boot id", r.stderr)
 
     def test_the_strict_comparison_as_a_note(self):
         """BS1_STRICT_NOTE=1, and no other value, through cycle too."""

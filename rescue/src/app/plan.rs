@@ -1110,6 +1110,8 @@ pub struct StageRow {
 pub struct Status {
     pub stages: Vec<StageRow>,
     pub next: Option<String>,
+    /// bko-holt's next stage is `open`, which `next` leaves out: only Go on runs it.
+    pub next_opens: bool,
     pub all_done: bool,
     pub partitioned: Vec<String>,
     pub restore_started: bool,
@@ -1126,6 +1128,10 @@ pub struct Status {
     /// `resume.stages`, RT10o): empty from a bko-holt before it, or
     /// without Go on.  `open` first after a reboot (J14).
     pub resume_stages: Vec<String>,
+    /// More than those stages may be left: which, status says once they ran
+    /// (`resume.ask_again`: after a reboot, what tells it is in a closed
+    /// container).
+    pub ask_again: bool,
     /// The targets that hold an earlier restore of the layout with no
     /// record of this session (`ours`, not the source's own disk:
     /// `same_identity` false, `recorded` false): a reboot forgot them.
@@ -1151,8 +1157,14 @@ pub const STAGES: &[&str] = &[
     "mount",
     "restore",
     "boot",
+    SNAPSHOTS,
     "close",
 ];
+
+/// The stage that makes the btrfs snapshots the system starts without
+/// (docs/design/live-first.md).  Only a plan with such snapshots has it, and
+/// a bko-holt before it doesn't know it.
+pub const SNAPSHOTS: &str = "snapshots";
 
 /// The stages Go on may run (status's `resume.stages`): load's writing
 /// ones and `open` (J14, RT10o), which opens what an earlier session's
@@ -1165,10 +1177,27 @@ pub const GO_ON_STAGES: &[&str] = &[
     "mount",
     "restore",
     "boot",
+    SNAPSHOTS,
     "close",
 ];
 
 impl Status {
+    /// Whether the plan has the stage `snapshots`: only then it has a row.
+    pub fn has_snapshots(&self) -> bool {
+        self.stages.iter().any(|r| r.name == SNAPSHOTS)
+    }
+
+    /// The stages load runs for this plan, in order.
+    pub fn plan_stages(&self) -> impl Iterator<Item = &'static str> {
+        stages_of(self.has_snapshots())
+    }
+
+    /// Go on makes the other snapshots, and leaves the system as it is.
+    pub fn only_snapshots(&self) -> bool {
+        let runs = |stage| self.resume_stages.iter().any(|x| x == stage);
+        runs(SNAPSHOTS) && !runs("restore") && !runs("boot")
+    }
+
     /// bko-holt's work is on these disks (rescue-screens.md, "7. Resume
     /// offer"): what this session recorded.  The source's own disk is
     /// "ours" too, so `ours` alone is no evidence (J19).
@@ -1215,8 +1244,14 @@ impl Status {
     }
 }
 
+/// The stages load runs, in order, with `snapshots` or without.
+pub fn stages_of(snapshots: bool) -> impl Iterator<Item = &'static str> {
+    let all = STAGES.iter().copied();
+    all.filter(move |stage| snapshots || *stage != SNAPSHOTS)
+}
+
 /// Whether this stage wipes a disk or makes anything on one.
-fn makes_or_wipes(stage: &str) -> bool {
+pub fn makes_or_wipes(stage: &str) -> bool {
     ["partition", "assemble", "format"].contains(&stage)
 }
 
@@ -1261,6 +1296,7 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
         // A stage this doesn't know is no stage to run.  Nor is `open` (from
         // 2027-01-01): Go on's stages have it, where they may run.
         next: st(v, "next").filter(|n| STAGES.contains(&n.as_str())),
+        next_opens: v.get_str("next") == Some("open"),
         all_done: v.get_bool("all_done") == Some(true),
         partitioned: strs(marks, "partitioned"),
         restore_started: marks.get_bool("restore_started") == Some(true),
@@ -1271,6 +1307,7 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
         go_on,
         why_not,
         resume_stages,
+        ask_again: go_on && resume.get_bool("ask_again") == Some(true),
         // Fail closed: only a disk bko-holt says open may take (`resumable`:
         // known to be another disk than the source's own); a bko-holt
         // that doesn't say gives none.
@@ -2146,9 +2183,21 @@ mod tests {
 
     #[test]
     fn go_on_runs_the_stages_of_load_and_open() {
-        let order = "partition assemble format mount restore boot close";
+        let order = "partition assemble format mount restore boot snapshots close";
         assert_eq!(STAGES.join(" "), order);
         assert_eq!(GO_ON_STAGES.join(" "), format!("open {order}"));
+    }
+
+    #[test]
+    fn only_a_plan_with_the_stage_runs_snapshots() {
+        // A bko-holt without it refuses `--only snapshots`.
+        let old = status_with(r#""stages": [{"name": "boot", "state": "done"}], "next": "restore""#);
+        assert!(!old.ask_again && !old.only_snapshots() && old.plan_stages().all(|x| x != SNAPSHOTS));
+        let new = status_with(r#""stages": [{"name": "snapshots", "state": "not_done"}], "resume": {"go_on": true, "stages": ["mount", "snapshots", "close"], "ask_again": true}"#);
+        assert!(new.ask_again && new.only_snapshots() && new.plan_stages().eq(STAGES.iter().copied()));
+        // A stage this doesn't know: no Go on, and nothing to ask again.
+        let odd = status_with(r#""resume": {"go_on": true, "stages": ["mount", "x"], "ask_again": true}"#);
+        assert!(!odd.go_on && !odd.ask_again);
     }
 
     /// After a reboot (J14, RT10o): Go on's stages begin with open.

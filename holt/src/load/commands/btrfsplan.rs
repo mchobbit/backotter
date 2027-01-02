@@ -3,7 +3,7 @@
 
 use super::Builder;
 use super::names::{num, s};
-use super::sharing::{beside, default_subvolume};
+use super::sharing::default_subvolume;
 use crate::json::Value;
 use crate::load::layout::may_mount_btrfs;
 use crate::load::shared::{self, Mount, Own, Plan, Sub};
@@ -203,7 +203,7 @@ impl Planned<'_> {
         let all = shared.chain(plan.filled.iter().map(|f| &f.path));
         all.map(|p| {
             let dir = p.rsplit_once('/').map_or("", |(dir, _)| dir);
-            let files = beside(p).split_whitespace();
+            let files = shared::beside(p).split_whitespace();
             let files = files
                 .filter_map(|f| shared::backup_path(mounts, self.others, &format!("{dir}/{f}")));
             (p.clone(), files.collect())
@@ -365,7 +365,7 @@ impl Builder<'_> {
         let empty = self.made_empty(fs, &subs, &mounts, &unmounted);
         self.notes.extend(made_empty_note(uuid, &empty));
         self.notes.extend(recovery_root_note(uuid, &mounts, &empty));
-        let mut plan = self.plan_of_snapshots(fs, &subs, &mounts);
+        let mut plan = self.plan_of_snapshots(fs, &subs, &mounts, &needed);
         plan.needed = needed;
         // (Not where the backup has other files at its own mount:
         // load/elsewhere.rs.)
@@ -520,8 +520,14 @@ impl Builder<'_> {
     }
 
     /// The plan of SUBS, the subvolumes of FS that are made, by MOUNTS, with
-    /// what goes by an ID.
-    fn plan_of_snapshots(&self, fs: &Planned<'_>, subs: &[Sub], mounts: &[Mount]) -> Plan {
+    /// what goes by an ID.  NEEDED: `needed_subvolumes`.
+    fn plan_of_snapshots(
+        &self,
+        fs: &Planned<'_>,
+        subs: &[Sub],
+        mounts: &[Mount],
+        needed: &BTreeMap<String, String>,
+    ) -> Plan {
         // autorewritten
         // The IDs that a line of fstab or a boot entry goes by.
         let mut line_ids = BTreeSet::new();
@@ -533,6 +539,9 @@ impl Builder<'_> {
                 by_id.insert(x.path.clone(), line);
             }
         }
+        let started = self.started(fs.entry, needed);
+        let is_live = |path: &str, readonly| shared::is_live(&started, path, readonly);
+        let is_short = self.short.contains(fs.uuid);
         // Where the tree isn't fstab's, the mounts here aren't the system's.
         let mut plan = if self.fstab_tree() {
             let facts = shared::Facts {
@@ -542,10 +551,12 @@ impl Builder<'_> {
                 is_part: &|x| self.may_be_part(fs, x),
                 needs_id: &|x| self.needs_id(fs, x),
                 line_ids: &line_ids,
+                is_live: &is_live,
+                is_short,
             };
             shared::plan_mounted(subs, mounts, fs.others, &facts)
         } else {
-            shared::plan_among(subs, mounts, fs.others, &line_ids)
+            shared::plan_among(subs, mounts, fs.others, &line_ids, (&is_live, is_short))
         };
         for x in plan.shared.iter().filter(|x| x.id != Some(x.new_id)) {
             let (Some(id), Some((what, stops))) = (x.id, by_id.get(&x.path)) else {
@@ -570,7 +581,7 @@ impl Builder<'_> {
             if by_hand && !plan.shared.is_empty() {
                 let list: Vec<&str> = plan.shared.iter().map(|x| x.path.as_str()).collect();
                 self.notes.push(format!(
-                    "btrfs {uuid}: the snapshots {} are made by the restore stage, with --repo; to restore by hand, give --btrfs-snapshots copy (format then makes them, for a restore in full)",
+                    "btrfs {uuid}: the snapshots {} are made only with --repo; to restore by hand, give --btrfs-snapshots copy (format then makes them, for a restore in full)",
                     list.join(", ")
                 ));
             }

@@ -156,6 +156,10 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   Exception (user, 2026-12-27): the five `-arm64` guests may run on Bigfoot,
   in `bko.slice`, by `testvm/arm64/a6-run.sh` or by a t2 run that names
   `--hosts bigfoot`; never another guest, never in a batch or by default.
+- The testbeds x13, a100 and g3 each have a USB keyboard that is driven over WiFi
+  (a Raspberry Pi: `root@x13keyboard.local` and so on), for keys where SSH can't
+  reach: firmware, boot menus, passphrase prompts.  Read docs/usb-keyboards.md
+  before you use one: the keys go to a real PC, perhaps in another session's test.
 - Choubox is no longer a farm host (user, 2026-12-13): it is the BackShot1
   testbed `g3`, renamed that day, a disabled row under its old name in
   testvm/hosts.json. The user approved wiping it, its data saved on Bigfoot.
@@ -174,6 +178,10 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
 - Test loops exist to debug: every FAIL, HARNESS or flake gets a High-effort
   fixer at once, grouped by cause. Not fixed: bugs in another session's
   uncommitted work, and items needing the user (report those).
+  Exception (user, 2027-01-01): in automated nightly tests (NightOtter,
+  docs/design/nightly-rotation.md) nothing is fixed at night and no Claude
+  session or fixer starts by itself. The night's report lists the failures;
+  they are fixed when the user asks.
 - Token cuts: never read a whole log, console or report (grep, tail, jq);
   fixers commit after unit and local checks and never start or wait for farm
   reruns; adversarial review only for changes to `holt/src`, the forks or
@@ -215,6 +223,11 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   Before a second controller's run, the user makes sure the main machine has
   no farm-wide run or scheduled farm task in the window (the second account
   cannot see the main machine's schedule).
+- Nightly and weekly scheduled items run on Bigfoot only (user, 2027-01-01).
+  The Mac has none: the user deleted them, and no session there makes new ones.
+  So a scheduled run on Bigfoot needs no check by the user beforehand; it takes
+  the farm claim if it uses the farm, and waits or skips if the claim is held.
+  A farm-wide run started by hand on the Mac must take the claim, as above.
 - BackShot1's testbeds have a claim each, apart from the farm claim:
   `backshot1`, `bs1-all` and `bs1-d7` take it on Chopin by themselves, right
   after the local lock, and a step is refused while another controller has it
@@ -295,3 +308,4 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   anything unexpected: data that doesn't look like a test install, or another
   session using the machine. A request that names an OS or layout:
   testvm/realworld/backshot1/README.md, "Asking for a run".
+  g3 is disabled for now (user, 2027-01-01): its screen goes black while booting.

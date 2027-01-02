@@ -328,6 +328,51 @@ class Loaders(Compare):
                 self.entry(src, name, file)
                 self.differs(src, dst, "boot.efi.entries")
 
+    def parked(self, d):
+        """D's own entry once more, as the A100's firmware keeps it while its partition is gone."""
+        old = next(e for e in d["boot"]["efi"]["entries"] if e.get("partition"))
+        new = dict(copy.deepcopy(old), number="0010", hidden=True, load_option_hex="09" + old["load_option_hex"][2:] + "00",
+                   device_path=["VenHw(99e275e7-75a0-4b37-a2e6-c5385e6c00cb)", *old["device_path"]])
+        d["boot"]["efi"]["entries"].append(new)
+        return old, new
+
+    def test_an_entry_the_firmware_parked(self):
+        src, dst = pair("solus49")
+        old, _ = self.parked(dst)
+        self.same(src, dst, f"an entry of the source's that the firmware had parked, beside the same one in use: {old['description']}, ")
+        # Parked on both: the same, with no rule.
+        self.parked(src)
+        self.same(src, dst)
+
+    def test_a_parked_entry_that_is_a_difference(self):
+        def no_live(src, dst, old, new):
+            dst["boot"]["efi"]["entries"].remove(old)
+
+        def not_the_sources(src, dst, old, new):
+            old["description"] = new["description"] = "Another"
+
+        def another_path(src, dst, old, new):
+            new["device_path"][1] = new["device_path"][1].replace("/File(", "/File(\\EFI\\other")
+
+        def another_name(src, dst, old, new):
+            new["description"] = "Another"
+
+        def in_sight(src, dst, old, new):
+            new["hidden"] = False
+
+        def not_parked(src, dst, old, new):
+            del new["device_path"][0]
+
+        for change in (no_live, not_the_sources, another_path, another_name, in_sight, not_parked):
+            with self.subTest(change.__name__):
+                src, dst = pair("solus49")
+                change(src, dst, *self.parked(dst))
+                self.differs(src, dst, "boot.efi.entries")
+        # Only the source has it.
+        src, dst = pair("solus49")
+        self.parked(src)
+        self.differs(src, dst, "boot.efi.entries")
+
     STICK = (" Boot0007* UEFI: SanDisk, Partition 3 HD(3,GPT,0c0c0c0c-0000-4000-8000-0000000000aa,0x800,0x1000)/File(\\EFI\\BOOT\\BOOTX64.EFI)\n"
              "                    da0p3:/EFI/BOOT/BOOTX64.EFI (null)\n")
     OWN = (" Boot0008* FreeBSD HD(1,GPT,{},0x28,0x82000)/File(\\efi\\freebsd\\loader.efi)\n"
@@ -656,6 +701,119 @@ class Older(Compare):
         src["generated"] = "2026-12-30T00:00:00Z"
         self.differs(src, dst, "os.distrib_id")
 
+    def key_file_pair(self, slots=(6, 5)):
+        """A LUKS2 container with a passphrase's slot and the key file's (1), by
+        their kdf_time, as an old bko-holt dumped it and as load restored it:
+        slot 1 at slot 0's cost (nitrux-7.0.0-20261215-205248, x13, 2027-01-01)."""
+        src, dst = self.restored("debian13-hostile", "2026-12-15T20:52:49Z")
+        src.update(keyboard=dst["keyboard"], time=dst["time"])
+        src["storage"]["sys_tz_minuteswest"] = -60
+        made = []
+        for d, times in ((src, slots), (dst, (slots[0], slots[0]))):
+            for b in d["storage"]["btrfs"]:
+                b.setdefault("top_level", None)
+            c = next(p["content"] for p in disk(d)["partitions"] if p["name"] == "vda2")
+            uuid = c["uuid"]
+            c.clear()
+            c.update(type="crypto_LUKS", version="2", uuid=uuid, tokens=[], keyslots=[
+                {"id": str(i), "kdf": "argon2id", "kdf_hash": None, "kdf_time": t, "kdf_memory": 1048576, "kdf_cpus": 4, "kdf_iterations": None}
+                for i, t in enumerate(times)])
+            made.append(c)
+        made[1].update(format_id="a" * 16, crypttab_key_file={"key_file": "/keyfile1.bin", "slot": 1})
+        return src, dst, *made
+
+    COST = "the cost of a key file's LUKS key slot, "
+    SLOT = "storage.disks.0.partitions.1.content.keyslots."
+
+    def test_a_key_files_slot_at_anothers_cost(self):
+        src, dst, a, b = self.key_file_pair()
+        out = self.same(src, dst, self.COST, self.LACKS)
+        self.assertIn(": /dev/vda2 slot 1 kdf_time 5 -> 6\n", out)
+        # The slot that asks for the least memory is the one load takes, a token's never.
+        a["keyslots"].append(dict(a["keyslots"][0], id="2", kdf_memory=65536, kdf_time=9))
+        b["keyslots"].append(dict(a["keyslots"][2]))
+        self.differs(src, dst, self.SLOT + "1.kdf_time")
+        b["keyslots"][1].update(kdf_memory=65536, kdf_time=9)
+        self.assertIn("kdf_time 5 -> 9, kdf_memory 1048576 -> 65536", self.same(src, dst, self.COST, self.LACKS))
+        for c in (a, b):
+            c["tokens"] = [{"id": "0", "type": "systemd-tpm2", "keyslots": ["2"]}]
+        self.differs(src, dst, self.SLOT + "1.kdf_")
+
+    def test_a_key_slots_cost_is_else_a_difference(self):
+        def third(src, dst, a, b):
+            b["keyslots"][1]["kdf_time"] = 4                        # no slot's of the source: a benchmark's
+        def passphrase(src, dst, a, b):
+            b["keyslots"][1]["kdf_time"] = 5
+            b["keyslots"][0]["kdf_time"] = 5                        # not the key file's slot
+        def other_slot(src, dst, a, b):
+            b["crypttab_key_file"]["slot"] = 0
+        def other_file(src, dst, a, b):
+            b["crypttab_key_file"]["key_file"] = "/other.bin"
+        def opens_nothing(src, dst, a, b):
+            del b["crypttab_key_file"]
+        def pinned(src, dst, a, b):
+            for d in (src, dst):
+                d["storage"]["crypttab"][0]["options"] = ["luks", "key-slot=1"]
+        def newer(src, dst, a, b):
+            a["format_id"] = "b" * 16
+            src["generated"] = "2026-12-30T00:00:00Z"
+        for change in (third, passphrase, other_slot, other_file, opens_nothing, pinned, newer):
+            with self.subTest(change.__name__):
+                src, dst, a, b = self.key_file_pair()
+                change(src, dst, a, b)
+                out = self.run_tool(src, dst).stdout
+                self.assertNotIn("allowed: " + self.COST, out)
+                slot = 0 if change is passphrase else 1
+                self.assertIn(f"DIFF {self.SLOT}{slot}.kdf_time: ", out)
+        # Its record there, the source's bko-holt told load the slot.
+        src, dst, a, b = self.key_file_pair()
+        a["crypttab_key_file"] = dict(b["crypttab_key_file"])
+        self.differs(src, dst, self.SLOT + "1.kdf_time")
+
+    def test_initramfs_tools_conf_d(self):
+        """MODULES from initramfs.conf alone, until 2026-12-25 (the same run)."""
+        src, dst = self.restored("debian13-hostile", "2026-12-15T20:52:49Z")
+        src["storage"]["sys_tz_minuteswest"] = -60
+        rule = "initramfs-tools' settings, of which the source's older bko-holt read initramfs.conf alone: modules most -> dep"
+        dst["boot"]["initramfs"]["modules"] = "dep"
+        self.same(src, dst, rule, self.LACKS)
+        dst["boot"]["initramfs"]["generator"] = "dracut"
+        self.differs(src, dst, "boot.initramfs.generator")
+        dst["boot"]["initramfs"].update(generator="initramfs-tools", modules=None)
+        self.differs(src, dst, "boot.initramfs.modules")
+        # A source of a bko-holt that read conf.d too.
+        src, dst = pair("debian13-hostile")
+        src["generated"] = "2026-12-30T00:00:00Z"
+        dst["boot"]["initramfs"]["modules"] = "dep"
+        self.differs(src, dst, "boot.initramfs.modules")
+
+    def test_initramfs_tools_keymap(self):
+        """KEYMAP without the packages' conf-hooks.d, until 2026-12-23 (lib-deepin-x13, 2027-01-01)."""
+        rule = "the start-up prompt's keymap, for which the source's older bko-holt didn't read conf-hooks.d: why "
+        name = " (luks_crypt0)"
+        hook = "conf-hooks.d/cryptsetup KEYMAP=y"
+        none = hook + ", but console-setup isn't installed" + name
+
+        def two(why, **more):
+            src, dst = pair("deepin25")
+            self.assertEqual(src["keyboard"]["boot_prompt"]["why"], "initramfs.conf KEYMAP=n" + name)
+            dst["keyboard"]["boot_prompt"].update(why=why, **more)
+            return src, dst
+
+        self.same(*two(none), rule)
+        self.assertIn("; us_fallback true -> false\n", self.same(*two(hook + name, us_fallback=False), rule))
+        why, us, layout = (f"keyboard.boot_prompt.{k}" for k in ("why", "us_fallback", "xkb.layout"))
+        self.differs(*two(none, us_fallback=False), us)
+        self.differs(*two(hook + name, us_fallback=False, xkb={"layout": "de", "variant": None}), layout)
+        for other in (none.replace("crypt0", "crypt1"), "initramfs.conf KEYMAP=y" + name, none.replace("=y", "=n"), "conf.d/x KEYMAP=y" + name):
+            with self.subTest(other):
+                self.differs(*two(other), why)
+        self.differs(*two(none, builder="dracut"), why, "keyboard.boot_prompt.builder")
+        src, dst = two(none)
+        self.differs(dst, src, why)                     # the hook's file lost
+        src["generated"] = "2026-12-30T00:00:00Z"       # a bko-holt that read it
+        self.differs(src, dst, why)
+
     def test_what_a_disk_holds_itself(self):
         """A FAT on the disk itself, an MBR with nothing but its code: a dump of
         2026-12-23 has neither's field, and is told by tool.features."""
@@ -726,6 +884,99 @@ class Older(Compare):
             self.assertGreaterEqual(len(keys), 12)
             self.assertEqual([k for k in keys if k not in had and not any(x.fullmatch(at + k) for x in added)], [],
                              "bs1-layout's ADDED has no entry for it")
+
+
+class ZfsBootMenu(Compare):
+    """void-20261119-133257 (a100, 2027-01-01): an old run of an encrypted ZFS
+    root with two boot environments, whose passphrase was typed this time."""
+
+    MARK = "BackShot1's own mark of how ZFSBootMenu unlocked: "
+    EMPTY = "a boot environment that the backup has no files of: "
+    QUOTAS = "the dump's warning of quotas it couldn't read"
+
+    def setUp(self):
+        super().setUp()
+        self.manifest("etc", "run", "run/bko-be.txt")
+
+    def manifest(self, *paths):
+        (self.t / "baseline").mkdir(exist_ok=True)
+        (self.t / "baseline/manifest.tsv").write_text("".join(f"{p}\t0o40755\t0\t0\t5\t1\t-\t-\n" for p in paths))
+
+    def other(self, d):
+        """The boot environment that isn't booted."""
+        x, = [b for b in d["boot"]["zfsbootmenu"]["bes"] if not b["mounted"]]
+        return x
+
+    def test_the_mark(self):
+        def marked(*marks):
+            both = pair("void-zbm-enc")
+            for d, m in zip(both, marks):
+                c = d["boot"]["cmdline"]
+                c["raw"] += f" bs1.zbm={m}"
+                c["words"] = [*(w.strip() for w in c["words"]), f"bs1.zbm={m}\n"]
+            return both
+        out = self.same(*marked("zroot:drive", "zroot:typed"), self.MARK)
+        self.assertIn("bs1.zbm=zroot:drive (source); bs1.zbm=zroot:typed (restored)", out)
+        self.same(*marked("zroot:typed", "zroot:typed"))
+        self.differs(*marked("zroot:drive", "tank:typed"), "boot.cmdline.")
+        src, dst = marked("zroot:drive", "zroot:typed")
+        for k, v in (("raw", dst["boot"]["cmdline"]["raw"] + " x"), ("words", [*dst["boot"]["cmdline"]["words"], "x"])):
+            dst["boot"]["cmdline"][k] = v
+        self.differs(src, dst, "boot.cmdline.")
+
+    def emptied(self):
+        src, dst = pair("void-zbm-enc")
+        self.assertTrue(self.other(src)["kernels"])
+        self.other(dst).update(kernels=[], initramfs=[])
+        return src, dst
+
+    def test_a_boot_environment_not_in_the_backup(self):
+        src, dst = self.emptied()
+        name = self.other(src)["name"]
+        self.assertIn(f"zroot/ROOT/{name} (empty on the restored system)", self.same(src, dst, self.EMPTY))
+
+    def test_one_that_is_in_the_backup(self):
+        """A loss, whatever else: a file of it in the manifest, no manifest or a
+        cut one, one of its kernels there, the booted one's gone."""
+        kernels = "boot.zfsbootmenu.bes."
+        src, dst = self.emptied()
+        self.manifest("etc", "run/bko-be/" + self.other(src)["name"] + "/etc")
+        self.differs(src, dst, kernels)
+        self.manifest()
+        self.differs(src, dst, kernels)
+        (self.t / "baseline/manifest.tsv").unlink()
+        self.differs(src, dst, kernels)
+        self.manifest("etc")
+        self.other(dst)["initramfs"] = self.other(src)["initramfs"]
+        self.differs(src, dst, kernels)
+        src, dst = self.emptied()
+        self.other(dst)["read"] = False
+        self.differs(src, dst, kernels)
+        src, dst = pair("void-zbm-enc")
+        for b in dst["boot"]["zfsbootmenu"]["bes"]:
+            if b["mounted"]:
+                b.update(kernels=[], initramfs=[])
+        self.differs(src, dst, kernels)
+
+    def warned(self, names, day="2026-11-19"):
+        """The restored system's dump with the warning, in the words of holt's own."""
+        code = (REPO / "holt/src/report/zfs_rules.rs").read_text()
+        said = re.sub(r"\\\n\s*", "", one(r'(?s)"(ZFS: the dump couldn\'t check these for \{what\}, as \{reason\}: \{\}\. .*?)"', code, "the warning"))
+        why = one(r'^const FAILED: &str = "(.*)";', code, "its reason")
+        src, dst = pair("void-zbm-enc")
+        src["generated"] = f"{day}T13:32:58Z"
+        said = said.replace("{what}", "quotas for users, groups and projects").replace("{reason}", why).replace("{}", names)
+        dst["warnings"] = [*dst["warnings"], said]
+        return src, dst
+
+    def test_quotas_nobody_could_read(self):
+        src, _ = pair("void-zbm-enc")
+        sets = src["storage"]["zfs"]["tools"]["datasets"]
+        off, on = ([x["name"] for x in sets if x["mounted"] == m] for m in ("no", "yes"))
+        self.assertIn(f"{', '.join(off)} (NOTE: ", self.same(*self.warned(", ".join(off)), self.QUOTAS))
+        self.differs(*self.warned(", ".join([*off, on[0]])), "warnings.")       # one that is mounted
+        self.differs(*self.warned(", ".join(off) + " and 2 more"), "warnings.")
+        self.differs(*self.warned(", ".join(off), day="2026-12-29"), "warnings.")   # the source's would have said it
 
 
 class Rest(Compare):
@@ -1016,6 +1267,7 @@ class Step(Compare):
         script = "\n".join((
             "set -uo pipefail", f"LAYOUT={switch}", f"HERE={here} RUN={self.t} ATTEMPT={a} LOG={a}/verify.log fails=0",
             one(r"^say\(\) .*$", (BS1 / "bs1-common").read_text(), "say"), re.search(r"(?ms)^check\(\) .*?^\}$", v)[0],
+            "na=0", one(r"^not_applicable\(\) .*$", v, "not_applicable"),
             "fstype_at() { sed -n \"s,^$1=,,p\" $ATTEMPT/reformat; }", opts, '[[ -z $fit ]] || layout_args+=(--fit-pct "$fit")', body,
             'echo "fails: $fails"; echo "last: $layout_out"'))
         r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -1040,6 +1292,19 @@ class Step(Compare):
         self.assertEqual(fails, 0)
         out, fails = self.step(self.drive(), *pair("solus49"))
         self.assertEqual((out.splitlines()[0], fails), (f"  ok    {self.WHAT}no differences", 0))
+
+    def test_what_the_backup_lacks_is_not_checked(self):
+        """A boot environment that came back empty, as the backup has none of it: n/a, in the RESULT's count."""
+        src, dst = pair("void-zbm-enc")
+        for b in dst["boot"]["zfsbootmenu"]["bes"]:
+            if not b["mounted"]:
+                b.update(kernels=[], initramfs=[])
+        (self.t / "baseline").mkdir()
+        (self.t / "baseline/manifest.tsv").write_text("etc\t-\n")
+        out, fails = self.step(self.drive(), src, dst)
+        self.assertRegex(out, r"(?m)^  n/a   the files of every boot environment: the backup has none of zroot/ROOT/\S+ \(empty")
+        self.assertIn(f"  ok    {self.WHAT}no differences", out)
+        self.assertEqual(fails, 0)
 
     def changed(self):
         src, dst = pair("solus49")
@@ -1104,7 +1369,8 @@ class Step(Compare):
         echo = "import os, sys; print('allowed:', os.environ['TMPDIR'], *sys.argv[1:]); print('differences: 0')"
         files = f"{self.t}/layout.json {self.t}/attempt/after.json"
         for reformat, plan, opts in ((None, None, ""), ("/=xfs\n/home=ext4\n", None, "--reformat /=xfs --reformat /home=ext4 "),
-                                     (None, "#   nvme0n1 -> /dev/vdb: fitted with --fit-largest 75%: 64 GiB\n", "--fit-pct 75 ")):
+                                     (None, "#   nvme0n1 -> /dev/vdb: fitted with --fit-largest 75%: 64 GiB\n",
+                                      f"--plan {self.t}/attempt/plan.txt --fit-pct 75 ")):
             with self.subTest(opts):
                 out, _ = self.step(self.drive(layout=echo), {}, {}, reformat=reformat, plan=plan)
                 self.assertIn(f"        allowed: {self.t}/attempt {opts}{files}\n", out)

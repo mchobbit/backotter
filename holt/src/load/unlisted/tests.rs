@@ -819,12 +819,10 @@ fn a_snapshot_by_hand_stays_a_shared_snapshot() {
     let r = text(b.stage(Stage::Restore));
     assert!(r.contains("!/mnt/snap/**\n"), "{r}");
     let snapshot = "# @rootfs/.snapshots/1/snapshot: a snapshot of @rootfs (ID ";
-    assert!(
-        text(old.stage(Stage::Restore)).contains(snapshot),
-        "{}",
-        text(old.stage(Stage::Restore))
-    );
-    assert!(r.contains(snapshot), "{r}");
+    for b in [&old, &b] {
+        let late = text(b.stage(Stage::Snapshots));
+        assert!(late.contains(snapshot), "{late}");
+    }
     assert!(
         b.notes.iter().any(|n| n.starts_with(
             "the btrfs on dm-1 was mounted at /.snapshots/1/snapshot and at /mnt/snap when backed up"

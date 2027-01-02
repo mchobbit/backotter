@@ -19,10 +19,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     # A run past the root check erases a disk.
@@ -906,12 +910,13 @@ class RehearsalBs1(unittest.TestCase):
         # What docs/design/q4os.md says BackShot1 does with this install:
         # initramfs-tools makes it a family D candidate, crypttab's key file
         # makes both volumes own, and GRUB opening /boot from LUKS makes it
-        # attended (lk_grub_luks); the cycle refuses an attended run.
+        # attended (lk_grub_luks); the cycle refuses an attended run
+        # that no Pi can type for.
         luks = (BS1 / "bs1-luks").read_text()
         self.assertRegex(luks, r"initramfs-tools\) family=D")
         self.assertIn('unhandled=("$(grub_luks_reason "$g")" ${unhandled[@]+"${unhandled[@]}"})', luks)
         self.assertIn("GRUB asks for the passphrase of", (BS1 / "bs1-common").read_text())
-        self.assertRegex((BS1 / "backshot1").read_text(), r"attended\) die .*restore it by hand")
+        shtools.attended_cycle(self, BS1 / "backshot1")
 
     def test_vm_typed_wraps_qemu_in_console_boot(self):
         with tempfile.TemporaryDirectory() as t:

@@ -44,7 +44,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # older than this can't be one of its runs.
 MIN_VERSION = (0, 2, 6)
 SCHEMA = 1
-STAGES = ("partition", "assemble", "format", "mount", "restore", "boot", "close", "open")
+STAGES = ("partition", "assemble", "format", "mount", "restore", "boot", "snapshots", "close", "open")
 ERROR_CODES = ("bad_args", "no_commit", "layout_unreadable", "layout_not_json", "layout_refused",
                "arch_mismatch", "schema_unknown", "json_not_here", "out_unsafe",
                # stick --copy's refusals (exit 1; holt-json.md, open question 8)
@@ -290,16 +290,19 @@ PLAN = header(
     text=STR)
 
 # btrfs snapshots that aren't restored, or not completely: the path in the btrfs
-# (null: something of all of them), what kind of lack it is, its place in the
+# (null: something of all of them), what kind of lack it is (not-made-yet: the
+# snapshots stage, after boot, makes it), its place in the
 # restored tree if its files aren't there, the files beside it that went with it,
 # the name of what could be restored of it, where that tree shows that, and why.
-MISSING = List(Obj({"path": S_, "state": Enum("incomplete", "inexact", "not-in-backup"), "at": S_, "gone": List(STR),
+MISSING = List(Obj({"path": S_, "state": Enum("incomplete", "inexact", "not-in-backup", "not-made-yet"), "at": S_, "gone": List(STR),
                     "kept_as": S_, "kept_at": S_, "text": STR}))
 STATUS = header(
     "bko-holt-status",
     exit=INT, target=STR,
     stages=List(Obj({"name": Enum(*STAGES), "state": Enum(*STATES), "why": STR})),
     next=Or(Enum(*STAGES), NULL), all_done=BOOL,
+    # The system there may be complete and in use, and load can't tell: why.
+    doubt=Opt(STR),
     # snapshot: the one this session's copy there is of (older recordings
     # have none).
     marks=Obj({"partitioned": List(STR), "restore_started": BOOL, "restore_complete": BOOL, "boot": BOOL,
@@ -309,10 +312,13 @@ STATUS = header(
     temporary_keys=List(Obj({"name": STR, "kept": BOOL})),
     # stages: what Go on runs, each --only STAGE --commit (RT10o; a
     # bko-holt before it leaves it out).
-    resume=Obj({"go_on": BOOL, "why": List(STR), "stages": Opt(List(Enum(*STAGES)))}),
+    resume=Obj({"go_on": BOOL, "why": List(STR), "stages": Opt(List(Enum(*STAGES))), "ask_again": Opt(BOOL)}),
     # The btrfs snapshots this session's restore couldn't make; left out when
     # there are none.
     snapshots_missing=Opt(MISSING),
+    # Load's own files in the restored tree, until its close stage; left out
+    # when there are none.
+    own_files=Opt(List(STR)),
     open=Obj({"containers": List(Obj({"source": STR, "node": STR})), "pools": List(STR), "mounted": List(STR)}),
     problems=List(CODED),
     bystanders=Opt(List(Obj({"disk": STR, "flag": Enum("--only-disk", "--exclude-disk"), "about": STR}))))
@@ -464,9 +470,9 @@ EVENTS = {
     "progress": Obj({"stage": STR, "n": INT, "part": INT, "parts": INT, "bytes": I_, "total_bytes": I_, "secs": NUM,
                      "errors": INT}),
     "warning": Obj({"stage": STR, "n": INT, "source": Enum("archiver", "cmd"), "text": STR, "item": S_}),
-    # A btrfs snapshot that isn't live: the restore stage goes on without it.
-    "snapshot_failed": Obj({"stage": Const("restore"), "n": INT, "path": S_, "at": S_, "cause": STR, "kept_as": S_, "text": STR}),
-    "snapshot_skipped": Obj({"stage": Const("restore"), "n": INT, "path": S_, "at": S_, "cause": STR, "kept_as": S_, "text": STR}),
+    # A btrfs snapshot that isn't live: the stage that makes it goes on without it.
+    "snapshot_failed": Obj({"stage": Enum("restore", "snapshots"), "n": INT, "path": S_, "at": S_, "cause": STR, "kept_as": S_, "text": STR}),
+    "snapshot_skipped": Obj({"stage": Enum("restore", "snapshots"), "n": INT, "path": S_, "at": S_, "cause": STR, "kept_as": S_, "text": STR}),
     "silent": Obj({"stage": STR, "n": INT, "secs": INT}),
     "cmd_done": Obj({"stage": STR, "n": INT, "status": I_, "signal": I_, "secs": NUM}),
     "stage_done": Obj({"stage": STR, "secs": NUM, "checked": BOOL,
@@ -474,8 +480,9 @@ EVENTS = {
                        "would_restore": Opt(Obj({"files": I_, "dirs": I_, "bytes": I_, "size": S_, "ran": INT, "not_run": INT}))}),
     "stopping": Obj({"signal": STR}),
     # open question 25: the boot stage's key steps are done and bko-holt's
-    # keys wiped; right after that wipe's cmd_done, its n.
-    "keys_done": Obj({"stage": Const("boot"), "n": INT}),
+    # keys wiped; right after that wipe's cmd_done, its n.  (Or the snapshots
+    # stage's, run without boot: n is the last command's that ended.)
+    "keys_done": Obj({"stage": Enum("boot", "snapshots"), "n": INT}),
     "failed": Obj({"stage": S_, "n": I_, "code": Enum(*FAILURE_CODES), "program": S_, "argv": Or(NULL, List(STR)),
                    "status": I_, "signal": I_, "text": STR, "tail": List(STR), "log": S_,
                    # with snapshots_failed, and only then.
@@ -624,6 +631,7 @@ def check_stream(lines, where):
     problems = False
     commit = None       # start's
     done_n = None       # the n of the last cmd_done, while nothing came after it
+    ended_n = None      # the same, whatever came after it
     keys_done = False
     last_code = None    # the last failed's
     restart = False     # a restart_needed came: only end, exit 6, may follow it
@@ -660,9 +668,12 @@ def check_stream(lines, where):
             continue
         st = e.get("stage")
         after_done, done_n = done_n, (e["n"] if name == "cmd_done" else None)
+        if name in ("stage", "cmd_done"):
+            ended_n = done_n
         if name == "keys_done":
-            if open_stage != "boot" or after_done != e["n"]:
-                errs.append("%s: keys_done for command %s, not right after the cmd_done of a command of the boot stage going (%s)" % (at, e["n"], after_done))
+            # (A snapshot that is skipped, in between, has no command.)
+            if open_stage != st or (ended_n if st == "snapshots" else after_done) != e["n"]:
+                errs.append("%s: keys_done for command %s of %s, not right after the cmd_done of a command of that stage going (%s)" % (at, e["n"], st, after_done))
             if keys_done:
                 errs.append("%s: a second keys_done" % at)
             if commit is False:

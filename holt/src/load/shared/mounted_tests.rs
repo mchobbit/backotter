@@ -95,6 +95,13 @@ fn repo_plan(v: &Value) -> Built {
     plan(v, &["--repo", "/r"])
 }
 
+/// The steps that make the snapshots, and the restore's others: that stage's, then the
+/// snapshots stage's.
+pub(crate) fn steps(b: &Built) -> &'static [Cmd] {
+    let all = [Stage::Restore, Stage::Snapshots].map(|s| b.stage(s));
+    Box::leak(all.concat().into_boxed_slice())
+}
+
 fn text(cmds: &[Cmd]) -> String {
     cmds.iter().map(Cmd::shell).collect()
 }
@@ -114,11 +121,12 @@ fn a_live_one_is_read_back() {
     );
     let b = repo_plan(&v);
     let is_read_back = |sv: &str| {
-        let c = &b.stage(Stage::Restore)[filled_at(&b, sv)];
+        let c = &steps(&b)[filled_at(&b, sv)];
         assert!(c.argv.iter().any(|a| a == "--clone-from"));
         c.argv.iter().any(|a| a == "--read-back")
     };
-    assert!(is_read_back("@work") && !is_read_back("@s/1"));
+    // (The other one is made after boot: a file it clones may have been changed since.)
+    assert!(is_read_back("@work") && is_read_back("@s/1"));
 }
 
 /// For who runs the steps by hand from the plan's text: what to do where one fails.
@@ -133,7 +141,7 @@ fn the_text_says_how_to_go_on() {
     );
     assert!(c.shell().contains(&said), "{}", c.shell());
     assert_eq!(
-        text(b.stage(Stage::Restore))
+        text(steps(&b))
             .matches(" btrfs-snapshot aside ")
             .count(),
         1
@@ -147,10 +155,12 @@ fn a_step_is_sure_of_its_place() {
     let (plan, b) = (repo_plan(&by_hand()), Bench::new("sure"));
     b.write("next", "257");
     b.subvolume("@home");
-    let steps: Vec<&Cmd> = { plan.stage(Stage::Restore).iter() }
+    let steps: Vec<&Cmd> = { steps(&plan).iter() }
         .filter(|c| c.argv.get(1).is_some_and(|a| a == snapshots::VERB))
+        .filter(|c| ["make", "fill", "place"].contains(&&*c.argv[2]))
         .collect();
     assert_eq!(steps.len(), 3);
+    assert_eq!(b.run(step(&plan, " list-begin ")).0, Some(0));
     b.write("other-fs", "");
     for c in steps.iter().chain([&undo(steps[0])]) {
         let (code, out) = b.run(c);
@@ -192,8 +202,8 @@ fn a_step_is_sure_of_its_place() {
     assert!(b.id(PART).is_some());
 }
 
-/// Without room no IDs are taken up for an empty subvolume, unless something goes by
-/// its own.
+/// Where there was no room for a snapshot, no IDs are taken up for an empty subvolume,
+/// unless something goes by its own.
 #[test]
 fn without_room_no_ids_are_taken_up() {
     let b = Bench::new("no-ids");
@@ -265,6 +275,20 @@ pub(crate) fn two_snapshots() -> Value {
     )
 }
 
+/// `chain` in an older dump, without figures, of a btrfs that had more in use than fits
+/// here beside what stays free.
+pub(crate) fn short_chain() -> Value {
+    short(chain())
+}
+
+fn short(mut v: Value) -> Value {
+    let at = ["storage", "disks", "0", "partitions", "2", "content"];
+    let c = v.at_mut(&at).unwrap();
+    // (Its partition has 14.2 GB, and a tenth stays free.)
+    c.put("bytes_used", 14_000_000_000u64);
+    v
+}
+
 /// Three read-only snapshots of @home, each of the one before it, seen only
 /// through the top level's mount.
 pub(crate) fn chain() -> Value {
@@ -282,22 +306,22 @@ pub(crate) fn chain() -> Value {
 
 /// B's restore stage from the first step that has WHAT on.
 fn from<'a>(b: &'a Built, what: &str) -> &'a [Cmd] {
-    let r = b.stage(Stage::Restore);
+    let r = steps(&b);
     let at = r.iter().position(|c| c.shell().contains(what));
     &r[at.unwrap_or_else(|| panic!("no {what} in\n{}", text(r)))..]
 }
 
 /// Which step of B's restore stage has WHAT, and that only one has.
 fn at(b: &Built, what: &str) -> usize {
-    let r = b.stage(Stage::Restore).iter().enumerate();
+    let r = steps(&b).iter().enumerate();
     let mut its = r.filter(|(_, c)| c.shell().contains(what)).map(|(i, _)| i);
     let first = its.next();
     assert_eq!(its.next(), None, "{what} twice");
-    first.unwrap_or_else(|| panic!("no {what} in\n{}", text(b.stage(Stage::Restore))))
+    first.unwrap_or_else(|| panic!("no {what} in\n{}", text(steps(&b))))
 }
 
 fn globs(b: &Built) -> Vec<String> {
-    let file = b.stage(Stage::Restore).iter();
+    let file = steps(&b).iter();
     let mut file = file.filter(|c| {
         c.write
             .as_deref()
@@ -318,7 +342,7 @@ fn note<'a>(b: &'a Built, what: &str) -> &'a str {
 /// What the step that fills SUB restores it from, and what it may clone from:
 /// `PATH=SUBVOLUME`.
 fn fill<'a>(b: &'a Built, sub: &str) -> (&'a str, String) {
-    let a = &b.stage(Stage::Restore)[filled_at(b, sub)].argv;
+    let a = &steps(&b)[filled_at(b, sub)].argv;
     assert_eq!(a[3], TOP);
     let of = |flag: &str| &*a[a.iter().position(|x| x == flag).unwrap() + 1];
     (
@@ -366,7 +390,7 @@ fn a_timeshift_snapshot_of_fstabs() {
     );
     let its = ("latest:/mnt/old", "/=@rootfs".to_string());
     assert_eq!(fill(&b, TS), its);
-    assert!(text(b.stage(Stage::Restore)).contains("no restore --exact"));
+    assert!(text(steps(&b)).contains("no restore --exact"));
     assert!(!b.notes.iter().any(|n| n.contains(TS)), "{:?}", b.notes);
     assert_eq!(b.mounted_later, ["/mnt/bko-target/mnt/old"]);
     assert!(
@@ -375,8 +399,8 @@ fn a_timeshift_snapshot_of_fstabs() {
     );
 }
 
-/// (b) Read-only, by hand, from @home: read-only again, once it is filled and
-/// before it is mounted, and the boot stage has nothing to do for it.
+/// (b) Read-only, by hand, from @home: read-only again, once it is filled, and the boot
+/// stage has nothing to do for it.
 #[test]
 fn a_read_only_snapshot_by_hand() {
     let b = repo_plan(&by_hand());
@@ -385,9 +409,10 @@ fn a_read_only_snapshot_by_hand() {
         at(&b, &made("@home_old", "@home")),
         filled_at(&b, "@home_old"),
         at(&b, &ro),
-        at(&b, "sh /mnt/bko-target/mnt/old --run mount"),
     ];
     assert!(order.is_sorted(), "{order:?}");
+    // (The mount stage mounts it, if an earlier run made it.)
+    assert!(!text(steps(&b)).contains(" --run mount"));
     assert!(!text(b.stage(Stage::Boot)).contains("@home_old"));
     assert_eq!(fill(&b, "@home_old").1, "/home=@home");
     // An earlier attempt's is writable for the stage.
@@ -429,7 +454,7 @@ fn the_live_one_may_be_made_from_the_snapshot() {
     let root = &mut arr(&mut v, &["storage", "btrfs", "0", "subvolumes"])[0];
     root.put("parent_uuid", "u258");
     let b = repo_plan(&v);
-    assert!(!text(&[b.stage(Stage::Format), b.stage(Stage::Restore)].concat()).contains(gone));
+    assert!(!text(&[b.stage(Stage::Format), steps(&b)].concat()).contains(gone));
     at(&b, &made(TS, "@rootfs"));
     // The root is live, read-only or not.
     let mut v = timeshift();
@@ -481,7 +506,7 @@ fn an_id_that_cant_be_kept() {
         );
         let m = text(b.stage(Stage::Mount));
         assert!(m.contains(" /dev/vdb3 /mnt/bko-target/mnt/old\n") && !m.contains("not made yet"));
-        let r = text(b.stage(Stage::Restore));
+        let r = text(steps(&b));
         assert!(
             !r.contains("btrfs subvolume snapshot") && r.contains("no restore --exact"),
             "{r}"
@@ -513,27 +538,27 @@ fn an_id_that_cant_be_kept() {
     // (Format has quotas on then, as nothing takes an ID after it.)
     let b = repo_plan(&v);
     assert!(text(b.stage(Stage::Format)).contains("btrfs quota enable"));
-    assert!(!text(b.stage(Stage::Restore)).contains("btrfs quota enable"));
+    assert!(!text(steps(&b)).contains("btrfs quota enable"));
     let mut v = with(&by_path);
     arr(&mut v, &["storage", "fstab"]).retain(|l| l.get_str("file") != Some("/mnt/old"));
     filled(&v, "no line of fstab");
     // Read-only: boot makes it so, and a restore again takes that back first.
     arr(&mut v, &["storage", "btrfs", "0", "subvolumes"])[2].put("readonly", true);
     let b = repo_plan(&v);
-    let r = b.stage(Stage::Restore).iter().position(|c| {
+    let r = steps(&b).iter().position(|c| {
         let t = c.shell();
         t.contains(&format!("for d in {TOP}/{TS};")) && t.contains("ro false")
     });
     assert!(
         r.is_some_and(|r| r < at(&b, " latest /mnt/bko-target")),
         "{}",
-        text(b.stage(Stage::Restore))
+        text(steps(&b))
     );
     let boot = text(b.stage(Stage::Boot));
-    assert!(
-        boot.contains(&format!("btrfs property set -ts {TOP}/{TS} ro true")),
-        "{boot}"
-    );
+    let ro = format!("btrfs property set -ts {TOP}/{TS} ro true");
+    let late = b.stage(Stage::Snapshots).iter().any(|c| c.shell().contains(&ro));
+    assert!(boot.contains(&ro) != late, "{boot}");
+    assert_eq!(late, steps(&b)[filled_at(&b, TS)].is_late());
 }
 
 /// A line that goes by the ID, which is kept: made as a snapshot.
@@ -682,8 +707,7 @@ fn where_the_files_beside_it_are() {
     let of = |at: &[(&str, &str)], lines: &[(&str, &str)]| {
         let v = layout(&[(257, TS, 256, true)], at, lines);
         let b = repo_plan(&v);
-        let late = b
-            .stage(Stage::Restore)
+        let late = steps(&b)
             .iter()
             .filter_map(|c| c.late.clone());
         let makes = { late }.find(|l| l.kind == Kind::Makes).unwrap();
@@ -701,7 +725,7 @@ fn where_the_files_beside_it_are() {
 }
 
 /// A quota step is the snapshot's whose group it is, or whose nested subvolume's;
-/// a live subvolume's is the live system's.
+/// a live subvolume's has no name, and comes as late, as quotas go on after all of them.
 #[test]
 fn whose_quota_it_is() {
     let mut v = layout(
@@ -718,13 +742,14 @@ fn whose_quota_it_is() {
     let groups = r#"[{"qgroupid": "0/257", "max_referenced": 7}, {"qgroupid": "0/258", "max_referenced": 8}, {"qgroupid": "0/259", "max_referenced": 9}]"#;
     fs.put("qgroups", parse(groups).unwrap());
     let b = repo_plan(&v);
-    let limits = b.stage(Stage::Restore).iter();
+    let limits = steps(&b).iter();
     let limits = limits.filter(|c| c.shell().contains("qgroup limit"));
-    let whose = |c: &Cmd| c.late.as_ref().map(|l| (l.kind, l.name.clone().unwrap()));
-    let its = Some((Kind::Quota, "@/.snapshots/1/snapshot".to_string()));
+    let whose = |c: &Cmd| c.late.as_ref().map(|l| (l.kind, l.name.clone()));
+    let of = |name: Option<&str>| Some((Kind::Quota, name.map(String::from)));
+    let its = of(Some("@/.snapshots/1/snapshot"));
     assert_eq!(
         limits.map(whose).collect::<Vec<_>>(),
-        [None, its.clone(), its]
+        [of(None), its.clone(), its]
     );
 }
 
@@ -742,7 +767,7 @@ fn copy_has_format_make_it() {
     );
     assert!(text(b.stage(Stage::Mount)).contains(" /dev/vdb3 /mnt/bko-target/mnt/old\n"));
     assert!(globs(&b).is_empty() && b.mounted_later.is_empty());
-    assert!(!text(b.stage(Stage::Restore)).contains("--exact"));
+    assert!(!text(steps(&b)).contains("--exact"));
 }
 
 /// Without --repo somebody else restores: the note names it, as any shared
@@ -794,13 +819,13 @@ fn what_is_mounted_as_a_part_is_live() {
     };
     let b = repo_plan(&by("/srv/www", Some(""), true));
     assert!(note(&b, "@b (at /srv/www)").contains("maybe as a working part"));
-    let r = b.stage(Stage::Restore);
+    let r = steps(&b);
     let (www, a) = (filled_at(&b, "@b"), filled_at(&b, "@a"));
     assert!(www < a, "it is filled in place, so before what is made");
     assert!(!r[www].is_late() && r[a].is_late());
     // By a unit, which the dump doesn't show.
     let b = repo_plan(&by("/srv/www", None, true));
-    assert!(!b.stage(Stage::Restore)[filled_at(&b, "@b")].is_late());
+    assert!(!steps(&b)[filled_at(&b, "@b")].is_late());
     for (place, opts) in [
         ("/media/b", Some(",nofail")),
         ("/mnt/b", None),
@@ -809,18 +834,18 @@ fn what_is_mounted_as_a_part_is_live() {
     ] {
         let b = repo_plan(&by(place, opts, true));
         assert!(
-            b.stage(Stage::Restore)[filled_at(&b, "@b")].is_late(),
+            steps(&b)[filled_at(&b, "@b")].is_late(),
             "{place}{opts:?}"
         );
         assert_eq!(b.mounted_later.len(), 2, "{place}{opts:?}");
     }
     // Where people look at an old state it is live too, if fstab needs it (the user,
-    // 2026-12-26); but still a snapshot, in its turn.
+    // 2026-12-26); but still a snapshot, made before those that aren't live.
     for place in ["/media/b", "/mnt/b", "/run/b"] {
         let b = repo_plan(&by(place, Some(""), true));
-        let r = b.stage(Stage::Restore);
+        let r = steps(&b);
         let (its, a) = (filled_at(&b, "@b"), filled_at(&b, "@a"));
-        assert!(a < its && !r[its].is_late() && r[a].is_late(), "{place}");
+        assert!(its < a && !r[its].is_late() && r[a].is_late(), "{place}");
         assert_eq!(b.mounted_later.len(), 2, "{place}");
         at(&b, &made("@b", "@home"));
     }
@@ -832,7 +857,7 @@ fn what_is_mounted_as_a_part_is_live() {
             &[("/srv/old", &format!("subvol={TS}{opts}"))],
         );
         let b = repo_plan(&v);
-        let late = !b.stage(Stage::Restore)[filled_at(&b, TS)].is_late();
+        let late = !steps(&b)[filled_at(&b, TS)].is_late();
         assert_eq!((late, b.mounted_later.is_empty()), (is_live, is_live));
     }
 }
@@ -858,7 +883,7 @@ fn an_id_that_cant_be_given_is_said() {
         v.at_mut(&["boot"]).unwrap().put("extra", entry);
         repo_plan(&v)
     };
-    let is_asked = |b: &Built| text(b.stage(Stage::Restore)).contains(" btrfs-snapshot id ");
+    let is_asked = |b: &Built| text(steps(&b)).contains(" btrfs-snapshot id ");
     let said = |b: &Built, what: &str| {
         let text = format!("{what} goes by the ID 258 of @s/b, which that can't have here");
         b.notes
@@ -873,6 +898,7 @@ fn an_id_that_cant_be_given_is_said() {
     let two = [
         ("/mnt/b", "nofail,subvolid=258"),
         ("/mnt/c", "subvolid=258"),
+        ("/mnt/a", "subvol=@s/a"),
     ];
     let b = plan_with(&two, "");
     assert!(said(&b, "fstab's line for /mnt/c"), "{:?}", b.notes);
@@ -882,6 +908,15 @@ fn an_id_that_cant_be_given_is_said() {
     );
     let b = plan_with(&[], entry);
     assert!(said(&b, "a boot entry"), "{:?}", b.notes);
+    // One that isn't live loses its ID to a newer one that is, which is made first.
+    let lines = [
+        ("/home", "subvol=@home"),
+        ("/mnt/a", "subvol=@s/a"),
+        ("/mnt/b", "nofail,subvolid=258"),
+    ];
+    let v = layout(&subs, &[("/home", "@home"), ("/mnt/top", "")], &lines);
+    let b = repo_plan(&v);
+    assert!(said(&b, "fstab's line for /mnt/b"), "{:?}", b.notes);
     for other in ["", "rootflags=subvolid=2580", "rootflags=subvolid=25"] {
         assert!(!said(&plan_with(&[], other), "a boot entry"));
     }
@@ -903,7 +938,7 @@ fn a_bind_mount_needs_its_snapshot() {
         );
         arr(&mut v, &["storage", "fstab"]).push(parse(&l).unwrap());
         let b = repo_plan(&v);
-        let c = &b.stage(Stage::Restore)[filled_at(&b, slot)];
+        let c = &steps(&b)[filled_at(&b, slot)];
         let line = c.late.as_ref().and_then(|l| l.line.clone());
         assert_eq!(line.is_some(), !c.is_late());
         c.is_late()
@@ -914,12 +949,13 @@ fn a_bind_mount_needs_its_snapshot() {
     assert!(is_late("/home/x", "bind") && is_late("/.snapshots/1", "bind"));
 }
 
-/// The snapshots in the order they are filled: the source's, whatever is live, but
-/// first those that keep their places, as others may be made from them.
+/// The snapshots in the order they are filled: the live system's, then the others, each
+/// in the source's order, but first those that keep their places, as others may be made
+/// from them.
 #[test]
 fn in_which_order_they_are_made() {
     let order = |b: &Built| -> Vec<String> {
-        let all = b.stage(Stage::Restore).iter();
+        let all = steps(&b).iter();
         let all = all.filter(|c| c.argv.get(2).is_some_and(|v| v == "fill"));
         all.map(|c| c.argv[4].clone()).collect()
     };
@@ -949,12 +985,52 @@ fn in_which_order_they_are_made() {
     );
     default(&mut v, 264);
     let b = repo_plan(&v);
-    assert_eq!(order(&b), ["@old", "@s/9"], "{:?}", b.notes);
+    assert_eq!(order(&b), ["@s/9", "@old"], "{:?}", b.notes);
     let mut v = chain();
     default(&mut v, 260);
     let b = repo_plan(&v);
-    assert_eq!(order(&b), ["@s/1", "@s/2", "@s/3"]);
-    // A live copy of one that keeps its place shares with it.
+    assert_eq!(order(&b), ["@s/3", "@s/1", "@s/2"]);
+    // (Not from @s/2, which it is a copy of, as that isn't there yet; so the other way
+    // round.)
+    at(&b, &made("@s/3", "@home"));
+    at(&b, &made("@s/2", "@s/3"));
+    // Where not all may fit, the newest first.
+    let b = repo_plan(&short_chain());
+    assert_eq!(order(&b), ["@s/3", "@s/2", "@s/1"]);
+    for (sub, base) in [("@s/3", "@home"), ("@s/2", "@s/3"), ("@s/1", "@s/2")] {
+        at(&b, &made(sub, base));
+    }
+    // What something goes by the ID of keeps that then, and the live ones with it.
+    for (line, is_mounted) in [("nofail", true), ("noauto", false)] {
+        let mut at = vec![("/home", "@home"), ("/mnt/top", "")];
+        at.extend(is_mounted.then_some(("/mnt/old", "@s/1")));
+        let v = layout(
+            &[
+                (257, "@home", 0, false),
+                (258, "@work", 257, false),
+                (259, "@s/1", 257, true),
+                (260, "@s/2", 257, true),
+                (261, "@s/3", 257, true),
+            ],
+            &at,
+            &[
+                ("/home", "subvol=@home"),
+                ("/srv", "subvolid=258,noauto"),
+                ("/mnt/old", &format!("subvolid=259,{line}")),
+            ],
+        );
+        for (v, all) in [
+            (v.clone(), ["@work", "@s/1", "@s/2", "@s/3"]),
+            (short(v), ["@work", "@s/1", "@s/3", "@s/2"]),
+        ] {
+            let b = repo_plan(&v);
+            assert_eq!(order(&b), all, "{line}");
+            let lost = |n: &&String| n.contains("finds nothing to mount");
+            assert_eq!(b.notes.iter().find(lost), None, "{line}");
+            assert!(!b.notes.iter().any(|n| n.contains("filled in place")));
+        }
+    }
+    // A live copy of one that keeps its place is made before that is filled.
     let v = layout(
         &[
             (257, "@home", 0, false),
@@ -975,22 +1051,32 @@ fn in_which_order_they_are_made() {
         ],
     );
     let b = repo_plan(&v);
-    assert_eq!(order(&b), ["@old", "@work"], "{:?}", b.notes);
-    at(&b, &made("@work", "@old"));
+    assert_eq!(order(&b), ["@work", "@old"], "{:?}", b.notes);
+    at(&b, &made("@work", "@home"));
 }
 
 /// How many blocks B's snapshots take, where each has those that HAS gives it and a
-/// new one starts with those of the first of its bases that is there.
+/// new one starts with those of its base.
 fn room(b: &Built, has: &dyn Fn(&str) -> BTreeSet<u32>) -> usize {
     let mut there: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     let mut taken = 0;
-    let steps = b.stage(Stage::Restore).iter();
-    for l in steps.filter(|c| c.archiver).filter_map(|c| c.late.as_ref()) {
-        let of = |p: &String| there.get(p).cloned().unwrap_or_else(|| has(p));
+    let mut base = BTreeSet::new();
+    let steps = steps(&b).iter();
+    for c in steps.filter(|c| c.argv.get(1).is_some_and(|a| a == snapshots::VERB)) {
         // (What isn't made here is there from the start.)
-        let base = l.bases.first().map(of).unwrap_or_default();
-        let clones = l.clones.as_ref().map(of).unwrap_or_default();
-        let name = l.name.clone().unwrap();
+        let of = |flag: &str| {
+            let at = c.argv.iter().position(|a| a == flag)?;
+            let p = &c.argv[at + 1];
+            Some(there.get(p).cloned().unwrap_or_else(|| has(p)))
+        };
+        if c.argv[2] == "make" {
+            base = of("--base").unwrap();
+        }
+        if c.argv[2] != "fill" {
+            continue;
+        }
+        let clones = of("--clone-from").unwrap_or_default();
+        let name = c.argv[4].clone();
         let its = has(&name);
         taken += its
             .iter()
@@ -1001,9 +1087,10 @@ fn room(b: &Built, has: &dyn Fn(&str) -> BTreeSet<u32>) -> usize {
     taken
 }
 
-/// What is live doesn't cost room: two old snapshots and a writable copy of each, all
-/// with the same big file, need that once (450 MiB instead of 150, when the live ones
-/// were made first).
+/// A live copy of an old snapshot is made before that, and that from the copy, so the two
+/// share.  Two old ones and a writable copy of each, all with the same big file, need that
+/// twice: 300 MiB.  (In the source's order it was once, and without the copies as bases
+/// it would be three times.)
 #[test]
 fn a_live_copy_shares_with_the_old_one() {
     let v = layout(
@@ -1025,8 +1112,16 @@ fn a_live_copy_shares_with_the_old_one() {
             BTreeSet::new()
         }
     };
-    assert_eq!(room(&b, &has), 150);
-    // A copy of an old slot whose own origin is gone can be made of that alone.
+    assert_eq!(room(&b, &has), 300);
+    for (sub, base) in [
+        ("@w/1", "@home"),
+        ("@w/2", "@home"),
+        ("@s/1", "@w/1"),
+        ("@s/2", "@w/2"),
+    ] {
+        at(&b, &made(sub, base));
+    }
+    // A copy of an old slot whose own origin is gone: what the slot was to be made from.
     let slots = [3, 4].map(|n| format!("@rootfs/.snapshots/{n}/snapshot"));
     let v = layout(
         &[
@@ -1038,13 +1133,14 @@ fn a_live_copy_shares_with_the_old_one() {
         &[("/home", "@home"), ("/mnt/top", "")],
         &[("/home", "subvol=@home")],
     );
-    at(&repo_plan(&v), &made("@work", &slots[0]));
+    at(&repo_plan(&v), &made("@work", "@rootfs"));
+    at(&repo_plan(&v), &made(&slots[0], "@work"));
 }
 
 /// Where the step that fills SUB is.
 fn filled_at(b: &Built, sub: &str) -> usize {
     let its = |c: &Cmd| c.argv.get(2).is_some_and(|v| v == "fill") && c.argv[4] == sub;
-    b.stage(Stage::Restore).iter().position(its).unwrap()
+    steps(&b).iter().position(its).unwrap()
 }
 
 /// Whose failure ends the stage: that of the default subvolume, which the
@@ -1070,22 +1166,23 @@ fn the_default_subvolume_is_live() {
         v
     };
     let marked = |b: &Built| -> Vec<bool> {
-        let late = |n: &str| b.stage(Stage::Restore)[filled_at(b, n)].is_late();
+        let late = |n: &str| steps(&b)[filled_at(b, n)].is_late();
         ["@s/1", "@s/2", "@s/3"].map(late).to_vec()
     };
     assert_eq!(marked(&repo_plan(&v(5, true))), [true, true, true]);
     assert_eq!(marked(&repo_plan(&v(259, true))), [true, false, true]);
     assert_eq!(marked(&repo_plan(&v(5, false))), [true, false, true]);
-    // The top level's mount is for a live one too then.
-    let opens = |b: &Built| {
-        let mut its = b
-            .stage(Stage::Restore)
-            .iter()
-            .filter(|c| c.argv.first().is_some_and(|p| p == "mount"));
-        let l = its.next().unwrap().late.clone();
-        l.is_some_and(|l| l.kind == Kind::Opens)
+    // Where the top level can't be mounted for a live one, the stage ends.
+    let opens = |b: &Built, s: Stage| {
+        let its = b.stage(s).iter().filter(|c| c.argv.first().is_some_and(|p| p == "mount"));
+        let its = its.filter(|c| c.why.as_deref().is_some_and(|w| w.contains("its shared")));
+        let kinds = its.map(|c| c.late.as_ref().map(|l| l.kind));
+        kinds.collect::<Vec<_>>()
     };
-    assert!(opens(&repo_plan(&v(5, true))) && !opens(&repo_plan(&v(259, true))));
+    let b = repo_plan(&v(259, true));
+    assert_eq!(opens(&b, Stage::Restore), [None]);
+    assert_eq!(opens(&b, Stage::Snapshots), [Some(Kind::Opens)]);
+    assert!(opens(&repo_plan(&v(5, true)), Stage::Restore).is_empty());
     // Mounted by hand, so filled in place, as `subvolid=` may name it.
     let mut v = layout(
         &[(258, "@old", 256, true), (262, "@var", 0, false)],
@@ -1095,7 +1192,7 @@ fn the_default_subvolume_is_live() {
     let late = |v: &Value| {
         let b = repo_plan(v);
         assert!(b.mounted_later.is_empty());
-        b.stage(Stage::Restore)[filled_at(&b, "@old")].is_late()
+        steps(&b)[filled_at(&b, "@old")].is_late()
     };
     assert!(late(&v));
     let fs = v.at_mut(&["storage", "btrfs", "0"]).unwrap();
@@ -1136,7 +1233,7 @@ fn one_with_a_mount_below_is_a_full_copy() {
     );
     let g = globs(&b);
     assert!(g[0] == "!/snaps/2/**" && !g.contains(&"!/snaps/1/**".into()));
-    let r = text(b.stage(Stage::Restore));
+    let r = text(steps(&b));
     assert!(!r.contains(&format!("{TOP}/@s/1")), "{r}");
     at(&b, &made("@s/2", "@home"));
 }
@@ -1150,7 +1247,7 @@ fn which_slots_are_live() {
     for (os, live, late) in [
         (
             "kdelinux",
-            vec![mstack, "@system/.etc.1795820164"],
+            vec!["@system/.etc.1795820164", mstack],
             vec!["@system/home/tester/.snapshots/1/snapshot"],
         ),
         (
@@ -1169,7 +1266,7 @@ fn which_slots_are_live() {
         let p = format!("{}/tests/corpus/{os}/src.json", env!("CARGO_MANIFEST_DIR"));
         let b = repo_plan(&parse(&std::fs::read_to_string(p).unwrap()).unwrap());
         let its = |is_late: bool| -> Vec<String> {
-            let r = b.stage(Stage::Restore).iter();
+            let r = steps(&b).iter();
             let r = r.filter(|c| c.argv.get(2).is_some_and(|v| v == "fill"));
             r.filter(|c| c.is_late() == is_late)
                 .map(|c| c.argv[4].clone())
@@ -1177,6 +1274,18 @@ fn which_slots_are_live() {
         };
         assert_eq!(its(false), live, "{os}");
         assert_eq!(its(true), late, "{os}");
+        // The live ones come first, and none is to be made from one that isn't there yet.
+        let mut to_come = [live.clone(), late.clone()].concat();
+        let r = steps(&b).iter();
+        for c in r.filter(|c| c.argv.get(2).is_some_and(|v| v == "make")) {
+            assert_eq!(c.argv[4], to_come[0], "{os}");
+            let bases = c.argv.windows(2).filter(|w| w[0] == "--base");
+            for w in bases {
+                assert!(!to_come.contains(&&*w[1]), "{os}: {}", c.shell());
+            }
+            to_come.remove(0);
+        }
+        assert!(to_come.is_empty(), "{os}: {to_come:?}");
     }
     // The one health-checker goes back to.
     let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/microos/src.json");
@@ -1187,7 +1296,7 @@ fn which_slots_are_live() {
     let b = repo_plan(&v);
     let late = [4, 5].map(|n| {
         let name = format!("@/.snapshots/{n}/snapshot");
-        b.stage(Stage::Restore)[filled_at(&b, &name)].is_late()
+        steps(&b)[filled_at(&b, &name)].is_late()
     });
     assert_eq!(late, [true, false]);
 }
@@ -1209,12 +1318,12 @@ fn a_tools_writable_snapshot_isnt_live() {
         &[("/", "subvol=@rootfs")],
     );
     let b = repo_plan(&v);
-    let late = names.map(|n| b.stage(Stage::Restore)[filled_at(&b, n)].is_late());
+    let late = names.map(|n| steps(&b)[filled_at(&b, n)].is_late());
     assert_eq!(
         late,
         [true, true, false],
         "{}",
-        text(b.stage(Stage::Restore))
+        text(steps(&b))
     );
 }
 
@@ -1224,6 +1333,16 @@ fn a_tools_writable_snapshot_isnt_live() {
 /// the real ones: a subvolume is a directory whose inode `subvolumes` names.
 pub(crate) struct Bench {
     dir: std::path::PathBuf,
+    /// On real btrfs's, in place of the stand-ins.
+    pub(crate) disks: Option<Disks>,
+}
+
+/// The real btrfs's of a bench (exec/tests/loop_tests.rs).
+pub(crate) struct Disks {
+    /// The plan's device of each, and its own.
+    pub nodes: Vec<(String, String)>,
+    /// What is done before each thing that may change them.
+    pub before: Box<dyn Fn()>,
 }
 
 const STAND_INS: &[(&str, &str)] = &[
@@ -1256,7 +1375,6 @@ case "$1 $2" in
   [ "$ro" != -r ] || /usr/bin/stat -c %i "$4" >>"$B/ro"
   inner "$3" | while IFS= read -r d; do d=$4${d#"$3"}; rm -rf "$d"; mkdir "$d"; done ;;
 "subvolume delete")
-  [ ! -e "$B/no-delete" ] || { echo "ERROR: Could not destroy subvolume" >&2; exit 1; }
   [ -n "$(id "$p")" ] && [ -z "$(inner "$p")" ] || { echo "ERROR: Directory not empty" >&2; exit 1; }
   n=$(/usr/bin/stat -c %i "$p"); sed -i "/^$n /d" "$B/subvolumes"; sed -i "/^$n$/d" "$B/ro"; rm -rf "$p" ;;
 "subvolume show") printf '%s\n\tName: \t\t\tx\n\tUUID: \t\t\tu%s\n\tParent UUID: \t\t-\n' "$p" "$(id "$p")" ;;
@@ -1316,7 +1434,7 @@ impl Bench {
 
     /// A bench in DIR, which may be there.
     pub(crate) fn at(dir: std::path::PathBuf) -> Self {
-        let b = Self { dir };
+        let b = Self { dir, disks: None };
         for (p, body) in STAND_INS {
             b.write(&format!("bin/{p}"), &format!("#!/bin/sh\n{body}\n"));
             crate::testutil::executable(b.path(&format!("bin/{p}")));
@@ -1386,11 +1504,12 @@ impl Bench {
         self.read(&format!("{TOP}/{path}/from")).trim().to_string()
     }
 
-    /// What is in the top level.
+    /// What is in the top level, but for load's own list.
     pub(crate) fn names(&self) -> Vec<String> {
         let all = std::fs::read_dir(self.path(TOP)).unwrap();
         let mut all: Vec<_> = all
             .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n != crate::load::state::NAME)
             .collect();
         all.sort();
         all
@@ -1415,7 +1534,11 @@ impl Bench {
                 .replace("/run/bko-holt", &format!("{here}/run/bko-holt"))
                 .replace("/mnt/bko-target", &format!("{here}/mnt/bko-target"))
         };
-        let argv: Vec<String> = c.argv.iter().map(at_home).collect();
+        let on_disk = |a: String| {
+            let all = self.disks.iter().flat_map(|d| &d.nodes);
+            all.fold(a, |a, (plans, own)| a.replace(plans, own))
+        };
+        let argv: Vec<String> = c.argv.iter().map(at_home).map(on_disk).collect();
         if argv[..2] == ["bko-holt", snapshots::VERB] {
             let on = On {
                 b: self,
@@ -1430,24 +1553,35 @@ impl Bench {
 
     /// The same for the program ARGV, with ENV.
     fn output<T: AsRef<str>>(&self, argv: &[T], env: &[(String, String)]) -> (Option<i32>, String) {
+        // (To look changes nothing.)
+        if !argv.iter().any(|a| ["show", "rootid"].contains(&a.as_ref())) {
+            self.disks.iter().for_each(|d| (d.before)());
+        }
+        let o = self.command(argv, env).output().unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned(),
+        )
+    }
+
+    fn command<T: AsRef<str>>(
+        &self,
+        argv: &[T],
+        env: &[(String, String)],
+    ) -> std::process::Command {
         let path = format!(
             "{}/bin:{}",
             self.dir.display(),
             std::env::var("PATH").unwrap()
         );
-        let path_is = std::process::Command::new("sh")
-            .args(["-c", "exec \"$@\"", "sh"])
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "exec \"$@\"", "sh"])
             .args(argv.iter().map(AsRef::as_ref))
             .env("PATH", path)
             .env("B", &self.dir)
             .env("BTRFS", TOP.trim_start_matches('/'))
-            .envs(env.iter().map(|(k, v)| (k, v)))
-            .output();
-        let o = path_is.unwrap();
-        (
-            o.status.code(),
-            String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned(),
-        )
+            .envs(env.iter().map(|(k, v)| (k, v)));
+        c
     }
 
     /// Whether the file LIST has the inode of P.
@@ -1482,17 +1616,55 @@ impl snapshots::Host for On<'_> {
         Ok(code.unwrap().try_into().unwrap())
     }
 
+    fn run_watched(
+        &self,
+        argv: &[&str],
+        is_low: snapshots::IsLow<'_>,
+    ) -> Result<Option<u8>, String> {
+        if let Some(d) = &self.b.disks {
+            (d.before)();
+            let said = std::fs::File::create(self.b.path("said")).unwrap();
+            let mut c = self.b.command(argv, self.env);
+            c.stdout(said.try_clone().unwrap()).stderr(said);
+            let code = snapshots::watched(&mut c, is_low);
+            *self.out.borrow_mut() += &self.b.read("said");
+            return code;
+        }
+        let code = self.run(argv)?;
+        let low = is_low(false)?;
+        Ok(Some(code).filter(|_| !low))
+    }
+
+    /// What is free by the next line of the file `free`.
+    fn room(&self, top: &std::path::Path) -> Option<snapshots::Room> {
+        if self.b.disks.is_some() {
+            return snapshots::Room::of(top, &self.fs_uuids(top).ok()?[0]);
+        }
+        let all = self.b.read("free");
+        let (free, rest) = all.split_once('\n')?;
+        self.b.write("free", rest);
+        let (free, unwritten) = (free.parse().unwrap(), 0);
+        Some(snapshots::Room { free, unwritten })
+    }
+
     fn ask(&self, argv: &[&str]) -> Result<(bool, String), String> {
         let (code, said) = self.b.output(argv, self.env);
         Ok((code == Some(0), said))
     }
 
     fn is_sub(&self, p: &std::path::Path) -> bool {
+        if self.b.disks.is_some() {
+            return snapshots::Real.is_sub(p);
+        }
         self.b.lists("subvolumes", p)
     }
 
     /// A read-only subvolume stays in its directory.
     fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        if let Some(d) = &self.b.disks {
+            (d.before)();
+            return snapshots::Real.rename(from, to);
+        }
         if let Ok(how) = std::fs::read_to_string(self.b.path("no-move")) {
             if how == "once" {
                 std::fs::remove_file(self.b.path("no-move")).unwrap();
@@ -1508,6 +1680,9 @@ impl snapshots::Host for On<'_> {
     /// The btrfs that TOP is named after; or another, with `other-fs`; or, with
     /// `temp-fs`, that one while another with its UUID is mounted.
     fn fs_uuids(&self, p: &std::path::Path) -> std::io::Result<[String; 2]> {
+        if self.b.disks.is_some() {
+            return snapshots::Real.fs_uuids(p);
+        }
         assert!(p.starts_with(self.b.path(TOP)));
         let is = |f: &str| self.b.path(f).exists();
         let (other, its) = (
@@ -1523,8 +1698,25 @@ impl snapshots::Host for On<'_> {
         Ok([now, on_disk].map(String::from))
     }
 
+    fn sync(&self, p: &std::path::Path) -> std::io::Result<()> {
+        if let Some(d) = &self.b.disks {
+            (d.before)();
+            return snapshots::Real.sync(p);
+        }
+        if self.b.path("no-sync").exists() {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        Ok(())
+    }
+
     fn run_dir(&self) -> std::path::PathBuf {
         self.b.path("run/bko-holt")
+    }
+
+    fn backup(&self) -> Option<String> {
+        let mut env = self.env.iter();
+        let its = env.find(|(k, _)| k == crate::load::state::BACKUP);
+        its.map(|(_, v)| v.clone())
     }
 
     fn state(&self) -> Option<String> {
@@ -1548,13 +1740,24 @@ impl Drop for Bench {
 }
 
 fn step<'a>(b: &'a Built, what: &str) -> &'a Cmd {
-    &b.stage(Stage::Restore)[at(b, what)]
+    &steps(&b)[at(b, what)]
 }
 
 /// C with `late::STATE` set to STATE.
 fn with(c: &Cmd, state: &str) -> Cmd {
     let mut c = c.clone();
     c.env.push((late::STATE.into(), state.into()));
+    c
+}
+
+/// C as it is for a live one: that goes by what is in `RUN_DIR`, not by the list on the
+/// btrfs.
+fn as_live(c: &Cmd) -> Cmd {
+    let mut c = c.clone();
+    c.argv.retain(|a| a != "--late");
+    if let Some(u) = c.late.as_mut().and_then(|l| l.undo.as_mut()) {
+        **u = as_live(u);
+    }
     c
 }
 
@@ -1566,13 +1769,157 @@ fn undo(c: &Cmd) -> &Cmd {
 /// restore left it.
 const PART: &str = ".bko-holt-unfinished-258";
 
+/// Of a snapshot that the system starts without, the archiver is stopped where less than
+/// the plan says is left, and what it made then isn't whole.  Nor is it if that shows only
+/// once it has ended.
+#[test]
+fn some_space_stays_free_for_the_system() {
+    let (plan, b) = (repo_plan(&by_hand()), Bench::new("low"));
+    let c = &steps(&plan)[filled_at(&plan, "@home_old")];
+    // (A tenth of the partition.)
+    let keep = 27_693_056_u64 * 512 / 10;
+    let said = c.argv.windows(2).find(|w| w[0] == "--keep-free");
+    assert_eq!(said.unwrap()[1], keep.to_string());
+    b.subvolume(PART);
+    b.write("run/bko-holt/restore.help", "compared");
+    assert_eq!(b.run(step(&plan, " list-begin ")).0, Some(0));
+    let (enough, low) = (keep.to_string(), (keep - 1).to_string());
+    for (free, code) in [
+        ([&*low, &*low], 29),
+        ([&*enough, &*low], 29),
+        ([&*enough, &*enough], 0),
+    ] {
+        b.write("free", &format!("{}\n", free.join("\n")));
+        let (got, out) = b.run(c);
+        assert_eq!(got, Some(code), "{free:?}: {out}");
+        assert_eq!(b.log("restore").len(), 1, "{free:?}");
+        let is_told = out.contains("stopped, as less than 1.3 GiB was left free");
+        assert_eq!(is_told, code == 29, "{free:?}: {out}");
+        let list = b.read(&format!("{TOP}/{}", crate::load::state::NAME));
+        assert_eq!(list.contains("@home_old"), code == 0, "{free:?}: {list}");
+    }
+    // The live system needs all of its own.
+    let plan = repo_plan(&timeshift());
+    assert!(!text(steps(&plan)).contains("--keep-free"));
+}
+
+/// What is written but not on the disk yet counts, though it may use half of what stays
+/// free: compressed it is less.
+#[test]
+fn when_a_btrfs_is_low() {
+    for (free, unwritten, is_low) in [
+        (100, 0, false),
+        (99, 0, true),
+        (500, 450, false),
+        (500, 451, true),
+        (500, 501, true),
+    ] {
+        let room = snapshots::Room { free, unwritten };
+        assert_eq!(room.is_low(100), is_low, "{room:?}");
+    }
+    let (free, unwritten) = (0, 9);
+    assert!(!snapshots::Room { free, unwritten }.is_low(0));
+}
+
+/// Where only what isn't on the disk yet makes it low, the archiver waits until that is
+/// there.  It goes on if there is room then, and is killed if not.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_archiver_waits_until_the_room_is_known() {
+    let b = Bench::new("waits");
+    let pid = b.path("pid");
+    for (last, code) in [
+        (Ok(false), Ok(Some(7))),
+        (Ok(true), Ok(None)),
+        (Err("no".to_string()), Err("no".into())),
+    ] {
+        b.write("pid", "");
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "echo $$ >\"$0\"; sleep 1; exit 7"]).arg(&pid);
+        let stat = |pid: &str| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+            stat.map(|s| s.rsplit(") ").next().unwrap()[..1].to_string())
+        };
+        let synced = std::cell::Cell::new(0);
+        let is_low = |syncs: bool| {
+            let pid = b.read("pid");
+            if !syncs {
+                return Ok(pid.ends_with('\n') && synced.get() == 0);
+            }
+            synced.set(synced.get() + 1);
+            // (The signal may take a moment.)
+            let mut tries = 0..100;
+            let is_stopped = tries.any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                stat(pid.trim()).unwrap() == "T"
+            });
+            assert!(is_stopped);
+            last.clone()
+        };
+        assert_eq!(snapshots::watched(&mut c, &is_low), code);
+        assert_eq!(synced.get(), 1);
+        assert!(stat(b.read("pid").trim()).is_err(), "it is gone");
+    }
+}
+
+/// Set, to where its archiver writes its PID, in `a_helper_that_ends`'s process.
+#[cfg(target_os = "linux")]
+const HELPER: &str = "BKO_HOLT_TEST_HELPER";
+
+/// The step's process, which gets load's SIGTERM while its archiver waits.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_that_ends() {
+    let Some(pid) = std::env::var_os(HELPER) else {
+        return;
+    };
+    let mut c = std::process::Command::new("sh");
+    c.args(["-c", "echo $$ >\"$0\"; exec sleep 60"]).arg(&pid);
+    let _ = snapshots::watched(&mut c, &|syncs| {
+        if syncs {
+            let own = i32::try_from(std::process::id()).unwrap();
+            crate::sys::send_signal(own, crate::sys::SIGTERM);
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+        Ok(std::fs::read_to_string(&pid).is_ok_and(|p| p.ends_with('\n')))
+    });
+    unreachable!("the signal ends it");
+}
+
+/// Load stops the step's process alone: an archiver that waits doesn't stay behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_archiver_stays_when_its_step_is_stopped() {
+    use std::os::unix::process::ExitStatusExt;
+    let b = Bench::new("stays");
+    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+    let name = "load::shared::mounted_tests::a_helper_that_ends";
+    c.args(["--exact", name]).env(HELPER, b.path("pid"));
+    // (Not its output: an archiver that stayed would hold that open.)
+    let null = std::process::Stdio::null;
+    let ended = c.stdout(null()).stderr(null()).status().unwrap();
+    assert_eq!(ended.signal(), Some(crate::sys::SIGTERM));
+    let pid = b.read("pid").trim().to_string();
+    let stat = format!("/proc/{pid}/stat");
+    // (It may be there as a zombie until its new parent has waited for it.)
+    let is_gone = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::read_to_string(&stat).map_or(true, |s| s.contains(") Z "))
+    });
+    let now = std::fs::read_to_string(&stat);
+    if !is_gone {
+        crate::sys::send_signal(pid.parse().unwrap(), crate::sys::SIGKILL);
+    }
+    assert!(is_gone, "{now:?}");
+}
+
 /// The archiver runs a second time, cloning nothing, as a wrong file may have
 /// been cloned: not one that compares what it clones, which its help says, nor
 /// after one that failed.
 #[test]
 fn what_may_be_wrong_is_read_back() {
     let (plan, b) = (repo_plan(&by_hand()), Bench::new("fill"));
-    let c = &plan.stage(Stage::Restore)[filled_at(&plan, "@home_old")];
+    let c = &as_live(&steps(&plan)[filled_at(&plan, "@home_old")]);
     let runs = |b: &Bench| {
         b.write("run/bko-holt/btrfs.whole", "");
         assert_eq!(b.run(c).0, Some(0));
@@ -1612,7 +1959,7 @@ fn what_may_be_wrong_is_read_back() {
 #[test]
 fn what_the_backup_hasnt_got() {
     let (plan, b) = (repo_plan(&by_hand()), Bench::new("gone"));
-    let c = &plan.stage(Stage::Restore)[filled_at(&plan, "@home_old")];
+    let c = &as_live(&steps(&plan)[filled_at(&plan, "@home_old")]);
     b.subvolume(PART);
     b.write("gone", "latest:/home\n");
     let (code, out) = b.run(c);
@@ -1636,7 +1983,7 @@ fn what_the_backup_hasnt_got() {
         &[("/home", "subvol=@home"), ("/srv/www", "subvol=@www")],
     );
     let plan = repo_plan(&v);
-    let c = &plan.stage(Stage::Restore)[filled_at(&plan, "@www")];
+    let c = &steps(&plan)[filled_at(&plan, "@www")];
     b.subvolume("@www");
     b.write(&format!("{TOP}/@www/a"), "cloned");
     // (Found there with files: they stay.)
@@ -1696,7 +2043,7 @@ fn it_is_mounted_once_it_is_there() {
 fn it_is_made_and_put_in_its_place() {
     let plan = repo_plan(&timeshift());
     let make = step(&plan, &made(TS, "@rootfs"));
-    let fills = &plan.stage(Stage::Restore)[filled_at(&plan, TS)];
+    let fills = &steps(&plan)[filled_at(&plan, TS)];
     let place = step(&plan, "whole, so in its place");
     let b = Bench::new("make");
     b.write("next", "255");
@@ -1737,11 +2084,7 @@ fn it_is_made_and_put_in_its_place() {
     let said = "there from an earlier restore, so made exact in its place";
     assert!(code == Some(0) && out.contains(said), "{out}");
     assert!(b.id(TS) == Some(258) && !b.top(PART).exists() && kept());
-    // Without room a new one isn't begun; one that is whole stays.
-    let (code, out) = b.run(&with(make, late::NO_ROOM));
-    assert_eq!(code, Some(late::EXIT_NO_ROOM), "{out}");
     assert_eq!((b.run(fills).0, b.run(place).0), (Some(0), Some(0)));
-    assert_eq!(b.run(&with(make, late::NO_ROOM)).0, Some(0));
     assert!(b.id(TS) == Some(258) && b.from(TS) == "latest:/mnt/old" && kept());
     // An empty one is in its place.
     let delete = ["btrfs", "subvolume", "delete", &format!("{TOP}/{TS}")];
@@ -1770,7 +2113,7 @@ fn an_id_that_is_needed_stays() {
     line(&mut v, "/mnt/old", "subvolid=258");
     let plan = repo_plan(&v);
     let make = step(&plan, &made(TS, "@rootfs"));
-    let fills = &plan.stage(Stage::Restore)[filled_at(&plan, TS)];
+    let fills = &steps(&plan)[filled_at(&plan, TS)];
     let place = step(&plan, "whole, so in its place");
     let b = Bench::new("needed-id");
     b.write("next", "257");
@@ -1807,7 +2150,7 @@ fn what_an_earlier_try_kept_goes() {
         ],
     );
     let plan = repo_plan(&v);
-    let c = &plan.stage(Stage::Restore)[filled_at(&plan, "@www")];
+    let c = &as_live(&steps(&plan)[filled_at(&plan, "@www")]);
     let b = Bench::new("earlier");
     for p in ["@www", PART] {
         b.subvolume(p);
@@ -1841,6 +2184,7 @@ fn an_empty_base_is_passed_over() {
         b.subvolume(p);
     }
     b.write(&format!("{TOP}/@home/a"), "live");
+    assert_eq!(b.run(step(&plan, " list-begin ")).0, Some(0));
     let (code, out) = b.run(make);
     assert!(code == Some(0) && out.contains("@s/3: made from "), "{out}");
     let new = b.top(".bko-holt-unfinished-260");
@@ -1934,8 +2278,8 @@ fn an_unmounted_one_is_put_aside() {
         &[],
     );
     let plan = repo_plan(&v);
-    let c = step(&plan, &made(of_snapper, "@rootfs"));
-    let nests = step(&plan, "nested in it before the restore");
+    let c = &as_live(step(&plan, &made(of_snapper, "@rootfs")));
+    let nests = &as_live(step(&plan, "nested in it before the restore"));
     let b = Bench::new("unmounted");
     b.write("next", "256");
     for p in ["@rootfs", "victim"] {
@@ -2002,9 +2346,9 @@ fn each_fill_clears_the_way() {
         b.write("next", "258");
         b.write("run/bko-holt/btrfs.whole", "");
         b.subvolume(at);
-        let c = &plan.stage(Stage::Restore)[filled_at(plan, name)];
+        let c = &as_live(&steps(plan)[filled_at(plan, name)]);
         if at == PART {
-            let make = step(plan, &made(name, "@home"));
+            let make = &as_live(step(plan, &made(name, "@home")));
             std::fs::create_dir(b.top(at).join("tmp")).unwrap();
             let all = std::fs::Permissions::from_mode(0o1777);
             std::fs::set_permissions(b.top(at).join("tmp"), all).unwrap();

@@ -50,14 +50,16 @@ fn no_step_shows_the_repositorys_password() {
     ] {
         for (repo, shown) in ADDRESSES {
             let b = built_from(&dump, &["--repo", repo]);
-            let stage = b.stage(Stage::Restore);
+            let stage = [Stage::Restore, Stage::Snapshots]
+                .map(|s| b.stage(s))
+                .concat();
             let archivers = stage.iter().filter(|c| c.archiver);
             let quoted = shell_quote(repo);
             let is_given = |c: &&Cmd| c.argv.iter().any(|a| a == repo || a.contains(&quoted));
             assert_eq!(archivers.clone().filter(is_given).count(), steps, "{repo}");
 
             let events = archivers.map(|c| cmd_event("restore", 1, 1, c, false, None).compact());
-            let said = text(stage) + &events.collect::<Vec<_>>().join("\n");
+            let said = text(&stage) + &events.collect::<Vec<_>>().join("\n");
             for word in ["Tr1f", "0rce", "w1sdom"] {
                 assert_lacks!(said, word, "{repo}");
             }

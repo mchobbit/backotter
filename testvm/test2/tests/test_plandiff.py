@@ -100,7 +100,8 @@ class Sections(unittest.TestCase):
 
 @unittest.skipUnless(corpus_plans(), "no golden plans in holt/tests/corpus")
 class CorpusPlans(unittest.TestCase):
-    """The real plans: header, the seven stages in order, a trailer; an edit
+    """The real plans: header, the stages in order (snapshots only where a plan
+    has it), a trailer; an edit
     in a stage is charged to that stage alone."""
 
     def test_every_plan_has_the_stages(self):
@@ -108,7 +109,8 @@ class CorpusPlans(unittest.TestCase):
             with open(p, encoding="utf-8") as f:
                 text = f.read()
             names = [n for n, _ in plandiff.sections(text)]
-            self.assertEqual(names, ["header"] + list(plandiff.STAGES) + ["trailer"], p)
+            stages = [s for s in plandiff.STAGES if s != "snapshots" or s in names]
+            self.assertEqual(names, ["header"] + stages + ["trailer"], p)
             # golden_plans.rs's lines end it: an "exit N; stderr:" one may be followed by load's
             # stderr, each line "#   " (a refusal: omarchy's +reformat plans)
             tail = dict(plandiff.sections(text))["trailer"]

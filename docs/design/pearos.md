@@ -130,6 +130,12 @@ UEFI, GPT. This is kpmcore's `doAutopartition` with pearOS's
   --efi-directory=/boot/efi --bootloader-id=pearOS_NiceC0re --force`. It
   copies `EFI/pearOS_NiceC0re/grubx64.efi` to `EFI/boot/bootx64.efi`, then
   runs `grub-mkconfig -o /boot/grub/grub.cfg`.
+- **An earlier pearOS's firmware entry (x13, 2027-01-01):** the image's
+  GRUB 2.16 makes no entry when the firmware has one with the same loader
+  path, even if that entry names an erased partition ("GRUB already
+  registered with EFI"). A second install on the same PC would then have no
+  entry of its own. So the script deletes earlier pearOS entries just before
+  `grub-install`. The installer doesn't.
 
 ## How the script replays the installer
 
@@ -571,6 +577,33 @@ bash /mnt/bs1-backup/backshot1/pearos/pearos-bootstrap.sh S7XMNF0Y787118 \
 The stick needs its wired network for chwd-install. The passphrase is then
 typed at GRUB at each boot, and the backup and restore are done by hand,
 attended, as with Manjaro.
+
+## BackShot1All on x13 (2027-01-01): pearOS's own firmware update
+
+Row bs-pearos, `arch-20270101-054036`, failed its verify: "the package list is
+unchanged", and files of the `linux-firmware` packages differ. The cause is
+pearOS's package pear-temp-fix 26.8.4-3, not the restore. Its
+`pear-firmware-realign.service`, enabled, runs at each boot until it has
+succeeded once: when the network is up it rates the mirrors with reflector,
+then runs `pacman -S --noconfirm` on the `linux-firmware*` packages. It is
+`Type=simple`, so systemd calls the boot finished while it works. Each part
+that succeeds leaves a stamp in `/var/lib/pear-temp-fix`.
+
+- Seen: the baseline's manifest has pacman's lock and the first two stamps,
+  all from 05:42:43, and `linux-firmware-*-1:20261224-3` half downloaded at
+  05:43:01. `packages.txt` was written at 05:41 (20261019-1), and the backup
+  read the tree from 05:43:06 to 05:45:32. The service, its script and the
+  package's install script have the SHA-256 of those in pearOS's public
+  `pkgbuilds` repository.
+- Not known: whether the new packages were already in the backup or came at the
+  restored system's first boot. "No differences" in the strict comparison
+  doesn't tell: it excuses what the running source changed meanwhile. The
+  restore's `strict.txt`, on the backup drive, counts those ("changed on the
+  running source meanwhile").
+- The hold came at 05:40:22, before the service started. `bs1-hold` now waits
+  until it has run and ended, before the baseline and before the verify, and
+  then masks it for that boot (`FINISH_UNITS`). If its pacman fails, there is
+  no stamp and it tries again at the next boot: a verify can then still fail so.
 
 ## Other repo changes pearOS support needs (described, not made unless marked done)
 

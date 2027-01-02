@@ -248,6 +248,28 @@ def test_inlog_wipe():
         check(rc == 1, "inlog: %s fails (%s)" % (what, out.strip()[-160:]))
 
 
+def test_wipe_in_the_snapshots_stage():
+    """Run without boot, that stage wipes the --wipe-secret files itself, after a
+    command of any kind: the keys_done has that one's number."""
+    evs = [e for e in make_stream(["boot"], True) if e["event"] != "keys_done" and e.get("n") in (None, 3)]
+    for e in evs:
+        e.update({k: v for k, v in (("stage", "snapshots"), ("commands", 2), ("of", 2), ("n", 1)) if k in e})
+    evs[0].update(stages=["snapshots"], stage_commands={"snapshots": 2})
+    at = [e["event"] for e in evs].index("cmd_done") + 1
+    said = {"event": "keys_done", "stage": "snapshots", "n": 1}
+    skipped = {"event": "snapshot_skipped", "stage": "snapshots", "n": 2, "path": "@s/2", "at": "/s/2",
+               "cause": "x", "kept_as": None, "text": "x"}
+    log = put("snap.log", "==== stage snapshots\n# GRUB's menu\nupdate-grub\n")
+    for what, more, ok in (("right after it", [said], True), ("after one that is skipped", [skipped, said], True),
+                           ("for a command that hasn't begun", [dict(said, n=2)], False)):
+        p = put("snap.events", stream_text(evs[:at] + more + evs[at:]))
+        rc, out = run("inlog", log, p)
+        check(rc == 0, "inlog: a keys_done of the snapshots stage needs no command of its own (%s)" % out.strip())
+        if os.path.isfile(SCHEMA):
+            q = subprocess.run([sys.executable, "-I", SCHEMA, "--quiet", p], capture_output=True, text=True)
+            check((q.returncode == 0) == ok, "holt_schema.py: keys_done %s (%s)" % (what, q.stdout.strip()[-300:]))
+
+
 def test_logcmp_settle():
     t = put("s.log", BOOT_LOG)
     j = BOOT_LOG.replace('"--commit"]', '"--commit", "--json", "--expect-plan", "x"]')
@@ -529,7 +551,7 @@ def test_recorded_scenarios():
         check(rc == 0, "replay %s: %s" % (r, o.strip().splitlines()[-1] if o.strip() else "?"))
 
 
-for t in (test_stream, test_same, test_inlog, test_inlog_wipe, test_logcmp, test_logcmp_settle, test_logcmp_busy, test_logcmp_notes, test_refused, test_verdict_doc_status, test_record, test_record_replay,
+for t in (test_stream, test_same, test_inlog, test_inlog_wipe, test_wipe_in_the_snapshots_stage, test_logcmp, test_logcmp_settle, test_logcmp_busy, test_logcmp_notes, test_refused, test_verdict_doc_status, test_record, test_record_replay,
           test_recorded_scenarios):
     t()
 shutil.rmtree(TMP)

@@ -40,7 +40,8 @@
       "wipe_secret",
       "ssh_key",
       "repo_file",
-      "loop_mounts"
+      "loop_mounts",
+      "snapshots_stage"
     ]
   },
   "stick": null,

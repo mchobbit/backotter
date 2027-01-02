@@ -409,7 +409,7 @@ fn openmamba_restore() {
     let (snap, sid) = SNAPSHOT;
     assert!(r.contains("!/.snapshots/1/snapshot/**\n"), "{r}");
     assert_shares(
-        &r,
+        &plan_text_of(b.stage(Stage::Snapshots)),
         &top,
         [snap, "@", "/.snapshots/1/snapshot"],
         sid.into(),
@@ -425,7 +425,7 @@ fn openmamba_restore() {
     let install = bt.find("chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=openmamba --no-nvram\n").expect(&bt);
     let fallback = bt.find("cp /mnt/bko-target/boot/efi/EFI/openmamba/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI\n").expect(&bt);
     let off = bt.find("[ ! -e /mnt/bko-target/usr/bin/os-prober ] || mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober").expect(&bt);
-    let cfg = bt.find("chroot /mnt/bko-target env LANG=en_US.UTF-8 grub-mkconfig -o /boot/grub/grub.cfg\n").expect(&bt);
+    let cfg = bt.find("chroot /mnt/bko-target env LANG=en_US.UTF-8 GRUB_BTRFS_GBTRFS_DIRNAME=/run/bko-holt/grub-btrfs grub-mkconfig -o /boot/grub/grub.cfg\n").expect(&bt);
     let nvram = bt.find(&format!("efibootmgr --quiet --create --disk /dev/nvme1n1 --part 1 --label {ENTRY} --loader '{LOADER}'\n")).expect(&bt);
     assert!(bt.find(&remake).unwrap() < install && install < fallback && fallback < off && off < cfg && cfg < nvram, "{bt}");
     assert_eq!(bt.matches("grub-install").count(), 1, "{bt}");

@@ -1351,6 +1351,27 @@ st "not done       (missing: md0, pool zroot)" "not done       (not made yet: zr
 chk "rescue_status_exported: an array missing beside the pool, its dataset only: a note" rescue_status_exported "$T/st.txt"
 chk "ht1-bsd.sh: the rescue status check calls it for format alone" eval 'grep -qF "if [[ \$st == format ]] && rescue_status_exported \"\$sf\"; then" "$BSD"'
 
+# ---- the one-command rebuild: format's row after close, with containers closed ----
+eval "$(sed -n '/^ht_status_closed() {/,/^}$/p' "$HERE/ht1-lib.sh")"
+closed() { ht_status_closed "$T/st.txt"; }
+st "not done       (missing: /dev/mapper/crypt_root)" "partly         (not made yet: /dev/mapper/crypt_root (btrfs))"
+chk "ht_status_closed: the btrfs in a closed LUKS container (pikaos4-luks)" closed
+st "not done       (missing: /dev/mapper/cryptroot, /dev/mapper/vg0-root, /dev/md/0)" "partly         (not made yet: /dev/md/0 (ext4), /dev/mapper/vg0-root (ext4))"
+chk "ht_status_closed: an array and a volume in LUKS" closed
+st "not done       (missing: /dev/vtbd1p3.eli, pool zroot)" "partly         (not made yet: zroot/ROOT, zroot/ROOT/default)"
+chk "ht_status_closed: the datasets of an exported pool on GELI" closed
+st "not done       (missing: /dev/mapper/crypt_root)" "partly         (not made yet: /dev/vdb2 (ext4), /dev/mapper/crypt_root (btrfs))"
+chk "ht_status_closed: /boot outside the container isn't made: it counts" eval '! closed'
+st "not done       (missing: /dev/mapper/crypt_root)" "partly         (not made yet: /dev/mapper/crypt_root2 (btrfs))"
+chk "ht_status_closed: another container's: it counts" eval '! closed'
+st "not done       (missing: pool zroot)" "partly         (not made yet: zroot2/x)"
+chk "ht_status_closed: another pool's: it counts" eval '! closed'
+st "done          " "partly         (not made yet: /dev/mapper/crypt_root (btrfs))"
+chk "ht_status_closed: the container is open: it counts" eval '! closed'
+st "not done       (missing: /dev/mapper/crypt_root)" "partly         (this session's format stage stopped or failed before its end)"
+chk "ht_status_closed: format stopped: it counts" eval '! closed'
+chk "ht1.sh, ht1-bsd.sh: the status checks after close call it, for format alone" eval '[[ $(grep -cF "{ [[ \$st == format ]] && ht_status_closed " "$HERE/ht1.sh") == 2 && $(grep -cF "{ [[ \$st == format ]] && ht_status_closed " "$BSD") == 1 ]]'
+
 # ---- MidnightBSD, HT_GUEST_DIR, and compare/freebsd/rescue.sh ----------
 # The drivers' own lines, taken out as the functions above are: ht1.sh's dispatch, ht1-bsd.sh's
 # platforms and its HT_GUEST_DIR block, with bash's exec a function that says what it would run.

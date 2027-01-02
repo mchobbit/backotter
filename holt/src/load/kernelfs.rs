@@ -686,7 +686,10 @@ pub fn problems(
     let mut out = Vec::new();
     if opts.sysroot.is_some()
         || !sys.privileged
-        || matches!(opts.only, Some(Stage::Restore | Stage::Boot | Stage::Close))
+        || matches!(
+            opts.only,
+            Some(Stage::Restore | Stage::Boot | Stage::Snapshots | Stage::Close)
+        )
         || Family::of_layout(&layout.v).is_some_and(|f| !f.on_linux())
     {
         return out;

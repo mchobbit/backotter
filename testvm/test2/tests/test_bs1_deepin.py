@@ -706,6 +706,40 @@ class Manifest(Tmp):
             rc, out = self.cmp({**idle, p: reg("ba")}, {**idle, p: reg("ba", "2")})
             self.assertNotEqual(rc, 0, p)
 
+    def test_the_file_managers_index(self):
+        """segments_3 gone with a later commit there (lib-deepin-x13, 2027-01-01)."""
+        top = "persistent/home/bko/.local/share/deepin/dde-file-manager/filename-index"
+        row = ["0o100664", "1000", "1000", "186", "1", "aa", "-", "-", "0x0"]
+
+        def at(*names, d=top, **cols):
+            return {f"{d}/{n}": [cols.get(f"c{i}", v) for i, v in enumerate(row)] for n in names}
+
+        was = at("segments_3", "segments.gen", "_0.cfs", "_1.cfs")
+        rest = at("segments.gen", "_0.cfs", "_1.cfs")
+        for new in (at("segments_4", "_2.cfs"), at("segments_10")):         # (base 36)
+            rc, out = self.cmp(was, {**rest, **new})
+            self.assertEqual(rc, 0, out)
+        rc, out = self.cmp(at("segments_z"), at("segments_10"))
+        self.assertEqual(rc, 0, out)
+        for why, new in (("no later commit", {}),
+                         ("an earlier one", at("segments_2")),
+                         ("another index's", at("segments_4", d=top + "2")),
+                         ("another user's", at("segments_4", d=top.replace("/bko/", "/eve/"))),
+                         ("another owner's", at("segments_4", c1="0")),
+                         ("a directory", at("segments_4", c0="0o40755")),
+                         ("no commit's name", at("segments_4.tmp"))):
+            with self.subTest(why=why):
+                rc, out = self.cmp(was, {**rest, **new})
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn(f"missing: {top}/segments_3", out)
+        # Nothing else of the index, and no other program's.
+        rc, out = self.cmp(was, {**at("segments.gen", "_1.cfs"), **at("segments_4")})
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn(f"missing: {top}/_0.cfs", out)
+        self.assertNotIn("segments_3", out)
+        d = "persistent/home/bko/.local/share/other/filename-index"
+        self.assertNotEqual(self.cmp(at("segments_3", d=d), at("segments_4", d=d))[0], 0)
+
     def power_tree(self, files=None):
         """A tree with deepin-power-control's FILES in the base deployment;
         (its root, where they are, a list's rows of them, its first row)."""

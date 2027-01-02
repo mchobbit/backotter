@@ -199,6 +199,7 @@ impl Builder<'_> {
         let (mut first, mut out): (Vec<Cmd>, Vec<Cmd>) =
             stage.into_iter().partition(|c| c.key_step);
         first.push(Cmd::keys_wipe());
+        first.splice(0..0, self.lists_boot());
         first.extend(self.be_activate_cmds());
         first.extend(self.be_unmount_cmds());
         first.extend(self.tree_esp_unmount_cmds());
@@ -1305,16 +1306,17 @@ impl Builder<'_> {
 
     /// The read-only subvolumes of the btrfs FS (UUID) that the boot stage
     /// makes so: not those that aren't made, nor those that the restore stage
-    /// did.
+    /// did, or the snapshots stage does.
     fn read_only_subvolumes(&self, uuid: &str, fs: &Value) -> Vec<String> {
         // autorewritten
-        let plan = self.btrfs.get(uuid);
+        let (plan, late) = (self.btrfs.get(uuid), self.filled_late(uuid));
         let subs = fs.arr_at(&["subvolumes"]).iter();
         subs.filter(|v| v.get_bool("readonly") == Some(true))
             .filter(|v| self.not_made_kind(fs, v).is_none())
             .filter_map(|v| v.get_str("path"))
             .map(|p| p.trim_start_matches("<FS_TREE>/"))
             .filter(|p| !plan.is_some_and(|plan| plan.is_shared(p)))
+            .filter(|p| !late.iter().any(|x| x == p))
             .map(str::to_string)
             .collect()
     }

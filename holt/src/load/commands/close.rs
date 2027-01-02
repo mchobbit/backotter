@@ -92,7 +92,8 @@ impl Builder<'_> {
         let exe = std::env::current_exe()
             .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
         let rooted = self.mount_points.contains(t);
-        let mut out = vec![unmount_tree(&exe, t, rooted)];
+        let mut out = self.lists_end();
+        out.push(unmount_tree(&exe, t, rooted));
         out.push(
             Cmd::new(&["sh", "-c", &unmount_elsewhere(t, rooted)])
                 .why("other mount namespaces' copies of the target's mounts")

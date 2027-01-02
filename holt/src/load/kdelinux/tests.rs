@@ -427,13 +427,13 @@ fn leaves_the_snapshots_to_the_restore_stage() {
     let etc = "@system/.etc.1795820164";
     let no_origin = |subvolume| format!("storage.btrfs.0.subvolumes.{subvolume}.parent_uuid");
     for (changes, snapshots) in [
-        (&[][..], vec![snapper, layer, etc]),
-        (&[(&*no_origin(10), "null")], vec![snapper, layer, etc]),
+        (&[][..], vec![etc, layer, snapper]),
+        (&[(&*no_origin(10), "null")], vec![etc, layer, snapper]),
         (&[(&*no_origin(11), "null")], vec![etc, snapper]),
     ] {
         let b = plan(changes);
         let made = format!(
-            "the snapshots {} are made by the restore stage",
+            "the snapshots {} are made only with --repo",
             snapshots.join(", ")
         );
         assert!(

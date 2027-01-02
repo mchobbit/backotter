@@ -199,11 +199,24 @@ drive's own label gets it back (`drive-label own`), and each lane ends on its
 own label. Nothing about the restored system changes: no re-adopt (the draft's
 rule), no edit of what load writes.
 
+A backup that kept its LUKS2 header (deepin, GNOME OS: `luks_headers` in its
+layout) opens only with the passphrase it was installed with, and the drive's
+may have changed since (x13's did, with its stick, 2026-12-26). Such a row's
+`drive_key` names that passphrase's file in `~/.ssh/backshot1`; the lane lends
+it to the drive for the row (`drive-label own KEYFILE`), and the next row's
+`drive-label own` takes it back. bs1-restore tries each kept header with the
+drive's key while it plans, before anything is erased.
+
 Per row, rows.json's `unlock` says which way:
 
-- `mybig512-label`: an old run whose `unlock.txt` says `drive` (families B, D,
-  E, G, N, P, S, Z): relabel, hands-free. A failure to unlock at A's first boot
-  parks the row (wait-host gives up); the fixer then decides between a fix and
+- `mybig512-xfs`: an old run that needs the stick's key partition (below):
+  hands-free, the drive's label its own. On a stick without one, the lane runs the
+  row as `mybig512-label`, its Pi types when the boot asks, and the journal's
+  `label` line says so. With no Pi either, the row parks before anything is erased.
+- `mybig512-label`: an old run whose `unlock.txt` says `drive` and that reads the
+  key from ext4 too (families G and S): relabel, hands-free. If A's first boot
+  asks all the same, the lane's Pi types mybig512's key, which the drive has then
+  (below). With no Pi, the row parks (wait-host gives up); the fixer then decides between a fix and
   "typed once" (the row's `unlock` becomes `attended`, by the session's edit of
   rows.json and a requeue).
 - `attended`: typed at the restored boot (family A, the ZFS keystore). The label
@@ -220,6 +233,77 @@ Per row, rows.json's `unlock` says which way:
   record (2026-12-23), so its `baseline/unlock.txt` says attended, which
   cycle refuses.
 - `none`: no LUKS.
+
+### The key partition
+
+A drive of ext4 isn't enough for every family (Void, 2027-01-01). mybig512 was
+XFS, and every old run's record says `fstype=xfs`. The old runs' own unlock
+script (`bs1-unlock-key`: families D, E, P and Z) mounts the drive with that
+type, `mount -t xfs`. On the lane's relabelled ext4 drive that fails, and the
+boot asks. Families S and G found the key there (Aeon, Gentoo and Guix, same
+run).
+
+So the stick gets a **key partition**: partition 5, named `bs1-key`, 512 MiB of
+XFS labelled `mybig512`, which holds `backshot1/keys/disk-passphrase`
+(mybig512's) and nothing else. bs1-d7's lent key was the same thing (2026-12-17:
+it unlocked Debian 13, Fedora and Void on g3), but made and zeroed for each
+boot. This one stays. The drive, partition 4, keeps its own label; only its
+`keys/disk-passphrase` is swapped for mybig512's while such a row runs, as
+phase 2 gives the restored volumes that key.
+
+| Rows | Family | Why they need it |
+|---|---|---|
+| Devuan, Kali, elementary, Pop, Mint, MX, Debian 13 | D | the script mounts it as XFS |
+| Artix dinit, Artix OpenRC | E | the same |
+| PikaOS LUKS | P | the same |
+| Void ZBM | Z | the same, in ZFSBootMenu's hook |
+| NixOS LUKS | N | its initrd comes back from the backup as it was, built for XFS (`boot.initrd.supportedFilesystems`; its root is XFS too), so it can't be expected to mount ext4 |
+| AerynOS | B | as the run had it; but it opened from the relabelled ext4 drive too (a100, 2027-01-01) |
+
+Void has no B: its backup, from before phase 1 refused that, has no files of its
+second boot environment, which comes back empty.
+
+`backshot1 key-part plan|make --stick-serial SERIAL` makes it, from the stick
+(`bs1-key-part`). It goes in free space only: the end of the last gap after
+partition 3 that holds it. No partition is moved, shrunk, formatted or erased.
+On the sticks' tables of 2026-12-31 that is:
+
+| Stick | Serial | Start sector | Where |
+|---|---|---|---|
+| a100 | 5403235678805189 | 32505856 | just before partition 4, in the 14.8 GiB that the image leaves free |
+| x13 | FC012A3B5455B | 244709376 | after partition 4, in the last 512 MiB (where bs1-d7's lent key was) |
+
+g3 has no row that needs one. A stick has one `LABEL=mybig512`: with a key
+partition, `drive-label mybig512` is refused, and the driver runs a
+`mybig512-label` row as `mybig512-xfs`. `bko-stick-backup` and bs1-d7 refuse a
+stick with a partition after 4. Writing a new image to the stick drops the
+partition; `key-part make` then makes it again.
+
+**To set it up**, for a100 and then x13 (RUN is the run's directory; nobody needs
+to touch the machines, and nothing is plugged in):
+
+1. Let no lane run from the checkout: `bs1-all stop`, and wait until
+   `bs1-all status` says that none is alive. Merge this work only then: a lane
+   runs the checkout's scripts.
+2. `backshot1 --on a100 drive-label own`
+3. `backshot1 --on a100 stage RUN/tools` (`stage --rescue RUN/tools` if `where`
+   says rescue): the drive's scripts have changed.
+4. `backshot1 --on a100 to-stick` (not if it is there already). It restarts the
+   machine.
+5. `backshot1 --on a100 key-part plan --stick-serial 5403235678805189`: writes
+   nothing. Stop unless it says `KEY_START=32505856` (x13: `FC012A3B5455B`,
+   `244709376`) and `KEY_SECTORS=1048576`.
+6. `backshot1 --on a100 key-part make --stick-serial 5403235678805189`.
+   **It overwrites those 512 MiB of free space on the stick** and adds one line
+   to its partition table. The table from before is kept in the testbed's state
+   directory (`stick-table-*.sfdisk`; the command says where).
+7. `backshot1 --on a100 key-part status`: must say `KEY=ok`.
+8. `bs1-all requeue ROW` for each parked row, the last one first (each goes to
+   the front of the queue), then `bs1-all resume`. Each row then **erases the
+   testbed's internal disk**, as every row does.
+
+Not tried on a machine yet: run one row first (Devuan on a100, Debian 13 on x13)
+and look at its unlock before the others.
 
 Family G (Guix) is the one row that reads the key at GRUB as well; if GRUB
 can't read ext4 the prompt shows and the row parks (rows.json's note).
@@ -268,7 +352,8 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `origin_serial` | string or null | the disk the run was taken on (library) |
 | `lane` | `x13` \| `a100` \| `g3` | default: the lane whose serial is `origin_serial`; bootstraps dealt |
 | `attended` | bool | a person types a passphrase at some boot of the row |
-| `unlock` | `none` \| `drive` \| `own` \| `attended` \| `mybig512-label` | above |
+| `unlock` | `none` \| `drive` \| `own` \| `attended` \| `mybig512-label` \| `mybig512-xfs` | above |
+| `drive_key` | string (optional) | the file of `~/.ssh/backshot1` lent to the drive as its key for this row (above) |
 | `prompts` | int | passphrase prompts per typed boot (attended rows) |
 | `first_boot_typed` | bool (bootstrap) | the install's first boot asks before adopt |
 | `mode` | `cycle` \| `steps` | steps: attended, ostree, ABRoot, a baseline that says attended (cycle refuses it) |
@@ -331,6 +416,9 @@ first boot.
   too: they also go to the laptop.
 - When it has its conf, give the ten rows its `lane`, and clear the `waiting`
   of those that nothing else holds up. Until then they keep `lane` g3.
+- g3 has a Pi that types since 2027-01-01, so its prompts no longer need to be
+  seen, but for the two installers' (`bs-alma`, `bs-centos`). The rows wait all
+  the same until the user says otherwise.
 - Don't give g3 a new row that needs typing, nor a system's first restore: if
   the restored system doesn't start, nobody sees why.
 
@@ -342,7 +430,7 @@ verify; verify's own checks, the unlock check among them, aren't repeated):
 | `luks-uuid` | every LUKS device of `layout.json` has its UUID and LUKS version |
 | `zpool` | `zpool status -x` healthy; pool names as `layout.json`'s (not `rpool_bko`) |
 | `zfs-keystore` | the keystore zvol and the encryption root as the baseline's |
-| `selinux` | Enforcing where the baseline was, and no AVC denial this boot but the OS's own at every boot (`OWN_DENIALS` in bs1-xcheck: Ultramarine's two) |
+| `selinux` | Enforcing where the baseline was, and no AVC denial this boot but the OS's own at every boot (`OWN_DENIALS` in bs1-xcheck: Ultramarine's two, Bazzite's tuned `chcon`) |
 | `plan-fresh` | (B) the attempt's `plan.txt`: the partition stage runs, nothing to release |
 | `plan-rlm` | (B, Rocky) as `plan-fresh`, but releasing VG `rlm` is allowed |
 | `check-boot` | `bs1-verify --boot RUN` passes (ostree's or deepin's default deployment, ABRoot's root, SteamOS's default slot) |
@@ -377,7 +465,9 @@ on a row that needs nobody. `start` writes the order to the run's state:
 `mybig512-label` row turned "typed once" after it parked, which is requeued
 when the fixer is done; and Guix LUKS (GRUB may ask), a `mybig512-label` row,
 which rows.json keeps right after the attended block. `dry-run` prints how
-many rows of each lane need a person.
+many rows of each lane have a typed boot, that the lane's Pi types there, and
+the rows where a person must all the same (the kexec installers). The order is
+the same with a Pi: if it can't type, a person is asked, early.
 
 - **a100:** Ubuntu 26.10's ZFS keystore (typed once at A; Q8 makes B
   hands-free), Manjaro's GRUB cryptodisk (two prompts at A's and at B's boot),
@@ -563,7 +653,13 @@ testbed's lock unless named read-only.
      each running user systemd reloads and stops it. GNOME Software updates a
      user's Flatpaks by itself about a minute after the login: Vanilla OS,
      which logs its user in at the boot, failed its verify on x13 so on
-     2026-12-31.
+     2026-12-31. The user's systemctl runs by `runuser`, or by `setpriv`
+     where there is none (GNOME OS, x13, 2027-01-01).
+  5. each unit of `FINISH_UNITS` (`pear-firmware-realign.service`) that is
+     loaded and not masked: waited for (up to `BS1_HOLD_WAIT` seconds, a
+     failure after that), its start too if that is still a job of the boot's,
+     then masked. Never stopped: it is `Type=simple`, so active while its
+     pacman works. See docs/design/pearos.md, "BackShot1All on x13".
   It records each change, as it makes it, in `/run/bs1-hold/state` (lines
   `inhibit`, `masked UNIT`, `stopped UNIT`, `usermasked UNIT`; written by temp
   and rename), one
@@ -623,7 +719,7 @@ mybig512 conf). New and changed:
   absent), `FREE_MIB=`, `KEY=present|absent` (`keys/disk-passphrase`),
   `BKO_HOLT_SHA256=`, `RUSTIC_SHA256=` (the drive's `bin/`), `STAGED=yes|no`
   (`bs1-hold` and `bs1-xcheck` there). Exit 0, 1 if the drive isn't found.
-- **`drive-label mybig512|own|status`**, run with the testbed's own conf
+- **`drive-label mybig512|mybig512-xfs|own|status`**, run with the testbed's own conf
   (never a derived one): finds the drive's partition by `LABEL=` the conf's
   `BACKUP_LABEL` or `mybig512`, on the testbed's own stick (the disk holding
   its BACKOTTER partitions), ext4 only.
@@ -635,9 +731,20 @@ mybig512 conf). New and changed:
     argument), `bs1.conf` to `bs1.conf.own` (once) and `BACKUP_LABEL=mybig512`
     in `bs1.conf`, `keys/label-mode` = `mybig512`. Each piece is skipped if
     done, so it resumes after an interruption.
+  - `mybig512-xfs`: for a stick with a key partition ("The key partition"):
+    refuses (exit 4) without one, or if the key on it isn't mybig512's. The
+    drive's key is swapped as above; its label and `bs1.conf` are its own.
   - `own`: the reverse, from the `.own` files; `keys/label-mode` removed.
-  - `status`: `LABEL=`, `MODE=`. Read-only.
+  - `own KEYFILE`: `own`, then `KEYS/KEYFILE` (`*-disk-passphrase` or
+    `*-recovery-key`) in place of `keys/disk-passphrase`, whose own goes to
+    `.own`; `keys/label-mode` = `own+KEYFILE`. Exit 4 if KEYFILE is missing.
+  - `status`: `LABEL=`, `MODE=`, and `KEYPART=` if the stick has a key
+    partition (`drive-info` says so too). Read-only.
   - Exit 0 done or already so; 1 failed; 4 refused; 2 usage.
+- **`key-part plan|make --stick-serial SERIAL`**, **`key-part status`**: "The key
+  partition". `plan` and `make` from the stick only. Exit 0 done; 1 failed (run
+  `make` again: it goes on from there); 2 usage; 4 refused, nothing changed.
+  `status`: 0 only when the partition is there with mybig512's key (`KEY=ok`).
 - **`put-run --if-missing NAME`:** as `put-run`, but exit 0 with "on the
   drive already" when the drive has it.
 - **`restart`:** on the installed system: release the drive's mounts, then
@@ -759,6 +866,12 @@ except the REST free-space probe below and a bootstrap's inputs' lookup.
     bs1-all dry-run [--lanes ...] [--only ROW...] [--rows FILE]
     bs1-all check [--lanes ...] [--only ROW...] [--rows FILE]
 
+A lane whose conf says `TESTBED_READY=no` (g3 since 2027-01-01) is left out of
+`start`, `dry-run` and `check`, with a line that says so; naming it (`--lanes`)
+or a row of it (`--only`) is refused. `resume` leaves it out too, with a line
+there and in the journal, and keeps its queue: a resume once the conf says yes
+goes on with it. `ALL-DONE`'s `left=N` counts its rows.
+
 RUNID defaults to `latest`. Exit 0; 1 a refusal (said why), or `check`
 found something missing; 2 usage.
 
@@ -815,9 +928,10 @@ found something missing; 2 usage.
 field. STEP is `HALF.step` (`A.cycle`, `B.phase1`, `I.bootstrap`, `R.xcheck`)
 or `lane.start|lane.claim|lane.end|label|stage|inputs`. STATUS is one of `START`, `OK`,
 `FAIL`, `PARKED` (DETAIL: the failed step and its log path), `WAIT-USER`,
-`NEED-PASSPHRASE`, `CONTINUE`, `ALL-DONE` (LANE and ROW `-`; DETAIL `passed=N
-parked=N waiting=N`). The session's Monitor turns `NEED-PASSPHRASE`,
-`WAIT-USER`, `PARKED` and `ALL-DONE` into push notifications.
+`NEED-PASSPHRASE`, `TYPED` (DETAIL `by PI, try N`, as `by x13keyboard, try 1`), `CONTINUE`,
+`ALL-DONE` (LANE and ROW `-`; DETAIL `passed=N parked=N waiting=N`). The
+session's Monitor turns `NEED-PASSPHRASE`, `WAIT-USER`, `PARKED` and
+`ALL-DONE` into push notifications.
 
 **The lane loop** (one process per lane; it holds the testbed's lock on fd 9,
 the file `~/backotter-work/backshot1-locks/SERIAL.lock`, for its whole life
@@ -856,7 +970,8 @@ The loop:
    or tried by `save-run RUN` from the drive (import `none`).
 2. **Each row**, its halves in order; every step a `backshot1 --on CONF`
    call, CONF the derived mybig512 conf while the row's `unlock` is
-   `mybig512-label`, else the lane's. First the label: `drive-label mybig512`
+   `mybig512-label`, else the lane's. First the label: `drive-label mybig512`,
+   `mybig512-xfs`
    or `own` as the row wants (with the lane's own conf). Library rows:
    `put-run --if-missing RUN`.
    - Cycle mode, as in Approach. Steps mode: `to-stick` (skipped when
@@ -868,7 +983,9 @@ The loop:
      that says attended parks at `A.cycle` or `B.cycle` before cycle runs:
      cycle refuses that run ("restore it by hand"), and the row's mode
      should be steps (its unlock attended too if someone types). That was
-     lib-gnomeos-x13's case (2026-12-23).
+     lib-gnomeos-x13's case (2026-12-23). On a lane with a Pi the half runs by
+     its steps instead, and the journal says so: after an A that the Pi typed at,
+     B's backup says attended.
    - After every `reboot`/`restart` into a system whose boot is typed (an
      attended row's restored boot, a bootstrap's first boot), the driver runs
      `wait-host` with `BS1_WAIT_HOST=2700` and, if the system hasn't
@@ -878,6 +995,28 @@ The loop:
      its line comes after 360 s (`BS1ALL_KEXEC_GRACE`; the installers took
      about 6 min in QEMU). It says that the installer runs first and that
      the screen will ask: the driver can't see which of the two it is.
+   - On a lane whose conf has `TYPIST` (x13, a100 and g3: a Raspberry Pi that
+     is a USB keyboard; README.md, "The Pi that types"), `wait-host` and
+     `restart` of a typed boot also get `BS1_TYPE_KEY=drive`: backshot1 finds
+     the file in `~/.ssh/backshot1` that matches the drive's
+     `keys/disk-passphrase`, and gives up at once if none does. That holds for
+     a library row with import `copy` too: a restored volume gets the key that
+     is on the drive, which is mybig512's for a `mybig512-label` or `mybig512-xfs` row and the
+     drive's own for any other. The driver
+     reads the step's log for backshot1's `TYPIST=` lines: `typed N` becomes
+     `TYPED`, and `gave-up WHY` becomes `NEED-PASSPHRASE` at once; the 90 s
+     don't count there. `wait-install` stays a person's: nothing shows when the
+     installer ends, and the keys might go into it.
+   - **A boot that should open by itself** (`wait-host`, `restart` or `cycle` of
+     any other row) gets `BS1_TYPE_KEY=no` if the row's `unlock` is `none`. On an
+     encrypted one, a lane with a Pi adds `BS1_TYPE_KEY=drive BS1_TYPE_LATE=yes`:
+     should it ask, the Pi types from 4 min after the restart (2027-01-01: Void,
+     PikaOS and Devuan stood at their prompt until wait-host gave up). The
+     journal's `TYPED` then ends in "at a boot that should have needed no one",
+     and the row's last line names those steps. `NEED-PASSPHRASE` comes only if
+     all the Pi's tries failed. `verify` judges the unlock as strictly as before,
+     but for the old runs that look for an XFS drive (README.md, "The Pi that
+     types").
    - Before each `phase1` and `bootstrap`: `drive-info` FREE_MIB at least
      4096 (plus the inputs' size for a bootstrap), else WAIT-USER; the REST
      store's free space at least 200 GiB, else WAIT-USER: on Bigfoot
@@ -1037,9 +1176,8 @@ succeeds. Now per row, not per run:
   other USB stick; nobody else's session on the three machines. The REST
   login's password on Bigfoot (`~/.ssh/backshot1/rest-password`), Bigfoot
   on its UPS, and the Mac driving none of the three testbeds.
-- **At the start:** type the disk passphrase when a push asks: an old
-  library run's is mybig512's, a bootstrap's the testbed's own
-  `keys/disk-passphrase`; the push says which. About 13 prompts on a100 and 11 on
+- **At the start:** the Pis type the disk passphrases. Type one only when a push
+  asks; the push says which. Without the Pis, about 13 prompts on a100 and 11 on
   x13, none on g3, at 11 and 11 typed boots (rows.json's `prompts` per
   typed boot, 1 where a row has none, counted over the typed boots `dry-run`
   prints; 2026-12-27).

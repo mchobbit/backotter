@@ -674,12 +674,12 @@ fn archiver_problem(sys: &Sys, opts: &Options) -> Option<Problem> {
 }
 
 /// Why --repo-file's file gives the archiver no address, for a run that
-/// has the archiver read the repository yet (`rawlist::before_restore`:
-/// bko-rescue's is wiped with its keys in the boot stage).  Under --json,
+/// has the archiver read the repository yet (READS; bko-rescue's is wiped
+/// with its keys in the boot stage).  Under --json,
 /// what `json_problems` says of the file itself isn't said again.
-fn repo_file_problem(opts: &Options, sys: &Sys) -> Option<Problem> {
+fn repo_file_problem(opts: &Options, reads: bool, sys: &Sys) -> Option<Problem> {
     let f = opts.repo_file.as_deref()?;
-    if !super::rawlist::before_restore(opts) {
+    if !reads {
         return None;
     }
     if opts.json && key_file_unsafe(sys, f, false).is_some() {
@@ -1365,7 +1365,13 @@ fn check_listed(
         exe.as_deref()
             .and_then(|exe| archiver_lacks(sys, opts, exe, &built)),
     );
-    problems.extend(repo_file_problem(opts, sys));
+    let makes_late = opts.only == Some(Stage::Snapshots) && !built.late.is_empty();
+    let reads = makes_late || super::rawlist::before_restore(opts);
+    problems.extend(repo_file_problem(opts, reads, sys));
+    // (Without --repo the plan has none of that stage's steps.)
+    if makes_late && opts.repo.is_none() {
+        problems.push("the snapshots stage needs --repo: it makes them from the backup");
+    }
     problems.extend(raw_problems);
     // What only a script runs, for a run that wipes the targets, in the
     // stages it runs (a plan: all of them): with the disks erased already, a
@@ -1708,14 +1714,19 @@ pub(crate) fn keys_done_late(
     let stages = opts.stages();
     if stages
         .iter()
-        .all(|s| matches!(s, Stage::Status | Stage::Boot | Stage::Close))
+        .all(|s| matches!(s, Stage::Status | Stage::Boot | Stage::Snapshots | Stage::Close))
     {
         return true;
     }
     stages.iter().all(|s| {
         matches!(
             s,
-            Stage::Plan | Stage::Status | Stage::Mount | Stage::Boot | Stage::Close
+            Stage::Plan
+                | Stage::Status
+                | Stage::Mount
+                | Stage::Boot
+                | Stage::Snapshots
+                | Stage::Close
         )
     }) && super::status::restore_complete(layout, mapping, system, opts, sys)
         && !target::partition_runs(layout, opts, system, sys, mapping)

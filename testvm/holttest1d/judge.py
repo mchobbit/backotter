@@ -5,11 +5,12 @@ exits 1 if any field outside IGNORED differs.
 
 Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-ports] [--reformat MOUNT=TYPE]...
                 [--steamos-preboot DST-ORIGINS.json] [--steamos-source SRC-ORIGINS.json]
+                [--plan LOAD-PLAN.txt]
                 [--grow BYTES | --fit BYTES [--fit-pct PCT | --fit-lv] | --degraded] SRC.json DST.json
        judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--drifted] [--reformat MOUNT=TYPE]...
                [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
                [--kdelinux VERSION|newest] [--gnomeos] [--easyos-dump SRC.json]
-               [--steamos-origins SRC-ORIGINS.json DST-ORIGINS.json]
+               [--steamos-origins SRC-ORIGINS.json DST-ORIGINS.json] [--plan LOAD-PLAN.txt]
        judge.py esp DIR
        judge.py bes SRC.json DST.json
        judge.py zbm SRC.json DST.json SRC-META.json DST-META.json
@@ -58,6 +59,12 @@ Parrot OS 7 restore's boot chain record (ht1.sh's PARROT_BOOT, parrot-boot.sh)
 to the source's: the LUKS1 key slots, the initrds, /boot's flags and
 compression property, GRUB's cryptomount, the ESP, the console's prompts
 (judge_parrot); the key slots' known difference is a KNOWN line, not a DIFF.
+
+--plan FILE is the plan that load printed for the restore (`load --only plan`).
+Its notes say which btrfs snapshots get another ID here, and which; each must
+have that one, and every other subvolume its own (shared_snapshot_ids;
+snapper_ids for snapper's snapshots, whose IDs aren't compared with no plan).  In the
+fs form it says whether load makes snapshots after boot (boot_stage_holds).
 
 --grow BYTES is for a restore onto disks BYTES bigger than the source's: a
 disk's size, GPT's last usable LBA and backup header, and the protective MBR's
@@ -621,7 +628,9 @@ BOOT_STAGE = [
     (r"^boot/grub2?/(locale/[^/]+\.mo|" + GRUB_PLATFORM + r"/[^/]+)$", _WRITTEN | {"missing"}, GRUB_WHY),
     (r"^boot/grub2?/grubenv$", {"mtime", "atime", "extra"}, GRUB_WHY),
     (r"^boot/grub2/install\.sh$", {"content", "mtime", "atime"}, "load names the new disk, by its /dev/disk/by-id name, in drakx's install.sh (Mageia, PCLinuxOS)"),
-    (r"^boot/grub2?/grub-btrfs\.cfg$", _WRITTEN | {"missing"}, "update-grub's 41_snapshots-btrfs lists the restored snapshots again (openMamba), or takes its menu away where load left them out (BigLinux's Timeshift)"),
+    # Not where load makes snapshots after boot: it keeps the backup's menu for
+    # those (boot_stage_holds).
+    (r"^boot/grub2?/grub-btrfs\.cfg$", _WRITTEN | {"missing"}, "update-grub's 41_snapshots-btrfs lists the snapshots made before boot again, or takes its menu away where load left them out (BigLinux's Timeshift)"),
     (r"^boot/loader(/entries(/[^/]+)?)?$", _WRITTEN, "grub2-mkconfig rewrites Fedora's BLS entries' options lines"),
     (r"^boot/(initrd\.img-[^/]+|initramfs-[^/]+|initrd-[^/]+)$", _WRITTEN, "the boot stage rebuilds every initramfs (Alpine's have no .img; openSUSE's are initrd-VERSION)"),
     # Garuda: load runs dracut-rebuild, whose dracut-install-garuda does
@@ -809,11 +818,12 @@ def label_gained(kind, p, before, after):
         and label not in (before[p].get("xattrs") or {}) and label in ((after.get(p) or {}).get("xattrs") or {})
 
 
-def boot_stage_holds(kind, p, before, after, copies):
+def boot_stage_holds(kind, p, before, after, copies, late=None):
     """Whether P, whose difference KIND a BOOT_STAGE rule excuses, is in the
     restored record AFTER as the tool named there leaves it (script audit
-    issue 12); COPIES() is boot_copies(AFTER).  Its mode and owner no rule
-    excuses.  Asked of /boot and the ESPs only."""
+    issue 12); COPIES() is boot_copies(AFTER).  LATE: whether load's plan makes
+    btrfs snapshots after boot (plan_is_late), None with no plan.  Its mode and
+    owner no rule excuses.  Asked of /boot and the ESPs only."""
     if not re.match(r"(boot|efi)(/|$)", p):
         return True
     b, a = before.get(p) or {}, after.get(p) or {}
@@ -823,6 +833,15 @@ def boot_stage_holds(kind, p, before, after, copies):
         # (What had no label: label_gained.)
         t = selinux_type(a)
         return t in ("boot_t", "system_map_t") or t not in (None, "unlabeled_t") and t == selinux_type(b)
+    name = re.sub(r"^boot/grub2?/", "", p)
+    if name == "grub-btrfs.cfg" and kind in ("content", "mtime", "extra", "missing"):
+        # Load leaves the backup's menu as it is where it makes snapshots after
+        # boot (docs/design/live-first.md, "Boot menu").  With no plan
+        # (bko-rescue's restore), a snapper snapshot that came back says so.  (An
+        # empty .snapshots/N/snapshot is a --reformat's, which leaves them out.)
+        back = any(IN_SLOT.search(q) for q in before.keys() & after.keys())
+        if (back if late is None else late) or kind == "missing" and back:
+            return False
     if kind not in ("content", "extra", "missing"):
         return True
     if kind == "extra" and ((a.get("uid"), a.get("gid")) != (0, 0) or a.get("type") != "symlink" and a.get("mode", 0) & 0o022
@@ -835,7 +854,6 @@ def boot_stage_holds(kind, p, before, after, copies):
         # /boot: load rewrites only Chimera's (gen-systemd-boot), with the
         # same bytes.
         return "boot/grub2/grub.cfg" in before
-    name = re.sub(r"^boot/grub2?/", "", p)
     if name == "grub-btrfs.cfg":
         return "etc/grub.d/41_snapshots-btrfs" in after
     if name == "install.sh":
@@ -2902,7 +2920,7 @@ def btrfs_by_path(d):
     snapshot's ID, its qgroup's, and whether it has an origin (each is a
     snapshot of the one before it; after a rollback the live root, made
     first, has none) are not compared; its path, flags and qgroup
-    membership are."""
+    membership are.  (Its ID is snapper_ids', where there is load's plan.)"""
     for fs in (d.get("storage") or {}).get("btrfs") or []:
         subs = fs.get("subvolumes") or []
         for v in subs:
@@ -2964,40 +2982,148 @@ def _subvol_id(v):
     return i if isinstance(i, int) and not isinstance(i, bool) else None
 
 
-def shared_snapshot_ids(src, dst):
+# A note of load's plan (load/shared.rs, `plan_among`): a snapshot that gets another ID here.
+PLAN_MOVED = re.compile(r"#   - btrfs (\S+): (.+): ID (\d+) on the source, (\d+) here "
+                        r"\((?:a subvolume made after it on the source is made first here|too many IDs before it are no subvolume's here)\)")
+
+
+def plan_lines(path, use):
+    """The lines of load's plan at PATH; None, said in a line with its USE,
+    when it can't be read or isn't a plan."""
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            lines = f.read().split("\n")
+        if any(x.startswith("# bko-holt load plan for ") for x in lines):
+            return lines
+        why = "not load's plan"
+    except OSError as e:
+        why = str(e)
+    print(f"no plan to compare {use} with: {path}: {why}")
+    return None
+
+
+def plan_moved_ids(path):
+    """{btrfs UUID: {subvolume path: (ID on the source, ID here)}}, as the
+    notes of load's plan at PATH announce them; None with no plan."""
+    lines = plan_lines(path, "the btrfs snapshots' IDs")
+    if lines is None:
+        return None
+    out = {}
+    for m in filter(None, map(PLAN_MOVED.fullmatch, lines)):
+        out.setdefault(m[1], {})[m[2]] = (int(m[3]), int(m[4]))
+    return out
+
+
+def plan_is_late(path):
+    """Whether load's plan at PATH makes btrfs snapshots after boot (its stage
+    snapshots, as ht1-lib.sh's ht_load_stages reads it); None with no plan."""
+    lines = plan_lines(path, "the menu of snapshots") if path else None
+    return None if lines is None else "# ---- snapshots ----" in lines
+
+
+def btrfs_ids(d):
+    """[{subvolume path: its ID}] of D's btrfs filesystems, snapper's slots
+    too, whose IDs btrfs_by_path takes out."""
+    return [{str(v.get("path") or "").removeprefix("<FS_TREE>/"): v["id"] for v in fs.get("subvolumes") or [] if _subvol_id(v) is not None}
+            for fs in (d.get("storage") or {}).get("btrfs") or []]
+
+
+def snapper_ids(src, dst, plan):
+    """The IDs of snapper's snapshots, and of the subvolumes in them, that are
+    in both dumps, which must be as they are before btrfs_by_path: with PLAN
+    (plan_moved_ids'), each must have the ID it announced for the source's,
+    or else the source's.  (Load's reason isn't asked for, as
+    moved_as_planned does: after a rollback, one may move only because the
+    slot before it, an older one, did.)  One that is missing is a DIFF by its
+    path.  Without PLAN, nothing.  -> (problems, how many were compared)."""
+    bad, n = [], 0
+    if plan is None:
+        return bad, n
+    fa, fb = ((d.get("storage") or {}).get("btrfs") or [] for d in (src, dst))
+    # (By UUID; by place where the restored one has another, as with --new-uuids.)
+    place = {fs.get("uuid"): i for i, fs in enumerate(fb)}
+    ia, ib = btrfs_ids(src), btrfs_ids(dst)
+    for i, fs in enumerate(fa):
+        uuid = fs.get("uuid")
+        j = place.get(uuid, i if len(fa) == len(fb) else None)
+        if j is None:
+            continue
+        told = plan.get(uuid) or {}
+        for p, a in ia[i].items():
+            if p not in ib[j] or not (SNAPPER_SLOT.search(p) or IN_SLOT.search(p)):
+                continue
+            n += 1
+            was, here = told.get(p, (None, None))
+            want, why = (here, "as load's plan announced") if was == a else (a, "the source's, as load's plan announced no other")
+            if ib[j][p] != want:
+                bad.append(f"btrfs {uuid}: {p}: ID {ib[j][p]}, not {want} ({why})")
+    return bad, n
+
+
+def moved_as_planned(sa, sb, told, ids_a, ids_b):
+    """{source ID: ID here} that load's plan announced (TOLD: path to both).
+    One is left out, and so a DIFF if it moved, unless its source ID is the
+    dump's, it is a snapshot on both sides, and the move has one of load's two
+    reasons: a subvolume with a later ID on the source has an earlier one here
+    (or isn't here), or more than 4096 IDs before it were free.  IDS_A and
+    IDS_B are btrfs_ids' of the two."""
+    m = {}
+    for p, (a, b) in told.items():
+        if p not in sa or p not in sb or sa[p]["id"] != a or not (sa[p].get("parent_uuid") and sb[p].get("parent_uuid")):
+            continue
+        if a - b > 4096 or any(i > a and ids_b.get(q, 0) < b for q, i in ids_a.items()):
+            m[a] = b
+    return m
+
+
+def moved_unplanned(sa, sb):
+    """The same with no plan to go by, so only what every restore in the
+    source's order gives: each moved subvolume is a snapshot on both sides;
+    every other one's ID is past none of theirs here; each had a subvolume
+    after it on the source; and they keep their source order."""
+    moved = [p for p in sa if p in sb and sa[p]["id"] != sb[p]["id"]
+             and sa[p].get("parent_uuid") and sb[p].get("parent_uuid")]
+    rest_a = [v["id"] for p, v in sa.items() if p not in moved]
+    rest_b = [v["id"] for p, v in sb.items() if p not in moved]
+    if any(sb[p]["id"] <= max(rest_b, default=0) or sa[p]["id"] >= max(rest_a, default=0) for p in moved):
+        return {}
+    if sorted(moved, key=lambda p: sb[p]["id"]) != sorted(moved, key=lambda p: sa[p]["id"]):
+        return {}
+    return {sa[p]["id"]: sb[p]["id"] for p in moved}
+
+
+def shared_snapshot_ids(src, dst, plan=None, ids=None):
     """A btrfs snapshot load makes after the main restore, as a snapshot of
     its restored base so that it shares its extents (a shared snapshot:
     docs/design/btrfs-snapshots.md, restore step 4), gets the next free ID
-    when a subvolume after it on the source was made first, by format: the
-    plan's note "ID 262 on the source, 268 here" (KDE Linux's
-    @system/.etc.EPOCH, a snapshot of @system/etc, before its
-    etc.mstack.v/ subvolumes).  btrfs IDs can't be set, only burnt up to.
+    when a subvolume after it on the source was made first: the plan's note
+    "ID 262 on the source, 268 here" (KDE Linux's @system/.etc.EPOCH, a
+    snapshot of @system/etc, before its etc.mstack.v/ subvolumes).  btrfs
+    IDs can't be set, only burnt up to.  Which ID each gets depends on what
+    load makes first (format's, then the live ones, then the late ones, and
+    those the newest first where not all may fit: docs/design/live-first.md),
+    and a later one may still get its own, above a moved one's (KDE Linux:
+    262 -> 266, and 267 as it was).  The dumps don't say that; the plan does.
+    So with PLAN (plan_moved_ids'; IDS: btrfs_ids of the two dumps), each
+    must have the very ID it announced, and every other its source ID
+    (moved_as_planned).  With none, the strict rule (moved_unplanned).
     Such a subvolume's source ID, and what names it (its level-0 qgroup, a
     qgroup's parents, a subvolume's parent and top_level, the default
-    subvolume), become its ID here, in SRC, where all of this holds for its
-    filesystem: each moved subvolume is a snapshot on both sides; every
-    other subvolume's ID is past none of theirs here (and is compared as
-    usual); each moved one had a subvolume after it on the source; and the
-    moved ones keep their source order.  Otherwise nothing changes, and the
-    IDs are DIFFs.  Snapper's slots are btrfs_by_path's.  The (path, source
-    ID, ID here) of each moved."""
+    subvolume), become its ID here, in SRC.  Otherwise nothing changes, and
+    the IDs are DIFFs.  Snapper's slots are snapper_ids'.  The (path,
+    source ID, ID here) of each moved."""
     out = []
     pairs = zip((src.get("storage") or {}).get("btrfs") or [], (dst.get("storage") or {}).get("btrfs") or [])
-    for fa, fb in pairs:
+    for n, (fa, fb) in enumerate(pairs):
         sa = {str(v.get("path")): v for v in fa.get("subvolumes") or [] if _subvol_id(v) is not None}
         sb = {str(v.get("path")): v for v in fb.get("subvolumes") or [] if _subvol_id(v) is not None}
-        moved = [p for p in sa if p in sb and sa[p]["id"] != sb[p]["id"]
-                 and sa[p].get("parent_uuid") and sb[p].get("parent_uuid")]
-        if not moved:
+        if plan is None:
+            m = moved_unplanned(sa, sb)
+        else:
+            m = moved_as_planned(sa, sb, plan.get(fa.get("uuid")) or {}, ids[0][n], ids[1][n])
+        if not m:
             continue
-        rest_a = [v["id"] for p, v in sa.items() if p not in moved]
-        rest_b = [v["id"] for p, v in sb.items() if p not in moved]
-        if any(sb[p]["id"] <= max(rest_b, default=0) or sa[p]["id"] >= max(rest_a, default=0) for p in moved):
-            continue
-        if sorted(moved, key=lambda p: sa[p]["id"]) != sorted(moved, key=lambda p: sb[p]["id"]):
-            continue
-        m = {sa[p]["id"]: sb[p]["id"] for p in moved}
-        out += [(p, sa[p]["id"], sb[p]["id"]) for p in sorted(moved, key=lambda p: sb[p]["id"])]
+        out += sorted(((p, v["id"], m[v["id"]]) for p, v in sa.items() if v["id"] in m), key=lambda x: x[2])
         for v in fa.get("subvolumes") or []:
             for k in ("id", "parent", "top_level"):
                 if isinstance(v.get(k), int) and v[k] in m:
@@ -3491,7 +3617,7 @@ def root_alias_live(kind, p, before, after, diff, slots):
 
 
 def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=(), th_booted=False, th_grow=False, th_arch="x86_64", kdelinux=None,
-             gnomeos=False, eos_dump=(False, ()), sos_origins=None, drifted=False):
+             gnomeos=False, eos_dump=(False, ()), sos_origins=None, drifted=False, late=None):
     import importlib.util
     spec = importlib.util.spec_from_file_location("fsmeta", fsmeta_py)
     fsmeta = importlib.util.module_from_spec(spec)
@@ -3665,7 +3791,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         if why or tu or snapcore or deepin or own_only:
             return why
         why = next((w for r, kinds, w in boot_stage if kind in kinds and re.search(r, q)), None)
-        return why if why and boot_stage_holds(kind, q, before, after, made) else None
+        return why if why and boot_stage_holds(kind, q, before, after, made, late) else None
     alias_slots = set() if tu else root_alias_slots(before, after)
     for kind, paths in diff.items():
         for p in paths:
@@ -6351,11 +6477,12 @@ def main():
                  th_booted="--tinyhat-booted" in rest, th_grow="--tinyhat-grow" in rest, th_arch=tinyhat_arch(th_dump),
                  kdelinux=rest[rest.index("--kdelinux") + 1] if "--kdelinux" in rest[:-1] else None,
                  gnomeos="--gnomeos" in rest, eos_dump=easyos_dump(eos_dump), drifted="--drifted" in rest,
+                 late=plan_is_late(rest[rest.index("--plan") + 1] if "--plan" in rest[:-1] else None),
                  sos_origins=tuple(load_json(p) for p in rest[rest.index("--steamos-origins") + 1:][:2]) if "--steamos-origins" in rest[:-2] else None)
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
     reforms = []
-    preboot = disk = None
+    preboot = disk = plan = None
 # t2-only: bs2
     if "--no-nvram" in sys.argv[1:-2]:   # (blank_nvram(): BackShot2's only)
         sys.argv.remove("--no-nvram")
@@ -6368,7 +6495,7 @@ def main():
         luks_made.append(sys.argv[i + 1])
         del sys.argv[i:i + 2]
 # t2-only-end
-    while sys.argv[1] in ("--steamos-preboot", "--steamos-source", "--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--grow", "--fit", "--fit-pct", "--fit-plan", "--reformat", "--fit-lv"):
+    while sys.argv[1] in ("--steamos-preboot", "--steamos-source", "--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--grow", "--fit", "--fit-pct", "--fit-plan", "--reformat", "--fit-lv", "--plan"):
         if sys.argv[1] in ("--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--fit-lv"):
             flags.add(sys.argv.pop(1))
             continue
@@ -6378,6 +6505,8 @@ def main():
             preboot = steamos_record(sys.argv[2])
         elif sys.argv[1] == "--steamos-source":
             disk = steamos_record(sys.argv[2])
+        elif sys.argv[1] == "--plan":
+            plan = plan_moved_ids(sys.argv[2])
         elif sys.argv[1] == "--grow":
             grow = int(sys.argv[2])
         elif sys.argv[1] == "--fit":
@@ -6399,8 +6528,10 @@ def main():
     degraded = sys.argv[1] == "--degraded"
     if degraded:
         del sys.argv[1]
-    src = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[1]))))
-    dst = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[2]))))
+    src, dst = (md_by_name(illumos_normalise(load_json(p))) for p in sys.argv[1:3])
+    ids = btrfs_ids(src), btrfs_ids(dst)
+    sn_bad, sn_count = snapper_ids(src, dst, plan)
+    src, dst = btrfs_by_path(src), btrfs_by_path(dst)
     illumos_clones(src, dst)
     for x in zfs_left_out(src, dst):
         print(x)
@@ -6443,10 +6574,11 @@ def main():
     fs_thins = {w for w in fs_thin_lvs(src) & fs_thin_lvs(dst) if (w[0], src_thins[w][1].get("thin_pool")) not in snap_pools}
     fs_pools = fs_thin_pools(src, fs_thins) & fs_thin_pools(dst, fs_thins)
     timeshift = timeshift_left_out(src)
-    shared_moved = shared_snapshot_ids(src, dst)
+    shared_moved = shared_snapshot_ids(src, dst, plan, ids)
     if shared_moved:
         print("btrfs snapshots load made after the main restore, sharing their bases' extents, compared with their IDs here "
-              "(a subvolume after each on the source was made first, by format; load's plan notes it): "
+              + ("(a subvolume after each on the source was made first, by format; load's plan notes it): " if plan is None else
+                 "(each as load's plan announced it): ")
               + ", ".join(f"{p} {a} -> {b}" for p, a, b in shared_moved))
 # t2-only: bs2
     bn = blank_nvram(src, dst) if "--no-nvram" in flags else None
@@ -6648,6 +6780,11 @@ def main():
         else:
             real.append(k)
             print(f"DIFF {k}: {json.dumps(a.get(k, '<absent>'))[:200]} -> {json.dumps(b.get(k, '<absent>'))[:200]}")
+    for x in sn_bad:
+        real.append("snapper-ids")
+        print(f"DIFF snapper-ids: {x}")
+    if sn_count and not sn_bad:
+        print(f"snapper's snapshots, and the subvolumes in them, have the IDs that load's plan says: {sn_count}")
     for x in tu_bad:
         real.append("transactional")
         print(f"DIFF transactional: {x}")

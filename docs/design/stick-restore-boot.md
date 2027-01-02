@@ -121,6 +121,9 @@ already do.
    lib if not. Only the differences bko-holt itself makes are expected
    (fstab's UUIDs where the target differs, the restore log), and they're
    listed as expected. Anything else turns PASS into FAIL, with the list.
+   The btrfs snapshots that load makes after boot are compared the same
+   way, and by their extended attributes, before load's stage `close`
+   (live-first.md, slice 11); the result names each one.
 10. **Logs:**
     - in RAM (`/run/backotter/stick-restore/<stamp>/`);
     - on the restored system, as load writes them today (`/var/log/bko-holt`).

@@ -55,6 +55,7 @@ fn superblock(src: &dyn ByteSource, offset: u64, version: &str) -> Option<Conten
     let optim = le32(&sb, 128);
     let id = (le32(&sb, 144), le32(&sb, 148));
     let ipg = le32(&sb, 184);
+    let fpg = le32(&sb, 188);
     let fsmnt = sub(&sb, 212, 468);
     let volname = sub(&sb, 680, 32);
     let snapinum = sub(&sb, 1116, 80);
@@ -88,6 +89,8 @@ fn superblock(src: &dyn ByteSource, offset: u64, version: &str) -> Option<Conten
             .set("fragment_size", fsize)
             .set("cylinder_groups", ncg)
             .set("inodes_per_group", ipg)
+            // (For DragonFly's newfs, whose dumpfs -m doesn't print -c.)
+            .set_some("fragments_per_group", (version == "1").then_some(fpg))
             .set("minfree", minfree)
             // FS_OPTSPACE is 1, FS_OPTTIME 0.
             .set("optimization", if optim == 1 { "space" } else { "time" })
@@ -250,6 +253,7 @@ mod tests {
                 "fragment_size": 2048,
                 "cylinder_groups": 6,
                 "inodes_per_group": 21632,
+                "fragments_per_group": 91136,
                 "minfree": 8,
                 "optimization": "time",
                 "extended_attributes": false,

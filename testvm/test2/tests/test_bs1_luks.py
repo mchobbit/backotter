@@ -433,7 +433,7 @@ class VerifyOtherDrive(Tmp):
     as written: a restored record that names another drive's label makes them
     not applicable, said and counted; else they are as strict as ever."""
 
-    def verify(self, label, now="typed", freebsd="", kenv=""):
+    def verify(self, label, now="typed", freebsd="", kenv="", rec_more="", stick=" ext4\nbs1-x13 ext4\n"):
         t = self.t
         (t / "baseline").mkdir(exist_ok=True)
         (t / "baseline/unlock.txt").write_text("drive: the backup drive's key opened every typed volume at this boot (family D)\n"
@@ -441,21 +441,35 @@ class VerifyOtherDrive(Tmp):
         rec = t / "luks-unlock"
         rec.unlink(missing_ok=True)
         if label is not None:
-            rec.write_text(f"family=D\nlabel='{label}'\n" if label else "family=D\n")
+            rec.write_text((f"family=D\nlabel='{label}'\n" if label else "family=D\n") + rec_more)
         exe(self.bin / "kenv", f"#!/bin/sh\necho '{kenv}'\n")
         v = (BS1 / "bs1-verify").read_text()
-        a = v.index('if [[ $(head -n 1 "$RUN/baseline/unlock.txt"')
+        a = v.index("# key_part_here LABEL")
+        exe(self.bin / "lsblk", "#!/bin/sh\ncase $* in '-nrpo LABEL,FSTYPE'|'-nrpo LABEL,FSTYPE /dev/sda') ;; *) exit 1 ;; esac\ncat <<'EOF'\n" + stick + "EOF\n")
         block = v[a:v.index("# Own by a TPM2 token", a)]
         end = v[v.rindex("if [[ $fails -eq 0 ]]; then r=PASS"):]
         counters = v[v.index("fails=0\ncheck() {"):v.index("trap 'drop_tree || exit 1' EXIT")]
         script = (f'set -uo pipefail\nRUN="{t}" ATTEMPT="{t}" LOG="{t}/verify.log" LUKS_REC="{rec}" BACKUP_LABEL=bs1-x13 FREEBSD={freebsd} disk=d\n'
-                  'say() { echo "$*" | tee -a "$LOG"; }\n'
+                  'say() { echo "$*" | tee -a "$LOG"; }\nbackup_disk() { echo sda; }\n'
                   f'unlock_mode() {{ printf "x: y\\n  root {now}\\n  home {now}\\n  data own\\n"; }}\n'
                   + functions(BS1 / "bs1-common", "luks_rec") + counters + block + end)
         r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=self.env())
         self.assertEqual(r.stderr, "")
         self.assertTrue((t / "RESULT").exists(), r)
         return r.returncode, r.stdout, (t / "RESULT").read_text().strip()
+
+    def test_the_sticks_key_partition(self):
+        """An XFS with the record's label on the drive's own disk (backshot1
+        key-part): the system must have unlocked from it."""
+        key = " ext4\nbs1-x13 ext4\nmybig512 xfs\n"
+        rc, out, result = self.verify("mybig512", "drive", stick=key)
+        self.assertEqual((rc, result), (0, "PASS"), out)
+        self.assertIn("LUKS root was opened by the backup drive's key, not typed", out)
+        for more in ("", "fstype=xfs\n"):
+            self.assertEqual(self.verify("mybig512", "typed", stick=key, rec_more=more)[2], "FAIL: 2 checks")
+        # The label on another file system is no key partition.
+        for other in ("mybig512 ext4\n", "xmybig512 xfs\n"):
+            self.assertIn("2 not applicable", self.verify("mybig512", "typed", stick=other)[1] + self.verify("mybig512", "typed", stick=other)[2])
 
     def test_another_drives_label(self):
         for freebsd, n in (("", 2), ("1", 3)):
@@ -467,6 +481,21 @@ class VerifyOtherDrive(Tmp):
                     self.assertIn("root was opened by the backup drive's key: the restored system looks for it on LABEL=mybig512", out)
                     self.assertIn(f"RESULT: {result}", out)
                     self.assertNotIn("  ok ", out)
+
+    def test_another_drives_type(self):
+        """An old run that mounts mybig512 as XFS, on an ext4 drive so labelled: typed is no fault, but not
+        checked.  Opened by the key all the same: a pass.  As strict as ever with such an XFS here (the
+        stick's key partition), on FreeBSD, and for a family that tries other types (S)."""
+        xfs, ext4 = "fstype=xfs\n", "bs1-x13 ext4\n"
+        rc, out, result = self.verify("bs1-x13", rec_more=xfs, stick=ext4)
+        self.assertEqual((rc, result), (0, "PASS (2 not applicable, NOT checked: see n/a in verify.log)"), out)
+        self.assertIn("mounts LABEL=bs1-x13 as xfs, and no such drive is here, so its passphrase was typed", out)
+        self.assertEqual(self.verify("bs1-x13", "drive", rec_more=xfs, stick=ext4)[2], "PASS")
+        for kw in ({"rec_more": xfs, "stick": ext4 + "bs1-x13 xfs\n"}, {"rec_more": xfs + "family=S\n", "stick": ext4},
+                   {"rec_more": "fstype=ext4\n", "stick": ext4}):
+            with self.subTest(kw=kw):
+                self.assertEqual(self.verify("bs1-x13", **kw)[2], "FAIL: 2 checks")
+        self.assertEqual(self.verify("bs1-x13", "typed", "1", "drive x", rec_more=xfs, stick=ext4)[2], "FAIL: 2 checks")
 
     def test_strict_otherwise(self):
         """This drive's label, a record without one, and no record."""

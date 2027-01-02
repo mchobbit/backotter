@@ -864,7 +864,8 @@ Cinqcent's `vms/` on /bkoscratch/fast by rsync).
      unlabelled; a boot of that slot from the submenu then had AVC denials
      (systemd-sysctl's getattr on `unlabeled_t` dirs). The boot stage now
      labels each one that has no label with the same directory's label in
-     another slot, else the mounted file system's root's.
+     another slot, else the mounted file system's root's, else the
+     directory's above it (a vfat has no labels).
 - **What a file-level restore can't keep:** files transactional-update
   wrote into the booted slot's own `/var` (shadowed by `@/var` on the
   running system: `var/cache`, `var/lib/zypp`, ... 11 paths in slot 3) are

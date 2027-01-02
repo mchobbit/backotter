@@ -2199,7 +2199,10 @@ With three warnings, one of them a command's:
   stage of its `resume.stages` when it offers Go on, else from `next` to
   `close`.  Where Go on is refused and `next` is `open`, or is `boot` on
   files that this restore didn't copy, nothing runs: the screen "Nothing to
-  try again" gives bko-holt's reasons (2027-01-01).
+  try again" gives bko-holt's reasons (2027-01-01).  Nor does anything where
+  Go on is refused and the plan has the stage `snapshots`, unless `next` is
+  `partition`, `assemble` or `format`: the system there may be complete and in
+  use.  The reasons are given in the same words for `mount`, `open` and `close`.
 - That holds once the partition stage that Review confirmed has ended, and
   after a Go on.  Before, the confirmed erase is still to do: Try again makes
   Review's runs again from the first, whatever `next` is.  For Start again:

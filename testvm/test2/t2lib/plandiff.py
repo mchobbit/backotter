@@ -28,7 +28,7 @@ Standard library only; Python 3.9 or later.
 import json
 import sys
 
-STAGES = ("partition", "assemble", "format", "mount", "restore", "boot", "close")
+STAGES = ("partition", "assemble", "format", "mount", "restore", "boot", "snapshots", "close")
 VARIANT_STAGES = ("partition", "assemble", "close")
 GOLDEN_MARK = "# golden_plans.rs:"
 TRAILER_MARKS = ("# Nothing was written", GOLDEN_MARK)

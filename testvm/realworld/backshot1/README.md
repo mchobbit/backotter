@@ -37,7 +37,7 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 | `a100-bsd.conf` (FreeBSD lane) | the same | the same | the same | its own, `BS1BSD` (UFS) | yes |
 | `x13.conf` | ThinkPad X13 | Micron 256 GB, `214532A60C34` | `84:a9:38:9f:66:52` | `bs1-x13` | yes |
 | `x13-bsd.conf` (FreeBSD lane, for MidnightBSD) | the same | the same | the same | its own `BS1BSD` (a 125 GB Lexar stick, `5403529639613871`, since 2026-12-28) | yes |
-| `g3.conf` | GMKtec NucBox G3 Pro (`choubox` until 2026-12-13) | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | `bs1-g3` | yes (user, 2026-12-13) |
+| `g3.conf` | GMKtec NucBox G3 Pro (`choubox` until 2026-12-13) | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | `bs1-g3` | disabled for now (user, 2027-01-01): its screen goes black midway through booting, cause unknown; cleared for wiping since 2026-12-13 |
 
 `backshot1 --on x13 STEP` names one (or a conf's path); `BS1_CONF=x13` in the
 environment is the same.  **There is no default**: with neither, every step
@@ -112,16 +112,22 @@ X13 on 2026-12-13: KaOS, attended, `kaos-20261213-162117` (docs/design/kaos.md).
 
 ### Asking for a run
 
-"Run BackShot1 on x13" (or a100, or g3) is `--on x13` (user, 2026-12-13).
+"Run BackShot1 on x13" (or a100) is `--on x13` (user, 2026-12-13).
 A request that names no testbed is answered by asking which one, never by a
 default.  g3 is the former farm host choubox, out of the farm since
 2026-12-13, its data saved on Bigfoot.  "Cleared for wiping" isn't a request:
 no testbed is run on until the user asks for a run there.
 
-g3 is for hands-free runs only (user, 2026-12-31): its external screen can't be
-relied on, so no run that needs a passphrase typed, and no system's first
-restore (bs1-all.md, "g3 is hands-free only").  Asked for one, say so and ask
-which other testbed.
+**g3 is out of use for now** (user, 2027-01-01): its screen goes black midway
+through booting, cause unknown.  `g3.conf` says `TESTBED_READY=no`, so
+`backshot1`, `bs1-all` and `bs1-d7` refuse it.  Asked for a run there, say so
+and ask which other testbed.  To put it back: set `TESTBED_READY=yes` in
+`g3.conf`, and undo this note, the "Testbeds" row above and CLAUDE.md's line.
+
+When it is back, g3 is for hands-free runs only (user, 2026-12-31): its
+external screen can't be relied on, so no run that needs a passphrase typed, and
+no system's first restore (bs1-all.md, "g3 is hands-free only").  Asked for one,
+say so and ask which other testbed.
 
 It may name an OS and layout: "Run BackShot1 on x13 for Debian 13 with LUKS
 and XFS root".  The session checks holt/README.md's list of supported systems,
@@ -229,7 +235,8 @@ at `wait-host`.  **Untested** on the machines.
   (`BACKUP_REPO`).  `BACKUP_FSTYPE` is the drive's file system, `ext4` or
   `xfs` (the default), and it is mounted as that by name.
 - **Refused**: a conf with `TESTBED_READY=no` or an empty `BACKUP_LABEL`
-  (a machine the user hasn't cleared for wiping; none now), and one with
+  (a machine the user hasn't cleared for wiping, or has taken out of use: g3
+  now, "Asking for a run" above), and one with
   `BACKUP_REPO` beside scripts too old for it (no `bs1-rustic`).
   `find-rescue` and `wait-host` run all the same.
 - **Which machine** answers is checked by its internal disk's serial before
@@ -722,9 +729,11 @@ Still needs a person:
 - a reboot into the stick that falls through to the installed system
   (`to-stick` gives up after 7 min, and says why the last `find-rescue`
   failed): boot the stick by hand, then carry on from `find-rescue`;
-- a stick that hangs, loses its network or reboots during the restore:
-  `phase2` gives up once the stick hasn't answered for 10 min, or once the
-  restore has run for `BS1_RESTORE_LIMIT` minutes (300);
+- a stick that reboots during the restore: `phase2` stops as soon as the
+  stick answers with another boot id (the restore ended with the old boot);
+- a stick that hangs or loses its network during the restore: `phase2` gives
+  up once the stick hasn't answered for 10 min, or once the restore has run
+  for `BS1_RESTORE_LIMIT` minutes (300);
 - the firmware's boot entries, once the cycle stops for them (above);
 - an attended run's passphrase, and an ostree or deepin run's rollback visit.
 
@@ -2394,6 +2403,11 @@ too, unlocked by the drive (run `deepin-25-20261214-140342`).
   idle, on the mains or on battery, at the backup and at the verify.  Should a
   later version's files not be understood, compare.txt says so ("not worked
   out"), and then a mode the baseline has no file of fails.
+- **The file manager's index of file names**
+  (`~/.local/share/deepin/dde-file-manager/filename-index`) replaces its file
+  `segments_N` by one with a higher number each time it is written.  The
+  comparison lets `segments_N` be gone only with such a later one there.  Any
+  other file gone from the index fails.
 - **Hard links** are counted between regular files only, in `deepin.txt` as
   in the manifest.  The repositories link symlinks into the checkouts too,
   and rustic-bko restores those as separate symlinks, an accepted limit
@@ -3966,6 +3980,87 @@ all of these.  The driver says when it waits the longer time, and why.
 `cycle` and `cycle-offline` refuse attended runs and keep the unattended
 waits (`BS1_ATTENDED=no`, unless it is set).
 
+### The Pi that types
+
+A testbed whose conf has `TYPIST` and `TYPIST_SERIAL` has a Raspberry Pi
+plugged in as a USB keyboard, and the Pi can type the passphrase in place of
+the person.  x13, a100 and g3 each have their own (`root@x13keyboard.local`,
+`root@a100keyboard.local`, `root@g3keyboard.local`; their files and set-up:
+`typist/`; to press other keys with them: `docs/usb-keyboards.md`).  It types by
+itself, by hand and in BackShot1All, in the steps that wait for the installed
+system's next boot: `wait-host`, `restart`, `cycle`, `reboot-other`, and `reboot`
+of the installed system.
+
+| `BS1_TYPE_KEY` | What the Pi types |
+|---|---|
+| not set | the drive's passphrase, if the system that restarted had a LUKS volume or an encrypted ZFS pool (from the stick: a LUKS volume only) |
+| `drive` | the drive's passphrase, whatever the disk looked like: for ZFS encryption restored from the stick, which the stick can't see |
+| `NAME` | the file `NAME` in `~/.ssh/backshot1`, whatever the drive has: for a volume that still has an older passphrase |
+| `no` | nothing |
+
+The drive's passphrase is the one in the drive's `keys/disk-passphrase`, which a
+restored or newly installed volume opens with (exceptions: the limits, below).
+Just before the restart, the driver looks in `~/.ssh/backshot1` for a file named
+`*disk-passphrase` or `*-recovery-key` with the same bytes (the first by name,
+if several have them), and the Pi types that file.  If there is none, or the drive's key can't be read, the restart goes on
+and nothing is typed.
+
+- **When.**  `wait-host` sleeps 30 s, then starts its wait.  Where a prompt is
+  expected (an attended run, or `BS1_TYPE_KEY` is set), the Pi types 60 s into
+  the wait.  Where the system should open by itself (`BS1_TYPE_LATE=yes` says so
+  when `BS1_TYPE_KEY` is set), it types after 210 s: in BackShot1All's run of
+  2026-12-31 such systems were up within 2 min.  Then it types every 120 s, at
+  most 5 times (`TYPIST_DELAY`, `TYPIST_EVERY`, `TYPIST_TRIES`).  Each try is
+  Ctrl+U, the passphrase and Enter.  So a boot with two prompts takes two tries.
+  Unless `BS1_WAIT_HOST` is set, the wait is then at least 20 min.
+- **`cycle`** goes by the run's own `unlock.txt`.  `none`: nothing is typed.
+  `drive` or `own`: late, as above.  `attended`: early; but first it checks, before it
+  wipes anything, that the Pi is there and has the key.  If not, it refuses the
+  run, as it always did.
+- **Never into a system that is up.**  Each try comes after a look for the
+  system by SSH, and after a ping and an SSH probe of its name and of the
+  address it had before the restart.
+- **The right PC.**  Just before `reboot` or `restart` restarts the testbed,
+  it looks for the Pi's serial number among the testbed's USB devices.  The
+  next `wait-host` types only if the Pi was seen there, at most 15 min
+  before.  That record counts once.  If the Pi is plugged into the controller,
+  nothing is typed.
+- **What it says.**  `TYPIST=typed N`, `TYPIST=failed N WHY` (the Pi or the PC
+  didn't take the keys; tried again) or `TYPIST=gave-up WHY`: then a person
+  types, and the wait goes on as usual.  If the Pi can't type where no prompt is
+  expected, only a line on stderr says so.
+- **A typed passphrase isn't a pass for the drive's key.**  `verify` still fails a
+  volume that the key should have opened and didn't.  There is one exception: an
+  old run that mounts its drive as XFS, with no such XFS there (families D, E, P,
+  Z and N, from mybig512).  That volume counts as not checked (`n/a`).
+- **The passphrase** goes to the Pi on SSH's standard input, and is in no
+  command line, environment, log or state file.  Nor is its hash, by which the
+  files are compared; only the file's name is kept.  The file must be printable
+  ASCII with no newline.
+
+Its limits:
+
+- It goes by time.  Nothing sees the screen, so nothing knows that the prompt
+  is there.  A system that is up with no network gets the passphrase typed into
+  whatever its screen shows.
+- It types as on a US keyboard, whatever the PC's own keyboard is.  So a prompt
+  that reads the US layout gets the right characters, on the A100 with its
+  French keyboard too.  A prompt with another layout gets other characters.
+- `drive` is the key on the drive at the restart.  A volume made before that key
+  was changed, or whose LUKS header was kept from the source (deepin's), may have
+  another passphrase.
+- The Pi must be plugged into that testbed, and be seen there before the
+  restart.  After a restart by hand, a person types.
+- Anyone with root on the Pi can type on the PC.
+- `wait-install` (AlmaLinux's and CentOS's installers) stays a person's:
+  nothing shows when the installer ends, and keys typed into an installer
+  could change what it does.
+- The FreeBSD lanes have no such look, so nothing is typed there.
+- `bs1-d7` has the Pi type late if the lent key didn't open the restored system,
+  so that the system comes up and the key is taken back.  The run still fails, as
+  the lent key is what it tests.  A `g3-d7.conf` from before 2027-01-01 has no
+  `TYPIST`: `bs1-d7 conf` writes it anew.
+
 ## BackShot1All
 
 Every row of `bs1-all/rows.json` on the three testbeds at once, one lane per
@@ -4046,10 +4141,10 @@ machine.  By hand, once, before the import:
 11 rows are `waiting` and skipped: 9 whose OS branch isn't merged, RHEL
 and FreeBSD (its own lane, run by hand: bs1-all.md, "The FreeBSD block";
 "FreeBSD: the a100-bsd lane" above).  Typed waits aren't in the
-minutes.  Rows that need a person (`attended`, `unlock` attended or
+minutes.  Rows with a typed boot (`attended`, `unlock` attended or
 `first_boot_typed`) come first in each lane, put there by the driver
 (stable: rows.json's order otherwise; "Attended runs go first"); `dry-run`
-says how many.
+says how many, and at which ones a person types, not the Pi.
 
 **Before a start.**
 
@@ -4120,9 +4215,11 @@ points at the newest): `run.json`, `rows.json` and `tools/` as started,
 `confs/` (each lane's mybig512 conf), and per lane `state.json`, `journal`
 and `logs/`.  The journal is one line per step: time, lane, row, step,
 status (`START`, `OK`, `FAIL`, `PARKED`, `WAIT-USER`, `NEED-PASSPHRASE`,
-`CONTINUE`, `ALL-DONE`), detail.  Watch it with grep and tail, never read it
-whole.  `NEED-PASSPHRASE` is a typed boot not back 90 s after its reboot:
-push the user.  For AlmaLinux and CentOS (`I.wait-install`) it comes 6 min
+`TYPED`, `CONTINUE`, `ALL-DONE`), detail.  Watch it with grep and tail, never
+read it whole.  `NEED-PASSPHRASE` is a typed boot not back 90 s after its
+reboot: push the user.  On a lane with a Pi that types (all three: "The Pi
+that types", above), `TYPED` says that it typed, and `NEED-PASSPHRASE` comes only
+once it can't or gave up.  For AlmaLinux and CentOS (`I.wait-install`) it comes 6 min
 into the installer, which runs first, 6 to 20 min, and can't be seen from
 here: type when the screen asks, and never restart the machine because the
 screen stands still.  `WAIT-USER` (the question is in `LANE/WAIT-USER`) waits
@@ -4138,7 +4235,10 @@ and `bs1-all resume` goes on from the state.  A row whose `unlock` is
 `mybig512-label` runs with the lane's drive relabelled `mybig512` (its key
 mybig512's), so the old run unlocks as it did; the next row that wants the
 drive's own label gets it back, and each lane ends on its own label with
-`hold off`.
+`hold off`.  A row whose `unlock` is `mybig512-xfs` needs the stick's key
+partition instead, a small XFS labelled `mybig512` (`backshot1 key-part`):
+docs/design/bs1-all.md, "The key partition", has the steps.  Without one, the
+drive is relabelled for that row too, and the lane's Pi types.
 
 **Installers started by kexec** (AlmaLinux, CentOS: `bootstrap.kexec_result`
 in rows.json).  The script ends by booting the installer in the stick's
@@ -4253,8 +4353,9 @@ boot stage's, each by what exactly moved: `META_EXPECTED` (journald's journals
 made anew, gdm's greeter files to nobody's group, AccountsService's users'
 files to 0600, cupsd's two cache directories and, in an overlay,
 `printers.conf`, dnf5's log's label, the label of Bazzite's `plasmalogin` home,
-systemd-tmpfiles' ACLs on an image never booted, dracut's initramfs 0600 and
-grub-install's images 0644), each with its writer (`plasmalogin`'s isn't known
+systemd-tmpfiles' ACLs on an image never booted, dracut's initramfs 0600,
+grub-install's images 0644, and load's own log, 0700 and 0600, over the 0755
+and 0644 one of a bko-holt from before 2026-11-22), each with its writer (`plasmalogin`'s isn't known
 for sure), and the rules that were there (a label in `/boot` that load's
 `setfiles` made the policy's, `/tmp`'s at a first boot, `btrfs.compression`,
 the overlays' origins, `fwupd.conf`'s 0640, EasyOS's copies).  A baseline with
@@ -4274,7 +4375,12 @@ files, logs rotated out, the modules load's `grub-install` leaves out, and a
 few programs' files, by name.  A Steam client that has updated itself since the
 backup (its `package/` has another manifest) may also lack the files that are
 named for their version or content (`STEAM_VERSIONED`), and any file of its own
-that was 0700 may be 0755 (`steam_rewritten`).  Anything else that is
+that was 0700 may be 0755 (`steam_rewritten`).  A user's journal
+(`user-UID.journal`) may be gone only when journald archived it: a new
+`user-UID@...` file beside it is the same journal by its creation time
+(`user.crtime_usec`), mode, owner and attributes (`journal_archived`).  The
+comparison names the two; with no such file the journal is lost, and `verify`
+fails.  Anything else that is
 gone, from `/var/lib`, `/var/spool` or a home too, fails `verify`.  The systems' own lists
 still take what those systems remove.
 
@@ -4352,6 +4458,13 @@ the backup has passed, and before load's boot stage, it takes the manifest of
 the restored tree and compares every column with the baseline's, none of the
 lists above applied.  The restore's record is `strict.txt`, and
 `manifest-restored.tsv` if anything differed.
+
+The btrfs snapshots that load makes only after its boot stage aren't there yet.
+`bs1-restore` compares them with the backup before load's stage `close` (names, types, sizes,
+owners, modes, times, extended attributes), and its log names each one as the
+same, different, missing or not compared.  Any but the first fails the restore,
+unless the backup hasn't got it.  The record is `restores/STAMP/late/`: `words` and
+`differences.txt`.
 
 **It is a check since 2026-12-28** (`STRICT=check` at the top of
 `bs1-restore`): any difference, or that it couldn't be made, stops the
@@ -4455,11 +4568,16 @@ of both dumps first, by a rule each (`RULES`), saying which it used
 (`allowed: ...`): mounts of other drives, and the dump's warning that they
 aren't in the backup; a disk with another kernel name; the
 other testbed's names; the firmware's own `UEFI OS` entry, and on FreeBSD the
-stick's; what a systemd-boot left in the firmware (`LoaderSystemToken`,
+stick's; the source's own boot entry that the A100's firmware had parked
+(hidden, behind a `VenHw(99e275e7-...)` path) while other systems had the disk,
+if the same entry is there in use too; what a systemd-boot left in the firmware (`LoaderSystemToken`,
 `LoaderConfigTimeout`); a source that ran an older kernel or loader than the
 one it had installed; a ZFS vdev's other name; a swap with a random key;
 VitruvianOS's own GRUB menu, which load makes Debian's (approved for that system:
-docs/design/vitruvian.md).  A
+docs/design/vitruvian.md); BackShot1's own `bs1.zbm=` mark on the command line; a
+boot environment that the backup's manifest has no files of, which `verify` then
+counts as not checked; the dump's warning of ZFS quotas it couldn't read, where
+the source's dump is from before 2026-12-29.  A
 rule has its condition, and the same field in any other state is a difference.
 A new one is a fault until its cause is known; then it gets a rule, with a test
 of what it allows and one of what it doesn't (`test_bs1_layout.py`).  The
@@ -4471,6 +4589,16 @@ out by a rule too: `ADDED` in `bs1-layout` has each one since 2026-11-16 with
 its day (`keyboard` and `time`: 2026-12-07).  A field that the source's
 `bko-holt` could have written, or that only the source has, stays a difference.
 **A change of `holt/src` that adds a field to the dump adds it to `ADDED`.**
+Three rules are for values that a `bko-holt` from before 2026-12-25 had otherwise
+(Nitrux and deepin on x13, 2027-01-01).  `key_file_cost`: it didn't record which LUKS2 key
+slot crypttab's key file opens, so load gives that slot the cost of the one that
+asks for the least memory; only just that cost is allowed.  `initramfs_conf_d`:
+it read `MODULES` and `COMPRESS` from `initramfs.conf` alone, not from `conf.d`;
+the file comparison checks those files themselves.  `initramfs_keymap`: it
+didn't read the packages' `conf-hooks.d`, whose `KEYMAP=y` overrules
+`initramfs.conf`'s `n`, so `keyboard.boot_prompt` gives another reason (`why`),
+and may no longer say that it is US for want of a map (`us_fallback`); another
+layout at the prompt stays a difference.
 A FreeBSD UFS's settings (`tunefs`), which older dumps have as `{}`, have a
 rule of their own, `ufs_settings`: ACLs that are on after the restore are said
 in its line, as `NOTE`.
@@ -4479,7 +4607,8 @@ It needs only the two files, so an attempt that is over can be compared too:
 
     testvm/realworld/backshot1/bs1-layout RUN/layout.json RUN/restores/STAMP/after.json
 
-with `--reformat MOUNT=TYPE` for each line of the attempt's `reformat`, and
+with `--reformat MOUNT=TYPE` for each line of the attempt's `reformat`,
+`--plan RUN/restores/STAMP/plan.txt` (the IDs load gave btrfs snapshots), and
 `--fit-pct PCT` if its `plan.txt` says `fitted with --fit-largest PCT%`.
 
 Of the 80 pairs of dumps kept from 2026-11-16 to 2026-12-21 (on Bigfoot), 54

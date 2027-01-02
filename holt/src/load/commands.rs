@@ -160,6 +160,11 @@ pub struct KeyAsk {
 
 pub struct Built {
     pub stages: Vec<(Stage, Vec<Cmd>)>,
+    /// The snapshots that the snapshots stage makes, each with its btrfs, path and
+    /// place, without --repo too.  None: the plan has no such stage.
+    pub late: Vec<super::late::Late>,
+    /// Where the restored tree shows the lists of them (load/state.rs), if it does.
+    pub own_files: Vec<String>,
     pub problems: Vec<String>,
     pub notes: Vec<String>,
     /// The coded ones among them (codes.rs), each with its text as it is
@@ -183,8 +188,8 @@ pub struct Built {
     pub filesystems: Vec<(String, String, Option<String>)>,
     pub datasets: Vec<String>,
     pub mount_points: Vec<String>,
-    /// Those of them that the restore stage mounts, not the mount stage:
-    /// mounted snapshots, which it makes (docs/design/btrfs-snapshots.md).
+    /// Those of them that the mount stage mounts only if they are there:
+    /// mounted snapshots, which a later stage makes (docs/design/btrfs-snapshots.md).
     pub mounted_later: Vec<String>,
     /// The keys it asks for (`KeyAsk`), in the order it meets them.
     pub keys: Vec<KeyAsk>,
@@ -317,6 +322,24 @@ impl Built {
 /// adds its problems and notes to the lists, and uses what those before it
 /// found out.
 pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
+    // Which btrfs's are too small for all their snapshots is known only at the end.  For
+    // those it is all done again: another order gives other IDs, which `format` needs.
+    let (built, mut short) = build_for(layout, opts, mapping, BTreeSet::new());
+    short.retain(|uuid| built.late.iter().any(|l| l.fs == *uuid));
+    if short.is_empty() {
+        return built;
+    }
+    build_for(layout, opts, mapping, short).0
+}
+
+/// `build`, where the btrfs's SHORT, by their UUIDs, are to have the newest snapshots
+/// first; with those that should, by the figures.
+fn build_for(
+    layout: &Layout,
+    opts: &Options,
+    mapping: &Mapping,
+    short: BTreeSet<String>,
+) -> (Built, BTreeSet<String>) {
     // autorewritten
     // A filesystem that was hidden where fstab has it, but read at another
     // place, comes back there (load/elsewhere.rs).
@@ -326,6 +349,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         dumped: layout,
         hidden,
         moved: moved.unwrap_or_default(),
+        short,
         ..Builder::new(settled.as_ref().unwrap_or(layout), opts, mapping)
     };
     b.dump_problems();
@@ -347,11 +371,12 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let restore = b.restore();
     let boot = b.boot();
     b.lost_keyslot_notes();
+    let snapshots = b.snapshots_stage(&format);
     let close = b.close();
 
     let thin_snapshots = b.thin_snapshots();
     let all = [
-        &partition, &assemble, &format, &mount, &restore, &boot, &close,
+        &partition, &assemble, &format, &mount, &restore, &boot, &snapshots, &close,
     ];
     #[cfg(debug_assertions)]
     all.into_iter()
@@ -360,21 +385,30 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let nowhere = b.nowhere_problem(&all);
     b.landing_notes();
     let space = b.space(&format, &restore);
-    Built {
-        stages: vec![
-            (Stage::Partition, partition),
-            (Stage::Assemble, assemble),
-            (Stage::Format, format),
-            (Stage::Mount, mount),
-            (Stage::Restore, restore),
-            (Stage::Boot, boot),
-            (Stage::Close, close),
-        ],
+    let late = b.late_snapshots();
+    let own_files = b.list_files();
+    let mut stages = vec![
+        (Stage::Partition, partition),
+        (Stage::Assemble, assemble),
+        (Stage::Format, format),
+        (Stage::Mount, mount),
+        (Stage::Restore, restore),
+        (Stage::Boot, boot),
+        (Stage::Snapshots, snapshots),
+        (Stage::Close, close),
+    ];
+    stages.retain(|(s, cmds)| *s != Stage::Snapshots || !cmds.is_empty());
+    let short = std::mem::take(&mut b.short);
+    let built = Built {
+        stages,
+        late,
+        own_files,
         thin_snapshots,
         nowhere,
         space,
         ..b.into_built()
-    }
+    };
+    (built, short)
 }
 
 pub(crate) struct Builder<'a> {
@@ -409,6 +443,9 @@ pub(crate) struct Builder<'a> {
     pub(crate) fam: Option<crate::other::Family>,
     /// Each btrfs's shared snapshots and aliases, by UUID (shared.rs).
     pub(crate) btrfs: BTreeMap<String, super::shared::Plan>,
+    /// The btrfs's (UUIDs) that not all their snapshots may fit: the newest come first
+    /// there.  `space` adds those that it finds, for the next `build_for`.
+    pub(crate) short: BTreeSet<String>,
     /// Each btrfs's subvolumes that a snapshot tool keeps outside the backup
     /// (Timeshift's, nobara-updater's), by UUID: their paths and kinds.  Not
     /// in the backup, so not made (`NotMade`).
@@ -538,6 +575,7 @@ impl<'a> Builder<'a> {
             mounted_later: vec![],
             fam: crate::other::Family::of_layout(&layout.v),
             btrfs: BTreeMap::new(),
+            short: BTreeSet::new(),
             not_made: BTreeMap::new(),
             readonly_later: vec![],
             rules_later: vec![],
@@ -581,6 +619,8 @@ impl<'a> Builder<'a> {
         // autorewritten
         Built {
             stages: vec![],
+            late: vec![],
+            own_files: vec![],
             problems: self.problems,
             notes: self.notes,
             codes: self.codes,

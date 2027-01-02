@@ -1,6 +1,6 @@
 # Updating a rescue stick and keeping its backups (`bko-backup stick update`)
 
-Status: design, 2027-01-02, waiting for the user's approval. Nothing is built.
+Status: approved by the user 2027-01-02, with U1 to U4 as recommended. Being built.
 
 Words used here: partitions 1 to 3 are the **rescue system**; partition 3 also holds the stick's
 **settings**; partition 4, `BKOBACKUP`, holds the **backups**. "The PC" is the computer the command
@@ -19,7 +19,7 @@ It is a second command beside `bko-backup stick write` (distribution.md, "Writin
 which erases a stick and refuses one that holds backups. The two share the code that checks the
 image, finds and locks the stick, and saves the settings. So no second program has to be kept right.
 
-## Decisions for the user
+## Decisions (the user, 2027-01-02: all as recommended)
 
 | | Question | Recommendation | Why, and the alternative |
 |---|---|---|---|

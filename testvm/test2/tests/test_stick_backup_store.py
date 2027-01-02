@@ -335,7 +335,7 @@ class Snapshots(Base):
                                 "bko2612061000  checked  thinkpad  " + sid(2)[:8] + "  excluded:pve/vm-100-disk-0  restore-asks",
                                 "bko2612071000  checked  thinkpad  " + sid(3)[:8]])
         head = " ".join(l[2:] for l in text.splitlines() if l.startswith("# "))
-        for want in ("excluded:NAME: what is in the folder, volume, ZFS dataset, boot environment or disk NAME isn't in the backup",
+        for want in ("excluded:NAME: what is in the folder, volume, ZFS dataset, btrfs subvolume, boot environment or disk NAME isn't in the backup",
                      "unlisted:volumes, unlisted:boot-environments: they couldn't be listed",
                      "restore-refused: a restore will refuse the backup as it is",
                      "restore-asks: a restore will need a decision"):

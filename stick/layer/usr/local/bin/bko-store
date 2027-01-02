@@ -449,7 +449,8 @@ def backup_name(s):
 # The tags that say what a snapshot left out (backups.txt's last column):
 # a folder's contents (excluded:PATH), a raw volume (excluded:VG/LV), a ZFS
 # volume's content or the files of a dataset or another boot environment
-# (excluded:POOL/NAME), a disk or partition of a pool that wasn't opened
+# (excluded:POOL/NAME), those of a btrfs subvolume (excluded:PATH, its path
+# from the top level, with no slash before it), a disk or partition of a pool that wasn't opened
 # (excluded:/dev/NAME),
 # the pools' volumes or boot environments when they couldn't be listed
 # (unlisted:volumes, unlisted:boot-environments), a partition left empty by choice
@@ -479,8 +480,8 @@ def backups_txt(snaps_path, out, hostname=None):
              "# partial:N: N paths couldn't be read whole; degraded:NAME: the array or",
              "# pool NAME was backed up with a member missing; left-empty:NAME: the",
              "# partition NAME was left empty (a restore makes it again, empty).",
-             "# excluded:NAME: what is in the folder, volume, ZFS dataset, boot",
-             "# environment or disk NAME isn't in the backup; unlisted:volumes, unlisted:boot-environments: they",
+             "# excluded:NAME: what is in the folder, volume, ZFS dataset, btrfs",
+             "# subvolume, boot environment or disk NAME isn't in the backup; unlisted:volumes, unlisted:boot-environments: they",
              "# couldn't be listed, so those that weren't saved can't be named;",
              "# restore-refused: a restore will refuse the backup as it is; restore-asks:",
              "# a restore will need a decision.",

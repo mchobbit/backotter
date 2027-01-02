@@ -820,8 +820,32 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   `excluded:/dev/NAME`.  A restore doesn't make that pool again, and may refuse
   until you accept that.  A pool that was destroyed is no fault, and neither is
   a spare or a cache disk.
-- Still no fault, and only listed: btrfs subvolumes that nothing mounts
-  (snapshots, other roots).
+- **A ZFS dataset that fstab mounts something over** is a lack as well, since
+  2027-01-02, if it may hold files.  Its mount point is then on the file system
+  below only, so the PC shows none of them.  The words are "this PC mounts
+  FOLDER over it"; the rest is as for the datasets above.  Open: if FOLDER is on
+  another disk partition (`/boot/efi`, say), a restore makes the dataset again,
+  empty, and also leaves the empty folder that it mounted it at on that
+  partition.  The check after the restore finds a folder that the backup doesn't
+  have, so the restore ends in FAIL, with the system restored.
+- **A btrfs subvolume that the PC doesn't mount** is a lack too, since
+  2027-01-02, unless it is inside one that is mounted (then it is backed up) or
+  is known to hold no files.  The stick looks into each, read-only.  A subvolume
+  in it counts as one of its own, so one that only holds others is no fault.  It
+  is tagged `excluded:PATH`, its path in the file system with no slash before
+  it, and a restore makes it again, empty.  Snapshots are no fault.  A subvolume
+  counts as a snapshot if it lies where Timeshift, snapper or Nobara's updater
+  keep theirs, or if it is read-only and btrfs knows what it was made from.  One
+  that was made from another and can be written to may be a system put back from
+  a snapshot, so that one counts as a lack.  openSUSE Leap and Tumbleweed have
+  one such subvolume after every installation: `@`, in which the installer
+  leaves `etc/snapper/configs/root`.  Their backups are PARTIAL for it.  The
+  stick doesn't look at files beside the subvolumes, in the top level itself.
+- **An LVM volume that LVM doesn't start by itself** ("activation skip", as
+  thin snapshots have it) was never passed over: the run asks whether to leave
+  it out, and stops where no one answers (see "A volume that can't be stored").
+  Left out, the backup is PARTIAL.  That is so for a snapshot too, as a restore
+  makes it again and refuses to do so empty without being told.
 - **The volumes, or the boot environments, can't be listed** (`zfs list`
   fails): some that aren't saved may be there, so the run ends PARTIAL since
   2027-01-02.  It says which pools, and why.  The snapshot is tagged
@@ -1005,7 +1029,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q30 | Refusals: an identical copy of the stick plugged in; a stick with no partition 4; a 2 GiB target; three wrong passwords | each refused, exit 1, "Nothing was changed", no shell error; every overlay empty |
 | Q31 | A backup with `--exclude /home` | the confirm screen says /home comes back empty; PASS; /home/<user> restored empty, owner and mode kept |
 | Q33 | A later backup frozen in its read-back check, then QEMU killed (review finding 1) | two snapshots; the default is the checked one ("The newest checked backup"), the newer only under `o`, marked "not checked"; Enter restores the older, PASS |
-| Q35 | A first backup of each stacks guest (`ubuntu26-luks`, `alpine324-luks`, `rocky10-lvm`, `alpine324-lvm`, `fedora44`, `leap16`, `ubuntu26-raid`, `rocky10-raid5`, `debian13-stack`, `ubuntu26-zfs`, `ubuntu26-zfsmirror`, `void-zbm-enc`, and D9's `vanilla3`, `solus`, `proxmox9`), each passphrase file given with `--key-file` | each PASS, checked; Q5's disk, closing and leak checks; the opener's document (`/.bko-holt/source-open.json`), one LUKS2 header per LUKS2 volume (each the disk's byte for byte, where its device exists after the close) and each filesystem D9 mounted in the snapshot (`esp_copy` on ubuntu26-raid and proxmox9, `abroot_init` on vanilla3, `esp_cbm` on solus) |
+| Q35 | A first backup of each stacks guest (`ubuntu26-luks`, `alpine324-luks`, `rocky10-lvm`, `alpine324-lvm`, `fedora44`, `leap16`, `ubuntu26-raid`, `rocky10-raid5`, `debian13-stack`, `ubuntu26-zfs`, `ubuntu26-zfsmirror`, `void-zbm-enc`, and D9's `vanilla3`, `solus`, `proxmox9`), each passphrase file given with `--key-file` | each PASS, checked, but `proxmox9`, `vanilla3` and `leap16`, PARTIAL for what they hold that isn't saved (`LACKING_GUESTS` in the script says what); Q5's disk, closing and leak checks; the opener's document (`/.bko-holt/source-open.json`), one LUKS2 header per LUKS2 volume (each the disk's byte for byte, where its device exists after the close) and each filesystem D9 mounted in the snapshot (`esp_copy` on ubuntu26-raid and proxmox9, `abroot_init` on vanilla3, `esp_cbm` on solus) |
 | Q36 | D2: `ubuntu26-raid` and `ubuntu26-zfsmirror` with disk 1, then with disk 0 left out | PASS; PARTIAL naming `/boot/efi` for `ubuntu26-raid` without disk 0, which fstab mounts it from; the warning before the backup and after the result, the snapshot tagged `degraded:NAME`, in RESULT and restorable.json; the disks unchanged |
 | Q37 | D2: `rocky10-lvm`'s disks as raw copies, the one holding a file's data under QEMU's `blkdebug` (EIO on one sector of the file, found by a preparing boot: filefrag, the LV's mapping, the partition's start) | exit 3, `RESULT: PARTIAL` listing the file, unreadable.txt on partition 4; the backup checked, tagged `partial:N`, in restorable.json; the file not in the snapshot; the copies hash the same on the host |
 | Q38 | Refusals: a dirty XFS log (`rocky10-lvm` mounted read-write by a preparing boot, QEMU killed after an fsync); a btrfs log tree (`fedora44`, the same); every keyslot bound to a TPM2 token (`ubuntu26-luks`, a stand-in token imported with the token plugins off); three wrong passphrases; an md RAID5 that won't start without `--force` (`rocky10-raid5`, disks 0 and 1 left out); an ext4 nothing mounts (an extra disk beside `ubuntu26-luks`) | each refused, exit 1, in v1's words, "Nothing was written"; disks and stick unchanged (sha256 in the stick, overlays empty); nothing left open; no passphrase in any log |
@@ -1014,6 +1038,9 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q44 | The same disk with a thin volume and its snapshot, which LVM doesn't start; written 2026-12-22, not run | refused, naming the snapshot and `--leave-out`, nothing written; with `--leave-out` exit 3, `RESULT: PARTIAL`, tagged `excluded:rawvg/snap` |
 | Q45 | `ubuntu26-zfs` with a ZFS volume of random bytes and one for swap that nothing uses | PARTIAL for the first alone, named on the confirm screen and in the result, tagged `excluded:POOL/NAME`; restored as Q40's are, both volumes are there again, of their size and empty |
 | Q46 | `void-zbm-enc` with its other boot environment hidden from the boot menu (`org.zfsbootmenu:active=off`), a dataset without files in it, and a `mountpoint=legacy` dataset with files outside it | PARTIAL for the boot environment and the one with files, and nothing else: both named on the confirm screen and in the result, tagged `excluded:zroot/ROOT/void-6.18` and `excluded:zroot/docker`; restored as Q40's are, both are there again, empty |
+| Q47 | `fedora44` with a btrfs subvolume that nothing mounts and that has a file in it, an empty one in that, and a read-only snapshot of it (Q35 and Q40 have the guest as it is: PASS) | PARTIAL for the one with the file alone, tagged `excluded:old-data`; the other two listed as no fault; restored as Q40's are, it is there again, empty |
+| Q48 | `rocky10-lvm` with a volume in its group that LVM doesn't start by itself, an ext4 with a file in it (Q35 and Q40: PASS as it is) | refused, naming it and `--leave-out`, nothing written; with `--leave-out` PARTIAL for it alone; restored as Q40's are, it is there again, of its size and empty, and LVM doesn't start it |
+| Q49 | `void-zbm` with a dataset at `/boot/efi/data`, which the EFI partition is mounted over | PARTIAL for it alone, named on the confirm screen and in the result, tagged `excluded:zroot/data`; not restored (see the open point above) |
 | Q43r | Q43's backup restored as Q40's are (`rt_restore`), onto blank disks of the guest's and a blank second disk of its size and serial; written 2026-12-23 for the fsmeta/judge comparisons, not run | PASS, D8's compare 0 unexpected; each `rawvg` LV hashes (sha256) as the preparing boot hashed it on the source; `judge.py` of bko-holt's dump of the restored disks (boot B, before their first boot) against its dump of the source exits 0; the restored guest boots |
 | Q44r | Q44's `--leave-out` backup restored the same way, the volume the backup hasn't answered `y`; written 2026-12-23, not run | PASS; `rawvg/snap` comes back all zeros, its size kept; `thin` hashes as the source's |
 | Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |

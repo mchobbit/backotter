@@ -135,9 +135,10 @@
 # (exit 3), kept and checked, each thing named: also what was left out by
 # choice (a folder, a volume, --leave-empty), which the result says was your
 # choice, a file system that isn't open here, the content of a ZFS volume (a
-# virtual machine's disk, say), but one for swap, and another boot environment
-# or a ZFS dataset that isn't mounted, unless it is known to hold no files; and
-# where those volumes or boot environments can't be listed, as there may be some.
+# virtual machine's disk, say), but one for swap, and another boot environment,
+# a ZFS dataset or a btrfs subvolume that isn't mounted, or that something is
+# mounted over, unless it is known to hold no files or is a snapshot; and where
+# those volumes or boot environments can't be listed, as there may be some.
 #
 # On a low-RAM boot ("Back up this PC" on a PC with under 3.0 GiB of RAM, or
 # bko.lowmem: docs/design/boot-menu.md) the whole run is pinned to 2 CPUs and
@@ -163,8 +164,8 @@ GIB=1073741824
 # the volumes left out, "VG/LV<tab>BYTES"; GAPS, what else the layout lists
 # that isn't open here, "PATH (DEVICE, TYPE)"; ZVOLS, the ZFS volumes whose
 # content isn't saved, "POOL/NAME<tab>BYTES<tab>WHY"; BES, the other boot
-# environments, the datasets and the disks or partitions of an unopened pool
-# whose files aren't, "WHAT<tab>NAME<tab>BYTES<tab>WHY"; UNLISTED, what couldn't be listed, "volumes|boot-environments<tab>POOLS<tab>
+# environments, the datasets, the btrfs subvolumes and the disks or partitions
+# of an unopened pool whose files aren't, "WHAT<tab>NAME<tab>BYTES<tab>WHY"; UNLISTED, what couldn't be listed, "volumes|boot-environments<tab>POOLS<tab>
 # WHY"; RAW_DIRTY: image snapshots are in the repository that no merge took in
 # yet.
 RAWS=() RAW_ALL=0 RAW_NEW=0 LEAVE=() LEFT=() GAPS=() ZVOLS=() BES=() UNLISTED=() RAW_DIRTY=no SYSFS=/sys
@@ -1032,7 +1033,7 @@ confirm_main() {
 # confirm_screen: what is read, what is written and what is left out, before
 # the YES, in the order and the words of the FreeBSD stick's.
 confirm_screen() {
-    local d p b w kind text refused=() asks=() more=() l=()
+    local d p v b w kind text refused=() asks=() more=() l=()
     printf '\n%s\n' "==================== Back up this PC to the stick ===================="
     confirm_main
 
@@ -1067,7 +1068,12 @@ confirm_screen() {
 
     mapfile -t l < <(RESTORE=; lacks)
     listed "NOT saved, so this backup will be PARTIAL:" "${l[@]}"
-    l=(${NEVER[@]+"${NEVER[@]}"})
+    l=()
+    for p in ${NEVER[@]+"${NEVER[@]}"}; do
+        # (A volume left out is above already.)
+        for v in ${LEFT[@]+"${LEFT[@]}"}; do [[ $p != "${v%%$'\t'*} (lv): "* ]] || continue 2; done
+        l+=("$p")
+    done
     if ! holt_kept; then
         l+=("the folder /.bko-holt, which an older backup or restore left on this PC (a restore makes its own)")
     elif [[ -e $SRC/.bko-holt ]]; then
@@ -1823,7 +1829,7 @@ finish() {
             [[ ${#LEFT[@]} -eq 0 ]] || echo "volumes not backed up: $(left_text)"
             [[ ${#GAPS[@]} -eq 0 ]] || gaps_words
             [[ ${#ZVOLS[@]} -eq 0 ]] || echo "ZFS volumes not backed up: $(zvols_text)"
-            for e in "boot environment" "ZFS dataset" "disk or partition"; do
+            for e in "boot environment" "ZFS dataset" "btrfs subvolume" "disk or partition"; do
                 n=$(bes_text "$e")
                 [[ -z $n ]] || echo "${e/disk or partition/ZFS disks or partition}s not backed up: $n"
             done
@@ -2779,8 +2785,8 @@ for e in "${LEFT[@]/#/chosen:}" "${GAPS[@]/#/not-open:}"; do
     opts+=(--tag "excluded:${e#*:}" --tag "$e")
     SNAPOPTS+=(--tag "excluded:${e#*:}" --tag "$e")
 done
-# A ZFS volume has the first alone, and so has another boot environment, as on
-# the FreeBSD stick: neither of the others is why.
+# A ZFS volume has the first alone, and so have another boot environment, a
+# dataset and a btrfs subvolume, as on the FreeBSD stick: neither of the others is why.
 for e in ${ZVOLS[@]+"${ZVOLS[@]}"}; do
     e=$(tag_name "${e%%$'\t'*}")
     opts+=(--tag "excluded:$e")

@@ -1403,10 +1403,11 @@ stacked_disks() {
 #   never      TEXT                       unmounted, but for what is a part below
 #   volumes    NAME BYTES WHY             the ZFS volumes whose content isn't
 #                                         saved
-#   bes        WHAT NAME BYTES WHY        what else of the pools isn't saved:
-#                                         other boot environments, ZFS datasets
-#                                         that may hold files, and the disks or
-#                                         partitions of a pool that isn't open
+#   bes        WHAT NAME BYTES WHY        what else isn't saved: other boot
+#                                         environments, ZFS datasets and btrfs
+#                                         subvolumes that may hold files, and
+#                                         the disks or partitions of a pool that
+#                                         isn't open
 #   unlisted   WHAT POOLS WHY             volumes, or boot-environments, that
 #                                         couldn't be listed
 #   away       TARGET SPEC                fstab mounts it when it is there, and
@@ -1484,7 +1485,8 @@ elif part == "volumes":
             on = "; " + " and ".join(at) + (" is" if len(at) == 1 else " are") + " on it" if at else ""
             print("\t".join((one(u.get("name")), str(u.get("size_bytes") or 0), one(u.get("why")) + on)))
 elif part == "bes":
-    what = {"boot_environment": "boot environment", "dataset": "ZFS dataset", "filesystem": "disk or partition"}
+    what = {"boot_environment": "boot environment", "dataset": "ZFS dataset", "filesystem": "disk or partition",
+            "subvolume": "btrfs subvolume"}
     for u in d.get("unmounted") or []:
         if u.get("partial") and not u.get("unlisted") and u.get("kind") != "volume":
             print("\t".join((what.get(u.get("kind"), one(u.get("kind"))), one(u.get("name")), str(u.get("size_bytes") or 0), one(u.get("why")))))

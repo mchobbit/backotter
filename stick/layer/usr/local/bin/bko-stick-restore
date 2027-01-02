@@ -1295,7 +1295,8 @@ open_repo() {
 }
 
 # left_words WHAT: what a backup left out (its excluded: tag): a folder's
-# contents, or what is in a volume, a boot environment, a dataset or a disk.
+# contents, or what is in a volume, a boot environment, a dataset, a btrfs
+# subvolume or a disk.
 left_words() {
     if [[ $1 == @(/boot/efi|/efi) ]]; then
         echo "This backup holds no files of $1: the restore puts only a boot loader in it."

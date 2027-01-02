@@ -99,7 +99,8 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
 - **btrfs:** `btrfs device scan` of internal devices only, then mounts by
   fstab's own options plus `ro,rescue=nologreplay` (so `subvol=` lines mount the
   right subvolume).  Subvolumes nothing mounts (snapper's snapshots, for
-  one) are named in run.log and not backed up, as BackShot1 does (D8).
+  one) are named in run.log and not backed up, as BackShot1 does (D8); one
+  with files that is no snapshot makes the backup PARTIAL since 2027-01-02.
 - **Logs that need replaying** stop the run with v1's "boot it and shut it
   down properly first" (D3): ext3/4 `needs_recovery` (as now), an XFS log
   that isn't clean, a btrfs whose superblock has a log tree (`log_root`
@@ -211,7 +212,9 @@ backup password's prompt.
   BackShot1 already uses (an LVM-on-LUKS one, Fedora's btrfs, and a ZFS
   one), with your yes before each wipe (*recommended*).
 - **D8. btrfs subvolumes nothing mounts.** Not backed up, named in
-  run.log, as BackShot1 (*recommended*).  Or stop the run.
+  run.log, as BackShot1 (*recommended*).  Or stop the run.  (Since 2027-01-02,
+  the user: one that may hold files and is no snapshot makes the backup
+  PARTIAL; stick-backup.md.)
 
 Decided by the user, 2026-12-08 (S3's "For the user" and S4's coverage
 exceptions):
@@ -229,8 +232,7 @@ exceptions):
   files and load recreates and fills it, as for the ESP copies (see
   "F6" under "Still owed").  One that isn't, and ABRoot's other root,
   make the backup PARTIAL since 2027-01-02 (the user; stick-backup.md).
-  D8's subvolumes keep their treatment (listed, not backed up); swap stays
-  skipped.
+  D8's subvolumes aren't backed up either; swap stays skipped.
   Any other filesystem
   nothing mounts still stops the run (`uncovered`), or is listed with
   `--allow-uncovered`.

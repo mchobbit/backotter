@@ -182,6 +182,9 @@ Never saved, and that is no fault:
   what is in /data (/dev/sdb1, ext4): it isn't open here, and a restore gives it back EMPTY
 
 Never saved""", out)
+        # One that LVM doesn't start by itself is a row of the opener's too: it isn't "no fault" once it was left out.
+        out = self.screen("LEFT=($'v/a\\t4096') NEVER=('v/a (lv): skipped' 'v/ab (lv): skipped' 'v/a (swap): swap')")
+        self.assertIn("\nNever saved, and that is no fault:\n  v/ab (lv): skipped\n  v/a (swap): swap\n", out)
 
     def warned(self, lines):
         (self.t / "work" / "warnings.txt").write_text("".join("\t".join(x) + "\n" for x in lines))
@@ -329,6 +332,29 @@ unbind() { :; }; release_src() { :; }; release_mnt() { :; }; findmnt() { return 
         self.assertNotIn("DIFFER", out)
         self.assertEqual((rc, result.splitlines()[0]), (3, "PARTIAL"), out)
         self.assertIn("\nZFS datasets not backed up: rpool/docker (1.0 GiB) and rpool/secret\nZFS disks or partitions not backed up: /dev/vdb1\n", result)
+
+    def test_a_btrfs_subvolume_isnt_saved(self):
+        # The user, 2027-01-02: one that nothing mounts is a lack; not a snapshot, nor one that holds no files.
+        rows = [{"kind": "subvolume", "name": "@old data", "fs": "u", "id": 300, "snapshot": False, "holds_files": True, "partial": True,
+                 "why": "this PC doesn't mount it: its files aren't saved"},
+                {"kind": "subvolume", "name": "@", "fs": "u", "id": 301, "snapshot": False, "holds_files": False, "partial": False,
+                 "why": "this PC doesn't mount it: it holds no files"},
+                {"kind": "subvolume", "name": "@snap", "fs": "u", "id": 302, "snapshot": True, "partial": False,
+                 "why": "a snapshot that this PC doesn't mount: not backed up"}]
+        said = ("  the btrfs subvolume @old data: this PC doesn't mount it: its files aren't saved, and a restore makes it "
+                "again, empty\n")
+        no_fault = ("\nNever saved, and that is no fault:\n  @ (subvolume): this PC doesn't mount it: it holds no files\n"
+                    "  @snap (subvolume): a snapshot that this PC doesn't mount: not backed up\n" + self.OTHER)
+        rc, out, result = self.volumes(*rows)
+        self.assertIn("NOT saved, so this backup will be PARTIAL:\n" + said + no_fault, out)
+        self.assertIn("but it lacks:\n" + said, out)
+        self.assertIn("\nTAGS --tag excluded:@old\\040data\n", out)
+        self.assertEqual((rc, result.splitlines()[0]), (3, "PARTIAL"), out)
+        self.assertIn("\nbtrfs subvolumes not backed up: @old data\n", result)
+        rc, out, result = self.volumes(*rows[1:])
+        self.assertIn(no_fault, out)
+        self.assertEqual((rc, result.splitlines()[0]), (0, "PASS"), out)
+        self.assertNotIn("PARTIAL", out + result)
 
     def test_what_couldnt_be_listed_may_be_missing(self):
         # The user, 2027-01-02: PASS means complete.

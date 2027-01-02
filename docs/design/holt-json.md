@@ -1103,8 +1103,11 @@ names resolve): `status::rows`, structured.
   of `State::word`, snake case).  `why` as text mode prints it.  A `done`
   close can have one (2027-01-01): which containers of the source aren't on
   the targets, as load makes nothing of them, and why: "/dev/vdb2 has no LUKS
-  container: ..." (layload.md, "close"); and what is missing with a volume
-  group that `--leave-out-vg` left out.
+  container: ..." (layload.md, "close"); what is missing with a volume
+  group that `--leave-out-vg` left out; and, since 2027-01-02, each member that
+  an md array lacks but can run without, with how to put it back: "/dev/vdb2 is
+  missing from the md array md0: ...".  A `not_done` close that says "not made:
+  ..." names such members after that.
 - `next`: the stage text mode names after `next:`, or null with
   `all_done` true ("nothing; every stage is done").  One function decides it
   for both modes (status.rs `next_of`, 2027-01-01).  Until then each mode

@@ -1365,14 +1365,25 @@ Four things on a partition or a whole disk are not "not made", as load makes
 nothing of them and the plan's note says so (`Built::left_blank`, 2027-01-01):
 a LUKS container that was closed at the dump, a member of an md array that
 wasn't running then, an old member of one that ran without it, and an LVM PV
-of no volume group in the dump.  A member that the array had is still wanted,
-also where the array was degraded: if more of them are missing than its level
-can do without, close fails.  Otherwise the array still starts, so close
-doesn't name them (`open.rs` `can_miss`; as before): of a RAID1, one member
-is enough.  Close's
-row then reads done and says which isn't there and why ("/dev/vdb2 has no
-LUKS container: ..."), and `close` ends 0 and prints the same, also in its
-log.  Anything else that isn't there is a failure, named alone.
+of no volume group in the dump.  Close's row then reads done and says which
+isn't there and why ("/dev/vdb2 has no LUKS container: ..."), and `close`
+ends 0 and prints the same, also in its log.  Anything else that isn't there is a failure, named after "not made:",
+but for a member that its md array can do without (2027-01-02, `open.rs`
+`runs_without`).  The array then still starts, so close reads done and ends 0,
+as before, but now names each such member, says with how many of its devices
+the array runs, and how to put the member back (`mdadm --add`).  If close
+fails for another reason, its line names them too, last.
+
+- How many a level can do without (`can_miss`): RAID 1 all but one, RAID 4, 5
+  and 10 one, RAID 6 two, any other none.  If more are missing, close fails.
+- A place that was empty at the dump, as the array was degraded, counts for
+  that, but isn't named: RAID 5 that had two of its three members fails
+  without one of those two.  Until 2027-01-02 it read done.  A spare fills no
+  place, so a mirror without both of its members fails, also if its spare is
+  there.
+- A missing spare is named as one.  So is a missing write journal, and close
+  ends 0 there as before, though the array may not start by itself without it.
+
 A volume group that `--leave-out-vg` left out is said there too, with its
 volumes, where they were mounted and what the backup has of them.
 Close's other steps ask first too: each md member's `bko-holt

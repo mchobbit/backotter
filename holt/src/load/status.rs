@@ -1636,24 +1636,14 @@ pub(crate) fn read_as<'a>(
             check_raw(&p.name, commands::part_node(layout, d, tgt, p.number));
         }
     }
-    // An array that can do without a member: so does the open stage.
+    // An array that can do without a member: so does the open stage.  Said all
+    // the same, as nothing else tells that the array lacks it.
+    let mut lacking = vec![];
     for a in layout.arr(&["storage", "md_arrays"]) {
-        let members = a.at(&["md", "members"]).and_then(Value::as_array);
-        let members = members
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m.get_str("device"));
-        let members: Vec<&str> = members
-            .filter(|m| !built.md_left_out.iter().any(|d| d == m))
-            .collect();
-        let without = || {
-            blank
-                .iter()
-                .filter(|(dev, _)| members.contains(&dev.as_str()))
-        };
-        let level = a.at(&["md", "level"]).and_then(Value::as_str);
-        if without().count() <= super::open::can_miss(level.unwrap_or_default(), members.len()) {
-            unsigned.retain(|n| !without().any(|(_, node)| node == n));
+        let without = super::open::runs_without(a, &built.md_left_out, &blank);
+        for (node, said) in without.unwrap_or_default() {
+            unsigned.retain(|n| *n != node);
+            lacking.push(said);
         }
     }
     let partitioned = out
@@ -1682,12 +1672,14 @@ pub(crate) fn read_as<'a>(
     let why = if open {
         "still open".into()
     } else if closed {
-        left_blank.extend(super::leftvg::gone(layout));
-        left_blank.join("; ")
+        lacking.extend(left_blank);
+        lacking.extend(super::leftvg::gone(layout));
+        lacking.join("; ")
     } else if !partitioned {
         String::new()
     } else {
-        format!("not made: {}", unsigned.join(", "))
+        lacking.insert(0, format!("not made: {}", unsigned.join(", ")));
+        lacking.join("; ")
     };
     out.push((
         Stage::Close,
@@ -5479,6 +5471,8 @@ mod tests {
         let missing = "not made: /dev/vdb1".to_string();
         assert_eq!(close(), (State::NotDone, missing));
     }
+
+    mod md_members;
 
     /// The mount row reads the tree's mount points as mounted only from
     /// the targets: another disk's tree there (an earlier restore's, left

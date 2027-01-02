@@ -2281,6 +2281,16 @@ pub mod sample {
         t.replace(r#""resolves_to":"vda1""#, r#""resolves_to":"md0""#)
     }
 
+    /// `old_member` with vda2 a member of md0 too: the mirror is complete.
+    pub fn mirror() -> String {
+        let one = r#"{"device":"vda1","slot":"0","state":"in_sync"}"#;
+        let two = r#"{"device":"vda2","slot":"1","state":"in_sync"}"#;
+        let t = old_member();
+        assert!(t.contains(one), "the sample changed, no {one}");
+        t.replace(one, &format!("{one},{two}"))
+            .replace(r#""slaves":["vda1"]"#, r#""slaves":["vda1","vda2"]"#)
+    }
+
     /// `bios_mbr` with a LUKS container on vda2 that was closed when the dump
     /// was made: load makes nothing on it.
     pub fn closed_luks() -> String {

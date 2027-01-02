@@ -6434,6 +6434,53 @@ mod tests {
         }
     }
 
+    /// A mirror with one of its two members gone: close ends with exit 0 and
+    /// names it, also in its log.  With both there it says nothing, and with
+    /// both gone it fails.
+    #[test]
+    fn close_names_a_member_that_its_array_can_run_without() {
+        let (t, s, _) = restored("load-exec-close-md-member", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/mdadm", "");
+        let l = crate::load::layout::sample::mirror();
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let map = opts_of(&["--map", "vda=vdb"]);
+        for (path, text) in crate::load::target::prepare(&lay, &map, &s).mapping.records {
+            t.file(&path, text);
+        }
+        t.file(&status::restore_started_marker(), "layout x -\n");
+        let o = opts_of(&["--map", "vda=vdb", "--only", "close", "--commit"]);
+        let member = crate::probe::md::sample::v1(65536, 4096, "deb13:0", 1, 0, 0);
+        let blank = vec![0u8; 65536];
+        for (one, two) in [(true, true), (true, false), (false, false)] {
+            with_filesystems(&t);
+            t.file(
+                "/proc/self/mountinfo",
+                "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n",
+            );
+            t.file("/dev/vdb1", if one { &member } else { &blank });
+            t.file("/dev/vdb2", if two { &member } else { &blank });
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if closes_the_tree(c) {
+                    t.file("/proc/self/mountinfo", "");
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Close], &step);
+            let said = "/dev/vdb2 is missing from the md array md0: vda2 was a member of it";
+            let log = std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log"))).unwrap();
+            if one {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+                let line = format!("bko-holt load: close: {said}");
+                assert_eq!(err.contains(&line), !two, "{err}");
+                assert_eq!(log.contains(&format!("note: {said}")), !two, "{log}");
+                assert!(!err.contains("/dev/vdb1"), "{err}");
+            } else {
+                assert_eq!(code, EXIT_FAILED, "{out}{err}");
+                assert!(err.contains("(not made: /dev/vdb1, /dev/vdb2)\n"), "{err}");
+            }
+        }
+    }
+
     /// A group that --leave-out-vg leaves out: the partition and assemble
     /// stages of one run, and those after it, end with exit 0, and close says
     /// what is missing.  What else is missing is still a failure, and without

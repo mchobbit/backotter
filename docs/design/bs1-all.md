@@ -653,7 +653,8 @@ testbed's lock unless named read-only.
      each running user systemd reloads and stops it. GNOME Software updates a
      user's Flatpaks by itself about a minute after the login: Vanilla OS,
      which logs its user in at the boot, failed its verify on x13 so on
-     2026-12-31.
+     2026-12-31. The user's systemctl runs by `runuser`, or by `setpriv`
+     where there is none (GNOME OS, x13, 2027-01-01).
   5. each unit of `FINISH_UNITS` (`pear-firmware-realign.service`) that is
      loaded and not masked: waited for (up to `BS1_HOLD_WAIT` seconds, a
      failure after that), its start too if that is still a job of the boot's,

@@ -110,7 +110,7 @@ class Here(unittest.TestCase):
         from t2lib import batch
         root = os.environ["T2_MAC_ROOT"]
         code = ("import sys,time;sys.path.insert(0,%r)\nfrom t2lib import batch\nlk=batch.DriverLock(%r).acquire('NightOtter-1-test')\n"
-                "print('on',flush=True)\ntime.sleep(60)" % (ops.TEST2, root))
+                "print('on',flush=True)\ntime.sleep(300)" % (ops.TEST2, root))
         self.assertIsNone(self.ops.living({"NightOtter-1-test"}))
         p = subprocess.Popen([sys.executable, "-B", "-c", code], stdout=subprocess.PIPE)
         self.addCleanup(p.stdout.close)
@@ -120,7 +120,7 @@ class Here(unittest.TestCase):
         own = self.ops.living({"NightOtter-1-test"})
         self.assertEqual((own.bid, own.pid, own.poll()), ("NightOtter-1-test", p.pid, None))
         own.terminate()
-        p.wait(10)
+        p.wait(60)
         self.assertEqual((own.poll(), batch.DriverLock(root).held()), (0, None))
         own.terminate()                                                     # nothing is there any more
 
@@ -141,21 +141,28 @@ class Here(unittest.TestCase):
         self.assertFalse([x for x in got if "%h" in x or x.startswith("ExecStart")])
 
     def test_store(self):
-        sh = os.path.join(self.d, "ssh")
-        with open(sh, "w") as f:
-            f.write('#!/bin/sh\nfor a; do :; done\necho "$a"\ncase "$a" in *bad*) echo why >&2; exit 4;; esac\n')
+        sh, ticked = os.path.join(self.d, "ssh"), os.path.join(self.d, "ticked")
+        with open(sh, "w") as f:                                            # (held: runs till the first tick, a minute at most)
+            f.write('#!/bin/sh\nfor a; do :; done\necho "$a"\ncase "$a" in *bad*) echo why >&2; exit 4;;\n'
+                    f'*held*) n=0; until [ -e {ticked} ]; do n=$((n+1)); [ $n -le 600 ] || exit 9; sleep 0.1; done;; esac\n')
         os.chmod(sh, 0o755)
-        ticks = []
+        popen, procs = subprocess.Popen, []
+
+        def started(*a, **kw):
+            procs.append(popen(*a, **kw))
+            return procs[-1]
         with mock.patch.dict(os.environ, {"T2_SSH": sh}):
-            rc, text = self.ops.store("push", 60, lambda: ticks.append(1))
+            rc, text = self.ops.store("push", 60)                           # (one that ends at once may see no tick)
             self.assertEqual((rc, text.strip()), (0, "timeout -k 60 60 ~/backotter-work/testvm/vm-store push"))
             rc, text = self.ops.store("publish bad", 60)
             self.assertEqual((rc, text.splitlines()[-1]), (4, "why"))
 
             def stop():
+                open(ticked, "w").close()
                 raise night.Stopped("x")
-            with self.assertRaises(night.Stopped):
-                self.ops.store("push", 60, stop)
+            with mock.patch.object(subprocess, "Popen", started), self.assertRaises(night.Stopped):
+                self.ops.store("held", 60, stop)
+            self.assertEqual(procs[0].returncode, 0)                        # waited for: None if left running, -9 if killed
 
     def test_no_message_from_a_test(self):
         self.assertEqual(self.ops.notify("x"), (False, "messages are turned off"))

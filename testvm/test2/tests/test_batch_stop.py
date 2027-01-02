@@ -184,6 +184,27 @@ class Checkout(unittest.TestCase):
 
 
 class Stop(E.Base):
+    """The stop time comes when the test says so (clock_on), not after some seconds: a loaded machine may need
+    more than any fixed time to get as far as the test is about."""
+
+    def setUp(self):
+        super().setUp()
+        self.env.update(T2_BATCH_STOP_WAIT="40", T2_BATCH_AWAY_S="1000000")     # (a clock put on is no sleep of the Mac)
+        self.later = os.path.join(self.tmp, "later")
+        self.clock_t2 = os.path.join(self.tmp, "clock-t2.py")
+        with open(self.clock_t2, "w") as f:
+            f.write("import os, runpy, sys, time\nreal = time.time\n"
+                    f"time.time = lambda: real() + (7200 if os.path.exists({self.later!r}) else 0)\n"
+                    f"sys.argv[0], sys.path[0] = {E.T2!r}, {E.T2_DIR!r}\nrunpy.run_path({E.T2!r}, run_name='__main__')\n")
+
+    def resume_on_clock(self, bdir):
+        """A resume whose driver's clock is two hours on once clock_on() was called."""
+        with mock.patch.object(E, "T2", self.clock_t2):
+            return self.start("resume", os.path.basename(bdir))
+
+    def clock_on(self):
+        open(self.later, "w").close()
+
     def retime(self, bdir, starts=None, at=None):
         """The batch's stop times as epoch times, seconds away (the command line's are whole minutes)."""
         p = os.path.join(bdir, "batch.json")
@@ -208,9 +229,12 @@ class Stop(E.Base):
 
     def test_no_entry_starts_after_it_and_what_runs_ends(self):
         go = os.path.join(self.tmp, "go")
-        bd = self.begun(f"cmd a rerun=yes -- sh -c 'while [ ! -e {go} ]; do sleep 0.1; done'\ncmd b after=001-cmd-a -- true\n")
-        self.retime(bd, starts=3)
-        p = self.start("resume", os.path.basename(bd))
+        bd = self.begun(f"cmd a rerun=yes -- {self.till(go)}\ncmd b after=001-cmd-a -- true\n")
+        self.retime(bd, starts=3600)
+        p = self.resume_on_clock(bd)
+        self.wait_for(lambda: self.state()["001-cmd-a"]["status"] == "running", what="the second start")
+        self.assertNotIn("no entry starts any more", self.log())
+        self.clock_on()
         self.wait_for(lambda: "no entry starts any more" in self.log(), what="the stop time")
         self.assertEqual(self.state()["001-cmd-a"]["status"], "running")
         open(go, "w").close()
@@ -228,11 +252,16 @@ class Stop(E.Base):
         p.terminate()
         self.assertEqual(p.wait(60), 130)
         bd = self.bdir()
-        self.set_conf({"resume": {"sleep": 30}})
-        self.retime(bd, at=3)
-        r = self.t2("resume", os.path.basename(bd))
-        self.assertEqual(r.returncode, 130, r.stderr)
+        self.set_conf({"resume": {"sleep": 120}})
+        self.retime(bd, at=3600)
+        p = self.resume_on_clock(bd)
+        self.wait_for(lambda: any(c.startswith("RESUME") for c in self.calls()), what="the run's resume")
+        self.clock_on()
+        self.assertEqual(p.wait(60), 130)
         self.assertIn("the stop time 04:30: no more starts; signalling the children once", self.log())
+        sent = E.rd(os.path.join(bd, "entries", "001-t2-holttest2-arch", "entry.log"))
+        self.assertEqual(sent.count("SIGINT sent (the batch stops: the stop time 04:30)"), 1, sent)
+        self.assertFalse([c for c in self.calls() if c.startswith("END")])
         self.assertEqual(self.state()["002-cmd-z"]["status"], "pending")
         # (the stub's resume has no SIGINT handling: Python's own exit, an interrupt)
         self.set_conf({"resume": {"sleep": 0.2}})
@@ -242,11 +271,11 @@ class Stop(E.Base):
         self.assertEqual((st["001-t2-holttest2-arch"]["status"], st["002-cmd-z"]["status"]), ("PASS", "SKIPPED"))
 
     def test_the_child_gets_the_time(self):
-        out = os.path.join(self.tmp, "env")
+        out, two_hours_on = os.path.join(self.tmp, "env"), time.time() + 7200
         r = self.t2(self.file(f"cmd a -- sh -c 'echo $T2_STOP_STARTS_AT > {out}'\n"), "--dirty-ok",
-                    "--stop-starts", time.strftime("%H:%M", time.localtime(time.time() + 7200)))
+                    "--stop-starts", time.strftime("%H:%M", time.localtime(two_hours_on)))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertAlmostEqual(float(E.rd(out)), time.time() + 7200, delta=120)
+        self.assertAlmostEqual(float(E.rd(out)), two_hours_on, delta=61)       # (the whole minute)
 
     def test_refused(self):
         r = self.t2(self.file("cmd a -- true\n"), "--dirty-ok", "--stop-starts", "now")

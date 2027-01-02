@@ -3409,7 +3409,7 @@ fn restored_nothing(
 /// are in TARGET: MARKER is the one that the real run looks for there.
 fn tree_unseen_text(target: &str, marker: &str) -> String {
     format!(
-        "The system's files aren't in {target} yet, so this plan can't say what these commands will find in them.  The real run restores the files first, and stops here if {target}/{marker} isn't there then."
+        "The system's files aren't in {target} yet, so this plan can't say what these commands will find in them.  The real run stops here if {target}/{marker} isn't there by then."
     )
 }
 
@@ -7800,7 +7800,7 @@ mod tests {
             (end.get_u64("exit"), end.get_bool("stopped")),
             (Some(0), Some(false))
         );
-        let unseen = "The system's files aren't in /mnt/bko-target yet, so this plan can't say what these commands will find in them.  The real run restores the files first, and stops here if /mnt/bko-target/etc/fstab isn't there then.";
+        let unseen = "The system's files aren't in /mnt/bko-target yet, so this plan can't say what these commands will find in them.  The real run stops here if /mnt/bko-target/etc/fstab isn't there by then.";
         for e in of_kind(&evs, "stage") {
             let at_boot = e.get_str("stage") == Some("boot");
             assert_eq!(e.get_str("unseen"), at_boot.then_some(unseen), "{e:?}");

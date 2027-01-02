@@ -1258,7 +1258,8 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
     let open_what = open_things(v);
     Ok(Status {
         stages: v.arr_at(&["stages"]).iter().map(stage_row).collect(),
-        // A stage this doesn't know is no stage to run.
+        // A stage this doesn't know is no stage to run.  Nor is `open` (from
+        // 2027-01-01): Go on's stages have it, where they may run.
         next: st(v, "next").filter(|n| STAGES.contains(&n.as_str())),
         all_done: v.get_bool("all_done") == Some(true),
         partitioned: strs(marks, "partitioned"),
@@ -2135,7 +2136,7 @@ mod tests {
             ("null", None),
             // A stage this doesn't know never reaches --only.
             (r#""--commit""#, None),
-            // Never open: Go on's stages say it.
+            // Nor open, which only Go on's stages run.
             (r#""open""#, None),
         ] {
             let st = status_with(&format!(r#""next": {next}"#));

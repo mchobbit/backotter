@@ -2196,7 +2196,9 @@ With three warnings, one of them a command's:
   there or to close that one, by its pid.
 - < Try again > runs `status --json`, then `--only STAGE --commit` per
   stage of its `resume.stages` when it offers Go on, else from `next` to
-  `close`.
+  `close`.  Where Go on is refused and `next` is `open`, or is `boot` on
+  files that this restore didn't copy, nothing runs: the screen "Nothing to
+  try again" gives bko-holt's reasons (2027-01-01).
 - That holds once the partition stage that Review confirmed has ended, and
   after a Go on.  Before, the confirmed erase is still to do: Try again makes
   Review's runs again from the first, whatever `next` is.  For Start again:

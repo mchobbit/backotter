@@ -6557,6 +6557,35 @@ fn try_again_with_go_on_refused_and_no_next_says_why() {
 }
 
 #[test]
+fn try_again_leaves_what_a_person_copied_or_closed_to_them() {
+    // Go on refused, with a stage named.  Boot, on files that bko-holt didn't
+    // copy: they may be another backup's, so its reasons are shown and nothing
+    // runs.  The same for open, which only Go on's stages run.
+    fn refused(d: String, next: &str, complete: bool) -> String {
+        let mut v = crate::json::parse(&d).unwrap();
+        *v.get_mut("next").unwrap() = crate::json::Value::from(next);
+        *v.get_mut("marks").unwrap().get_mut("restore_complete").unwrap() = crate::json::Value::from(complete);
+        v.compact()
+    }
+    let by_hand: fn(String) -> String = |d| refused(d, "boot", false);
+    let closed: fn(String) -> String = |d| refused(d, "open", false);
+    let copied: fn(String) -> String = |d| refused(d, "boot", true);
+    for (status, runs) in [(by_hand, false), (closed, false), (copied, true)] {
+        let mut t = restore_t("app-rec-nonext", false);
+        t.seen.borrow_mut().try_status = Some(status);
+        let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[P, B(R_TRY), P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        let said = ui.titles().iter().any(|x| x == "Nothing to try again");
+        assert_eq!(said, !runs, "{:?}", ui.titles());
+        if !runs {
+            ui.done();
+            assert!(ui.flat("Nothing to try again", 0).contains("Go on can't run: /dev/vdb"));
+            assert_eq!(t.seen.borrow().started.len(), 1, "nothing more started");
+        }
+    }
+}
+
+#[test]
 fn audit_la1_try_again_with_go_on_refused_is_never_done() {
     // Audit list A, entry 1: Try again's status after a reboot, a target
     // open can't take back (no serial to tell it from the source's own

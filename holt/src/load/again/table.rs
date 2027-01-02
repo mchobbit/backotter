@@ -904,10 +904,24 @@ impl Disks {
         o
     }
 
-    /// Status's document for that.
+    /// Status's document for that, whose next stage is text mode's too.
     fn status(&self, disk: &str, snap: &str) -> Value {
         let o = self.opts(disk, snap, &["--only", "status", "--json"]);
-        crate::json::parse(&status::json_run(&self.lay, &o, &self.s).1).unwrap()
+        let v = crate::json::parse(&status::json_run(&self.lay, &o, &self.s).1).unwrap();
+        let o = self.opts(disk, snap, &["--only", "status"]);
+        let text = status::run(&self.lay, &o, &self.s).1;
+        let said = text
+            .lines()
+            .find_map(|l| l.strip_prefix("next: "))
+            .unwrap_or("-");
+        let json = v.get_str("next").unwrap_or("none");
+        // (With a problem the document names none, and text mode neither.)
+        let none = json == "none" && (said.starts_with("nothing") || said == "-");
+        assert!(
+            said == json || none,
+            "text mode: {said}, the document: {json}\n{text}"
+        );
+        v
     }
 
     /// `load` onto DISK, with --snapshot SNAP and A: its exit, its output and
@@ -1747,18 +1761,18 @@ fn a_copy_by_hand_is_finished_by_hand() {
                 );
                 assert_eq!(d.files("vdb"), "A");
             }
-            by_hand(Some("restore"), mounted);
+            by_hand(Some("boot"), mounted);
             refused(&close, mounted);
             d.stop.set(Some(("grub-install", Before)));
             assert_eq!(d.go("vdb", A, &only("boot")).0, EXIT_FAILED);
-            by_hand(Some("restore"), mounted);
+            by_hand(Some("boot"), mounted);
             if boot {
                 d.ok("vdb", A, &only("boot")).unwrap();
             }
             d.ok("vdb", A, &only("close")).unwrap();
             if !boot {
                 by_hand(
-                    Some("mount"),
+                    Some(if on == On::Partition { "mount" } else { "open" }),
                     "go on with --only open, --only mount, --only boot, then --only close",
                 );
                 for s in ["open", "mount", "boot", "close"] {
@@ -1878,7 +1892,8 @@ fn a_format_over_a_finished_restore_is_gone_on_with() {
             assert_eq!(d.files("vdb"), "", "{}", say(""));
             let v = d.status("vdb", A);
             let next = (v.get_str("next"), v.get_bool("all_done"));
-            assert_eq!(next, (Some("mount"), Some(false)), "{}", say(""));
+            let first = if on == On::Partition { "mount" } else { "open" };
+            assert_eq!(next, (Some(first), Some(false)), "{}", say(""));
             let (_, text, _) = d.go("vdb", A, &["--only", "status"]);
             assert!(!text.contains("every stage is done"), "{}", say(&text));
             let resume = v.at(&["resume"]).unwrap();

@@ -2344,7 +2344,10 @@ impl App {
             let erase = !st.opens() && st.resume_stages.first().is_some_and(|x| x == "partition") && self.confirmed_erase;
             (st.resume_stages.clone(), before_go_on(&st), erase)
         } else {
-            let Some(next) = st.next.clone().filter(|n| STAGES.contains(&n.as_str())) else {
+            // (Nor boot on files that bko-holt didn't copy: a person put them
+            // there, maybe from another backup, and goes on with them by hand.)
+            let by_hand = |n: &str| n == "boot" && !st.restore_complete && !st.go_on;
+            let Some(next) = st.next.clone().filter(|n| STAGES.contains(&n.as_str()) && !by_hand(n)) else {
                 // Done only when bko-holt also gives no reason Go on can't
                 // run: after a reboot, a target it can't tell from the
                 // source's own disk leaves nothing open could take, so

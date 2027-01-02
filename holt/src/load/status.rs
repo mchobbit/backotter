@@ -1034,6 +1034,12 @@ pub(crate) struct Reading<'a> {
     /// (`restore_left_unfinished`): `next_stage` names the first of
     /// mount, restore and boot not done even once close's row reads done.
     pub left_unfinished: bool,
+    /// The restored system's files are in the tree, and no mark says that a
+    /// load of this session copied them, or began to: an earlier session's
+    /// copy, whole or not, one made by hand, or the old system's own disk.
+    /// Text mode's row reads the tree, and the document's wants the mark
+    /// (J10), so `next_of` decides what comes next, not the row.
+    pub unrecorded: bool,
     /// The btrfs snapshots that this session's restore left out.
     pub missing: Option<Missing>,
     /// A target's raw device (a partition, or a disk with no table)
@@ -1424,7 +1430,14 @@ pub(crate) fn read_as<'a>(
             (Stage::Restore, State::Done, format!("{why}: with --repo, --only restore copies what is missing"))
         }
     });
-    if let Some((snap, sure)) = other.flatten() {
+    let other = other.flatten();
+    let complete = restore_complete(layout, &mapping, &system, opts, sys);
+    let unrecorded = restored
+        && !complete
+        && other_snapshot(&mapping, &system, opts, sys).is_none()
+        && !copy_stopped(&mapping, &system, sys)
+        && !copy_marked(&restore_started_marker(), layout, &mapping, sys);
+    if let Some((snap, sure)) = other {
         out.push((
             Stage::Restore,
             State::Partly,
@@ -1713,6 +1726,7 @@ pub(crate) fn read_as<'a>(
         openable,
         unfinished,
         left_unfinished,
+        unrecorded,
         missing,
         assembled_seen: assembled_seen && !sys.exists(&restore_started_marker()),
     }
@@ -1799,7 +1813,8 @@ fn restore_left_unfinished(
     let mark = restore_mark_text(layout, mapping);
     let here = |path: String| sys.read(&path).is_some_and(|t| t == mark);
     let complete = restore_complete(layout, mapping, system, opts, sys);
-    let booted = boot_done_here(layout, mapping, sys)
+    let boot_marked = boot_done_here(layout, mapping, sys);
+    let booted = boot_marked
         || rows
             .iter()
             .any(|r| r.0 == Stage::Boot && r.1 == State::Nothing);
@@ -1813,11 +1828,81 @@ fn restore_left_unfinished(
     let left = anew::left(mapping, system, sys);
     (copy_marked(&restore_started_marker(), layout, mapping, sys) && !complete)
         || (here(boot_started_marker()) && !booted)
-        || (opened && !booted)
+        || (opened && !boot_marked && !(booted && complete))
         || ((recorded && !opened || left.here) && !(complete && booted) && !left.booted)
 }
 
-/// The stage text mode names after `next:`: before close, the first one
+/// What this session's marks say of its restore onto these targets.
+struct Marks {
+    /// Its boot stage ran to the end.
+    booted: bool,
+    /// Its copy of the snapshot asked for is complete.
+    complete: bool,
+    /// So it is, and no snapshot is due to be tried again.
+    copied: bool,
+    /// Its boot stage ran to the end on a copy made by hand.
+    by_hand: bool,
+    /// Nothing but close is left to run: the copy and the boot stage ran.
+    finished: bool,
+}
+
+fn marks_of(r: &Reading<'_>, opts: &Options, sys: &Sys) -> Marks {
+    let booted = boot_done_here(&r.layout, &r.mapping, sys);
+    let complete = restore_complete(&r.layout, &r.mapping, &r.system, opts, sys);
+    let copied = complete && r.missing.as_ref().is_none_or(|m| !m.due);
+    let by_hand = anew::left(&r.mapping, &r.system, sys).booted;
+    // (The marks outlive a table wiped by hand since: then all is to be done.)
+    let wiped = r
+        .rows
+        .iter()
+        .any(|x| x.0 == Stage::Partition && x.1 == State::NotDone);
+    Marks {
+        booted,
+        complete,
+        copied,
+        by_hand,
+        finished: (copied && booted || by_hand) && !wiped,
+    }
+}
+
+/// The stage to run next, as text mode names it after `next:` and the status
+/// document in `next`: the one place that decides it (None: every stage is
+/// done).  `next_stage` goes by the rows, and three things go before them:
+///
+/// - Once the copy and the boot stage ran, only close is left, whatever it
+///   left open or couldn't find as it failed.  The rows then read mount, or
+///   assemble where that opened something, as not done; but to mount or to
+///   make that again leads nowhere.  Text mode said so until 2027-01-01.
+/// - What assemble made is there, closed: open comes before mount, which
+///   would fail on a closed container (audit review P-2).  The document said
+///   mount until 2027-01-01, and open only in `resume.stages`.
+/// - The system's files are in the tree, and nothing says who copied them
+///   (`Reading::unrecorded`), which the two modes' rows read differently.  If
+///   the boot stage ran on them, close is next.  If they were copied by hand
+///   after this session's load made the file systems, or --repo names no
+///   backup to copy from, boot is.  Else the copy may have been cut short:
+///   restore is, as it copies only what is missing.
+fn next_of(r: &Reading<'_>, marks: &Marks, opts: &Options, sys: &Sys) -> Option<Stage> {
+    let by_rows = next_stage(&r.rows, &r.unfinished, r.left_unfinished, r.assembled_seen)?;
+    let by_hand = || anew::by_hand(&r.layout, opts, &r.system, sys, &r.mapping, &r.built);
+    let no_boot = |x: &(Stage, State, String)| x.0 == Stage::Boot && x.1 == State::Nothing;
+    Some(match by_rows {
+        _ if marks.finished => Stage::Close,
+        Stage::Mount if r.openable => Stage::Open,
+        Stage::Restore | Stage::Boot | Stage::Close if r.unrecorded => {
+            if !marks.booted && opts.repo.is_some() && !by_hand() {
+                Stage::Restore
+            } else if marks.booted || r.rows.iter().any(no_boot) {
+                Stage::Close
+            } else {
+                Stage::Boot
+            }
+        }
+        stage => stage,
+    })
+}
+
+/// The stage the rows give: before close, the first one
 /// not done; once the tree's closed, close counts as the last one done,
 /// and there's none (None: "nothing; every stage is done"), unless a
 /// stage of UNFINISHED (`Reading::unfinished`) began in this session and
@@ -1932,14 +2017,8 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
             }
         );
     }
-    // Text mode has no Go on: with the tree closed after an unfinished
-    // restore, `next_stage`'s mount needs what assemble made opened first,
-    // which `--only open` does (audit review P-2; status_doc's `resume`
-    // says so with `opening`).
-    let next = match next_stage(rows, &r.unfinished, r.left_unfinished, r.assembled_seen) {
-        Some(Stage::Mount) if r.openable => Some(Stage::Open),
-        n => n,
-    };
+    let marks = marks_of(&r, opts, sys);
+    let next = next_of(&r, &marks, opts, sys);
     // Status alone knows the restore there (`known_as_made`): a run is refused
     // without --erase.  With it, a stage that makes something does so over the
     // restore, as `--only format` once the copy began, or `--through` while
@@ -1959,6 +2038,18 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
         && !boot_done_here(layout, &r.mapping, sys);
     if unsure {
         out += "# This system has no record of the copy: it restarted since, or the files were restored by hand.  Whether they all came back can't be seen from here.  If a power cut or a crash stopped the restore, go on with --only open, --only mount, then --through close with --repo, which copies what is missing; or start again: --only partition with --erase, then --through close\n";
+    }
+    // Its row reads done, as the files are there, so --through skips it.
+    let reads_done = |x: &(Stage, State, String)| x.0 == Stage::Restore && x.1 == State::Done;
+    if next == Some(Stage::Restore) && rows.iter().any(reads_done) {
+        out += "# The system's files are there, but this session has no record that their copy ended.  --only restore copies what is missing, and deletes nothing; if you know that they are all back, go on with --only boot\n";
+    }
+    // Close alone is left, and it will fail again for the same reason.
+    let close_lacks = |x: &(Stage, State, String)| {
+        x.0 == Stage::Close && x.1 == State::NotDone && x.2.starts_with("not made: ")
+    };
+    if marks.finished && next.is_some() && rows.iter().any(close_lacks) {
+        out += "# The files are back and the boot stage ran, but close doesn't find all that the restore made (its line above), and fails until it is there.  Make what is missing by hand, then run --only close; or start again: --only partition with --erase, then --through close\n";
     }
     match next {
         None if unsure => out += "next: nothing that can be seen from here\n",
@@ -2159,7 +2250,9 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     // bko-rescue acts on the document, and its Go on gives no --erase, so it
     // would be refused on a target that only status can tell
     // (`Reading::untold`): that stays a problem while a stage is left to run.
-    if next_stage(&r.rows, &r.unfinished, r.left_unfinished, r.assembled_seen).is_some() {
+    let marks_now = marks_of(&r, opts, sys);
+    let next = next_of(&r, &marks_now, opts, sys);
+    if next.is_some() {
         r.problems.extend(std::mem::take(&mut r.untold));
     }
     let layout = &*r.layout;
@@ -2177,17 +2270,16 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .filter(|(d, t)| target::load_wrote(layout, d, t, sys))
         .map(|(_, t)| t.b.name.as_str())
         .collect();
-    let booted = boot_done_here(layout, &r.mapping, sys);
     let started = restore_started_here(layout, sys);
-    let complete = restore_complete(layout, &r.mapping, &r.system, opts, sys);
-    // This session's copy complete and its boot run (both marks; a
-    // restore's start removes them), or its boot run on a copy made by hand:
-    // nothing is left but close, which needs nothing opened, so Go on never
-    // opens (nor needs a key).
-    let by_hand = anew::left(&r.mapping, &r.system, sys).booted;
-    // (Nor is a restore whose snapshots are to be tried again.)
-    let copied = complete && r.missing.as_ref().is_none_or(|m| !m.due);
-    let finished = copied && booted || by_hand;
+    // FINISHED: nothing is left but close, which needs nothing opened, so Go
+    // on never opens (nor needs a key).
+    let Marks {
+        booted,
+        complete,
+        copied,
+        by_hand,
+        finished,
+    } = marks_now;
 
     let stages: Vec<Value> = if ok {
         r.rows
@@ -2203,22 +2295,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     } else {
         Vec::new()
     };
-    let mut next = if ok {
-        next_stage(&r.rows, &r.unfinished, r.left_unfinished, r.assembled_seen)
-    } else {
-        None
-    };
-    if ok && finished && next.is_some() {
-        next = Some(Stage::Close);
-    }
-    if ok && next.is_none() && !booted && sys.exists(&opened_marker()) {
-        next = Some(
-            [Stage::Mount, Stage::Restore, Stage::Boot]
-                .into_iter()
-                .find(|s| !matches!(row(*s), Some(State::Done | State::Nothing)))
-                .unwrap_or(Stage::Close),
-        );
-    }
+    let next = next.filter(|_| ok);
     // After a reboot the marks are gone and close's row reads done
     // (nothing is open), so `next` is null though the copy may not have
     // finished: while a target this session has no record of holds an
@@ -4382,8 +4459,7 @@ mod tests {
     /// Audit review P-2: a LUKS tree closed after this session's restore
     /// didn't end (here: the copy began, then close).  Text mode said
     /// `next: mount`, which fails on a closed container; it says `open`,
-    /// as Go on's stages begin.  Under --json `next` stays mount (Go on's
-    /// `resume.stages` say open first).  With the container open again, or
+    /// as Go on's stages begin, and so does the document.  With the container open again, or
     /// on a layout with nothing to open, it's mount as before.
     #[test]
     fn audit_p2_text_next_opens_a_closed_tree_first() {
@@ -4415,7 +4491,7 @@ mod tests {
             "{out}"
         );
         let v = doc_of(&l, &[&base[..], &["--json"]].concat(), &s).1;
-        assert_eq!(v.get_str("next"), Some("mount"));
+        assert_eq!(v.get_str("next"), Some("open"));
         assert_eq!(
             v.at(&["resume", "stages"]).unwrap().compact(),
             r#"["open","mount","restore","boot","close"]"#
@@ -4437,6 +4513,152 @@ mod tests {
             out.contains("\nassemble   done") && !out.contains("next: open"),
             "{out}"
         );
+    }
+
+    /// The next step is one for both modes, and is the one that leads on, also
+    /// with the tree still mounted, as a close that failed on a busy file
+    /// system leaves it.  Until 2027-01-01 text mode said mount, or assemble,
+    /// after the boot stage had run, and the document close.
+    #[test]
+    fn the_next_step_is_the_same_in_both_modes() {
+        let base = ["--map", "vda=vdb", "--only", "status"];
+        let repo = ["--repo", "/srv/r", "--password-file", "/k/pw"];
+        // What text mode says of LAYOUT: its next, which is the document's
+        // too, and the whole.
+        let next = |l: &str, s: &Sys, more: &[&str]| {
+            let a = [&base[..], more].concat();
+            let (code, text, err) = crate::load::run(&opts_j(&a), l, s);
+            assert_eq!(code, EXIT_OK, "{text}{err}");
+            let said = text
+                .lines()
+                .last()
+                .unwrap()
+                .strip_prefix("next: ")
+                .unwrap()
+                .to_string();
+            let v = doc_of(l, &[&a[..], &["--json"]].concat(), s).1;
+            assert_eq!(v.get_str("next"), Some(said.as_str()), "{text}");
+            assert_eq!(v.get_bool("all_done"), Some(false), "{text}");
+            (said, text, v.at(&["resume", "stages"]).unwrap().compact())
+        };
+        let ran = |t: &Tree, l: &str, s: &Sys| {
+            record(t, l, s);
+            for path in [
+                restore_started_marker(),
+                restore_done_marker(),
+                boot_started_marker(),
+            ] {
+                t.file(&path, mark(l, s));
+            }
+            t.file(&boot_marker(), "");
+        };
+        let lacks = "# The files are back and the boot stage ran, but close doesn't find all that the restore made";
+        let close = r#"["close"]"#;
+
+        // The copy and the boot stage ran, then a close that couldn't unmount
+        // /boot, or any of it.
+        let l = sample::bios_mbr();
+        let t = rescue_j("status-next-busy", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        formatted(&t);
+        ran(&t, &l, &s);
+        t.file(
+            "/proc/self/mountinfo",
+            "37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n",
+        );
+        let (said, text, stages) = next(&l, &s, &repo);
+        assert_eq!((said.as_str(), stages.as_str()), ("close", close), "{text}");
+        assert!(
+            text.contains("\nmount      partly") && !text.contains(lacks),
+            "{text}"
+        );
+        mounted(&t);
+        assert_eq!(next(&l, &s, &repo).0, "close");
+        // All is let go, and something the restore made is gone: close, which
+        // fails again, and what to do about that.
+        t.file("/proc/self/mountinfo", "");
+        t.file("/dev/vdb2", vec![0u8; 8192]);
+        let (said, text, stages) = next(&l, &s, &repo);
+        assert_eq!((said.as_str(), stages.as_str()), ("close", close), "{text}");
+        assert!(
+            text.contains("(not made: /dev/vdb2)") && text.contains(lacks),
+            "{text}"
+        );
+        // A table wiped by hand since: all is to be made.
+        t.file("/dev/vdb", vec![0u8; 512]);
+        let (said, text, _) = next(&l, &s, &repo);
+        assert_eq!(said, "partition", "{text}");
+
+        // The same with a container: closed, its rows read assemble not done.
+        let l = luks_keyfile();
+        let t = rescue_j("status-next-luks", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        formatted(&t);
+        t.file(
+            "/dev/vdb3",
+            crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", ""),
+        );
+        t.file("/dev/vdb2", vec![0u8; 8192]);
+        ran(&t, &l, &s);
+        let (said, text, stages) = next(&l, &s, &repo);
+        assert_eq!((said.as_str(), stages.as_str()), ("close", close), "{text}");
+        assert!(
+            text.contains("\nassemble   not done") && text.contains(lacks),
+            "{text}"
+        );
+
+        // After a restart no mark says whose files are in the tree.
+        let l = sample::bios_mbr();
+        let t = rescue_j("status-next-restarted", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        formatted(&t);
+        mounted(&t);
+        let unsure =
+            "# The system's files are there, but this session has no record that their copy ended.";
+        let (said, text, _) = next(&l, &s, &repo);
+        assert!(
+            said == "restore" && text.contains("\nrestore    done") && text.contains(unsure),
+            "{text}"
+        );
+        // With no backup to copy from, they are there as far as load can tell.
+        let (said, text, _) = next(&l, &s, &[]);
+        assert!(said == "boot" && !text.contains(unsure), "{text}");
+        // The boot stage ran on them (a repair of the loader), and close failed.
+        t.file(&boot_started_marker(), mark(&l, &s))
+            .file(&boot_marker(), "");
+        for more in [&repo[..], &[]] {
+            let (said, text, _) = next(&l, &s, more);
+            assert!(said == "close" && !text.contains(unsure), "{text}");
+        }
+        // A copy of this session that stopped: the restore stage again.
+        let _ = std::fs::remove_file(t.p(&boot_marker()));
+        t.file(&restore_started_marker(), mark(&l, &s));
+        for more in [&repo[..], &[]] {
+            assert_eq!(next(&l, &s, more).0, "restore");
+        }
+    }
+
+    /// An earlier session's restore that was opened here, on a system whose
+    /// boot stage has nothing to do (Sculpt), so that no mark of it comes: it
+    /// is finished once the copy is complete, and not before.  Until
+    /// 2027-01-01 the document said mount for ever, and text mode never.
+    #[test]
+    fn opened_with_nothing_to_boot_ends_with_the_copy() {
+        let t = rescue_j("status-next-no-boot", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::bios_mbr();
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let given = opts_j(&["--map", "vda=vdb"]);
+        let p = target::prepare(&lay, &given, &s);
+        t.file(&opened_marker(), mark(&l, &s));
+        let left = |boot: State| {
+            let rows = [(Stage::Boot, boot, String::new())];
+            restore_left_unfinished(&lay, &p.mapping, &p.system, &rows, &given, &s)
+        };
+        assert!(left(State::Nothing) && left(State::Unknown));
+        t.file(&restore_started_marker(), mark(&l, &s));
+        t.file(&restore_done_marker(), mark(&l, &s));
+        assert!(!left(State::Nothing) && left(State::Unknown));
     }
 
     /// Audit review P-3's residual: a `--through assemble` that ended (no

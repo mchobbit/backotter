@@ -198,9 +198,10 @@ this session's restore stage began and didn't end (`restore.started`
 without `restore.done`), its boot stage did (`boot.started` without
 `boot.done`), the open stage took the disks and no boot stage ended since,
 or load made something on them and the copy and the boot stage haven't
-both ended since, `next` is mount, not "nothing" (audit list A, entry 1);
-in text mode `open` when what assemble made is there, closed (audit review
-P-2).  With the copy complete (`restore.done`), Go on's stages from there
+both ended since, `next` is mount, not "nothing" (audit list A, entry 1),
+or `open` when what assemble made is there, closed (audit review
+P-2).  Once both have ended, and `close` failed, `next` is `close`.  Text mode
+and `--json` name the same stage (2027-01-01; holt-json.md, `next`).  With the copy complete (`restore.done`), Go on's stages from there
 are mount, boot, close, not the copy again (audit review P-1).  Both marks
 name the snapshot too, by the ID that `latest` was as the copy began: a
 later run with another `--snapshot` neither skips the copy as done nor

@@ -1106,7 +1106,32 @@ names resolve): `status::rows`, structured.
   container: ..." (layload.md, "close"); and what is missing with a volume
   group that `--leave-out-vg` left out.
 - `next`: the stage text mode names after `next:`, or null with
-  `all_done` true ("nothing; every stage is done").  Except after a
+  `all_done` true ("nothing; every stage is done").  One function decides it
+  for both modes (status.rs `next_of`, 2027-01-01).  Until then each mode
+  changed what the rows gave in its own way, so after a `close` that failed
+  text mode said mount or assemble, and the document `close`.
+  - **The copy and the boot stage ran** (`restore_complete` and `boot`, or
+    the boot stage on a copy made by hand): `close`, whatever it left open or
+    didn't find.  Not if the disk's table is gone since: then `partition`.
+    If close's row says "not made", text mode adds that close will fail
+    again until that is there, and how to go on.
+  - **What assemble made is there, closed** (`Reading::openable`), and the
+    rows give mount: `open`, as mount would fail on a closed container
+    (audit review P-2).  `next` under `--json` was mount until 2027-01-01.
+  - **The system's files are in the tree, and no mark of this session says
+    who copied them:** `close` if the boot stage ran on them; `boot` if they
+    were copied by hand onto file systems that load made, or if there is no
+    `--repo`; else `restore`, which copies what is missing, as the copy may
+    have been cut short.  Text mode's row reads `done` then, and it says why
+    `restore` comes next all the same.
+  - **Its readers** were looked at on 2027-01-01.  bko-rescue runs
+    `resume.stages`, and uses `next` only without them.  It never runs a
+    `next` of `open`, nor one of `boot` where Go on is refused and the copy
+    isn't this session's: it shows `why`.  No script reads the document's
+    `next`.  The stick's and the test scripts look in the text only for "next:
+    nothing" and, with btrfs snapshots missing, "next: mount"; neither changed.
+
+  A null `next` with `all_done` false comes after a
   reboot (open question 41, built 2026-12-09): close's row then reads done
   (nothing is open) and `next` is null, though the copy may not have
   finished, so `all_done` is false while a target this session has no
@@ -1142,11 +1167,7 @@ names resolve): `status::rows`, structured.
   (`Reading::assembled_seen`) and no copy began in this session (no
   `restore.started`, as close's note needs): the partition stage zeroes
   what was there, so only an assemble stage made it.  After the partition stage alone,
-  then close, assemble stays next.  Text mode says `open` where `next` is
-  mount and what assemble made is there, closed (`Reading::openable`):
-  mount would fail on a closed container, and Go on's `resume.stages`
-  begin with open there (audit review P-2); `next` under `--json` stays
-  mount.
+  then close, assemble stays next.
   A target that this session's restore wrote but that shows none of the
   layout's identifiers (NetBSD, OpenBSD, DragonFly) is a problem, `other`,
   and `next` is null, while a stage is left to run: Go on gives no `--erase`,

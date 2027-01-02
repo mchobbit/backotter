@@ -178,7 +178,8 @@ impl Planned<'_> {
         .collect()
     }
 
-    /// The paths in the backup, or in its ROW, of the files beside each snapshot of PLAN.
+    /// The paths in the backup, or else in its ROW, of the files beside each snapshot of
+    /// PLAN.  (One with a mount of its own may have them in the row only.)
     fn beside(
         &self,
         plan: &Plan,
@@ -186,17 +187,15 @@ impl Planned<'_> {
         row: Option<&TopRow>,
     ) -> BTreeMap<String, Vec<String>> {
         // autorewritten
-        let shared = plan.shared.iter().map(|x| (&x.path, x.in_row));
-        let all = shared.chain(plan.filled.iter().map(|f| (&f.path, false)));
-        all.map(|(p, in_row)| {
+        let shared = plan.shared.iter().map(|x| &x.path);
+        let all = shared.chain(plan.filled.iter().map(|f| &f.path));
+        all.map(|p| {
             let dir = p.rsplit_once('/').map_or("", |(dir, _)| dir);
             let files = shared::beside(p).split_whitespace();
             let files = files.filter_map(|f| {
                 let path = format!("{dir}/{f}");
-                match row.filter(|_| in_row) {
-                    Some(row) => row.backup_path(&path),
-                    None => shared::backup_path(mounts, self.others, &path),
-                }
+                let at = shared::backup_path(mounts, self.others, &path);
+                at.or_else(|| row?.backup_path(&path))
             });
             (p.clone(), files.collect())
         })
@@ -437,7 +436,10 @@ impl Builder<'_> {
         plan.aliases.retain(|a| !self.has_its_own(a));
         plan.alias_mounts.retain(|(a, _)| !self.has_its_own(a));
         self.plan_notes(uuid, &plan, &told);
-        plan.beside = fs.beside(&plan, &mounts, row.as_ref());
+        // (Of a mount that another one hid, only the row has the files.)
+        let read = toprow::read_by_the_backup(&self.layout.v, &mounts);
+        let shown = if row.is_some() { &read } else { &mounts };
+        plan.beside = fs.beside(&plan, shown, row.as_ref());
         let a_name = shared::backup_path(&mounts, fs.others, "x");
         plan.top_at = a_name.map(|p| p[..p.len() - 1].to_string());
         // (The links between snapshots run through those not made too.)

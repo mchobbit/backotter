@@ -38,7 +38,7 @@ fn mounted(v: &mut Value, at: &str, sv: &str) {
 }
 
 /// A line of fstab for the btrfs.
-fn line(v: &mut Value, file: &str, opts: &str) {
+pub(crate) fn line(v: &mut Value, file: &str, opts: &str) {
     let l = format!(
         r#"{{"spec": "UUID=b7b7b7b7-0000-4000-8000-000000000003", "file": "{file}", "type": "btrfs", "options": "{opts}", "freq": 0, "passno": 0, "resolves_to": "vda3"}}"#
     );

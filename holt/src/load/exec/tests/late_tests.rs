@@ -6,7 +6,7 @@ use super::tests::{assert_order, events_with, mkfs_leaves, names, of_kind, opts_
 use super::*;
 use crate::load::late::Late;
 use crate::load::shared::mounted_tests::{
-    Bench, ROW, TOP, TS, chain, layout, short, short_chain, two_snapshots, with_row,
+    Bench, ROW, TOP, TS, chain, layout, line, short, short_chain, two_snapshots, with_row,
 };
 use crate::sys::FakeRunner;
 use crate::testutil::Tree;
@@ -1460,8 +1460,172 @@ fn the_default_subvolume_that_no_mount_showed() {
         assert_eq!((code, r.b.id(TS), r.b.is_ro(TS)), (how, Some(258), false), "{err}");
         assert!(r.ran(&format!("btrfs subvolume set-default {TOP}/{TS}\n")), "{err}");
         assert_eq!(r.b.top(&info).exists(), !is_bad, "{err}");
-        assert_eq!(err.contains(&format!("{TS}: failed")), is_bad, "{err}");
+        let said = format!("{TS}: restored, but not info.json beside it, and Timeshift deletes");
+        assert_eq!(err.contains(&said), is_bad, "{err}");
     }
+}
+
+/// `a_date`, of which the system starts from the @: it is the default subvolume, or else
+/// a line of fstab mounts it.
+fn a_date_with_a_live_part(in_row: bool, is_default: bool) -> Value {
+    let mut v = a_date(in_row);
+    if is_default {
+        let fs = v.at_mut(&["storage", "btrfs", "0"]).unwrap();
+        fs.put("default_subvolume", crate::json::parse(r#"{"id": 258}"#).unwrap());
+    } else {
+        line(&mut v, "/mnt/old", &format!("subvol={TS}"));
+    }
+    v
+}
+
+/// The system starts from the @ of a Timeshift snapshot, whose @home comes after boot: the
+/// record is there before boot, and stays, whatever becomes of the @home, or Timeshift would
+/// delete the @.  That is never read-only.
+#[test]
+fn a_timeshift_snapshot_that_the_system_starts_from() {
+    let home = TS.replace("/@", "/@home");
+    let info = format!("{}/info.json", TS.strip_suffix("/@").unwrap());
+    for (in_row, is_default) in [(false, false), (false, true), (true, false), (true, true)] {
+        for what in ["bad", "gone", ""] {
+            let case = format!("{in_row} {is_default} {what}");
+            let r = Restore::new("live-date", a_date_with_a_live_part(in_row, is_default));
+            if !in_row {
+                r.b.write(&format!("{TOP}/{info}"), "{}");
+            }
+            let is_right = |when: &str| {
+                assert!(r.b.top(&info).exists() && !r.b.top(&info).with_file_name(".bko-holt-info.json").exists(), "{case} {when}");
+                assert_eq!((r.b.id(TS), r.b.is_ro(TS)), (Some(258), false), "{case} {when}");
+            };
+            let (code, _, err) = r.load(&["--through", "boot"]);
+            assert_eq!(code, EXIT_OK, "{case}: {err}");
+            is_right("before the others");
+            let root = if in_row { ROW } else { "/mnt/top" };
+            if !what.is_empty() {
+                r.b.write(what, &format!("1a2b3c4d:{root}/{home}\n"));
+            }
+            let (code, _, err) = r.load(&["--through", "snapshots"]);
+            let how = if what == "bad" { EXIT_SNAPSHOTS } else { EXIT_OK };
+            assert_eq!(code, how, "{case}: {err}");
+            is_right("after them");
+            assert_eq!(r.b.id(&home).is_some(), what.is_empty(), "{case}: {err}");
+            r.b.write("bad", "");
+            let (code, _, err) = r.load(&["--through", "close"]);
+            assert_eq!(code, EXIT_OK, "{case}: {err}");
+            is_right("at the end");
+            assert!(what == "gone" || r.b.id(&home).is_some() && !r.b.is_ro(&home), "{case}: {err}");
+        }
+    }
+}
+
+/// The record of a snapshot that the system starts from fails: the run says what that
+/// means, and the same load with --through close tries it again, also after a restart.
+#[test]
+fn the_record_of_a_live_one_is_tried_again() {
+    let info = format!("{}/info.json", TS.strip_suffix("/@").unwrap());
+    let from = format!("1a2b3c4d:{ROW}/{info}");
+    let r = Restore::new("live-record", a_date_with_a_live_part(true, true));
+    r.b.write("bad", &format!("{from}\n"));
+    for how in ["boot", "close"] {
+        let (code, _, err) = r.load(&["--through", how]);
+        assert_eq!((code, r.b.top(&info).exists()), (EXIT_SNAPSHOTS, false), "{err}");
+        assert!(err.contains(&format!("{TS}: restored, but not info.json")), "{err}");
+    }
+    r.b.write("bad", "");
+    r.b.write(WHOLE, "");
+    let (code, _, err) = r.load(&["--through", "close"]);
+    assert_eq!((code, r.b.read(&format!("{TOP}/{info}")).trim()), (EXIT_OK, &*from), "{err}");
+    assert!(!err.contains("info.json") && !r.b.is_ro(TS), "{err}");
+}
+
+/// The @ of a Timeshift snapshot had a mount of its own, and only the row has the record
+/// beside it: that is fetched all the same, and the @ is read-only until all is there.
+#[test]
+fn a_mounted_part_whose_record_no_mount_showed() {
+    let home = TS.replace("/@", "/@home");
+    let info = format!("{}/info.json", TS.strip_suffix("/@").unwrap());
+    let subs = [(257, "@home", 0, false), (258, TS, 256, false), (259, &*home, 257, false), (260, "@work", 257, false)];
+    let at = [("/home", "@home"), ("/mnt/x", TS)];
+    // (By the ID, and with @work, which takes that: filled in its place.)
+    for (n, line, in_place) in [(2, None, false), (3, None, false), (4, Some("nofail,subvolid=258"), true)] {
+        let lines: Vec<_> = [("/home", "subvol=@home")].into_iter().chain(line.map(|l| ("/mnt/x", l))).collect();
+        let v = with_row(layout(&subs[..n], &at, &lines), &[TS, "@work"]);
+        let new = || {
+            let mut r = Restore::new("mounted-date", v.clone());
+            if in_place {
+                r.mounts += "41 36 253:19 / /mnt/bko-target/mnt/x rw,relatime - btrfs /dev/vdb3 rw\n";
+                r.b.subvolume(TS);
+                r.b.subvolume("@work");
+            }
+            r
+        };
+        let parts = |r: &Restore| [TS, &home].map(|p| r.b.id(p).map(|_| r.b.is_ro(p)));
+        let last = (n > 2).then_some(false);
+        let r = new();
+        let (code, _, err) = r.load(&["--through", "snapshots"]);
+        assert_eq!((code, parts(&r), r.b.top(&info).exists()), (EXIT_OK, [Some(false), last], true), "{n}: {err}");
+        assert_eq!(r.ran(" --in-place --run "), in_place, "{n}");
+        if n == 2 {
+            continue;
+        }
+        let r = new();
+        r.b.write("bad", &format!("1a2b3c4d:{ROW}/{home}\n"));
+        let (code, _, err) = r.load(&["--through", "snapshots"]);
+        assert_eq!((code, parts(&r), r.b.top(&info).exists()), (EXIT_SNAPSHOTS, [Some(true), None], false), "{n}: {err}");
+        r.b.write("bad", "");
+        // The main restore writes its folder's times.
+        let (code, _, err) = r.load(&["--only", "restore"]);
+        assert_eq!((code, r.b.is_ro(TS)), (EXIT_OK, false), "{n}: {err}");
+        let mut r = new();
+        r.stops = Some(Box::leak(format!(" place {TOP} {TS} ").into_boxed_str()));
+        r.load(&["--through", "snapshots"]);
+        assert_eq!((parts(&r), r.b.top(&info).exists()), ([Some(true), None], false), "{n}");
+        r.stops = None;
+        let (code, _, err) = r.load(&["--only", "snapshots"]);
+        assert_eq!((code, parts(&r), r.b.top(&info).exists()), (EXIT_OK, [Some(false); 2], true), "{n}: {err}");
+    }
+}
+
+/// The top level was mounted, but another mount hid it: only the row has the record.
+#[test]
+fn a_record_that_another_mount_hid() {
+    let info = format!("{}/info.json", TS.strip_suffix("/@").unwrap());
+    let mut v = a_date(false);
+    let sources = v.at_mut(&["storage", "backup_sources"]).unwrap();
+    let mut sources = sources.as_array_mut().unwrap().iter_mut();
+    let top = sources.find(|s| s.get_str("path") == Some("/mnt/top")).unwrap();
+    top.put(crate::covered::INSTEAD, Value::Null);
+    let r = Restore::new("hidden-record", with_row(v, &[]));
+    let (code, _, err) = r.load(&["--through", "snapshots"]);
+    assert_eq!((code, r.b.read(&format!("{TOP}/{info}"))), (EXIT_OK, format!("1a2b3c4d:{ROW}/{info}\n")), "{err}");
+}
+
+/// A new restore over a system that was used: the record that was changed since is the
+/// backup's again, and isn't there while the snapshot is made exact; but that of one that
+/// is whole stays.
+#[test]
+fn a_new_restore_brings_the_record_anew() {
+    let info = format!("{}/info.json", TS.strip_suffix("/@").unwrap());
+    for v in [a_date(true), a_date_with_a_live_part(true, true)] {
+        let r = Restore::new("record-anew", v);
+        assert_eq!(r.load(&["--through", "snapshots"]).0, EXIT_OK);
+        r.b.write(&format!("{TOP}/{info}"), "changed since");
+        r.b.write(WHOLE, "");
+        let (code, _, err) = r.load_again();
+        assert_eq!((code, r.b.read(&format!("{TOP}/{info}"))), (EXIT_OK, format!("1a2b3c4d:{ROW}/{info}\n")), "{err}");
+    }
+    let mut r = Restore::new("record-anew", a_date(true));
+    assert_eq!(r.load(&["--through", "snapshots"]).0, EXIT_OK);
+    for only in ["restore", "boot"] {
+        assert_eq!(r.load(&["--only", only]).0, EXIT_OK);
+        assert!(!r.b.top(&info).exists());
+    }
+    assert_eq!(r.load(&["--only", "snapshots"]).0, EXIT_OK);
+    // As if the system had never been complete.
+    let list = r.list().replace("booted\n", "");
+    r.b.write(&format!("{TOP}/{}", crate::load::state::NAME), &list);
+    r.stops = Some(" list-begin ");
+    r.load(&["--only", "restore"]);
+    assert!(r.b.top(&info).exists() && r.list().contains("whole "), "{}", r.list());
 }
 
 /// A subvolume nested in a snapshot that is in its place, where a symlink is on the way

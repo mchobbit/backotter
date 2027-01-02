@@ -9,7 +9,7 @@ use crate::json::Value;
 use crate::load::late::{EXIT_NOT_THERE, Kind, Late, NOT_THERE, STATE};
 use crate::load::shared::{Plan, Shared, beside, glob_literal, is_live, timeshift_name};
 use crate::load::shtools::RUN;
-use crate::load::{RUN_DIR, shell_quote, snapshots, state};
+use crate::load::{RUN_DIR, shell_quote, snapshots, state, toprow};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether the subvolume P is the subvolume PATH, or below it.
@@ -35,9 +35,11 @@ struct Making<'a> {
     prefix: &'a str,
     is_mounted: bool,
     in_place: bool,
-    /// Only the backup's row has it (`Shared::in_row`).
-    in_row: bool,
     readonly: bool,
+    /// The name of its Timeshift snapshot, if it is a part of one that is made after boot,
+    /// all of it.  (Where the system starts from a part, the others go by the record that is
+    /// there with that.)
+    date: Option<&'a str>,
 }
 
 impl<'a> Making<'a> {
@@ -55,8 +57,8 @@ impl<'a> Making<'a> {
             prefix: snapshots::UNFINISHED,
             is_mounted: true,
             in_place: true,
-            in_row: false,
             readonly: f.readonly,
+            date: None,
         }
     }
 
@@ -73,8 +75,8 @@ impl<'a> Making<'a> {
             prefix: snapshots::UNFINISHED,
             is_mounted: x.mounted,
             in_place: false,
-            in_row: x.in_row,
             readonly: x.readonly,
+            date: None,
         }
     }
 
@@ -117,9 +119,11 @@ impl<'a> Making<'a> {
         }
     }
 
-    /// The name of its Timeshift snapshot, if it is a part of one that is made after boot.
-    fn date(&self) -> Option<&'a str> {
-        timeshift_name(self.path).filter(|_| !self.is_live)
+    /// What puts it in its place.
+    fn place(&self, top: &str) -> Cmd {
+        let mut args = self.step("place", top);
+        args.extend(self.date.map(|_| "--date".to_string()));
+        Cmd::new(&args).why(format!("{}: whole, so in its place", self.path))
     }
 
     /// As one of the parts of its `date`, for bko-holt: whether the source had it
@@ -150,9 +154,10 @@ impl<'a> Making<'a> {
         for f in beside(self.path).split_whitespace() {
             args.extend(["--beside".to_string(), f.to_string()]);
         }
-        if self.date().is_some() {
+        if self.date.is_some() {
+            args.push("--date".to_string());
             let others = all.iter().enumerate();
-            let others = others.filter(|(j, x)| *j != i && x.date() == self.date());
+            let others = others.filter(|(j, x)| *j != i && x.date == self.date);
             args.extend(others.flat_map(|(_, x)| x.part()));
         } else if timeshift_name(self.path).is_some() {
             let dir = |p: &'a str| p.rsplit_once('/').map(|(d, _)| d);
@@ -164,13 +169,6 @@ impl<'a> Making<'a> {
         }
         Cmd::new(&args)
     }
-}
-
-/// Whether the Timeshift snapshot that X is a part of has another among ALL that is made
-/// after boot: then the files beside them come with that.
-fn is_partly_late(x: &Making<'_>, all: &[Making<'_>]) -> bool {
-    let name = timeshift_name(x.path);
-    name.is_some() && all.iter().any(|y| y.date() == name)
 }
 
 /// The ID of the default subvolume of FS, an entry of `storage.btrfs`.
@@ -312,6 +310,19 @@ impl Sharing<'_> {
         all.into_iter().filter(|x| !x.is_live).collect()
     }
 
+    /// The files beside its snapshots, by their paths from the top level, that only `fetch`
+    /// restores.
+    fn records(&self) -> BTreeSet<String> {
+        let all = self.plan.beside.iter();
+        let all = all.flat_map(|(path, files)| files.iter().map(move |f| (path, f)));
+        let all = all.filter(|(_, f)| f.starts_with(toprow::DIR));
+        all.filter_map(|(path, f)| {
+            let (dir, name) = (path.rsplit_once('/')?.0, f.rsplit_once('/')?.1);
+            Some(format!("{dir}/{name}"))
+        })
+        .collect()
+    }
+
     fn is_top_read_only(&self) -> bool {
         self.fs.bool_at(&["top_level", "readonly"]) == Some(true)
     }
@@ -358,6 +369,7 @@ impl<'a> Snapshots<'a> {
         let (plan, live) = (&of.plan, &of.live);
         let filled = plan.filled.iter().map(Making::of_filled);
         let all = filled.chain(plan.shared.iter().map(Making::of_shared));
+        let live_dates: BTreeSet<&str> = live.iter().filter_map(|p| timeshift_name(p)).collect();
         let all = all.map(|x| {
             let is_live = live.contains(x.path);
             Making {
@@ -366,6 +378,7 @@ impl<'a> Snapshots<'a> {
                 prefix: &plan.unfinished,
                 // (The boot stage makes what is filled in place of the live ones so.)
                 readonly: x.readonly && !(is_live && x.in_place),
+                date: timeshift_name(x.path).filter(|date| !live_dates.contains(date)),
                 ..x
             }
         });
@@ -541,7 +554,7 @@ impl<'a> Snapshots<'a> {
     fn beside(&self, i: usize) -> Option<Cmd> {
         let x = &self.all[i];
         let names: Vec<&str> = beside(x.path).split_whitespace().collect();
-        let is_same_date = |y: &&Making<'_>| x.date().is_some() && y.date() == x.date();
+        let is_same_date = |y: &&Making<'_>| x.date.is_some() && y.date == x.date;
         if names.is_empty() || self.all[i + 1..].iter().any(|y| is_same_date(&y)) {
             return None;
         }
@@ -553,7 +566,7 @@ impl<'a> Snapshots<'a> {
                 .flat_map(|n| ["--beside", *n])
                 .map(String::from),
         );
-        let (why, of) = match x.date() {
+        let (why, of) = match x.date {
             // (Also where the last part failed: the backup may not have that.)
             Some(date) => (
                 format!("Timeshift's {date}: once all of it is there, Timeshift lists it, and may delete it"),
@@ -650,19 +663,20 @@ impl<'a> Builder<'a> {
                 continue;
             };
             let live = self.live_shared(fs, &plan);
-            let is_held = |x: &Shared| {
-                let has_record = plan.beside.get(&x.path).is_some_and(|b| !b.is_empty());
-                timeshift_name(&x.path).is_some() && has_record && !live.contains(&x.path)
+            let is_held = |path: &String| {
+                let has_record = plan.beside.get(path).is_some_and(|b| !b.is_empty());
+                timeshift_name(path).is_some() && has_record && !live.contains(path)
             };
             // (The main restore writes nothing of what no mount showed.)
             let shared = plan.shared.iter().filter(|x| !x.in_row);
             let shared = shared.flat_map(|x| {
                 let nested = x.children.iter().filter(|c| c.readonly);
-                let may_be = x.readonly || is_held(x);
+                let may_be = x.readonly || is_held(&x.path);
                 nested.map(|c| &c.path).chain(may_be.then_some(&x.path))
             });
             // (The boot stage sets those of the filled ones.)
-            let filled = plan.filled.iter().filter(|f| f.readonly);
+            let filled = plan.filled.iter();
+            let filled = filled.filter(|f| f.readonly || is_held(&f.path));
             let top = btrfs_top(uuid);
             let read_only: Vec<String> = shared
                 .chain(filled.map(|f| &f.path))
@@ -775,6 +789,8 @@ impl<'a> Builder<'a> {
         let mut out = Vec::new();
         for of in self.sharing_late() {
             let mut args = Making::helper("list-begin", &of.top);
+            let records = of.records().into_iter();
+            args.extend(records.flat_map(|file| ["--record".to_string(), file]));
             args.push(self.opts.snapshot.clone());
             args.extend(of.late().iter().map(|x| x.path.to_string()));
             out.extend(of.with_list(Cmd::new(&args).why(format!(
@@ -843,11 +859,15 @@ impl<'a> Builder<'a> {
         Self::by_archiver(args, prefix, why)
     }
 
-    /// The step that restores FILES (`Plan::beside`), those beside X, under other names,
-    /// but for those that are there.  (`beside` gives them theirs.)  The main restore left
+    /// The step that restores the files beside X, one of SNAPSHOTS, under other names, but
+    /// for those that are there.  (`beside` gives them theirs.)  The main restore left
     /// them out, if no mount showed them.  Or else, after a part of their Timeshift snapshot
     /// failed, Timeshift may have deleted them (`Snap::hide`).
-    fn fetch(&self, prefix: &[String], top: &str, x: &Making<'_>, files: &[String]) -> Option<Cmd> {
+    fn fetch(&self, prefix: &[String], of: &Snapshots<'_>, x: &Making<'_>) -> Option<Cmd> {
+        let (top, files) = (of.top, of.plan.beside.get(x.path)?);
+        if x.date.is_none() && !files.iter().any(|f| f.starts_with(toprow::DIR)) {
+            return None;
+        }
         let files = files.iter().filter_map(|f| f.rsplit_once('/'));
         let (dirs, names): (Vec<&str>, Vec<&str>) = files.unzip();
         let (id, dir) = snapshot_path(&self.opts.snapshot, dirs.first()?);
@@ -857,6 +877,19 @@ impl<'a> Builder<'a> {
         args.extend(names.map(String::from));
         let why = format!("{}: the files beside it, under other names until it is there", x.path);
         Some(Self::by_archiver(args, prefix, why))
+    }
+
+    /// The steps that restore the files beside the Ith of SNAPSHOTS, which the system may
+    /// start from, if the main restore left them out.  It starts without them, so a failure
+    /// ends no stage.
+    fn live_record(&self, prefix: &[String], of: &Snapshots<'_>, i: usize) -> Vec<Cmd> {
+        let x = &of.all[i];
+        let Some(fetch) = self.fetch(prefix, of, x) else {
+            return Vec::new();
+        };
+        let mut steps: Vec<Cmd> = [fetch].into_iter().chain(of.beside(i)).collect();
+        of.mark.set(&mut steps, Some((x.path, None)), Kind::Beside);
+        steps
     }
 
     /// The step ARGS, which runs the archiver that PREFIX starts.
@@ -951,21 +984,23 @@ impl<'a> Builder<'a> {
             ..
         } = snapshots;
         let mut out = Vec::new();
+        if *is_late {
+            // (Again, if they failed in the restore stage.)
+            let live = all.iter().enumerate().filter(|(_, x)| x.is_live);
+            out.extend(live.flat_map(|(i, _)| self.live_record(prefix, snapshots, i)));
+        }
         for (i, x) in snapshots.its() {
             let mut steps = Vec::new();
             if let Some(shared) = plan.get(x.path) {
                 self.shared_snapshot(top, plan, x, shared, &mut steps);
             }
             steps.push(self.fill(prefix, snapshots, x));
-            let files = plan.beside.get(x.path);
-            let files = files.filter(|_| x.in_row || x.date().is_some());
-            let fetch = files.and_then(|files| self.fetch(prefix, top, x, files));
             if *is_late {
-                steps.extend(fetch.clone());
+                steps.extend(self.fetch(prefix, snapshots, x));
             }
-            if !x.in_place {
-                let why = format!("{}: whole, so in its place", x.path);
-                steps.push(Cmd::new(&x.step("place", top)).why(why));
+            // (A part of a Timeshift snapshot is read-only from then on.)
+            if !x.in_place || x.date.is_some() {
+                steps.push(x.place(top));
             }
             mark.makes(&mut steps, x, &x.aside(top, all, i));
             out.extend(steps);
@@ -981,13 +1016,8 @@ impl<'a> Builder<'a> {
                         .flat_map(|y| snapshots.read_only(y)),
                 );
                 out.extend(snapshots.beside(i));
-            } else if let Some(fetch) = fetch.filter(|_| !is_partly_late(x, all)) {
-                // (The system starts without these.)
-                let mut steps: Vec<Cmd> = [fetch].into_iter().chain(snapshots.beside(i)).collect();
-                mark.set(&mut steps, Some((x.path, None)), Kind::Other);
-                let late = steps.iter_mut().filter_map(|c| c.late.as_mut());
-                late.for_each(|l| l.is_live = false);
-                out.extend(steps);
+            } else {
+                out.extend(self.live_record(prefix, snapshots, i));
             }
         }
         if !is_late {

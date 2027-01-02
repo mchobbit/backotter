@@ -3162,7 +3162,7 @@ fn run_core(
         }
         if matches!(s, Stage::Restore | Stage::Snapshots | Stage::Close) {
             let mut now = Missing::of(&late.failed, b.late.len());
-            now.all.iter_mut().for_each(|x| x.is_late = s != Stage::Restore);
+            now.all.iter_mut().for_each(|x| x.is_late |= s != Stage::Restore);
             // What the stages before it left out, without what an earlier run of this one
             // said.
             let stays = |x: &Lacks| match s {

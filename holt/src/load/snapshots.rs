@@ -10,9 +10,10 @@
 //!   - `nest REST`: the subvolume nested in it at REST, never where a symlink leads;
 //!   - `fill ... --run ARCHIVER...`: its contents exact, from the backup;
 //!   - `fetch ... --run ARCHIVER...`: the files beside it, where only the backup's row has
-//!     it (load/toprow.rs), so that the main restore left them out.  They are `HIDDEN`
+//!     them (load/toprow.rs), so that the main restore left them out.  They are `HIDDEN`
 //!     until `beside`;
-//!   - `place`: whole now, so in its place;
+//!   - `place`: whole now, so in its place.  Here and for `aside`, `--date` says that it is
+//!     a part of a Timeshift snapshot of which the system starts from no part;
 //!   - `aside`: it failed, or the backup hasn't got it.  What is left of it goes,
 //!     or can't be taken for the snapshot, and `Left` says what is there now.  Only
 //!     once all others are made: what it makes takes IDs.  With `DROP` in `STATE`, at
@@ -39,8 +40,9 @@
 //!     (`HIDDEN`) get their names back; those beside a Timeshift snapshot only once all
 //!     its parts are there, which `--part ID:PATH` and `--rw ID:PATH` name (the second,
 //!     if the source had it writable);
-//!   - `list-begin TOP BACKUP PATH...`, as restore starts: a new list, by which it may
-//!     fill or replace what is at the PATHs, the late snapshots' places;
+//!   - `list-begin TOP [--record FILE]... BACKUP PATH...`, as restore starts: a new list, by
+//!     which it may fill or replace what is at the PATHs, the late snapshots' places.  Each
+//!     FILE, one beside a snapshot that `fetch` restores, goes, but not if that is whole;
 //!   - `list-boot TOP...`, as boot starts: the live system isn't complete now;
 //!   - `list-booted TOP...`, before the first late snapshot: it is, if boot has ended;
 //!   - `list-end TOP...`, in close: the lists go, if nothing is missing.
@@ -55,7 +57,7 @@
 use super::RUN_DIR;
 use super::late::{DROP, EXIT_LOW, EXIT_NOT_THERE, NOT_THERE, STATE, no_space};
 use super::settle::Flush;
-use super::shared::{beside, timeshift_name};
+use super::shared::beside;
 use super::snapid;
 use super::state::{self, State};
 use super::status::boot_marker;
@@ -1024,7 +1026,8 @@ impl Snap<'_> {
         times.into_iter().try_for_each(Times::put_back)
     }
 
-    fn put_in_place(&self) -> Done<u8> {
+    /// IS_DATE: `--date`.
+    fn put_in_place(&self, is_date: bool) -> Done<u8> {
         let (temp, place) = (self.temp(), self.place());
         if self.host.is_sub(&temp) && !self.is_whole(&place)? {
             if !self.is_whole(&temp)? {
@@ -1034,15 +1037,15 @@ impl Snap<'_> {
         }
         // DECISION(timeshift-read-only-until-listed): a part of a Timeshift snapshot is read-only
         // from its place in the btrfs on until the snapshot is listed (`show_date`), as Timeshift
-        // deletes one without its info.json, and can't delete a read-only one. Alternative: note
-        // in the list which were shown, and make the others again. Default, not asked.
-        let is_part = self.is_late && timeshift_name(self.path).is_some();
+        // deletes one without its info.json, and can't delete a read-only one. Not if the system
+        // starts from a part of it: that has its info.json at once. Alternative: note in the list
+        // which were shown, and make the others again. Default, not asked.
         let has_record = || {
             let names = beside(self.path).split_whitespace();
             let mut names = names.flat_map(|n| [n.to_string(), format!("{HIDDEN}{n}")]);
             names.any(|n| is_there(&place.with_file_name(n)))
         };
-        if is_part && has_record() && self.is_whole(&place)? {
+        if is_date && has_record() && self.is_whole(&place)? {
             self.read_only(&place, true)?;
         }
         Ok(0)
@@ -1207,7 +1210,7 @@ impl Snap<'_> {
     /// when it next makes one: `SnapshotRepo.remove_invalid`.)
     fn tidy(&self, a: &Aside<'_>, above: &Path, left: &mut Left) {
         let is_absent = self.host.state().as_deref() == Some(NOT_THERE);
-        if self.is_late && timeshift_name(self.path).is_some() {
+        if a.is_date {
             if !is_absent {
                 self.hide(a, above, left);
                 self.hold(&a.others, left);
@@ -1304,7 +1307,8 @@ impl Snap<'_> {
 
     /// The files BESIDE it, which `tidy` renamed or `fetch` made, get their names.
     fn show(&self, beside: &[&str]) -> Done {
-        if !self.is_whole(&self.place())? {
+        // (The list of the live ones is gone after a restart.)
+        if self.is_late && !self.is_whole(&self.place())? {
             return Err(format!("{} isn't whole", self.path));
         }
         self.show_beside(beside)
@@ -1427,7 +1431,8 @@ struct Aside<'a> {
     beside: Vec<&'a str>,
     siblings: Vec<&'a str>,
     later: Vec<&'a str>,
-    /// For a late part of a Timeshift snapshot, in place of those: its other late parts.
+    /// `--date`; then, in place of those: its other parts.
+    is_date: bool,
     others: Vec<Part<'a>>,
 }
 
@@ -1449,7 +1454,9 @@ fn flags<'a>(args: &'a [String]) -> Done<Vec<(&'a str, &'a str)>> {
     let mut rest = args.iter().map(String::as_str);
     while let Some(f) = rest.next() {
         let value = match f {
-            "--in-place" | "--read-back" | "--by-id" | "--stays" | "--ro" | "--late" => "",
+            "--in-place" | "--read-back" | "--by-id" | "--stays" | "--ro" | "--late" | "--date" => {
+                ""
+            }
             "--new-id" | "--unfinished" | "--base" | "--from" | "--clone-at" | "--clone-from"
             | "--beside" | "--sibling" | "--later" | "--part" | "--rw" | "--fstab" | "--keep-free" => {
                 rest.next().ok_or_else(|| format!("{f} needs a value"))?
@@ -1494,8 +1501,9 @@ fn save(host: &dyn Host, top: &Path, list: &State) -> Done {
 
 /// The list for a restore of BACKUP that begins on the btrfs at TOP, where the late
 /// snapshots' places are PATHS.  What an earlier restore of the same backup made whole
-/// stays so, but not once the system was complete: it may have been used since.
-fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String]) -> Done {
+/// stays so, but not once the system was complete: it may have been used since.  RECORDS:
+/// the files beside snapshots that `fetch` restores, which leaves one that is there.
+fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String], records: &[&str]) -> Done {
     let old = read_list(top).unwrap_or_else(|e| {
         host.warn(&format!("warning: {e}; so a new one is made"));
         None
@@ -1534,6 +1542,21 @@ fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String]) -> Done {
             new.begun.insert(its.clone());
         }
         new.ours.insert(its);
+    }
+    for record in records {
+        let record = top.join(record);
+        let dir = record.parent();
+        // (That of a whole one is this backup's.)
+        if new.whole.values().any(|p| top.join(p).parent() == dir) {
+            continue;
+        }
+        let times = Times::of(dir.unwrap_or(top));
+        match fs::remove_file(&record) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                host.warn(&format!("warning: {}: {e}", record.display()));
+            }
+            _ => times.put_back()?,
+        }
     }
     save(host, top, &new)
 }
@@ -1647,12 +1670,18 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
     }
     is_its_btrfs(Path::new(top), host)?;
     if verb == "list-begin" {
-        let [backup, paths @ ..] = rest else {
-            return Err(format!("bko-holt {VERB} {verb}: no BACKUP"));
+        // (The options come first, as a subvolume may be called like one.)
+        let (mut args, mut records) = (rest.iter(), Vec::new());
+        let backup = loop {
+            match args.next().map(String::as_str) {
+                Some("--record") => records.extend(args.next().map(String::as_str)),
+                Some(backup) => break backup,
+                None => return Err(format!("bko-holt {VERB} {verb}: no BACKUP")),
+            }
         };
         // (By hand there is only what the plan has.)
-        let backup = host.backup().unwrap_or_else(|| backup.clone());
-        return begin(host, Path::new(top), &backup, paths).map(|()| 0);
+        let backup = host.backup().unwrap_or_else(|| backup.to_string());
+        return begin(host, Path::new(top), &backup, args.as_slice(), &records).map(|()| 0);
     }
     if verb == "ensure" {
         // Each of them, whatever becomes of the others.
@@ -1727,6 +1756,8 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
         return Ok(0);
     }
     match verb.as_str() {
+        // (The system starts from it, and the backup hasn't got it, or it was deleted since.)
+        "fetch" | "beside" if !s.is_late && !s.has_files(&s.place()) => Ok(0),
         "beside" => s.show(&all("--beside")).map(|()| 0),
         "make" => s.make(new_id, is("--by-id"), &all("--base")),
         "nest" => s.nest(inner, new_id, &all("--base")),
@@ -1743,7 +1774,7 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
             let archiver: Vec<&str> = archiver.iter().map(String::as_str).collect();
             s.fetch(from, &all("--beside"), &archiver)
         }
-        "place" => s.put_in_place(),
+        "place" => s.put_in_place(is("--date")),
         "if-whole" if !s.is_whole(&s.place())? => Ok(0),
         "if-whole" => host.run(&archiver.iter().map(String::as_str).collect::<Vec<_>>()),
         "id" => s.has_id(new_id, inner, one("--fstab")).map(|()| 0),
@@ -1757,6 +1788,7 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
                 beside: all("--beside"),
                 siblings: all("--sibling"),
                 later: all("--later"),
+                is_date: is("--date"),
                 others: parts,
             })?;
             left.wrong

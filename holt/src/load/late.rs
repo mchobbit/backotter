@@ -21,6 +21,7 @@
 
 use super::commands::Cmd;
 use super::snapshots::{HIDDEN, Left};
+use super::shared::timeshift_name;
 use super::toprow;
 use crate::json::{Obj, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +39,9 @@ pub enum Kind {
     Mounts,
     /// It looks whether the snapshot has the ID that a line of fstab goes by.
     Id,
+    /// It restores the files beside a snapshot of the live system's, which starts without
+    /// them.  The snapshots stage does it again.
+    Beside,
     #[default]
     Other,
 }
@@ -84,7 +88,7 @@ impl Late {
         // DECISION(failed-snapshot-goes-on): a btrfs snapshot that isn't part of the live system
         // and fails doesn't stop the restore, which ends with 7. Alternative: stop.
         // User, 2026-12-25.
-        !self.is_live || is_absent || self.kind == Kind::Id
+        !self.is_live || is_absent || matches!(self.kind, Kind::Id | Kind::Beside)
     }
 
     /// Whether the step makes the snapshot NAME of the btrfs FS.
@@ -169,6 +173,10 @@ impl Failed {
             Kind::Id => format!("{name}: {cause}"),
             Kind::ReadOnly => but("it isn't read-only"),
             Kind::Quota => but("its quota isn't as it was"),
+            Kind::Beside if timeshift_name(name).is_some() => {
+                but("not info.json beside it, and Timeshift deletes a snapshot that lacks that")
+            }
+            Kind::Beside => but("not all files beside it, by which snapper lists it"),
             Kind::Mounts => {
                 let place = late.at.as_deref().unwrap_or_default();
                 but(&format!("it isn't mounted at {place}"))
@@ -450,7 +458,7 @@ pub enum State {
     /// Files, or all of it.
     #[default]
     Incomplete,
-    /// Only its read-only flag, its quota, its mount or its ID.
+    /// Only its read-only flag, its quota, its mount, its ID or the files beside it.
     Inexact,
     /// The backup hasn't got it: nothing to try again.
     NotInBackup,
@@ -608,14 +616,16 @@ impl Lacks {
             state: match f.late.kind {
                 _ if f.is_absent => State::NotInBackup,
                 Kind::Opens | Kind::Makes | Kind::Other => State::Incomplete,
-                Kind::ReadOnly | Kind::Quota | Kind::Mounts | Kind::Id => State::Inexact,
+                Kind::ReadOnly | Kind::Quota | Kind::Mounts | Kind::Id | Kind::Beside => {
+                    State::Inexact
+                }
             },
             at: f.late.at.clone(),
             gone: f.gone(),
             kept_at: f.late.kept_at.clone().filter(|_| kept.is_some()),
             kept,
             text: f.text(),
-            is_late: false,
+            is_late: f.late.kind == Kind::Beside,
         }
     }
 

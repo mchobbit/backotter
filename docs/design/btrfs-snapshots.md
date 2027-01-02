@@ -636,7 +636,8 @@ how load watches it: live-first.md, 3.9.
   (its source: `SnapshotRepo.remove_invalid`), but it can't delete a read-only
   subvolume.  So the good one stays read-only until a later try has made the other
   (since 2027-01-02; docs/design/unreached-subvolumes.md, 3.6).  If the backup hasn't got
-  the other, no try makes it: then the snapshot is listed.
+  the other, no try makes it: then the snapshot is listed.  Nor does the file go if the
+  system starts from the good one, or Timeshift would delete that.
 - *One that finds no room is deleted, and the next is tried*, which may be smaller.  "No
   space left" and a full quota count, and that only the space is left that stays free for
   the system.

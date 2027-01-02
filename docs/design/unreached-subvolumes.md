@@ -31,7 +31,7 @@ No released backup has a row yet. Stage 4 makes the backup tools write it. Until
 | R3 | The rest is restored by **one plain run of the archiver per btrfs**, with `--verify-existing`, and never with `--exact` or `--delete`. |
 | R4 | The rest comes first in the stage, then the snapshots. |
 | R5 | All of it is late, but for a snapshot (R2) that the system may start from: the default subvolume, or one that fstab needs. |
-| R6 | Timeshift's `info.json` comes last: once every subvolume of that date that the backup has is whole and in its place. |
+| R6 | Timeshift's `info.json` comes last: once every subvolume of that date that the backup has is whole and in its place. Not for a date of which the system starts from a part (3.6, point 8). |
 | R7 | A snapshot that the backup hasn't got isn't made if the dump knows that it held files. Any other subvolume is made empty, as today. |
 | R8 | The row never counts as "the backup has it" when load asks before it erases. So load asks as it does today. |
 
@@ -183,8 +183,10 @@ Instead:
 3. `beside`, which 1b has already, gives them their names: for Snapper once its snapshot is in its place, for Timeshift **once every subvolume of that date that the backup has is in its place** (R6).
 4. If the backup hasn't got such a file, the snapshot is placed without it, as on the source.
 5. For a snapshot in the rest, `fetch` and `beside` come after the rest is whole.
-6. **Also for a reached Timeshift snapshot** (added with slice 3): if one part failed, Timeshift may delete the renamed `info.json` with its next run, and a later try would then make a snapshot that Timeshift deletes. Where the file is there, `fetch` does nothing and doesn't start the archiver.
-7. **For a snapshot that is live** (the system starts from it) `fetch` comes after `place`, in the restore stage. If it fails, the restore goes on, and ends with 7: the system starts without that file. If another part of its date is late, the file comes with that one.
+6. **Also for a reached Timeshift snapshot** (added with slice 3): if one part failed, Timeshift may delete the renamed `info.json` with its next run, and a later try would then make a snapshot that Timeshift deletes. Where the file is there, `fetch` does nothing and doesn't start the archiver. Each file is looked up by itself, first in the normal backup, then in the row: a snapshot with a mount of its own may have its `info.json` in the row only.
+7. **For a snapshot that is live** (the system starts from it) `fetch` and `beside` come after `place`, in the restore stage, whatever else of its date is late. If they fail, the restore goes on, and the stage `snapshots` does them again; if that fails too, the run ends with 7. (Without another late snapshot there is no such stage until slice 4b. Then each btrfs with a row has one.)
+8. **A date with a live part is not under R6.** It is listed from before boot on, and stays so, also if its other part fails or is still to come: without the file Timeshift would delete the live part, even while it is mounted [tried in the review of slice 3: `btrfs subvolume delete` refuses only the default subvolume]. That part isn't made read-only either, as the system runs from it.
+9. **A new restore** deletes the row's files beside the snapshots when it begins (`list-begin --record`), as `fetch` leaves a file that is there, and the main restore doesn't write these. Not beside one that the same backup's restore made whole.
 
 **A date that Timeshift would delete after a power cut.** 1b takes "whole, but gone" for deleted by the user: not made again, not missing (`is_deleted`). Here Timeshift could have done it, as `info.json` wasn't there yet. So **a Timeshift snapshot is read-only from the moment it is in its place until `beside` has given its date the `info.json`**. Then it gets the source's flag (Timeshift's own are writable). Timeshift can't delete it before that [S0], so what is gone was deleted by the user, and `is_deleted` stays right.
 - This takes the place of a new word in the list (`shown`), which this plan had before step 0. It also keeps the snapshot, where the word only made load notice that it was gone.
@@ -319,7 +321,8 @@ Tests: each reason; btrbk's snapshot isn't made; one known to be empty, and one 
 | No row, all reached | | the same |
 | No row, a read-only snapshot in an unmounted place, which the dump knows to have files | empty subvolume | not made (Choice 1); snapshots with lower IDs than it may so keep the source's IDs |
 | No row, Timeshift or Nobara | not made | not made; other words |
-| Timeshift's folder in the normal backup (top level mounted), and one part of a date failed | the date stays listed | not listed: its `info.json` gets another name, and its good part is read-only, until Try again has made the other part |
+| Timeshift's folder in the normal backup (top level mounted), and one part of a date failed | the date stays listed | not listed: its `info.json` gets another name, and its good part is read-only, until Try again has made the other part. If the system starts from the good part (the default subvolume, or fstab names it), the date stays listed, as today |
+| Row: a Timeshift date of which the system starts from one part | that part is empty (fstab), or load refuses (the default subvolume) | that part before boot, and the date is listed from then on, also before its `@home` is there |
 | No row, raw volumes in the layout, and the installed system has a `/.bko-holt/btrfs` of its own (left by an older load, 3.9) | restored | left out (slice 2 does so) |
 | Row: Timeshift's, Nobara's, btrbk's snapshots | not made, or empty | restored, sharing with the live system; same IDs where possible |
 | Row: reached snapshots beside those | | the same contents; some IDs nearer to the source's (3.2) |

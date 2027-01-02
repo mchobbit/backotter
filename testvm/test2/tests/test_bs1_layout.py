@@ -373,6 +373,71 @@ class Loaders(Compare):
         self.parked(src)
         self.differs(src, dst, "boot.efi.entries")
 
+    PARKED = "VenHw(99e275e7-75a0-4b37-a2e6-c5385e6c00cb)"
+
+    def twice(self, d, listed=PARKED):
+        """D's own entry once more, in use, as Boot0031; and bs1-restore's list, which had that one at LISTED."""
+        old = next(e for e in d["boot"]["efi"]["entries"] if e.get("partition"))
+        new = dict(copy.deepcopy(old), number="0031")
+        d["boot"]["efi"]["entries"].append(new)
+        (self.t / "efibootmgr-rescue.txt").write_text(
+            f"BootCurrent: 002F\nBootOrder: {old['number']},0031\nBoot{old['number']}* {old['description']}\t{old['device_path'][0]}\n"
+            f"Boot0031* {old['description']}\t{listed}\n      dp: 01 04 14 00 / 7f ff 04 00\n")
+        return old, new
+
+    def test_a_parked_entry_in_use_again(self):
+        src, dst = pair("solus49")
+        old, _ = self.twice(dst)
+        self.same(src, dst, "an entry that was still parked when the restore was done, in use again beside the same one: "
+                            f"Boot0031 {old['description']}, {old['file']}")
+        # And another that stayed parked (the run of 2027-01-02 had both).
+        self.parked(dst)
+        self.same(src, dst, "an entry of the source's that the firmware had parked, ",
+                  "an entry that was still parked when the restore was done, in use again ")
+
+    def test_an_entry_twice_that_is_a_difference(self):
+        def made_twice(src, dst, old, new):     # by the restore: in use before the first boot
+            self.twice(copy.deepcopy(src), listed=old["device_path"][0])
+
+        def made_since(src, dst, old, new):     # not in the list at all
+            new["number"] = "0032"
+
+        def no_list(src, dst, old, new):
+            (self.t / "efibootmgr-rescue.txt").unlink()
+
+        def another_name(src, dst, old, new):
+            new["description"] = "Another"
+
+        def other_bytes(src, dst, old, new):
+            new["load_option_hex"] += "00"
+
+        def not_the_sources(src, dst, old, new):
+            for e in old, new:
+                e["load_option_hex"] += "00"
+
+        def another_partition(src, dst, old, new):
+            new["partition"]["number"] += 1
+
+        def not_active(src, dst, old, new):
+            new["active"] = False
+
+        for change in (made_twice, made_since, no_list, another_name, other_bytes, not_the_sources, another_partition, not_active):
+            with self.subTest(change.__name__):
+                src, dst = pair("solus49")
+                change(src, dst, *self.twice(dst))
+                self.differs(src, dst, "boot.efi.entries")
+        # Only the source has it twice.
+        src, dst = pair("solus49")
+        self.twice(src)
+        self.differs(src, dst, "boot.efi.entries")
+
+    def test_bs1_restore_lists_the_entries_when_it_is_done(self):
+        """parked_back reads efibootmgr -v's list that bs1-restore's exit leaves beside after.json."""
+        text = (BS1 / "bs1-restore").read_text()
+        finish = one(r"(?s)^finish\(\) \{\n.*?^\}$", text, "bs1-restore's finish")
+        self.assertIn('\n    efibootmgr -v >"$ATTEMPT/efibootmgr-rescue.txt" 2>&1\n', finish)
+        self.assertIn('"$RUN/layout.json" "$ATTEMPT/after.json"', VERIFY.read_text())
+
     STICK = (" Boot0007* UEFI: SanDisk, Partition 3 HD(3,GPT,0c0c0c0c-0000-4000-8000-0000000000aa,0x800,0x1000)/File(\\EFI\\BOOT\\BOOTX64.EFI)\n"
              "                    da0p3:/EFI/BOOT/BOOTX64.EFI (null)\n")
     OWN = (" Boot0008* FreeBSD HD(1,GPT,{},0x28,0x82000)/File(\\efi\\freebsd\\loader.efi)\n"

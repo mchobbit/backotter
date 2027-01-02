@@ -313,6 +313,37 @@ def parked_entry(both):
     return [f"{e.get('description')}, {e.get('file')}" for e in gone]
 
 
+def parked_back(both):
+    """Such an entry that the firmware took back into use at the first boot, so
+    that the restored system has it twice (debian-13-20261119's "Linux Boot
+    Manager" again, 2027-01-02: an earlier restore had left Boot0031, which the
+    restore of that day found parked and made anew as Boot0033).  Only an entry
+    that bs1-restore's own list, made when the restore was done, has parked
+    under the same number and name, and only where both sides have the same
+    entry, in use, under a number that list doesn't have parked: the same byte
+    for byte and in every field but the number and its place in the order.  One
+    that the restore made twice was in use in that list, and stays a difference."""
+    try:
+        with open(RESCUE_NVRAM, encoding="utf-8", errors="replace") as f:
+            listed = re.findall(r"^Boot([0-9A-Fa-f]{4})[* ] ([^\t\n]*)\t" + re.escape(PARKED), f.read(), re.M)
+    except OSError:
+        return []
+    was = {(n.upper(), name) for n, name in listed}
+
+    def same(e):
+        return {k: v for k, v in e.items() if k not in ("number", "in_boot_order")}
+
+    def parked(e):
+        return (str(e.get("number")).upper(), e.get("description")) in was
+    efi = [[e for e in rows(d, "boot", "efi", "entries") if not e.get("hidden") and e.get("partition") and e.get("load_option_hex")]
+           for d in both]
+    source, kept = [same(e) for e in efi[0]], [same(e) for e in efi[1] if not parked(e)]
+    back = [e for e in efi[1] if parked(e) and source.count(same(e)) == 1 and same(e) in kept]
+    if back:
+        both[1]["boot"]["efi"]["entries"] = [e for e in both[1]["boot"]["efi"]["entries"] if e not in back]
+    return [f"Boot{e['number']} {e.get('description')}, {e.get('file')}" for e in back]
+
+
 def bsd_entries(both):
     """FreeBSD's dump keeps efibootmgr -v's text, with other disks' entries (the
     stick's): those whose HD() path is no partition of the disk.  (Linux's
@@ -788,6 +819,9 @@ def unread_quotas(both):
 
 # The backup's manifest (phase 1's, of the tree it backed up), beside LAYOUT: main's.
 MANIFEST = None
+# What efibootmgr -v listed in the rescue system when the restore was done
+# (bs1-restore's finish), beside AFTER: main's.
+RESCUE_NVRAM = ""
 
 # In this order: other drives' names go before the disk's is changed, and what
 # a rule finds a device by before that is taken out.
@@ -802,6 +836,7 @@ RULES = (
     (unread_variables, "the UEFI variables"),
     (firmware_entry, "the firmware's own entry \"UEFI OS\""),
     (parked_entry, "an entry of the source's that the firmware had parked, beside the same one in use"),
+    (parked_back, "an entry that was still parked when the restore was done, in use again beside the same one"),
     (bsd_entries, "other disks' boot entries"),
     (loader_copy, "the copy of the loader the firmware started"),
     (loader_version, "the loader's version"),
@@ -886,7 +921,7 @@ def cut(line):
 
 
 def main():
-    global MANIFEST
+    global MANIFEST, RESCUE_NVRAM
     args, opts, pct = sys.argv[1:], ["--nvram-kept"], None
     while len(args) > 2 and args[0] in ("--reformat", "--plan", "--fit-pct"):
         if args[0] != "--fit-pct":
@@ -899,6 +934,7 @@ def main():
         return 2
     sys.stdout.reconfigure(errors="backslashreplace")
     MANIFEST = os.path.join(os.path.dirname(args[0]), "baseline", "manifest.tsv")
+    RESCUE_NVRAM = os.path.join(os.path.dirname(args[1]), "efibootmgr-rescue.txt")
     both = []
     for p in args:
         with open(p, encoding="utf-8") as f:

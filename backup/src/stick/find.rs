@@ -657,7 +657,19 @@ pub fn read_config(sys: &Sys, dev: &str, m: &Marker) -> Result<Option<String>, B
     let src = sys
         .open_dev(dev)
         .ok_or_else(|| whole("can't be opened for reading".into()))?;
-    let vol = image_volume(&src, m).map_err(whole)?;
+    config_on(&src, m)
+}
+
+/// `read_config` of the config partition SRC.
+///
+/// # Errors
+///
+/// As `read_config`'s.
+pub(super) fn config_on(src: &dyn ByteSource, m: &Marker) -> Result<Option<String>, BadConfig> {
+    let vol = image_volume(src, m).map_err(|text| BadConfig {
+        text,
+        stick_json_only: false,
+    })?;
     stick_json_of(&vol, m)
 }
 
@@ -747,7 +759,11 @@ fn stick_json_of(vol: &Volume<'_>, m: &Marker) -> Result<Option<String>, BadConf
 /// document, a UUID.
 pub fn any_stick_id(sys: &Sys, dev: &str) -> Option<String> {
     let src = sys.open_dev(dev)?;
-    let vol = Volume::open(&src).ok()?;
+    stick_id_on(&Volume::open(&src).ok()?)
+}
+
+/// `any_stick_id` of the config partition VOL.
+pub(super) fn stick_id_on(vol: &Volume<'_>) -> Option<String> {
     let file = vol.find(STICK_JSON).ok()??;
     let bytes = vol.read_file(&file, SMALL_MAX).ok()?;
     uuid_in(&stick_document(&bytes)?)

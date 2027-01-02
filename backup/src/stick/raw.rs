@@ -47,6 +47,24 @@ pub trait Raw {
     fn sees_a_swap(&self) -> bool;
 }
 
+impl<R: Raw + ?Sized> Raw for &mut R {
+    fn size(&self) -> u64 {
+        (**self).size()
+    }
+    fn write(&mut self, at: u64, b: &[u8]) -> std::io::Result<()> {
+        (**self).write(at, b)
+    }
+    fn sync(&mut self) -> std::io::Result<()> {
+        (**self).sync()
+    }
+    fn read(&mut self, at: u64, len: usize) -> Result<Vec<u8>, String> {
+        (**self).read(at, len)
+    }
+    fn sees_a_swap(&self) -> bool {
+        (**self).sees_a_swap()
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Bad {
     Stopped,
@@ -236,6 +254,29 @@ fn read_some(image: &mut dyn Read, b: &mut [u8]) -> Result<usize, Bad> {
     }
 }
 
+/// Linux's `O_DIRECT`, which differs by architecture; None for one not listed.
+const O_DIRECT: Option<i32> = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    Some(0o200_000)
+} else if cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "riscv64"
+)) {
+    Some(0o40_000)
+} else {
+    None
+};
+
+/// B written to F at AT from memory that is aligned, as `O_DIRECT` wants it.
+fn write_aligned(f: &File, at: u64, b: &[u8]) -> std::io::Result<()> {
+    const ALIGN: usize = 4096;
+    let mut room = vec![0; b.len() + ALIGN];
+    let pad = room.as_ptr().align_offset(ALIGN).min(ALIGN);
+    let aligned = &mut room[pad..pad + b.len()];
+    aligned.copy_from_slice(b);
+    f.write_all_at(aligned, at)
+}
+
 /// A disk while this program has it: the lock for as long as this lives, and
 /// the exclusive file until `written`.  In a card reader these hold the reader,
 /// not the card: another card in it changes the kernel's number in SEQ.
@@ -243,6 +284,8 @@ pub struct Taken {
     /// Held for its lock, which keeps udev, and so the desktop, away.
     _lock: File,
     io: Option<File>,
+    /// What is written goes through this, past the cache (`by_sectors`).
+    sectors: Option<File>,
     dev: PathBuf,
     bytes: u64,
     seq: PathBuf,
@@ -257,6 +300,7 @@ impl Taken {
         Taken {
             _lock: lock,
             io: Some(io),
+            sectors: None,
             dev,
             bytes,
             was: std::fs::read_to_string(&seq).ok(),
@@ -266,7 +310,30 @@ impl Taken {
 
     /// Lets the exclusive file go, and keeps the lock.
     pub fn written(&mut self) {
+        self.sectors = None;
         self.io = None;
+    }
+
+    /// From now on a write goes past the cache, and touches the sectors it
+    /// names and no other.  Through the cache the kernel writes whole pages: a
+    /// write beside partition 4 would write some of that again.
+    ///
+    /// # Errors
+    ///
+    /// The device can't be opened so.
+    pub fn by_sectors(&mut self) -> Result<(), String> {
+        use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
+        let mut how = File::options();
+        how.read(true).write(true);
+        let md = std::fs::metadata(&self.dev).map_err(|e| e.to_string())?;
+        // (An ordinary file, a test's, has no sectors.)
+        if md.file_type().is_block_device() {
+            how.custom_flags(O_DIRECT.ok_or("this architecture isn't supported")?);
+        }
+        let file = how.open(&self.dev).map_err(|e| e.to_string())?;
+        self.unchanged()?;
+        self.sectors = Some(file);
+        Ok(())
     }
 
     /// Still the card or stick that was taken.
@@ -295,11 +362,16 @@ impl Raw for Taken {
     }
 
     fn write(&mut self, at: u64, b: &[u8]) -> std::io::Result<()> {
-        self.io()?.write_all_at(b, at)
+        let io = self.io()?;
+        match &self.sectors {
+            Some(sectors) => write_aligned(sectors, at, b),
+            None => io.write_all_at(b, at),
+        }
     }
 
     fn sync(&mut self) -> std::io::Result<()> {
-        self.io()?.sync_all()
+        let io = self.io()?;
+        self.sectors.as_ref().unwrap_or(io).sync_all()
     }
 
     fn read(&mut self, at: u64, len: usize) -> Result<Vec<u8>, String> {

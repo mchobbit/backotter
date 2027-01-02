@@ -158,37 +158,58 @@ fn files_of(sys: &Sys, d: &Disk, name: &str, marker: &Marker) -> Result<Option<O
         .open_dev(&dev)
         .ok_or_else(|| unreadable("it can't be opened".into()))?;
     let vol = Volume::open(&src).map_err(unreadable)?;
-    let root = vol.read_dir(None).map_err(unreadable)?;
+    let Some((files, others)) = listed(&vol).map_err(unreadable)? else {
+        return Ok(None);
+    };
+    not_too_big(&d.words(), &files)?;
+    let id = find::read_config(sys, &dev, marker);
+    Ok(Some(Own {
+        machines: machines(files.iter().map(|(path, _)| path.as_str())),
+        files,
+        others,
+        fresh: id == Ok(None),
+        stick_id: id.unwrap_or_else(|_| find::any_stick_id(sys, &dev)),
+        dev,
+    }))
+}
+
+/// What is saved: paths below the partition's root, and sizes.
+pub(super) type Files = Vec<(String, u64)>;
+
+/// What of the config partition VOL is saved, and the names at its root that
+/// are lost; None: it has no `backotter` folder.
+///
+/// # Errors
+///
+/// It can't be read, or a name on it can't be kept.
+pub(super) fn listed(vol: &Volume<'_>) -> Result<Option<(Files, Vec<String>)>, String> {
+    let root = vol.read_dir(None)?;
     let is_dir = |e: &Entry| e.dir && e.name.eq_ignore_ascii_case(DIR);
     let Some(dir) = root.iter().find(|e| is_dir(e)) else {
         return Ok(None);
     };
-    let files = files_below(&vol, dir).map_err(unreadable)?;
+    let others = root
+        .iter()
+        .filter(|e| !is_dir(e) && !e.name.eq_ignore_ascii_case("README.txt"))
+        .map(|e| e.name.clone())
+        .collect();
+    Ok(Some((files_below(vol, dir)?, others)))
+}
+
+/// Refuses FILES of the stick WORDS when they are more than is kept.
+pub(super) fn not_too_big(words: &str, files: &Files) -> Result<(), Stop> {
     let bytes: u64 = files.iter().map(|(_, size)| size).sum();
     if bytes > MOST {
         return Err(refused(
             "config_too_big",
             format!(
-                "{}: its settings partition holds {} MB of files, and {} MB can be kept. Move old folders in backotter/realworld or backotter/reports away first",
-                d.words(),
+                "{words}: its settings partition holds {} MB of files, and {} MB can be kept. Move old folders in backotter/realworld or backotter/reports away first",
                 bytes.div_ceil(1 << 20),
                 MOST >> 20
             ),
         ));
     }
-    let id = find::read_config(sys, &dev, marker);
-    Ok(Some(Own {
-        machines: machines(files.iter().map(|(path, _)| path.as_str())),
-        files,
-        others: root
-            .iter()
-            .filter(|e| !is_dir(e) && !e.name.eq_ignore_ascii_case("README.txt"))
-            .map(|e| e.name.clone())
-            .collect(),
-        fresh: id == Ok(None),
-        stick_id: id.unwrap_or_else(|_| find::any_stick_id(sys, &dev)),
-        dev,
-    }))
+    Ok(())
 }
 
 /// The files below VOL's folder DIR (`backotter`) that are saved: their paths
@@ -237,7 +258,7 @@ fn can_be_kept(name: &str) -> bool {
 }
 
 /// How many machines have a file among PATHS.
-fn machines<'a>(paths: impl Iterator<Item = &'a str>) -> usize {
+pub(super) fn machines<'a>(paths: impl Iterator<Item = &'a str>) -> usize {
     let folder = |path: &'a str| {
         let (top, rest) = path.split_at_checked(MACHINES.len())?;
         let (machine, _) = rest.strip_prefix('/')?.split_once('/')?;
@@ -361,20 +382,8 @@ fn fill(sys: &Sys, own: &Own, part: &Path, saved: &Saved) -> Result<(), String> 
     let src = sys
         .open_dev(&own.dev)
         .ok_or_else(|| format!("{} can't be opened", own.dev))?;
-    let vol = Volume::open(&src)?;
-    let mut folders = BTreeSet::from([part.to_path_buf(), part.join(FILES)]);
-    for folder in &folders {
-        new_folder(folder).map_err(at(folder))?;
-    }
-    for (path, _) in &own.files {
-        let entry = vol.find(path)?.ok_or_else(|| format!("{path} is gone"))?;
-        let bytes = vol.read_file(&entry, MOST)?;
-        let to = part.join(FILES).join(path);
-        let above = to.ancestors().skip(1);
-        folders.extend(above.take_while(|p| *p != part).map(Path::to_path_buf));
-        new_folder(to.parent().unwrap_or(part)).map_err(at(&to))?;
-        new_file(&to, &bytes).map_err(at(&to))?;
-    }
+    new_folder(part).map_err(at(part))?;
+    copy_out(&Volume::open(&src)?, &own.files, &part.join(FILES))?;
     let about = Obj::new()
         .set("format", FORMAT)
         .set("schema", 1u64)
@@ -384,6 +393,30 @@ fn fill(sys: &Sys, own: &Own, part: &Path, saved: &Saved) -> Result<(), String> 
         .build();
     let to = part.join(ABOUT);
     new_file(&to, about.pretty().as_bytes()).map_err(at(&to))?;
+    sync_dir(part).map_err(at(part))
+}
+
+/// VOL's FILES copied into the new folder TO, all synced.
+///
+/// # Errors
+///
+/// Why they couldn't be.
+pub(super) fn copy_out(vol: &Volume<'_>, files: &Files, to: &Path) -> Result<(), String> {
+    let at = |p: &Path| {
+        let p = p.display().to_string();
+        move |e: std::io::Error| format!("{p}: {e}")
+    };
+    new_folder(to).map_err(at(to))?;
+    let mut folders = BTreeSet::from([to.to_path_buf()]);
+    for (path, _) in files {
+        let entry = vol.find(path)?.ok_or_else(|| format!("{path} is gone"))?;
+        let bytes = vol.read_file(&entry, MOST)?;
+        let file = to.join(path);
+        let above = file.ancestors().skip(1);
+        folders.extend(above.take_while(|p| *p != to).map(Path::to_path_buf));
+        new_folder(file.parent().unwrap_or(to)).map_err(at(&file))?;
+        new_file(&file, &bytes).map_err(at(&file))?;
+    }
     for folder in &folders {
         sync_dir(folder).map_err(at(folder))?;
     }
@@ -391,13 +424,13 @@ fn fill(sys: &Sys, own: &Own, part: &Path, saved: &Saved) -> Result<(), String> 
 }
 
 /// The folder P and those above it that aren't there, for root alone.
-fn new_folder(p: &Path) -> std::io::Result<()> {
+pub(super) fn new_folder(p: &Path) -> std::io::Result<()> {
     let mut make = fs::DirBuilder::new();
     make.recursive(true).mode(0o700).create(p)
 }
 
 /// The new file P, for root alone (it may be a private key), holding B, synced.
-fn new_file(p: &Path, b: &[u8]) -> std::io::Result<()> {
+pub(super) fn new_file(p: &Path, b: &[u8]) -> std::io::Result<()> {
     let mut make = fs::File::options();
     let mut f = make.write(true).create_new(true).mode(0o600).open(p)?;
     f.write_all(b)?;
@@ -407,10 +440,16 @@ fn new_file(p: &Path, b: &[u8]) -> std::io::Result<()> {
 /// The saved copy DIR removed, if it is there.  `erased` goes first: what a cut
 /// leaves without it counts as no copy.
 fn remove(dir: &Path) -> std::io::Result<()> {
+    remove_marked(dir, ERASED)
+}
+
+/// The folder DIR removed, if it is there; its file MARK, which makes it
+/// count, first.
+pub(super) fn remove_marked(dir: &Path, mark: &str) -> std::io::Result<()> {
     if fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Ok(());
     }
-    gone(&dir.join(ERASED))?;
+    gone(&dir.join(mark))?;
     sync_dir(dir)?;
     fs::remove_dir_all(dir)?;
     dir.parent().map_or(Ok(()), sync_dir)
@@ -486,7 +525,7 @@ fn mounted(
 }
 
 /// The files in the folder DIR and below, by their paths from it.
-fn paths_below(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+pub(super) fn paths_below(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut to_look_in = vec![PathBuf::new()];
     while let Some(at) = to_look_in.pop() {

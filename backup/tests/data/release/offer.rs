@@ -70,6 +70,16 @@ impl Offer {
         offer
     }
 
+    /// This computer, with its keys.
+    pub(crate) fn here(&self) -> Here<'_> {
+        Here {
+            state: &self.state,
+            lock: &self.lock,
+            keys: &self.keys,
+            version: self.version,
+        }
+    }
+
     /// `stick write` of FILE, with this computer's keys: how it ended, and what
     /// it said.
     pub(crate) fn write_file(
@@ -77,14 +87,7 @@ impl Offer {
         h: &mut dyn Host,
         file: &Path,
     ) -> (Result<Exit, Stop>, Vec<String>) {
-        let here = || {
-            Ok(Here {
-                state: &self.state,
-                lock: &self.lock,
-                keys: &self.keys,
-                version: self.version,
-            })
-        };
+        let here = || Ok(self.here());
         let ask = Ask {
             image: file.into(),
             manifest: Some(self.image.with_file_name("latest.json")),

@@ -52,11 +52,11 @@ pub struct Ask {
 }
 
 /// The least a rescue image has: raw.rs writes its first MiB apart.
-const LEAST: u64 = 2 << 20;
+pub(super) const LEAST: u64 = 2 << 20;
 const NOTHING_ERASED: &str = "Nothing was erased";
 
 /// A stop with exit status 2.
-fn usage(code: &'static str, text: impl Into<String>) -> Stop {
+pub(super) fn usage(code: &'static str, text: impl Into<String>) -> Stop {
     Stop::new(Exit::Usage, code, text)
 }
 
@@ -69,7 +69,7 @@ fn gb(bytes: u64) -> String {
 
 /// TEXT from the stick (a label, a file's name) as it may be shown: nothing
 /// that moves the terminal's cursor, or turns the text round.
-fn shown(text: &str) -> String {
+pub(super) fn shown(text: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || c.is_ascii_graphic() || c == ' ';
     text.chars()
         .map(|c| if plain(c) { c } else { '?' })
@@ -77,12 +77,12 @@ fn shown(text: &str) -> String {
 }
 
 /// `1 computer`, `2 computers`.
-fn computers(n: usize) -> String {
+pub(super) fn computers(n: usize) -> String {
     format!("{n} computer{}", if n == 1 { "" } else { "s" })
 }
 
 /// This program's architecture, as a release names it.
-fn arch() -> &'static str {
+pub(super) fn arch() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -92,7 +92,7 @@ fn arch() -> &'static str {
 
 /// E is a rescue image for a Linux computer of ARCH.  By the entry, never by
 /// the file's name.
-fn right_image(e: &Entry, arch: &str) -> Result<(), Stop> {
+pub(super) fn right_image(e: &Entry, arch: &str) -> Result<(), Stop> {
     let what =
         if (e.kind.as_str(), e.platform.as_str(), e.arch.as_str()) != ("image", "linux", arch) {
             format!("of kind {} for {}, {}", e.kind, e.platform, e.arch)
@@ -121,7 +121,7 @@ fn desktops(at: &str) -> bool {
 }
 
 /// Why D can't be written, an image of NEED bytes; None: it can.
-fn why_not(m: &dyn Media, d: &Disk, need: u64) -> Option<String> {
+pub(super) fn why_not(m: &dyn Media, d: &Disk, need: u64) -> Option<String> {
     let sys = m.sys();
     let base = format!("/sys/block/{}", d.name);
     if sys.read_u64(&format!("{base}/ro")) == Some(1) {
@@ -501,7 +501,7 @@ fn set_up(state: &Path) -> bool {
     std::fs::symlink_metadata(state.join(state::CONFIG)).is_ok()
 }
 
-fn diskseq(sys: &Sys, d: &Disk) -> Option<String> {
+pub(super) fn diskseq(sys: &Sys, d: &Disk) -> Option<String> {
     sys.read_trim(&format!("/sys/block/{}/diskseq", d.name))
 }
 
@@ -680,7 +680,20 @@ fn disk_changed(d: &Disk) -> Stop {
 ///
 /// `disk_changed`.
 fn same(m: &dyn Media, seen: &Seen, need: u64) -> Result<Disk, Stop> {
-    let d = &seen.disk;
+    same_disk(m, &seen.disk, seen.seq.as_ref(), need)
+}
+
+/// `same` of the disk D, whose `diskseq` was SEQ.
+///
+/// # Errors
+///
+/// `disk_changed`.
+pub(super) fn same_disk(
+    m: &dyn Media,
+    d: &Disk,
+    seq: Option<&String>,
+    need: u64,
+) -> Result<Disk, Stop> {
     let id = |d: &Disk| {
         let words = (d.model.clone(), d.serial.clone());
         let parts = d.parts.clone();
@@ -689,12 +702,12 @@ fn same(m: &dyn Media, seen: &Seen, need: u64) -> Result<Disk, Stop> {
     disks(m.sys(), None)
         .into_iter()
         .find(|now| now.name == d.name)
-        .filter(|now| id(now) == id(d) && diskseq(m.sys(), now) == seen.seq)
+        .filter(|now| id(now) == id(d) && diskseq(m.sys(), now).as_ref() == seq)
         .filter(|now| why_not(m, now, need).is_none())
         .ok_or_else(|| disk_changed(d))
 }
 
-fn stopped(stop: Option<&AtomicBool>) -> Result<(), Stop> {
+pub(super) fn stopped(stop: Option<&AtomicBool>) -> Result<(), Stop> {
     if stop.is_some_and(|f| f.load(Ordering::SeqCst)) {
         return Err(failed("interrupted", format!("stopped. {NOTHING_ERASED}")));
     }
@@ -739,7 +752,7 @@ fn hold(m: &mut dyn Media, seen: &Seen, need: u64) -> Result<(Taken, Option<Own>
 
 /// WHY without its full stop, to go into a sentence: a tool's own words may end
 /// with one.
-fn unended(why: &str) -> &str {
+pub(super) fn unended(why: &str) -> &str {
     why.trim_end_matches('.')
 }
 

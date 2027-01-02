@@ -2079,7 +2079,8 @@ reverse-video space: the bar is reverse-video spaces in every profile
   was removed."; and when that doesn't fit either, they go.  The
   screen's last line is never cut for them.
 - What bko-holt warned of during the restore (its `warning` events, from
-  every run) comes after the stages, each in its own words and whole: "the
+  every run; close's name each md member that isn't there, 2027-01-02)
+  comes after the stages, each in its own words and whole: "the
   restored system may not find its root" is the end of a long one.  The
   commands' come first, then the archiver's.  When the 17 rows don't hold
   them all, the archiver's are left out first, then the clock's long

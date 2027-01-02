@@ -1104,10 +1104,14 @@ names resolve): `status::rows`, structured.
   close can have one (2027-01-01): which containers of the source aren't on
   the targets, as load makes nothing of them, and why: "/dev/vdb2 has no LUKS
   container: ..." (layload.md, "close"); what is missing with a volume
-  group that `--leave-out-vg` left out; and, since 2027-01-02, each member that
-  an md array lacks but can run without, with how to put it back: "/dev/vdb2 is
-  missing from the md array md0: ...".  A `not_done` close that says "not made:
-  ..." names such members after that.
+  group that `--leave-out-vg` left out; and, since 2027-01-02, each member of an
+  md array whose device hasn't the array's superblock, where the array can run
+  without it, each spare like that, and its write journal, without which it may
+  not start by itself.  The text says how to put each back: "/dev/vdb2 is
+  missing from the md array md0 (HOST:NAME, UUID ...): ...".  A member that the
+  kernel put out of the array during the restore still has the superblock, and
+  isn't named.  A `not_done` close that says "not made: ..." names such members
+  after that.
 - `next`: the stage text mode names after `next:`, or null with
   `all_done` true ("nothing; every stage is done").  One function decides it
   for both modes (status.rs `next_of`, 2027-01-01).  Until then each mode
@@ -1288,7 +1292,7 @@ names resolve): `status::rows`, structured.
 each written and flushed as it happens.  The order: `start` first; per
 stage `stage` or `skip`; inside a stage `cmd`, then `progress` and
 `warning` while it runs, then `cmd_done`; `stage_done` or `failed`; `end`
-last.
+last.  Close may have `warning`s after its last `cmd_done` too.
 
 ```text
 {"event":"start","format":"bko-holt-events","schema":1,"version":"0.3.0","generated":"2026-11-24T11:21:00Z","pid":4711,"commit":true,"dry_run":false,"stages":["partition","assemble","format","mount","restore","boot","close"],"stage_commands":{"partition":6,"assemble":4,"format":7,"mount":9,"restore":3,"boot":21,"close":8},"plan_sha256":"51d0…","log":"/run/bko-holt/log/load.log","layout":{"hostname":"lovelace","generated":"2026-11-22T01:00:11Z"}}
@@ -1317,7 +1321,7 @@ Every event has `event`.  The rest:
 | `skip` | `stage`, `state` (`done`, `nothing`), `why` | `--through` skipped it as text mode does ("done already"), by status's rows as `--json` reads them (restore needs its mark, J10). |
 | `cmd` | `stage`, `n`, `of` (within the stage), `kind`, `argv`, `env` (pairs, `LC_ALL=C` first), `why`, `path` (write), `dev` (check), `stdin_bytes`, `private`, `archiver` (`part`, `parts`, on a command tagged as running the archiver), `runs_dry` (the dry run's archiver only) | Without `--commit`, the same with `would: true` (false with it), and no `cmd_done`.  In a dry run under `BKO_HOLT_NO_COMMIT`, the restore's archiver command also has `runs_dry: true`: it runs read-only as `restore --dry-run` ("The dry run, end to end", step 6), its `progress` and `warning` events follow it, and it still has no `cmd_done`; `argv` is the plan's, without what load adds to run it dry.  Long argv elements as in "Common rules". |
 | `progress` | `stage`, `n`, `part`, `parts`, `bytes`, `total_bytes` (null until known), `secs`, `errors` | From the archiver's `status` lines on its stdout (through an `sh -c` too), at most once a second for the first hour of the command, counted from the command's own start, then at most once every 5 s (open question 7); the last one always.  `errors` counts the `warning` events of this command so far (rustic's own `error_count` is 0 in a restore). |
-| `warning` | `stage`, `n`, `source` (`archiver`, `cmd`), `text`, `item` (archiver only), `now` (true, or absent) | The archiver's `[WARN] restore PATH: ...` lines on its stderr (colour codes stripped, `item` the PATH); a `warns` command's `warning:` lines, which text mode prints on stderr.  With the boot stage's first command, or the restore stage's next one after its copy (`cmd` too): what an earlier boot stage had kept is discarded, was discarded, or may be of an earlier tree (layload.md, "The marks").  While a command runs, a target disk whose node in /dev is gone (`cmd`, 2026-12-28), with `now`: true, as the run may never end (a ZFS pool waits for its disk): bko-rescue shows it at once, after "Now:". |
+| `warning` | `stage`, `n`, `source` (`archiver`, `cmd`), `text`, `item` (archiver only), `now` (true, or absent) | The archiver's `[WARN] restore PATH: ...` lines on its stderr (colour codes stripped, `item` the PATH); a `warns` command's `warning:` lines, which text mode prints on stderr.  With the boot stage's first command, or the restore stage's next one after its copy (`cmd` too): what an earlier boot stage had kept is discarded, was discarded, or may be of an earlier tree (layload.md, "The marks").  While a command runs, a target disk whose node in /dev is gone (`cmd`, 2026-12-28), with `now`: true, as the run may never end (a ZFS pool waits for its disk): bko-rescue shows it at once, after "Now:".  After close's last `cmd_done` and before its `stage_done` (`cmd`, 2027-01-02), with that command's `n`: one for each md member, spare or journal that close names as missing, with the text that status has in close's `why`. |
 | `snapshot_failed`, `snapshot_skipped` | `stage` (`restore`), `n`, `path`, `at` (or null), `cause`, `kept_as` (or null), `text` | A btrfs snapshot that isn't live failed, or isn't tried as the disk is full.  The stage goes on without it: no `failed`.  `path` is its path in the btrfs (null: a step after all of them failed), `at` its place in the restored tree, as the backup has it (null: its files are there, only its flag or quota isn't), `kept_as` null: what is left of it is settled once all are made, and `failed`'s `missing` has it, `text` all of it as a sentence.  One that was made and is deleted again, as one of the live system's had no room, is `snapshot_skipped` then, in that one's command.  The command's `cmd_done` follows, with its status.  Added at schema 1. |
 | `silent` | `stage`, `n`, `secs` | The command now running has written nothing for `secs` seconds: at 5 minutes, then each time as long again (10, 20, 40...).  No sign that it failed: a copy, a mkfs or a dd can be silent for hours, and load leaves it running.  Text mode says it on stderr and in the log. |
 | `cmd_done` | `stage`, `n`, `status` (exit code, or null), `signal` (or null), `secs` | |

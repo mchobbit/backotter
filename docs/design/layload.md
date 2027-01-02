@@ -1367,22 +1367,52 @@ a LUKS container that was closed at the dump, a member of an md array that
 wasn't running then, an old member of one that ran without it, and an LVM PV
 of no volume group in the dump.  Close's row then reads done and says which
 isn't there and why ("/dev/vdb2 has no LUKS container: ..."), and `close`
-ends 0 and prints the same, also in its log.  Anything else that isn't there is a failure, named after "not made:",
-but for a member that its md array can do without (2027-01-02, `open.rs`
-`runs_without`).  The array then still starts, so close reads done and ends 0,
-as before, but now names each such member, says with how many of its devices
-the array runs, and how to put the member back (`mdadm --add`).  If close
-fails for another reason, its line names them too, last.
+ends 0 and prints the same, also in its log.  Anything else that isn't there
+is a failure, named after "not made:", but for a member that its md array can
+do without (2027-01-02, `mdlacks.rs` `runs_without`).  Close then reads done
+and ends 0, and names each such member, says with how many of its devices the
+array runs, whether the next disk failure would lose it, and how to put the
+member back (`mdadm --add`).  If close fails for another reason, its line names
+them too, last.
 
-- How many a level can do without (`can_miss`): RAID 1 all but one, RAID 4, 5
-  and 10 one, RAID 6 two, any other none.  If more are missing, close fails.
-- A place that was empty at the dump, as the array was degraded, counts for
-  that, but isn't named: RAID 5 that had two of its three members fails
-  without one of those two.  Until 2027-01-02 it read done.  A spare fills no
-  place, so a mirror without both of its members fails, also if its spare is
-  there.
-- A missing spare is named as one.  So is a missing write journal, and close
-  ends 0 there as before, though the array may not start by itself without it.
+- **What is looked at:** only whether a device still has the array's
+  superblock (its UUID).  A member that the kernel put out of the array during
+  the restore, after a write error say, still has it, so close reads done and
+  doesn't name it; nor one that is behind the others.  The open stage leaves
+  out and names one that is behind, `cat /proc/mdstat` shows `(F)` while the
+  array runs, and `mdadm --detail` on the restored system shows both.
+- **What counts are the array's places** (`raid_disks` of them), not its
+  members.  RAID 1 can do without all but one of them, RAID 4 and 5 without
+  one, RAID 6 without two; RAID 0 and linear need all.  If too few are left,
+  close fails.
+- **RAID 10** depends on which places are left.  The layout's number in the dump
+  says how many near and far copies there are, and the array runs while each of
+  the sets of places that hold the same has one left (the kernel's own rule,
+  `_enough` in raid10.c).  So one of four with two near copies, that lacked
+  place 0 at the dump, runs without place 2 or 3, and not without place 1; a
+  whole one runs without 0 and 2.  Where the number can't be read, or is one
+  that mdadm doesn't make, it can do without one of those it had at the dump.
+- **A place that was empty at the dump,** as the array was degraded, counts as
+  one that isn't left, but isn't named: RAID 5 that had two of its three members
+  fails without one of those two.  Until 2027-01-02 it read done.
+- **A spare or a write journal has no place.**  So any number of them may be
+  missing, with a member or without one (until 2027-01-02 they counted too, and
+  RAID 5 without a member and its spare failed).  A mirror without both of its
+  members fails, also if its spare is there, unless the spare's own superblock
+  says that md has put it in a place since and rebuilt it there.
+- **A missing spare** is named as one.  So is a missing write journal, and close
+  ends 0 there as before, but the array may not start by itself without it, or
+  only read-only; its text has the commands that give it a journal again.
+- **Two members with the same place:** the dump was made while `mdadm
+  --replace` ran.  Load makes the array with the later one, so nothing is
+  missing without the other, and nothing is said of it.
+- **Names:** the text has the array's md name and UUID beside the kernel's name
+  for it at the dump, as `md127` may be another array on the restored system.
+  The command to put a member back has `/dev/disk/by-id/md-uuid-UUID` (mdadm's
+  udev rule makes it there for an array that runs).
+- Under `--json` each such text is also a `warning` event of close, after its
+  last command: bko-rescue shows it on its last screen, or behind
+  < Warnings >.
 
 A volume group that `--leave-out-vg` left out is said there too, with its
 volumes, where they were mounted and what the backup has of them.

@@ -32,6 +32,11 @@ impl Restored {
             let holds = if is_member { member } else { blank };
             self.t.file(&format!("/dev/{node}"), &holds);
         }
+        self.row()
+    }
+
+    /// Close's row with what is there.
+    fn row(&self) -> (State, String) {
         let lay = Layout::from_json(crate::json::parse(&self.l).unwrap()).unwrap();
         let rows = rows(&lay, &opts_j(&MAP), &self.s).0;
         let (_, state, why) = rows.into_iter().find(|r| r.0 == Stage::Close).unwrap();
@@ -65,7 +70,7 @@ fn not_made(nodes: &str) -> (State, String) {
     (State::NotDone, format!("not made: {nodes}"))
 }
 
-const VDB2_GONE: &str = "/dev/vdb2 is missing from the md array md0: vda2 was a member of it when the dump was made, but /dev/vdb2 doesn't show as one now. md0 (raid1) can run without it, with 1 of its 2 devices, but is less protected if a disk fails. To put it back, run mdadm /dev/md0 --add DEVICE on the restored system, with the name that /dev/vdb2 has there; that overwrites what is on it";
+const VDB2_GONE: &str = "/dev/vdb2 is missing from the md array md0 (deb13:0, UUID 30313233:34353637:38393a3b:3c3d3e3f): vda2 was a member of it when the dump was made, but /dev/vdb2 doesn't show as one now. md0 (raid1) can run without it, with 1 of its 2 devices, but if one more of its disks fails, all that is on it is lost. To put it back, run mdadm /dev/disk/by-id/md-uuid-30313233:34353637:38393a3b:3c3d3e3f --add DEVICE on the restored system, with the name that /dev/vdb2 has there for DEVICE; that overwrites what is on it";
 
 /// A mirror runs without one of its two members, so close is done, but names
 /// it.  Without both it is a failure, and a whole mirror gets no word.
@@ -76,7 +81,7 @@ fn a_mirror_without_one_member_is_done_and_names_it() {
     assert_eq!(r.close([true, false, false]), done(VDB2_GONE));
     let (state, why) = r.close([false, true, false]);
     assert_eq!(state, State::Done);
-    assert!(why.starts_with("/dev/vdb1 is missing from the md array md0: vda1 was "));
+    assert!(why.starts_with("/dev/vdb1 is missing from the md array md0 ("));
     assert!(!why.contains("/dev/vdb2"), "{why}");
     assert_eq!(
         r.close([false, false, false]),
@@ -99,7 +104,8 @@ fn an_array_degraded_at_the_dump_lacks_only_what_it_had() {
     assert!(!why.contains("is missing from"), "{why}");
     assert_eq!(r.close([false, false, false]), not_made("/dev/vdb1"));
 
-    // Two of three: a mirror runs on one of them, RAID 5 doesn't.
+    // Two of three: a mirror runs on one of them, and so does a RAID 10 with
+    // three near copies, but RAID 5 doesn't.
     let of_three = |level: &str| {
         let l = sample::mirror();
         let (two, raid1) = (r#""raid_disks":2"#, r#""level":"raid1""#);
@@ -107,8 +113,9 @@ fn an_array_degraded_at_the_dump_lacks_only_what_it_had() {
         l.replace(two, r#""raid_disks":3"#)
             .replace(raid1, &format!(r#""level":"{level}""#))
     };
-    for (level, runs) in [("raid1", true), ("raid5", false)] {
-        let name = format!("status-md-two-of-three-{level}");
+    let near_3 = r#"raid10","layout":"259"#;
+    for (level, runs) in [("raid1", true), (near_3, true), ("raid5", false)] {
+        let name = format!("status-md-two-of-three-{}", level.len());
         let r = Restored::new(&name, of_three(level), &source_mbr());
         assert_eq!(r.close([true, true, false]), done(""), "{level}");
         let (state, why) = r.close([true, false, false]);
@@ -120,6 +127,40 @@ fn an_array_degraded_at_the_dump_lacks_only_what_it_had() {
             assert_eq!((state, why), not_made("/dev/vdb2"));
         }
     }
+}
+
+/// A mirror dumped while `mdadm --replace` moved vda1's place to vda2: load
+/// makes it of vda2 alone, and nothing of it is missing.
+#[test]
+fn a_member_being_replaced_is_no_missing_one() {
+    let l = sample::mirror();
+    let (one, both) = (r#""slot":"1""#, r#""slot":"0""#);
+    assert!(l.contains(one), "{l}");
+    let r = Restored::new("status-md-replace", l.replace(one, both), &source_mbr());
+    assert_eq!(r.close([false, true, false]), done(""));
+    let (state, why) = r.close([false, false, false]);
+    assert_eq!((state, why), not_made("/dev/vdb1, /dev/vdb2"));
+}
+
+/// A mirror's only member is gone, and its spare is there: that is no mirror,
+/// unless the spare's superblock says that md put it in the place since.
+#[test]
+fn a_spare_counts_once_it_has_a_place() {
+    const SPARE: u16 = 0xffff;
+    let l = sample::mirror();
+    let (one, spare) = (r#""slot":"1""#, r#""slot":"none""#);
+    assert!(l.contains(one), "{l}");
+    let r = Restored::new("status-md-spare", l.replace(one, spare), &source_mbr());
+    let with_role = |role: u16| {
+        let member = crate::probe::md::sample::v1(65536, 4096, "deb13:0", 1, 1, role);
+        r.t.file("/dev/vdb1", vec![0u8; 65536]);
+        r.t.file("/dev/vdb2", &member);
+        r.row()
+    };
+    assert_eq!(with_role(SPARE), not_made("/dev/vdb1"));
+    let (state, why) = with_role(0);
+    assert_eq!(state, State::Done);
+    assert!(why.contains("A spare has taken its place"), "{why}");
 }
 
 /// An old member and one of the array's own are both gone: only its own is

@@ -375,6 +375,12 @@ impl State {
         self.place_of(self.number)
     }
 
+    /// The place it has all the data of: no spare's, nor one it is still being
+    /// rebuilt in.
+    pub(crate) fn full_place(&self) -> Option<usize> {
+        self.place().filter(|_| self.clean)
+    }
+
     /// The place it gives the device with this NUMBER.
     fn place_of(&self, number: usize) -> Option<usize> {
         self.places.get(number).copied().flatten()

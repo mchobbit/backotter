@@ -54,6 +54,7 @@ pub mod logcopy;
 pub mod luks1digest;
 pub(crate) mod lukskeys;
 pub(crate) mod luksunread;
+pub(crate) mod mdlacks;
 pub mod mkinitfs;
 pub mod mkinitrd_rh;
 pub(crate) mod misread;

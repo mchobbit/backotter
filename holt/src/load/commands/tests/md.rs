@@ -130,8 +130,8 @@ fn md_create_gives_a_journal_and_leaves_out_a_faulty_member() {
 /// replaced and its replacement the same slot.  `md` puts both there, the
 /// later one over the earlier: one is not in `mdadm --create`, with no
 /// problem or note, though the open stage still assembles the array from all
-/// of them and requires each to be in it, and close's status looks for its
-/// superblock.
+/// of them and requires each to be in it.  (Close says nothing of it:
+/// `load::mdlacks`.)
 #[test]
 #[ignore = "lead-3: an md member being replaced is left out of mdadm --create unsaid"]
 fn md_create_leaves_no_member_out_unsaid() {

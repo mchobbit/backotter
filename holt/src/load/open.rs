@@ -41,7 +41,7 @@
 //! `WRITING` stages'): its commands follow from the same layout, mapping and
 //! keys as assemble's.  `--only open` prints them without `--commit`.
 
-use super::commands::{Builder, Cmd, dq_escape, echo_for, lvm_argv, num, zvol_wait};
+use super::commands::{Builder, Cmd, dq_escape, echo_for, lvm_argv, zvol_wait};
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
 
@@ -123,90 +123,6 @@ pub(crate) fn can_miss(level: &str, members: usize) -> usize {
         "raid6" => all_but_one.min(2),
         _ => 0,
     }
-}
-
-/// The members of the md array A that aren't there, where it can run without
-/// them: each one's node here, and what status's close row says of it.  BLANK
-/// has the devices of the layout that lack what the source's had, each with
-/// its node; LEFT_OUT those that load didn't put in an array
-/// (`Built::md_left_out`).  None where more are missing than A can do without.
-/// A place that was empty at the dump counts for that, but isn't named.
-pub(crate) fn runs_without(
-    a: &Value,
-    left_out: &[String],
-    blank: &[(String, String)],
-) -> Option<Vec<(String, String)>> {
-    let md = a.get("md").unwrap_or(&Value::Null);
-    let level = md.get_str("level").unwrap_or_default();
-    let raid_disks = num(md, "raid_disks");
-    let is_left_out = |m: &&Value| {
-        let dev = m.get_str("device");
-        left_out.iter().any(|d| Some(d.as_str()) == dev)
-    };
-    let members = md.arr_at(&["members"]).iter();
-    let members: Vec<&Value> = members.filter(|m| !is_left_out(m)).collect();
-    let slot = |m: &Value| m.get_str("slot").unwrap_or_default().to_string();
-    // (What is in no place is a spare or the journal: commands/md.rs, `md_members`.)
-    let in_place = |m: &Value| {
-        let n = slot(m).parse::<u64>();
-        n.is_ok_and(|n| raid_disks.is_none_or(|all| n < all))
-    };
-    let gone: Vec<(&Value, &str, &str)> = blank
-        .iter()
-        .filter_map(|(dev, node)| {
-            let m = members.iter().find(|m| m.get_str("device") == Some(dev))?;
-            Some((*m, dev.as_str(), node.as_str()))
-        })
-        .collect();
-    let had = members.iter().filter(|m| in_place(m)).count();
-    let all = raid_disks.map_or(had, |n| n as usize);
-    let out_of_place = gone.iter().filter(|(m, ..)| in_place(m)).count();
-    let left = had - out_of_place;
-    if gone.len() > can_miss(level, members.len())
-        || out_of_place > 0 && all.saturating_sub(left) > can_miss(level, all)
-    {
-        return None;
-    }
-
-    let name = a.get_str("name").unwrap_or_default();
-    let as_dumped = if had < all {
-        format!(" (it had {had} when the dump was made)")
-    } else {
-        String::new()
-    };
-    let say = |(m, dev, node): (&Value, &str, &str)| {
-        let state = m.get_str("state").unwrap_or_default();
-        let put_back = format!(
-            "on the restored system, with the name that {node} has there; that overwrites what is on it"
-        );
-        let (was, rest) = if in_place(m) {
-            (
-                "a member of it",
-                format!(
-                    "{name} ({level}) can run without it, with {left} of its {all} devices{as_dumped}, but is less protected if a disk fails. To put it back, run mdadm /dev/{name} --add DEVICE {put_back}"
-                ),
-            )
-        } else if slot(m) == "journal" || state.split(',').any(|x| x.trim() == "journal") {
-            (
-                "its write journal",
-                format!(
-                    "{name} ({level}) may not start by itself without it. To give it a journal again, start it with mdadm --assemble --force, which makes it read-only, then run mdadm /dev/{name} --add-journal DEVICE {put_back}"
-                ),
-            )
-        } else {
-            (
-                "a spare of it",
-                format!(
-                    "{name} ({level}) can run without it, but has one spare fewer if a disk fails. To put it back, run mdadm /dev/{name} --add DEVICE {put_back}"
-                ),
-            )
-        };
-        let said = format!(
-            "{node} is missing from the md array {name}: {dev} was {was} when the dump was made, but {node} doesn't show as one now. {rest}"
-        );
-        (node.to_string(), said)
-    };
-    Some(gone.into_iter().map(say).collect())
 }
 
 /// The opening (sh) of an array that can do without some of MEMBERS: those
@@ -302,7 +218,7 @@ fn stop_holders(members: &str) -> String {
 
 /// The md UUID as mdadm prints it: four colon-separated groups of eight
 /// lower-case digits, however UUID groups its 32.  None where UUID hasn't 32.
-fn mdadm_uuid(uuid: &str) -> Option<String> {
+pub(super) fn mdadm_uuid(uuid: &str) -> Option<String> {
     let hex = uuid.replace(|c: char| !c.is_ascii_hexdigit(), "");
     let hex = hex.to_ascii_lowercase();
     (hex.len() == 32).then(|| [&hex[..8], &hex[8..16], &hex[16..24], &hex[24..]].join(":"))
@@ -728,7 +644,7 @@ pub(super) fn stop_md(array: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{can_miss, identity_of, mdadm_uuid, on_members, runs_without, without_some};
+    use super::{can_miss, identity_of, mdadm_uuid, on_members, without_some};
     use crate::json::{Value, parse};
     use crate::load::commands::tests::fakes;
     use crate::load::commands::{Built, Cmd, build};
@@ -1032,89 +948,6 @@ sd1: the softraid CRYPTO volume on /dev/sdqa ..."),
             let said = not_on(node, "/dev/vdb3");
             story(node, &["/dev/vdb3"], &format!("$ :\n{said}"));
         }
-    }
-
-    /// Which members status names as missing, and with how many an array of a
-    /// level is taken to have failed: the places empty at the dump count too.
-    #[test]
-    fn what_an_array_runs_without() {
-        // The nodes named of an array of ALL places whose members are in
-        // SLOTS, with those at GONE not there.
-        let named = |level: &str, all: u64, slots: &[&str], gone: &[usize]| {
-            let members: Vec<String> = slots
-                .iter()
-                .enumerate()
-                .map(|(i, slot)| format!(r#"{{"device": "s{i}", "slot": "{slot}", "state": "x"}}"#))
-                .collect();
-            let a = parse(&format!(
-                r#"{{"name": "md0", "md": {{"level": "{level}", "raid_disks": {all}, "members": [{}]}}}}"#,
-                members.join(", ")
-            ));
-            let mut blank = vec![("other".to_string(), "/dev/other".to_string())];
-            blank.extend(gone.iter().map(|i| (format!("s{i}"), format!("/dev/t{i}"))));
-            runs_without(&a.unwrap(), &[], &blank)
-        };
-        let whole = ["0", "1", "2", "3"];
-        for (level, all, slots, gone, runs) in [
-            ("raid1", 4, &whole[..], &[0, 1, 2][..], true),
-            ("raid1", 4, &whole, &[0, 1, 2, 3], false),
-            ("raid5", 4, &whole, &[1], true),
-            ("raid5", 4, &whole, &[1, 2], false),
-            ("raid6", 4, &whole, &[1, 2], true),
-            ("raid6", 4, &whole, &[1, 2, 3], false),
-            ("raid10", 4, &whole, &[1], true),
-            ("raid10", 4, &whole, &[1, 2], false),
-            ("raid0", 4, &whole, &[1], false),
-            // Lacking one already, or two.
-            ("raid1", 4, &whole[1..], &[0, 1], true),
-            ("raid5", 4, &whole[1..], &[1], false),
-            ("raid6", 4, &whole[1..], &[1], true),
-            ("raid6", 4, &whole[1..], &[1, 2], false),
-            ("raid6", 4, &whole[2..], &[1], false),
-            // A spare fills no place: a mirror of two without both is gone.
-            ("raid1", 2, &["0", "1", "none"], &[0, 1], false),
-            ("raid1", 2, &["0", "1", "none"], &[1, 2], true),
-            ("raid5", 4, &["1", "2", "3", "none"], &[3], true),
-            // Nothing is missing, whatever it lacked.
-            ("raid0", 4, &whole, &[], true),
-            ("raid5", 4, &whole[2..], &[], true),
-        ] {
-            let called = format!("{level} {all} {slots:?} {gone:?}");
-            let said = named(level, all, slots, gone);
-            assert_eq!(said.is_some(), runs, "{called}");
-            let nodes: Vec<String> = said.into_iter().flatten().map(|(node, _)| node).collect();
-            let want = gone.iter().filter(|_| runs).map(|i| format!("/dev/t{i}"));
-            assert_eq!(nodes, want.collect::<Vec<_>>(), "{called}");
-        }
-
-        // A spare and a journal are missing in their own way.
-        let slots = ["0", "1", "2", "none", "journal"];
-        for (i, want) in [
-            (
-                3,
-                "/dev/t3 is missing from the md array md0: s3 was a spare of it when the dump was made, but /dev/t3 doesn't show as one now. md0 (raid5) can run without it, but has one spare fewer if a disk fails. To put it back, run mdadm /dev/md0 --add DEVICE on the restored system, with the name that /dev/t3 has there; that overwrites what is on it",
-            ),
-            (
-                4,
-                "/dev/t4 is missing from the md array md0: s4 was its write journal when the dump was made, but /dev/t4 doesn't show as one now. md0 (raid5) may not start by itself without it. To give it a journal again, start it with mdadm --assemble --force, which makes it read-only, then run mdadm /dev/md0 --add-journal DEVICE on the restored system, with the name that /dev/t4 has there; that overwrites what is on it",
-            ),
-        ] {
-            let said = named("raid5", 3, &slots, &[i]).unwrap();
-            assert_eq!(said, [(format!("/dev/t{i}"), want.to_string())]);
-        }
-    }
-
-    /// One that the kernel had marked faulty, and load left out, isn't missing.
-    #[test]
-    fn a_member_left_out_is_not_missing() {
-        let a = r#"{"name": "md0", "md": {"level": "raid1", "raid_disks": 2, "members": [
-            {"device": "a", "slot": "0", "state": "in_sync"},
-            {"device": "b", "slot": "none", "state": "faulty"}]}}"#;
-        let a = parse(a).unwrap();
-        let out = ["b".to_string()];
-        let blank = |dev: &str| [(dev.to_string(), format!("/dev/{dev}"))];
-        assert_eq!(runs_without(&a, &out, &blank("b")), Some(vec![]));
-        assert_eq!(runs_without(&a, &out, &blank("a")), None);
     }
 
     /// Which arrays go without a member: those whose level can, with a UUID

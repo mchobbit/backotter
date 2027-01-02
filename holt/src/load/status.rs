@@ -1051,6 +1051,9 @@ pub(crate) struct Reading<'a> {
     /// in this session (restore.started, any), as close's note needs too
     /// (exec.rs `closed_before_made`, P-4).
     pub assembled_seen: bool,
+    /// What close's row says of each member that an md array lacks but can
+    /// run without (`mdlacks`).
+    pub lacking: Vec<String>,
 }
 
 pub(crate) fn read<'a>(given: &'a Layout, opts: &Options, sys: &Sys) -> Reading<'a> {
@@ -1551,6 +1554,8 @@ pub(crate) fn read_as<'a>(
     let mut assembled_seen = false;
     let mut blank = vec![];
     let mut left_blank = vec![];
+    // The md members that are there, and their places in their arrays.
+    let mut in_place = vec![];
     let illumos = fam == Some(Family::Illumos);
     let mut check_raw = |name: &str, node: String| {
         // A replace's old device, or a spare that was in use: made as
@@ -1620,6 +1625,13 @@ pub(crate) fn read_as<'a>(
             Some("linux_raid_member" | "crypto_LUKS" | "LVM2_member" | "zfs_member")
         ) {
             assembled_seen = true;
+            let place = || {
+                let src = sys.open_dev(&read_path(sys, fam, &node))?;
+                crate::probe::md::state(&src)?.full_place()
+            };
+            if ty == Some("linux_raid_member") {
+                in_place.extend(place().map(|n| (name.to_string(), n)));
+            }
         }
     };
     for (src, tgt) in &mapping.pairs {
@@ -1640,10 +1652,10 @@ pub(crate) fn read_as<'a>(
     // the same, as nothing else tells that the array lacks it.
     let mut lacking = vec![];
     for a in layout.arr(&["storage", "md_arrays"]) {
-        let without = super::open::runs_without(a, &built.md_left_out, &blank);
+        let without = super::mdlacks::runs_without(a, &built.md_left_out, &blank, &in_place);
         for (node, said) in without.unwrap_or_default() {
             unsigned.retain(|n| *n != node);
-            lacking.push(said);
+            lacking.extend(said);
         }
     }
     let partitioned = out
@@ -1672,14 +1684,16 @@ pub(crate) fn read_as<'a>(
     let why = if open {
         "still open".into()
     } else if closed {
-        lacking.extend(left_blank);
-        lacking.extend(super::leftvg::gone(layout));
-        lacking.join("; ")
+        let mut said = lacking.clone();
+        said.extend(left_blank);
+        said.extend(super::leftvg::gone(layout));
+        said.join("; ")
     } else if !partitioned {
         String::new()
     } else {
-        lacking.insert(0, format!("not made: {}", unsigned.join(", ")));
-        lacking.join("; ")
+        let mut said = vec![format!("not made: {}", unsigned.join(", "))];
+        said.extend(lacking.iter().cloned());
+        said.join("; ")
     };
     out.push((
         Stage::Close,
@@ -1721,6 +1735,7 @@ pub(crate) fn read_as<'a>(
         unrecorded,
         missing,
         assembled_seen: assembled_seen && !sys.exists(&restore_started_marker()),
+        lacking,
     }
 }
 

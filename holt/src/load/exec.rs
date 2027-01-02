@@ -3100,12 +3100,18 @@ fn run_core(
         // Read the disks back: the stage must show as done.  The restore's
         // by the tree alone: its row needs the mark written next (under
         // --json, and in text mode while restore.started is there).
+        let mut lacking = vec![];
         let (st, why) = if s == Stage::Restore {
             status::read_as(layout, &tree_opts, sys, false)
                 .rows
                 .into_iter()
                 .find(|r| r.0 == s)
                 .map_or((State::Unknown, String::new()), |r| (r.1, r.2))
+        } else if s == Stage::Close {
+            let read = status::read(layout, opts, sys);
+            lacking = read.lacking;
+            let row = read.rows.into_iter().find(|r| r.0 == s);
+            row.map_or((State::Unknown, String::new()), |r| (r.1, r.2))
         } else {
             state_of(layout, opts, sys, s)
         };
@@ -3165,6 +3171,20 @@ fn run_core(
             // Done, without what load makes nothing of.
             log_line(&mut log, &format!("note: {why}"));
             err += &format!("bko-holt load: close: {why}\n");
+            // No plan's note has these, and a reader of events has no other
+            // word of them.  After close's last command, as they are read
+            // once all have run.
+            for text in lacking {
+                ev.emit(
+                    jsonout::event("warning")
+                        .set("stage", s.name())
+                        .set("n", cmds.len())
+                        .set("source", "cmd")
+                        .set("text", text)
+                        .set("item", Value::Null)
+                        .build(),
+                );
+            }
         }
         // Haiku (RT14): format.began again once the disks show format
         // done, with what format made on each target, which ties it to the
@@ -6466,7 +6486,7 @@ mod tests {
                 Ok(Vec::new())
             };
             let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Close], &step);
-            let said = "/dev/vdb2 is missing from the md array md0: vda2 was a member of it";
+            let said = "/dev/vdb2 is missing from the md array md0 (deb13:0, UUID 30313233:34353637:38393a3b:3c3d3e3f): vda2 was a member of it";
             let log = std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log"))).unwrap();
             if one {
                 assert_eq!(code, EXIT_OK, "{out}{err}");
@@ -6477,6 +6497,40 @@ mod tests {
             } else {
                 assert_eq!(code, EXIT_FAILED, "{out}{err}");
                 assert!(err.contains("(not made: /dev/vdb1, /dev/vdb2)\n"), "{err}");
+            }
+
+            // The events have it too, for bko-rescue's last screen, and
+            // nothing else that close says.
+            t.file(
+                "/proc/self/mountinfo",
+                "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n",
+            );
+            let step =
+                |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| {
+                    if closes_the_tree(c) {
+                        t.file("/proc/self/mountinfo", "");
+                    }
+                    Ok(Vec::new())
+                };
+            let args = ["--map", "vda=vdb", "--only", "close", "--commit", "--json"];
+            let (code, evs, err) = events_with(&lay, &args, &s, &[Stage::Close], &step, &|| false);
+            assert_eq!(code, if one { EXIT_OK } else { EXIT_FAILED }, "{err}");
+            assert_order(&evs);
+            let of = |name: &str| -> Vec<&Value> {
+                evs.iter()
+                    .filter(|e| e.get_str("event") == Some(name))
+                    .collect()
+            };
+            let warnings = of("warning");
+            assert_eq!(warnings.len(), usize::from(one && !two), "{evs:?}");
+            for w in warnings {
+                assert!(w.get_str("text").unwrap().starts_with(said), "{w:?}");
+                assert_eq!(
+                    (w.get_str("stage"), w.get_str("source")),
+                    (Some("close"), Some("cmd"))
+                );
+                // Of the last command: an older reader wants it so.
+                assert_eq!(w.get_u64("n"), of("cmd_done").last().unwrap().get_u64("n"));
             }
         }
     }
@@ -7361,7 +7415,9 @@ mod tests {
                     in_cmd = e.get_bool("would") != Some(true) || dry;
                 }
                 // Each the running command's.
-                "progress" | "warning" => assert!(in_cmd, "{n:?}"),
+                "progress" => assert!(in_cmd, "{n:?}"),
+                // (Close's may come from its read-back, after its last one.)
+                "warning" => assert!(in_cmd || e.get_str("stage") == Some("close"), "{n:?}"),
                 "stopping" | "snapshot_failed" | "snapshot_skipped" => {}
                 "cmd_done" => {
                     assert!(in_cmd && !dry, "{n:?}");

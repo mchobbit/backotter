@@ -642,18 +642,33 @@ marker files, not a whole Debian. `EFI/debian/grub.cfg` was written by hand in
   copy. `--accept-empty` let it go on.
 
 Two faults of load were seen, not of this step. Both were fixed on 2027-01-01, tested in unit
-tests and not yet in a guest. The table shows the runs before the fix.
+tests and not yet in a guest. The table shows the runs before the fix. That day
+main without the fix (3e9e7d2d8) was run again in guests, with MX, antiX, Alpine and Ubuntu, to
+see exactly what each fault does. The record is `after-2027/BEFORE.md`, beside the logs below.
 
 - **Exit 1 after a complete restore**, if a container on a partition was closed at the dump:
   "close ran, but the disks don't show it done: not done (not made: ...)". The system starts.
-  62cababf2 does the same. Now load ends with exit 0 and says which container isn't there and
-  why ([layload.md](layload.md), "close"). The same goes for a member of an array that was
-  stopped at the dump, for a physical volume of no volume group, and for an old member that
-  had been removed from a running array: unit tests showed the same fault there.
-- **A volume group whose volumes were all inactive at the dump isn't made.** The plan said
-  that its volumes come back without content; load ran no `vgcfgrestore` and ended with exit 1.
-  Now `assemble` makes the group and its volumes, and the restore ends with exit 0. A group
-  with no volume is made too. A group that LVM can't make or activate is refused before
+  62cababf2 does the same, and so did 3e9e7d2d8, with `--through close` and stage by stage. The
+  same exit 1 came, in those guests, with each of these on a partition:
+  - a member of an array that was stopped at the dump;
+  - a physical volume of no volume group;
+  - an old member that had been removed from a running array;
+  - a volume group with no volumes, but only with `--through close` (next point).
+
+  Now load ends with exit 0 and says which of the first three, or which container, isn't there
+  and why ([layload.md](layload.md), "close").
+- **A volume group whose volumes were all inactive at the dump isn't made by `--through
+  close`.** The plan said that its volumes come back without content; load skipped `assemble` as
+  "nothing to do already", ran no `vgcfgrestore` and ended with exit 1. The same goes for a group
+  with no volumes. It was so only if `assemble` had nothing else to make:
+  - Stage by stage (`--only assemble`), the same bko-holt made the group and its volumes, and
+    every stage ended with exit 0.
+  - If the group was inside an open LUKS container, `--through close` made both, with exit 0.
+    The container was something else to make, so `assemble` ran.
+
+  The cause: `--through` skips a stage that status calls "nothing to do", and status looked only
+  at what the dump showed as open or active. `--only` doesn't ask status. Now status counts
+  such a group too, so both ways make it, and the restore ends with exit 0. A group that LVM can't make or activate is refused before
   anything is written ([layload.md](layload.md), "assemble"), and the dump warns of it. If the
   source is gone, `--leave-out-vg` restores everything but that group; the
   rescue stick's menus offer that too, with the next images.

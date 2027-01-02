@@ -562,8 +562,11 @@ live on.
   - A group has no volume at all.  It is made too, with its UUIDs.  Where it
     is all that `assemble` makes, status looks for it on its PVs: each has
     its UUID, and one of them names the group.
-  Before that, a stage with only such a group to make was skipped as
-  "nothing to do", and `close` then failed.
+  Before that, `--through` skipped a stage with only such a group to make, as
+  status said "nothing to do", and `close` then failed.  `--only assemble`,
+  which doesn't ask status, made the group, and so did `--through` where the
+  stage had something else to make, such as the open LUKS container that the
+  group is in (seen in guests on 2027-01-01, with 3e9e7d2d8).
   Groups that LVM can't make or activate are refused by every run that would
   partition or assemble, so before anything is written (the user,
   2027-01-01).  With `--accept-empty` too, as no answer makes LVM take them.
@@ -1363,7 +1366,10 @@ nothing of them and the plan's note says so (`Built::left_blank`, 2027-01-01):
 a LUKS container that was closed at the dump, a member of an md array that
 wasn't running then, an old member of one that ran without it, and an LVM PV
 of no volume group in the dump.  A member that the array had is still wanted,
-also where the array was degraded.  Close's
+also where the array was degraded: if more of them are missing than its level
+can do without, close fails.  If fewer are, the array still starts, so close
+doesn't name them (`open.rs` `can_miss`; as before): of a RAID1, one member
+is enough.  Close's
 row then reads done and says which isn't there and why ("/dev/vdb2 has no
 LUKS container: ..."), and `close` ends 0 and prints the same, also in its
 log.  Anything else that isn't there is a failure, named alone.

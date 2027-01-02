@@ -882,6 +882,7 @@ impl<'a> Restore<'a> {
             needs_id: &|_| None,
             line_ids: &BTreeSet::new(),
             is_live: &|path, readonly| shared::is_live(&started, path, readonly),
+            in_row: &shared::InRow::new(),
             // (Load finds that out from these figures.)
             is_short: false,
         };

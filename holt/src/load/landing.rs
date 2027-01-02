@@ -1064,7 +1064,9 @@ impl<'a> Builder<'a> {
                 continue;
             };
             let device = f.arr_at(&["devices"]).iter().find_map(Value::as_str);
-            let shared = plan.shared.iter().map(|s| (&s.backup, &s.path));
+            // (What no mount showed isn't in the tree.)
+            let shared = plan.shared.iter().filter(|s| !s.in_row);
+            let shared = shared.map(|s| (&s.backup, &s.path));
             let filled = plan.filled.iter().map(|f| (&f.at, &f.path));
             for (at, subvol) in shared.chain(filled) {
                 let own = self.place_on(device.unwrap_or_default(), subvol);

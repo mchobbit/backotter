@@ -14,6 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const TS: &str = "timeshift-btrfs/snapshots/2026-11-15_10-00-01/@";
 pub(crate) const TOP: &str = "/run/bko-holt/btrfs/b7b7b7b7-0000-4000-8000-000000000003";
 
+/// Where the backup has the top level, if nothing mounted that.
+pub(crate) const ROW: &str = "/.bko-holt/btrfs/b7b7b7b7-0000-4000-8000-000000000003";
+
 /// A subvolume: its ID, its path, what it is a snapshot of (an ID, 0: of
 /// nothing), and whether it is read-only.
 pub(crate) type Sv<'a> = (u64, &'a str, u64, bool);
@@ -93,6 +96,19 @@ fn plan(v: &Value, extra: &[&str]) -> Built {
 
 fn repo_plan(v: &Value) -> Built {
     plan(v, &["--repo", "/r"])
+}
+
+/// V, whose backup has the btrfs's top level in a row (load/toprow.rs), but for
+/// @rootfs, @home and EXCLUDE.
+pub(crate) fn with_row(mut v: Value, exclude: &[&str]) -> Value {
+    let out = [&["@rootfs", "@home"], exclude].concat();
+    let out: Vec<String> = out.iter().map(|p| format!(r#""/{p}""#)).collect();
+    let row = format!(
+        r#"{{"path": "{ROW}", "from": null, "fstype": "btrfs", "exclude": [{}]}}"#,
+        out.join(", ")
+    );
+    arr(&mut v, &["storage", "backup_sources"]).push(parse(&row).unwrap());
+    v
 }
 
 /// The steps that make the snapshots, and the restore's others: that stage's, then the
@@ -281,7 +297,7 @@ pub(crate) fn short_chain() -> Value {
     short(chain())
 }
 
-fn short(mut v: Value) -> Value {
+pub(crate) fn short(mut v: Value) -> Value {
     let at = ["storage", "disks", "0", "partitions", "2", "content"];
     let c = v.at_mut(&at).unwrap();
     // (Its partition has 14.2 GB, and a tenth stays free.)
@@ -1419,7 +1435,9 @@ case " $* " in
   for d do :; done
   ! grep -qx "$(/usr/bin/stat -c %i "$d")" "$B/ro" || { echo "chmod $d: Read-only file system" >&2; exit 1; }
   [ ! -e "$B/sticky" ] || [ -z "$(find "$d" -perm -1000)" ] || { echo "error: Permission denied" >&2; exit 1; }
-  mkdir -p "$d"; for src do [ "$src" = "$d" ] || last=$src; done; echo "$last" >"$d/from"
+  for src do [ "$src" = "$d" ] || last=$src; done
+  [ ! -f "$d" ] || { echo "$last" >"$d"; exit 0; }
+  mkdir -p "$d"; echo "$last" >"$d/from"
   [ ! -e "$B/makes-sticky" ] || { mkdir -p "$d/tmp"; chmod 1777 "$d/tmp"; } ;; esac"#,
     ),
     ("bko-holt", "exit 0"),

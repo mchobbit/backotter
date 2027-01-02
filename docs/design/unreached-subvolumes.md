@@ -183,16 +183,20 @@ Instead:
 3. `beside`, which 1b has already, gives them their names: for Snapper once its snapshot is in its place, for Timeshift **once every subvolume of that date that the backup has is in its place** (R6).
 4. If the backup hasn't got such a file, the snapshot is placed without it, as on the source.
 5. For a snapshot in the rest, `fetch` and `beside` come after the rest is whole.
+6. **Also for a reached Timeshift snapshot** (added with slice 3): if one part failed, Timeshift may delete the renamed `info.json` with its next run, and a later try would then make a snapshot that Timeshift deletes. Where the file is there, `fetch` does nothing and doesn't start the archiver.
+7. **For a snapshot that is live** (the system starts from it) `fetch` comes after `place`, in the restore stage. If it fails, the restore goes on, and ends with 7: the system starts without that file. If another part of its date is late, the file comes with that one.
 
 **A date that Timeshift would delete after a power cut.** 1b takes "whole, but gone" for deleted by the user: not made again, not missing (`is_deleted`). Here Timeshift could have done it, as `info.json` wasn't there yet. So **a Timeshift snapshot is read-only from the moment it is in its place until `beside` has given its date the `info.json`**. Then it gets the source's flag (Timeshift's own are writable). Timeshift can't delete it before that [S0], so what is gone was deleted by the user, and `is_deleted` stays right.
 - This takes the place of a new word in the list (`shown`), which this plan had before step 0. It also keeps the snapshot, where the word only made load notice that it was gone.
 - The flag goes on at once after the rename, as 1b does it. Before the rename it can't: Linux doesn't move a read-only subvolume to another folder [S0]. Only a power cut in that instant leaves a writable one.
 - Go on, after a cut between `beside` and the flag, sets the source's flag: LIVE 3.2 sets missing ones only, so here it also takes one off.
+- A new restore takes the flag off a reached one first, also where the source had it writable: the main restore sets its folder's owner and times, which a read-only subvolume refuses.
 - Where the backup has no `info.json` for it, the snapshot gets the source's flag at once.
 - For one in the rest `format` made the subvolume, and it is writable while it is filled. If Timeshift deletes it after a cut, it is named as missing.
 - It is a default that no one asked the user about; section 5 shows it.
 
 What follows:
+- A part that the backup hasn't got doesn't keep the date from being listed. Load notes it in RUN_DIR (`btrfs.absent`); after a restart the stage finds out again.
 - A date of which one part failed isn't listed. Its good part stays, read-only, until Try again has made the other. Until then each run of Timeshift's job says that it can't remove it. The end text says both.
 - Nobara's `owner.json` comes with the rest. It is there even if a snapshot of its job fails. Load names the job's boot entry then (`dead_entries_note`).
 
@@ -264,6 +268,7 @@ Each decision gets its marker in the slice that builds it:
 | `rest-never-deleted` | 4a | the user (Choice 3) |
 | `snapshot-not-in-backup` | 6 | the user (Choice 1) |
 | `timeshift-date-listed-last` | 3 | Default, not asked; the user sees it in section 5 |
+| `timeshift-read-only-until-listed` | 3 | Default, not asked; the user sees it in section 5 |
 | `row-missing-in-backup` (exit status 7) | 4a | Default, not asked; the user sees it in section 5 |
 
 **Slice 1** [M, but the first two]. Today a green HoltTest1 would prove little here: the judge excuses Timeshift's missing snapshots, and nothing compares the top level.
@@ -381,9 +386,9 @@ Not on guests: layouts without a row. Their golden plans must be the same to the
 
 **Found on the way, in today's code, and not fixed by this plan:**
 - *The main restore after a power cut* trusts size and time as well, so a second try can leave a damaged file (R3). `--verify-existing` would cure it, at the cost of reading everything that is there.
-- *Timeshift with the top level mounted*: `info.json` comes with the main restore, before boot. After a power cut before the snapshots, Timeshift lists dates whose `@` isn't there. To restore one in its window would move the running `@` away [T]. `fetch` could be used there too.
+- *Timeshift with the top level mounted*: `info.json` comes with the main restore, before boot. After a power cut before the snapshots, Timeshift lists dates whose `@` isn't there. To restore one in its window would move the running `@` away [T]. `fetch` could be used there too. (Slice 3 uses it only once a part has failed.)
 
-(`tidy`, snapshots.rs:1121, keeps `info.json` if only a date's `@home` came back. Slice 3 fixes that.)
+(`tidy`, snapshots.rs:1121, kept `info.json` if only a date's `@home` came back. Slice 3 fixed that.)
 
 ## 9. Not verified
 

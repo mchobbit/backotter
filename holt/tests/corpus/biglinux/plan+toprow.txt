@@ -5,7 +5,8 @@
 #   vda (24 GiB) -> /dev/sdq
 #
 # Notes:
-#   - btrfs bc000000-0000-4000-8000-000000000004: the backup also has, at /.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004, what no mount showed when it was made: the files of the top level itself, and the subvolumes timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ (not made), timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ (not made), timeshift-btrfs/snapshots/2026-11-14_06-22-40/@ (not made). This bko-holt doesn't restore them yet: they stay in the backup
+#   - btrfs bc000000-0000-4000-8000-000000000004: the backup also has, at /.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004, what no mount showed when it was made: the files of the top level itself. This bko-holt doesn't restore them yet: they stay in the backup
+#   - no --password-file: unless a variable gives it the repository's password, the archiver asks for it again after the boot stage, for the btrfs snapshots that are made then
 
 # ---- partition ----
 # vda -> /dev/sdq: clear the old table and signatures
@@ -77,6 +78,13 @@ mkdir -p -m 700 /run/bko-holt
 cat > /run/bko-holt/archiver-profile.toml <<'EOF'
 
 EOF
+# the archiver's restore --exact, for the btrfs snapshots and aliases
+sh -c 'rustic-bko restore --help > /run/bko-holt/restore.help 2>&1; grep -q -- '\''--exact'\'' /run/bko-holt/restore.help || { echo "rustic-bko has no restore --exact, which this layout'\''s btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer" >&2; exit 1; }'
+mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+mount -t btrfs -o subvolid=5,noatime /dev/sdq2 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+# btrfs bc000000-0000-4000-8000-000000000004: a list of the snapshots that are made after boot, with what is in their places now
+bko-holt btrfs-snapshot list-begin /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 latest timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ timeshift-btrfs/snapshots/2026-11-14_06-22-40/@
+umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 # snapshot latest of /srv/bko-repo, with BackOtter's restore flags
 RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' latest /mnt/bko-target
 # the atimes the restore set, for boot to put back after its reads
@@ -84,6 +92,11 @@ bash -c 'set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/
 
 # ---- boot ----
 # refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)
+mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+mount -t btrfs -o subvolid=5,noatime /dev/sdq2 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+# the list there: the system isn't complete until this stage has ended
+bko-holt btrfs-snapshot list-boot /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 # the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
 rm -rf /run/bko-holt/keys
 # the restored atimes (the restore stage lists them), to put back after this stage's reads
@@ -104,7 +117,9 @@ chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/ef
 cp /mnt/bko-target/boot/efi/EFI/BigLinux/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI
 # os-prober off: it would list the rescue system's disks
 sh -c '[ ! -e /mnt/bko-target/usr/bin/os-prober ] || mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober'
-chroot /mnt/bko-target env LANG=C grub-mkconfig -o /boot/grub/grub.cfg
+mkdir -p /run/bko-holt/grub-btrfs
+# grub-btrfs writes its menu of the snapshots that are there now elsewhere: the backup's own has those too that are made after this stage
+chroot /mnt/bko-target env LANG=C GRUB_BTRFS_GBTRFS_DIRNAME=/run/bko-holt/grub-btrfs grub-mkconfig -o /boot/grub/grub.cfg
 sh -c '! grep -q '\'' /mnt/bko-target/usr/bin/os-prober '\'' /proc/self/mountinfo || umount /mnt/bko-target/usr/bin/os-prober'
 # /boot uncompressed, as BigLinux's installer leaves it (its btrfs-fix)
 btrfs filesystem defragment --nocomp -r /mnt/bko-target/boot
@@ -129,7 +144,67 @@ bko-holt grub-meta back /mnt/bko-target /boot/grub
 # the atimes this stage's reads changed, put back
 bash -c 'set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/dev/null); { if [ ! -f /run/bko-holt/atimes.before.dev.gz ]; then :; elif { [ -n "$tdev" ] && [ "$(find /mnt/bko-target/dev -maxdepth 0 -printf %D 2>/dev/null)" = "$tdev" ]; }; then gzip -dc /run/bko-holt/atimes.before.dev.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target/dev -xdev -printf '\''%D\t%A@\t%p\0'\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\'''\'' r; do if [ "${r%%$'\''\t'\''*}" = "$tdev" ]; then printf '\''%s\0'\'' "${r#*$'\''\t'\''}"; fi; done ) | LC_ALL=C sort -z); else printf '\''%s\n'\'' '\''atimes: /mnt/bko-target/dev: its atimes not put back: it is not on the restored file system now'\'' >&2; fi && if [ ! -f /run/bko-holt/atimes.before.run.gz ]; then :; elif { [ -n "$tdev" ] && [ "$(find /mnt/bko-target/run -maxdepth 0 -printf %D 2>/dev/null)" = "$tdev" ]; }; then gzip -dc /run/bko-holt/atimes.before.run.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target/run -xdev -printf '\''%D\t%A@\t%p\0'\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\'''\'' r; do if [ "${r%%$'\''\t'\''*}" = "$tdev" ]; then printf '\''%s\0'\'' "${r#*$'\''\t'\''}"; fi; done ) | LC_ALL=C sort -z); else printf '\''%s\n'\'' '\''atimes: /mnt/bko-target/run: its atimes not put back: it is not on the restored file system now'\'' >&2; fi && gzip -dc /run/bko-holt/atimes.before.gz | LC_ALL=C comm -z -23 - <(find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z); } | bko-holt atimes-back'
 
+# ---- snapshots ----
+mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+# btrfs bc000000-0000-4000-8000-000000000004: its shared snapshots (noatime: reading them changes nothing)
+mount -t btrfs -o subvolid=5,noatime /dev/sdq2 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+# the system can start: the lists say so, also after a restart; only the snapshots are still to be made
+bko-holt btrfs-snapshot list-booted /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+mkdir -p -m 700 /run/bko-holt
+# an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply
+cat > /run/bko-holt/archiver-profile.toml <<'EOF'
+
+EOF
+# the archiver's restore --exact, for the btrfs snapshots and aliases
+sh -c 'rustic-bko restore --help > /run/bko-holt/restore.help 2>&1; grep -q -- '\''--exact'\'' /run/bko-holt/restore.help || { echo "rustic-bko has no restore --exact, which this layout'\''s btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer" >&2; exit 1; }'
+touch -r /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 /run/bko-holt/times.bc000000-0000-4000-8000-000000000004
+# timeshift-btrfs/snapshots/2026-11-14_04-34-40/@: a snapshot of @ (ID 259, as on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one, and once all are made: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ 259 --late --new-id 259 --beside info.json
+bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ 259 --late --new-id 259 --base @
+# timeshift-btrfs/snapshots/2026-11-14_04-34-40/@: made exact from the backup's /.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/timeshift-btrfs/snapshots/2026-11-14_04-34-40/@, cloning the files that @ has, then read back, unless the archiver compares them itself
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ 259 --late --keep-free 2545313382 --from latest:/.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ --clone-at / --clone-from @ --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# timeshift-btrfs/snapshots/2026-11-14_04-34-40/@: the files beside it, under other names until it is there
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fetch /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ 259 --late --from latest:/.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/timeshift-btrfs/snapshots/2026-11-14_04-34-40 --beside info.json --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# timeshift-btrfs/snapshots/2026-11-14_04-34-40/@: whole, so in its place
+bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ 259 --late
+# Timeshift's 2026-11-14_04-34-40: once all of it is there, Timeshift lists it, and may delete it
+bko-holt btrfs-snapshot beside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ 259 --late --rw 259:timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ --beside info.json
+# timeshift-btrfs/snapshots/2026-11-14_06-22-37/@: a snapshot of timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ (ID 260, as on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one, and once all are made: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ 260 --late --new-id 260 --beside info.json
+bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ 260 --late --new-id 260 --base timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ --base @
+# timeshift-btrfs/snapshots/2026-11-14_06-22-37/@: made exact from the backup's /.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/timeshift-btrfs/snapshots/2026-11-14_06-22-37/@, cloning the files that @ has, then read back, unless the archiver compares them itself
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ 260 --late --keep-free 2545313382 --from latest:/.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ --clone-at / --clone-from @ --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# timeshift-btrfs/snapshots/2026-11-14_06-22-37/@: the files beside it, under other names until it is there
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fetch /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ 260 --late --from latest:/.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/timeshift-btrfs/snapshots/2026-11-14_06-22-37 --beside info.json --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# timeshift-btrfs/snapshots/2026-11-14_06-22-37/@: whole, so in its place
+bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ 260 --late
+# Timeshift's 2026-11-14_06-22-37: once all of it is there, Timeshift lists it, and may delete it
+bko-holt btrfs-snapshot beside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ 260 --late --rw 260:timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ --beside info.json
+# timeshift-btrfs/snapshots/2026-11-14_06-22-40/@: a snapshot of timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ (ID 261, as on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one, and once all are made: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_06-22-40/@ 261 --late --new-id 261 --beside info.json
+bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_06-22-40/@ 261 --late --new-id 261 --base timeshift-btrfs/snapshots/2026-11-14_06-22-37/@ --base timeshift-btrfs/snapshots/2026-11-14_04-34-40/@ --base @
+# timeshift-btrfs/snapshots/2026-11-14_06-22-40/@: made exact from the backup's /.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/timeshift-btrfs/snapshots/2026-11-14_06-22-40/@, cloning the files that @ has, then read back, unless the archiver compares them itself
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_06-22-40/@ 261 --late --keep-free 2545313382 --from latest:/.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/timeshift-btrfs/snapshots/2026-11-14_06-22-40/@ --clone-at / --clone-from @ --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# timeshift-btrfs/snapshots/2026-11-14_06-22-40/@: the files beside it, under other names until it is there
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fetch /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_06-22-40/@ 261 --late --from latest:/.bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/timeshift-btrfs/snapshots/2026-11-14_06-22-40 --beside info.json --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# timeshift-btrfs/snapshots/2026-11-14_06-22-40/@: whole, so in its place
+bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_06-22-40/@ 261 --late
+# Timeshift's 2026-11-14_06-22-40: once all of it is there, Timeshift lists it, and may delete it
+bko-holt btrfs-snapshot beside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 timeshift-btrfs/snapshots/2026-11-14_06-22-40/@ 261 --late --rw 261:timeshift-btrfs/snapshots/2026-11-14_06-22-40/@ --beside info.json
+touch -r /run/bko-holt/times.bc000000-0000-4000-8000-000000000004 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
+
 # ---- close ----
+# every snapshot is made, so the list of them goes (not run while one is missing)
+sh -c 'dev=$1; top=$2; ro=$3; shift 4
+[ -e "$dev" ] || exit 0
+mkdir -p "$top" && mount -t btrfs -o subvolid=5,noatime "$dev" "$top" || exit
+s=0
+[ -z "$ro" ] || btrfs property set -ts "$top" ro false || s=1
+"$@" || s=1
+[ -z "$ro" ] || btrfs property set -ts "$top" ro true || s=1
+umount "$top" || exit
+exit $s' sh /dev/sdq2 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 '' --run bko-holt btrfs-snapshot list-end /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 # the restored tree (umount-tree when nothing is mounted at /mnt/bko-target itself: close run again, or after a stop before the mount stage)
 sh -c 'if mountpoint -q /mnt/bko-target; then umount --recursive /mnt/bko-target; else bko-holt umount-tree /mnt/bko-target; fi'
 # other mount namespaces' copies of the target's mounts

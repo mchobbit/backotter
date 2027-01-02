@@ -9,6 +9,9 @@
 //!     `--unfinished` says where the source has a name like that;
 //!   - `nest REST`: the subvolume nested in it at REST, never where a symlink leads;
 //!   - `fill ... --run ARCHIVER...`: its contents exact, from the backup;
+//!   - `fetch ... --run ARCHIVER...`: the files beside it, where only the backup's row has
+//!     it (load/toprow.rs), so that the main restore left them out.  They are `HIDDEN`
+//!     until `beside`;
 //!   - `place`: whole now, so in its place;
 //!   - `aside`: it failed, or the backup hasn't got it.  What is left of it goes,
 //!     or can't be taken for the snapshot, and `Left` says what is there now.  Only
@@ -33,7 +36,9 @@
 //!   - `if-whole ... --run COMMAND...`: runs that, where the snapshot is whole and in
 //!     its place: its read-only flag, its quota;
 //!   - `beside`: once it is in its place, the files beside it that `aside` renamed
-//!     (`HIDDEN`) get their names back;
+//!     (`HIDDEN`) get their names back; those beside a Timeshift snapshot only once all
+//!     its parts are there, which `--part ID:PATH` and `--rw ID:PATH` name (the second,
+//!     if the source had it writable);
 //!   - `list-begin TOP BACKUP PATH...`, as restore starts: a new list, by which it may
 //!     fill or replace what is at the PATHs, the late snapshots' places;
 //!   - `list-boot TOP...`, as boot starts: the live system isn't complete now;
@@ -50,7 +55,7 @@
 use super::RUN_DIR;
 use super::late::{DROP, EXIT_LOW, EXIT_NOT_THERE, NOT_THERE, STATE, no_space};
 use super::settle::Flush;
-use super::shared::beside;
+use super::shared::{beside, timeshift_name};
 use super::snapid;
 use super::state::{self, State};
 use super::status::boot_marker;
@@ -71,6 +76,8 @@ pub const VERB: &str = "btrfs-snapshot";
 /// these targets made exact, and of those it began in their places.
 pub const WHOLE: &str = "btrfs.whole";
 const BEGUN: &str = "btrfs.begun";
+/// The late snapshots that the backup turned out not to have, by their places.
+const ABSENT: &str = "btrfs.absent";
 /// In the text of what only the user can put right: to make the snapshot again doesn't
 /// help.
 pub const BEFORE_RESTART: &str = "BEFORE you restart";
@@ -84,7 +91,7 @@ const ENDED: &str = "btrfs.ended";
 /// (`free_prefix`).
 pub const UNFINISHED: &str = ".bko-holt-unfinished-";
 
-/// What the files beside a late snapshot that failed have before their names.
+/// What the files beside a late snapshot that isn't there have before their names.
 pub const HIDDEN: &str = ".bko-holt-";
 
 /// The name in the btrfs's top level of a snapshot that isn't whole, by its ID on
@@ -119,6 +126,9 @@ pub struct Left {
     pub is_hidden: bool,
     /// They stayed, as they tell of another one too.
     pub is_listed: bool,
+    /// The other parts of its Timeshift snapshot, which are there, and read-only until
+    /// this one is too.
+    pub held: Vec<String>,
     /// What couldn't be done.
     pub wrong: Vec<String>,
 }
@@ -133,6 +143,7 @@ impl Left {
             .set("gone", self.gone.clone())
             .set("is_hidden", self.is_hidden)
             .set("is_listed", self.is_listed)
+            .set("held", self.held.clone())
             .set("wrong", self.wrong.clone())
             .build()
     }
@@ -153,6 +164,7 @@ impl Left {
             gone: list("gone"),
             is_hidden: is("is_hidden"),
             is_listed: is("is_listed"),
+            held: list("held"),
             wrong: list("wrong"),
         })
     }
@@ -373,6 +385,14 @@ impl<'a> Times<'a> {
         set.map_err(of(self.0))
     }
 }
+
+/// Whether something is at P, a symlink too.
+fn is_there(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok()
+}
+
+/// A part of a Timeshift snapshot, and whether the source had it writable.
+type Part<'a> = (Snap<'a>, bool);
 
 /// A snapshot, and where it is.
 struct Snap<'a> {
@@ -867,8 +887,8 @@ impl Snap<'_> {
                     self.clear(&d)?;
                     restore(None)?
                 } else if ![0, low].contains(&code)
-                    && self.has(f, f.from)
-                    && !self.has(f, &format!("{id}:{at}"))
+                    && self.has(&f.archiver, f.from)
+                    && !self.has(&f.archiver, &format!("{id}:{at}"))
                 {
                     self.host.say(&format!(
                         "{}: restored without cloning: the backup hasn't got {at}",
@@ -892,10 +912,64 @@ impl Snap<'_> {
                 self.path,
                 human(f.keep_free.unwrap_or_default())
             ));
-        } else if !self.has(f, f.from) {
+        } else if !self.has(&f.archiver, f.from) {
+            self.list_absent()?;
             return Ok(u8::try_from(EXIT_NOT_THERE).unwrap_or(1));
         }
         Ok(code)
+    }
+
+    /// Its line in `ABSENT`.
+    fn as_absent(&self) -> String {
+        Value::from(text_of(&self.place())).compact()
+    }
+
+    fn list_absent(&self) -> Done {
+        use io::Write;
+        let file = self.host.run_dir().join(ABSENT);
+        let add = fs::OpenOptions::new().create(true).append(true).open(&file);
+        add.and_then(|mut f| writeln!(f, "{}", self.as_absent()))
+            .map_err(of(&file))
+    }
+
+    fn is_absent(&self) -> bool {
+        let all = fs::read_to_string(self.host.run_dir().join(ABSENT)).unwrap_or_default();
+        all.lines().any(|l| l == self.as_absent())
+    }
+
+    /// The files NAMES beside it, which the backup has in FROM.
+    fn fetch(&self, from: &str, names: &[&str], archiver: &[&str]) -> Done<u8> {
+        let place = self.place();
+        let above = place.parent().unwrap_or(&self.top);
+        fs::create_dir_all(above).map_err(of(above))?;
+        let times = Times::of(above);
+        for name in names {
+            let hidden = above.join(format!("{HIDDEN}{name}"));
+            if is_there(&above.join(name)) {
+                continue;
+            }
+            // (One that is there may be cut short.)
+            if is_there(&hidden) {
+                fs::remove_file(&hidden).map_err(of(&hidden))?;
+            }
+            let from = format!("{from}/{name}");
+            if !self.has(archiver, &from) {
+                continue;
+            }
+            // (Where nothing is, the archiver takes the name for a directory's.)
+            fs::File::create(&hidden).map_err(of(&hidden))?;
+            let to = [&from, text_of(&hidden)];
+            let restore = [archiver, &["restore", "--numeric-id"], &to].concat();
+            let code = self.host.run(&restore)?;
+            if code != 0 {
+                fs::remove_file(&hidden).map_err(of(&hidden))?;
+                times.put_back()?;
+                return Ok(code);
+            }
+        }
+        times.put_back()?;
+        self.host.sync(&self.top).map_err(of(&self.top))?;
+        Ok(0)
     }
 
     /// Whether the archiver compares what a source file holds with the backup's
@@ -911,8 +985,8 @@ impl Snap<'_> {
     }
 
     /// Whether the backup has AT; in doubt it has.
-    fn has(&self, f: &Fill<'_>, at: &str) -> bool {
-        let argv = [&f.archiver[..], &["ls", at]].concat();
+    fn has(&self, archiver: &[&str], at: &str) -> bool {
+        let argv = [archiver, &["ls", at]].concat();
         let Ok((false, said)) = self.host.ask(&argv) else {
             return true;
         };
@@ -957,6 +1031,19 @@ impl Snap<'_> {
                 return Err(format!("{} isn't whole", self.path));
             }
             self.rename(&temp, &place)?;
+        }
+        // DECISION(timeshift-read-only-until-listed): a part of a Timeshift snapshot is read-only
+        // from its place in the btrfs on until the snapshot is listed (`show_date`), as Timeshift
+        // deletes one without its info.json, and can't delete a read-only one. Alternative: note
+        // in the list which were shown, and make the others again. Default, not asked.
+        let is_part = self.is_late && timeshift_name(self.path).is_some();
+        let has_record = || {
+            let names = beside(self.path).split_whitespace();
+            let mut names = names.flat_map(|n| [n.to_string(), format!("{HIDDEN}{n}")]);
+            names.any(|n| is_there(&place.with_file_name(n)))
+        };
+        if is_part && has_record() && self.is_whole(&place)? {
+            self.read_only(&place, true)?;
         }
         Ok(0)
     }
@@ -1119,6 +1206,24 @@ impl Snap<'_> {
     /// that it finds, and deletes all there is of a snapshot without that file
     /// when it next makes one: `SnapshotRepo.remove_invalid`.)
     fn tidy(&self, a: &Aside<'_>, above: &Path, left: &mut Left) {
+        let is_absent = self.host.state().as_deref() == Some(NOT_THERE);
+        if self.is_late && timeshift_name(self.path).is_some() {
+            if !is_absent {
+                self.hide(a, above, left);
+                self.hold(&a.others, left);
+            } else if left.is_old {
+                // (An earlier restore's: it goes by the record.)
+            } else if a.others.iter().all(|(p, _)| p.is_absent()) {
+                self.delete_beside(a, above, left);
+            } else {
+                // (Or else `hide` does it, for the one that failed.)
+                let is_settled = |(p, _): &Part<'_>| p.is_settled().unwrap_or(false);
+                let mut names = a.beside.iter();
+                left.is_listed = a.others.iter().all(is_settled)
+                    && names.any(|name| is_there(&above.join(name)));
+            }
+            return;
+        }
         if left.is_old || left.is_whole {
             return;
         }
@@ -1128,19 +1233,49 @@ impl Snap<'_> {
             return;
         }
         // (What the backup hasn't got is never made, so its files go for good.)
-        if self.is_late && self.host.state().as_deref() != Some(NOT_THERE) {
-            left.is_hidden = true;
-            for name in &a.beside {
-                let hidden = above.join(format!("{HIDDEN}{name}"));
-                if let Err(e) = self.rename_new(&above.join(name), &hidden) {
-                    left.wrong
-                        .push(format!("{name} beside it couldn't be renamed ({e})"));
-                } else if hidden.exists() {
-                    left.gone.push((*name).to_string());
-                }
+        if self.is_late && !is_absent {
+            self.hide(a, above, left);
+        } else {
+            self.delete_beside(a, above, left);
+        }
+    }
+
+    /// The files beside it, in ABOVE, are `HIDDEN`.
+    fn hide(&self, a: &Aside<'_>, above: &Path, left: &mut Left) {
+        left.is_hidden = true;
+        for name in &a.beside {
+            let hidden = above.join(format!("{HIDDEN}{name}"));
+            if let Err(e) = self.rename_new(&above.join(name), &hidden) {
+                left.wrong
+                    .push(format!("{name} beside it couldn't be renamed ({e})"));
+            } else if hidden.exists() {
+                left.gone.push((*name).to_string());
             }
+        }
+    }
+
+    /// What is there of its Timeshift snapshot is read-only, with no record beside it now:
+    /// its OTHERS, and what an earlier restore left in its own place.
+    fn hold(&self, others: &[Part<'_>], left: &mut Left) {
+        if left.gone.is_empty() {
             return;
         }
+        let own = left.is_old.then_some(self);
+        let whole = others.iter().map(|(p, _)| p);
+        let whole = whole.filter(|p| p.is_whole(&p.place()).unwrap_or(false));
+        for p in own.into_iter().chain(whole) {
+            if let Err(e) = p.read_only(&p.place(), true) {
+                left.wrong.push(format!(
+                    "{} couldn't be made read-only ({e}), so Timeshift may delete it",
+                    p.path
+                ));
+            } else if p.path != self.path {
+                left.held.push(p.path.to_string());
+            }
+        }
+    }
+
+    fn delete_beside(&self, a: &Aside<'_>, above: &Path, left: &mut Left) {
         for name in &a.beside {
             // (An earlier try may have renamed it.)
             let hidden = self.is_late.then(|| format!("{HIDDEN}{name}"));
@@ -1158,7 +1293,6 @@ impl Snap<'_> {
 
     /// FROM as TO, if it is there, and nothing is at TO.
     fn rename_new(&self, from: &Path, to: &Path) -> Done {
-        let is_there = |p: &Path| fs::symlink_metadata(p).is_ok();
         if !is_there(from) {
             return Ok(());
         }
@@ -1168,12 +1302,48 @@ impl Snap<'_> {
         self.host.rename(from, to).map_err(of(from))
     }
 
-    /// The files BESIDE it, which `tidy` renamed, get their names back.
+    /// The files BESIDE it, which `tidy` renamed or `fetch` made, get their names.
     fn show(&self, beside: &[&str]) -> Done {
-        let place = self.place();
-        if !self.is_whole(&place)? {
+        if !self.is_whole(&self.place())? {
             return Err(format!("{} isn't whole", self.path));
         }
+        self.show_beside(beside)
+    }
+
+    /// Nothing more comes of it in this run, or it is there.
+    fn is_settled(&self) -> Done<bool> {
+        Ok(self.is_whole(&self.place())? || self.is_deleted()? || self.is_absent())
+    }
+
+    /// The same for a Timeshift snapshot, once all its PARTS that the backup has are in
+    /// their places (but what was deleted since): then those are writable again that the
+    /// source had so.  Until then nothing is done: what it lacks is named elsewhere.
+    fn show_date(&self, beside: &[&str], parts: &[Part<'_>]) -> Done {
+        // DECISION(timeshift-date-listed-last): a Timeshift snapshot gets its info.json, by which
+        // Timeshift lists it, once all its subvolumes that the backup has are whole and in their
+        // places. Alternative: with the first of them, but to restore one without its @ or @home
+        // moves the system's away. Default, not asked.
+        for (p, _) in parts {
+            if !p.is_settled()? {
+                return Ok(());
+            }
+        }
+        let mut whole = Vec::new();
+        for (p, is_rw) in parts {
+            if p.is_whole(&p.place())? {
+                whole.push((p, *is_rw));
+            }
+        }
+        if whole.is_empty() {
+            return Ok(());
+        }
+        self.show_beside(beside)?;
+        let mut writable = whole.iter().filter(|(_, is_rw)| *is_rw);
+        writable.try_for_each(|(p, _)| p.read_only(&p.place(), false))
+    }
+
+    fn show_beside(&self, beside: &[&str]) -> Done {
+        let place = self.place();
         let above = place.parent().unwrap_or(&self.top);
         let times = Times::of(above);
         let done = beside.iter().try_for_each(|name| {
@@ -1257,6 +1427,8 @@ struct Aside<'a> {
     beside: Vec<&'a str>,
     siblings: Vec<&'a str>,
     later: Vec<&'a str>,
+    /// For a late part of a Timeshift snapshot, in place of those: its other late parts.
+    others: Vec<Part<'a>>,
 }
 
 /// What to do where something can't go by the ID ID of the subvolume PATH: at once, if
@@ -1279,7 +1451,7 @@ fn flags<'a>(args: &'a [String]) -> Done<Vec<(&'a str, &'a str)>> {
         let value = match f {
             "--in-place" | "--read-back" | "--by-id" | "--stays" | "--ro" | "--late" => "",
             "--new-id" | "--unfinished" | "--base" | "--from" | "--clone-at" | "--clone-from"
-            | "--beside" | "--sibling" | "--later" | "--fstab" | "--keep-free" => {
+            | "--beside" | "--sibling" | "--later" | "--part" | "--rw" | "--fstab" | "--keep-free" => {
                 rest.next().ok_or_else(|| format!("{f} needs a value"))?
             }
             _ => return Err(format!("unknown option {f}")),
@@ -1335,6 +1507,7 @@ fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String]) -> Done {
         backup: backup.into(),
         ..State::default()
     };
+    let _ = fs::remove_file(host.run_dir().join(ABSENT));
     for path in paths {
         let s = Snap {
             host,
@@ -1344,7 +1517,7 @@ fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String]) -> Done {
             is_late: true,
         };
         let place = s.place();
-        // (The main restore brings them back.)
+        // (The main restore brings them back, or `fetch`.)
         for name in beside(path).split_whitespace() {
             let _ = fs::remove_file(place.with_file_name(format!("{HIDDEN}{name}")));
         }
@@ -1536,6 +1709,20 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
             return Ok(0);
         }
     }
+    let mut parts: Vec<Part<'_>> = Vec::new();
+    for (flag, part) in flags.iter().filter(|(f, _)| ["--part", "--rw"].contains(f)) {
+        let (id, path) = part
+            .split_once(':')
+            .ok_or_else(|| format!("{flag} needs ID:PATH"))?;
+        let part = Snap {
+            is_late: true,
+            ..snap(path, unfinished(prefix, number(id)?))
+        };
+        parts.push((part, *flag == "--rw"));
+    }
+    if verb == "beside" && !parts.is_empty() {
+        return s.show_date(&all("--beside"), &parts).map(|()| 0);
+    }
     if s.is_late && verb != "aside" && !s.is_to_do(verb, is("--in-place"))? {
         return Ok(0);
     }
@@ -1551,6 +1738,11 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
             keep_free: one("--keep-free").map(number).transpose()?,
             archiver: archiver.iter().map(String::as_str).collect(),
         }),
+        "fetch" => {
+            let from = one("--from").ok_or("fetch: no --from")?;
+            let archiver: Vec<&str> = archiver.iter().map(String::as_str).collect();
+            s.fetch(from, &all("--beside"), &archiver)
+        }
         "place" => s.put_in_place(),
         "if-whole" if !s.is_whole(&s.place())? => Ok(0),
         "if-whole" => host.run(&archiver.iter().map(String::as_str).collect::<Vec<_>>()),
@@ -1565,6 +1757,7 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
                 beside: all("--beside"),
                 siblings: all("--sibling"),
                 later: all("--later"),
+                others: parts,
             })?;
             left.wrong
                 .iter()

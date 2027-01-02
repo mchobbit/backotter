@@ -195,7 +195,7 @@ back. Now they are renamed to `.bko-holt-<name>` in the same directory; but thos
 That keeps their metadata exact and needs no more archiver runs.
 
 Limit: if the power fails before a late snapshot is made, Snapper's `info.xml` is there without its snapshot. Snapper doesn't list it while it is missing (seen on Tumbleweed, test 1). It lists it once it is there, and doesn't use its number again, as the directory stays: a new snapshot gets the next free number (both tried with Tumbleweed's Snapper 0.13.1 on a copy of test 1's disk, with snapshots made by btrfs in the place of Go on's). If its cleanup deletes that directory, Go on makes the snapshot without its `info.xml`.
-Timeshift is a case for the design's stage 3, which brings its snapshots: it deletes all there is of a snapshot without `info.json` (comment above `tidy`), so a renamed one could be lost there.
+Timeshift is a case for the design's stage 3, which brings its snapshots: it deletes all there is of a snapshot without `info.json` (comment above `tidy`), so a renamed one could be lost there. (Since 2027-01-02 `fetch` restores it again, and the snapshot is read-only until it is there: unreached-subvolumes.md, 3.6.)
 
 ### 3.8 bko-rescue
 

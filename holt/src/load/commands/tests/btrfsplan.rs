@@ -7,7 +7,7 @@ use super::{
 use crate::json::Value;
 use crate::load::Stage;
 use crate::load::commands::Built;
-use crate::load::commands::btrfsplan::{NotMade, nobara_updater_snapshot, timeshift_snapshot};
+use crate::load::commands::btrfsplan::NotMade;
 use crate::load::shared::Mount;
 
 const FROM_REPO: [&str; 4] = ["--repo", "/srv/repo", "--password-file", "/run/pw"];
@@ -19,6 +19,12 @@ fn mounts(on: &[(&str, &str)]) -> Vec<Mount> {
         subvol: (*subvol).into(),
     };
     on.iter().map(mount).collect()
+}
+
+/// The name of the Timeshift snapshot that PATH is a part of, if the backup lacks it.
+fn timeshift_snapshot<'a>(path: &'a str, mounts: &[Mount]) -> Option<&'a str> {
+    let (kind, name) = NotMade::of(path, mounts, &[])?;
+    (kind == NotMade::Timeshift).then_some(name)
 }
 
 fn format_text(b: &Built) -> String {
@@ -110,7 +116,7 @@ fn timeshift_snapshots_are_told_apart() {
         ("@/timeshift-btrfs/snapshots/X/@", None),
         ("@snapshots/1/snapshot", None),
     ] {
-        assert_eq!(timeshift_snapshot(path, &ms, &[]), name, "{path}");
+        assert_eq!(timeshift_snapshot(path, &ms), name, "{path}");
     }
 }
 
@@ -120,7 +126,7 @@ fn a_timeshift_snapshot_that_a_mount_shows_isnt_one() {
     let path = "timeshift-btrfs/snapshots/X/@";
     for shown in [("/mnt/old", path), ("/mnt/top", "")] {
         let ms = mounts(&[("/", "@"), shown]);
-        assert_eq!(timeshift_snapshot(path, &ms, &[]), None, "{shown:?}");
+        assert_eq!(timeshift_snapshot(path, &ms), None, "{shown:?}");
     }
 }
 
@@ -233,8 +239,6 @@ fn nobara_updater_snapshots_are_told_apart() {
     let ms = mounts(&[("/", "@"), ("/home", "@home")]);
     for name in ["saved", "root", "displaced"] {
         let path = format!(".nobara-updater/{JOB1}/{name}");
-        let job = nobara_updater_snapshot(&path, &ms, &[]);
-        assert_eq!(job, Some(JOB1), "{path}");
         let not_made = NotMade::of(&path, &ms, &[]);
         assert_eq!(not_made, Some((NotMade::NobaraUpdater, JOB1)), "{path}");
     }
@@ -248,7 +252,7 @@ fn nobara_updater_snapshots_are_told_apart() {
         "@/.nobara-updater/0123456789abcdef0123456789abcdef/root",
         "nobara-updater/0123456789abcdef0123456789abcdef/root",
     ] {
-        assert_eq!(nobara_updater_snapshot(path, &ms, &[]), None, "{path}");
+        assert_eq!(NotMade::of(path, &ms, &[]), None, "{path}");
     }
     let timeshift = NotMade::of("timeshift-btrfs/snapshots/X/@", &ms, &[]);
     assert_eq!(timeshift, Some((NotMade::Timeshift, "X")));
@@ -260,8 +264,7 @@ fn nobara_updater_snapshots_are_told_apart() {
 fn a_nobara_updater_snapshot_that_a_mount_shows_isnt_one() {
     let path = format!(".nobara-updater/{JOB1}/root");
     for ms in [&[("/", &*path)][..], &[("/", "@"), ("/mnt/top", "")]] {
-        let job = nobara_updater_snapshot(&path, &mounts(ms), &[]);
-        assert_eq!(job, None, "{ms:?}");
+        assert_eq!(NotMade::of(&path, &mounts(ms), &[]), None, "{ms:?}");
     }
 }
 
@@ -319,31 +322,127 @@ fn nobara_updater_snapshots_are_not_made() {
     assert_lacks!(boot, "ro true");
 }
 
-/// The backup has one job's snapshots at its row (load/toprow.rs), and not the
-/// other's: the notes tell them apart, and the entries of both boot nothing.
+/// V, whose backup has / (@rootfs), and in its row (load/toprow.rs) the top level but for
+/// EXCLUDE.
+fn with_row(v: &Value, exclude: &str) -> Value {
+    let sources = format!(
+        r#"[{{"path": "/", "from": "/", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/@rootfs"}}, {{"path": "/.bko-holt/btrfs/{BTRFS_UUID}", "from": null, "fstype": "btrfs", "exclude": [{exclude}]}}]"#
+    );
+    let mounts = r#"[{"target": "/", "source": "/dev/vda3", "fstype": "btrfs", "device": "vda3", "root": "/@rootfs", "options": "rw,relatime", "super_options": "rw,subvol=/@rootfs"}]"#;
+    changed(
+        v,
+        &[
+            ("storage.backup_sources", &sources),
+            ("storage.mounts", mounts),
+        ],
+    )
+}
+
+/// The step of B's STAGE that fills the snapshot PATH, if that has one.
+fn fills(b: &Built, stage: Stage, path: &str) -> Option<String> {
+    let mut steps = b.stage(stage).iter();
+    let is_it = |c: &&crate::load::commands::Cmd| {
+        c.argv.get(2).is_some_and(|v| v == "fill") && c.argv.get(4).is_some_and(|p| p == path)
+    };
+    steps.find(is_it).map(crate::load::commands::Cmd::shell)
+}
+
+/// The backup has one job's snapshots at its row, and not the other's: those come back
+/// after boot, the writable ones too, as no mount showed them.  The notes tell the jobs
+/// apart, and the entry of the other boots nothing.
 #[test]
 fn nobara_updater_snapshots_that_the_backup_has() {
-    let row = format!(
-        r#"[{{"path": "/.bko-holt/btrfs/{BTRFS_UUID}", "from": null, "fstype": "btrfs", "exclude": ["/@rootfs", "/@var", "/.nobara-updater/{JOB2}"]}}]"#
-    );
-    let was = with_nobara_updater();
-    let v = changed(&was, &[("storage.backup_sources", &row)]);
-    let (was, b) = (built_from(&was, &FROM_REPO), built_from(&v, &FROM_REPO));
-    assert_eq!(format_text(&b), format_text(&was));
-    let job = format!(".nobara-updater/{JOB1}");
+    let mut v = with_nobara_updater();
+    let displaced = subvolume(264, &format!(".nobara-updater/{JOB1}/displaced"), 256, false);
+    let subvolumes = v.at_mut(&["storage", "btrfs", "0", "subvolumes"]).unwrap();
+    let displaced = json(&displaced);
+    subvolumes.as_array_mut().unwrap().push(displaced);
+    let v = with_row(&v, &format!(r#""/@rootfs", "/@var", "/.nobara-updater/{JOB2}""#));
+    let b = built_from(&v, &FROM_REPO);
+    assert_empty!(b.problems);
+    let manual = ".nobara-updater/manual/root".to_string();
+    let names = ["saved", "root", "displaced"].map(|name| format!(".nobara-updater/{JOB1}/{name}"));
+    for path in names.iter().chain([&manual]) {
+        let step = fills(&b, Stage::Snapshots, path).unwrap();
+        let from = format!("--from latest:/.bko-holt/btrfs/{BTRFS_UUID}/{path} --clone-at / --clone-from @rootfs ");
+        assert_has!(step, from);
+        assert_eq!(fills(&b, Stage::Restore, path), None);
+        assert_lacks!(format_text(&b), path);
+    }
+    assert_lacks!(text(b.stage(Stage::Snapshots)), JOB2);
     for note in [
-        format!(
-            "the subvolumes {job}/saved (not made), {job}/root (not made), .nobara-updater/manual/root (made empty). "
-        ),
+        format!("what no mount showed when it was made: the files of the top level itself. This"),
         format!("1 nobara-updater recovery job ({JOB2}): its snapshots are not in the backup"),
-        format!(
-            "/boot/nobara-updater/{JOB1}/; /boot/loader/entries/nobara-recovery-{JOB2}.conf and /boot/nobara-updater/{JOB2}/), restored with /boot, boot nothing"
-        ),
+        format!("recovery entry (/boot/loader/entries/nobara-recovery-{JOB2}.conf and /boot/nobara-updater/{JOB2}/), restored with /boot, boots nothing"),
     ] {
         let has = b.notes.iter().any(|n| n.contains(&note));
         assert!(has, "{note}: {:?}", b.notes);
     }
     assert_lacks!(b.notes, "the backup having none of its files");
+}
+
+/// What can't be made as a snapshot is still made empty by the format stage: one without
+/// a relative that is mounted, one with another in it, one without files; and all of them
+/// with --btrfs-snapshots copy.
+#[test]
+fn the_rest_of_what_the_backup_has_is_made_empty() {
+    let old = "timeshift-btrfs/snapshots/2026-11-14_10-00-01/@";
+    let subvolumes = [
+        subvolume(256, "@rootfs", 0, false),
+        subvolume(257, "@data", 0, false),
+        subvolume(258, "@data_old", 257, true),
+        subvolume(259, "holder", 256, true),
+        subvolume(260, "holder/inner", 0, false),
+        subvolume(261, "blank", 256, true),
+        subvolume(262, old, 256, false),
+    ];
+    let mut v = with_subvolumes(&subvolumes);
+    let is_empty = r#"{"has_files": false}"#;
+    set(&mut v, "storage.btrfs.0.subvolumes.5.space", json(is_empty));
+    let v = with_row(&v, r#""/@rootfs""#);
+    let rest = ["@data", "@data_old", "holder", "holder/inner", "blank"];
+    let list = |paths: &[&str]| paths.iter().map(|p| format!("{p} (made empty)")).collect::<Vec<_>>().join(", ");
+    let b = built_from(&v, &FROM_REPO);
+    assert_has!(b.notes.join("\n"), format!("and the subvolumes {}. This", list(&rest)));
+    assert_lacks!(b.notes, "restored as a full copy");
+    let is_made = |b: &Built, path: &str| {
+        let format = format_text(b);
+        format.lines().any(|l| l.starts_with("btrfs subvolume ") && l.ends_with(&format!("/{path}")))
+    };
+    for path in rest {
+        assert!(is_made(&b, path), "{path}");
+        assert_eq!(fills(&b, Stage::Snapshots, path), None, "{path}");
+    }
+    assert!(!is_made(&b, old) && fills(&b, Stage::Snapshots, old).is_some());
+    let b = built_from(&v, &[&FROM_REPO[..], &["--btrfs-snapshots", "copy"]].concat());
+    assert!(is_made(&b, old) && b.stage(Stage::Snapshots).is_empty());
+    let all = [&rest[..], &[old]].concat();
+    assert_has!(b.notes.join("\n"), format!("and the subvolumes {}. This", list(&all)));
+    // The system would start from an empty one.
+    let v = changed(&v, &[(DEFAULT_SUBVOLUME, "262")]);
+    let b = built_from(&v, &[&FROM_REPO[..], &["--btrfs-snapshots", "copy"]].concat());
+    assert_eq!(b.problems, [format!("btrfs {BTRFS_UUID}: the default subvolume (ID 262) is a Timeshift snapshot that load can't restore before the system starts from it")]);
+    assert_empty!(built_from(&v, &FROM_REPO).problems);
+}
+
+/// One that no mount showed has a higher ID than those that the backup's mounts show:
+/// all keep theirs, as the format stage no longer makes it.
+#[test]
+fn a_later_one_that_no_mount_showed_costs_no_id() {
+    let v = with_subvolumes(&[
+        subvolume(256, "@rootfs", 0, false),
+        subvolume(257, "@rootfs/old/1", 256, true),
+        subvolume(258, "@rootfs/old/2", 256, true),
+        subvolume(259, "later", 256, true),
+    ]);
+    let ids = |v: &Value| {
+        let b = built_from(v, &FROM_REPO);
+        let moved = b.notes.iter().filter(|n| n.contains(" on the source, "));
+        (moved.count(), format_text(&b).contains("/later"))
+    };
+    let without = with_row(&v, r#""/@rootfs", "/later""#);
+    assert_eq!(ids(&without), (2, true));
+    assert_eq!(ids(&with_row(&v, r#""/@rootfs""#)), (0, false));
 }
 
 /// Their recovery entries, restored with /boot, boot nothing now.

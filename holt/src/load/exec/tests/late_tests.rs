@@ -6,7 +6,7 @@ use super::tests::{assert_order, events_with, mkfs_leaves, names, of_kind, opts_
 use super::*;
 use crate::load::late::Late;
 use crate::load::shared::mounted_tests::{
-    Bench, TOP, TS, chain, layout, short_chain, two_snapshots,
+    Bench, ROW, TOP, TS, chain, layout, short, short_chain, two_snapshots, with_row,
 };
 use crate::sys::FakeRunner;
 use crate::testutil::Tree;
@@ -1221,37 +1221,246 @@ fn one_that_is_filled_in_place_may_not_go() {
 }
 
 /// Timeshift keeps one record for the @ and the @home of a snapshot, and deletes
-/// what has none: it stays while one of them is there.
+/// what has none, if it isn't read-only.  So where one of them fails, the record has
+/// another name, and the other is read-only; once both are there, all is as on the
+/// source.  The same where the backup has them only in its row: then the record comes
+/// after the live system too, and where the backup lacks that, no flag is set.
 #[test]
-fn timeshifts_record_stays_for_the_other_one() {
+fn timeshift_lists_a_snapshot_once_all_of_it_is_there() {
     let home = TS.replace("/@", "/@home");
-    let v = layout(
-        &[
-            (257, "@home", 0, false),
-            (258, TS, 256, false),
-            (259, &home, 257, false),
-        ],
-        &[("/home", "@home"), ("/mnt/top", "")],
-        &[("/home", "subvol=@home")],
-    );
     let dir = TS.strip_suffix("/@").unwrap();
-    let info = format!("{TOP}/{dir}/info.json");
-    for (bad, stays) in [
-        (vec![&home[..]], true),
-        (vec![TS], true),
-        (vec![TS, &home], false),
-    ] {
-        let r = Restore::new("timeshift", v.clone());
-        r.b.write(&info, "{}");
-        let bad: String = bad
-            .iter()
-            .map(|x| format!("1a2b3c4d:/mnt/top/{x}\n"))
-            .collect();
-        r.b.write("bad", &bad);
+    let info = |name: &str| format!("{TOP}/{dir}/{name}info.json");
+    let hidden = ".bko-holt-";
+    for (in_row, has_record) in [(false, true), (true, true), (true, false)] {
+        let root = if in_row { ROW } else { "/mnt/top" };
+        let at = |p: &str| format!("1a2b3c4d:{root}/{p}\n");
+        for bad in [vec![&home[..]], vec![TS], vec![TS, &home]] {
+            let case = format!("{in_row} {has_record} {bad:?}");
+            let r = Restore::new("timeshift", a_date(in_row));
+            if !in_row {
+                r.b.write(&info(""), "{}");
+            } else if !has_record {
+                r.b.write("gone", &at(&format!("{dir}/info.json")));
+            }
+            let all: String = bad.iter().map(|p| at(p)).collect();
+            r.b.write("bad", &all);
+            let (code, _, err) = r.load(&["--through", "snapshots"]);
+            assert_eq!(code, EXIT_SNAPSHOTS, "{case}: {err}");
+            let is_there = |name: &str| r.b.path(&info(name)).exists();
+            // (With nothing there, nothing is fetched.)
+            let is_hidden = has_record && !(in_row && bad.len() == 2);
+            assert_eq!([is_there(""), is_there(hidden)], [false, is_hidden], "{case}: {err}");
+            for p in [TS, &home] {
+                let is_good = !bad.contains(&p);
+                assert_eq!(r.b.id(p).is_some(), is_good, "{case}: {p}: {err}");
+                assert_eq!(r.b.is_ro(p), is_good && has_record, "{case}: {p}: {err}");
+                let held = format!("{p} is there, but stays read-only until");
+                assert_eq!(err.contains(&held), is_good && has_record, "{case}: {err}");
+            }
+            assert!(!err.contains(&format!("{ROW}/{dir}/info.json")), "{case}: {err}");
+            r.b.write("bad", "");
+            if bad.len() == 1 && has_record {
+                // Timeshift may delete it, as it tries to delete the whole.
+                std::fs::remove_file(r.b.path(&info(hidden))).unwrap();
+            }
+            let (code, _, err) = r.load(&["--through", "close"]);
+            assert_eq!(code, EXIT_OK, "{case}: {err}");
+            assert_eq!([is_there(""), is_there(hidden)], [has_record, false], "{case}: {err}");
+            for p in [TS, &home] {
+                assert_eq!(r.b.from(p), at(p).trim(), "{case}");
+                assert!(!r.b.is_ro(p), "{case}: {p}");
+            }
+            if in_row && has_record {
+                let from = at(&format!("{dir}/info.json"));
+                assert_eq!(r.b.read(&info("")), from, "{case}");
+            }
+        }
+    }
+}
+
+/// Where only the record fails, the snapshot isn't put in its place: Timeshift would
+/// delete it.  It is whole, so the next try restores the record alone.
+#[test]
+fn a_timeshift_snapshot_waits_for_its_record() {
+    let home = TS.replace("/@", "/@home");
+    let info = format!("{}/info.json", TS.strip_suffix("/@").unwrap());
+    let r = Restore::new("timeshift-record", a_date(true));
+    let from = format!("1a2b3c4d:{ROW}/{info}");
+    r.b.write("bad", &format!("{from}\n"));
+    let (code, _, err) = r.load(&["--through", "snapshots"]);
+    assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+    assert_eq!([TS, &home].map(|p| r.b.id(p)), [None; 2], "{err}");
+    let dir = std::fs::read_dir(r.b.top(&info).parent().unwrap()).unwrap();
+    assert_eq!(dir.count(), 0, "{err}");
+    r.b.write("bad", "");
+    let (code, _, err) = r.load(&["--only", "snapshots"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(r.restored(), [from], "{err}");
+    assert!([TS, &home].iter().all(|p| r.b.id(p).is_some() && !r.b.is_ro(p)), "{err}");
+    assert!(r.b.top(&info).exists());
+}
+
+/// The Timeshift snapshot TS with its @home.  `IN_ROW`: no mount showed it.
+fn a_date(in_row: bool) -> Value {
+    let home = TS.replace("/@", "/@home");
+    let subs = [(257, "@home", 0, false), (258, TS, 256, false), (259, &*home, 257, false)];
+    let at = [("/home", "@home"), ("/mnt/top", "")];
+    let lines = [("/home", "subvol=@home")];
+    if in_row {
+        with_row(layout(&subs, &at[..1], &lines), &[])
+    } else {
+        layout(&subs, &at, &lines)
+    }
+}
+
+/// A stop once the first part is in its place: it is read-only, and Timeshift doesn't
+/// list it.  Go on makes the other, and then all is as on the source; so it does after a
+/// stop between the record's name and the flags.  But what was deleted since isn't made
+/// again, nor is its record.
+#[test]
+fn a_stop_in_the_middle_of_a_timeshift_snapshot() {
+    let home = TS.replace("/@", "/@home");
+    let dir = TS.strip_suffix("/@").unwrap();
+    let info = |r: &Restore, name: &str| r.b.top(&format!("{dir}/{name}info.json"));
+    let has = |r: &Restore| ["", ".bko-holt-"].map(|name| info(r, name).exists());
+    let parts = |r: &Restore| [TS, &home].map(|p| r.b.id(p).map(|_| r.b.is_ro(p)));
+    let place = format!(" place {TOP} {TS} ");
+    let place: &'static str = Box::leak(place.into_boxed_str());
+    let stopped = |step| {
+        let mut r = Restore::new("timeshift-stop", a_date(true));
+        r.stops = Some(step);
         let (code, _, err) = r.load(&["--through", "snapshots"]);
-        assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
-        assert_eq!(r.b.path(&info).exists(), stays, "{bad}: {err}");
-        assert_eq!(err.contains("info.json"), !stays, "{bad}: {err}");
+        assert!(code != EXIT_OK && code != EXIT_SNAPSHOTS, "{err}");
+        r.stops = None;
+        r
+    };
+    let r = stopped(place);
+    assert_eq!((parts(&r), has(&r)), ([Some(true), None], [false, true]));
+    let (code, _, err) = r.load(&["--only", "snapshots"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!((parts(&r), has(&r)), ([Some(false); 2], [true, false]), "{err}");
+    // Between the two: the record has its name, and nothing is writable yet.
+    let r = stopped(" beside ");
+    let ro = |p: &str| {
+        let p = format!("{TOP}/{p}");
+        Cmd::new(&["btrfs", "property", "set", "-ts", &p, "ro", "true"])
+    };
+    [TS, &home].iter().for_each(|p| _ = r.b.run(&ro(p)));
+    assert_eq!((parts(&r), has(&r)), ([Some(true); 2], [true, false]));
+    let (code, _, err) = r.load(&["--only", "snapshots"]);
+    assert_eq!((code, parts(&r)), (EXIT_OK, [Some(false); 2]), "{err}");
+    assert!(r.restored().is_empty(), "{:?}", r.restored());
+    // Deleted since, with its folder.
+    let r = stopped(place);
+    let gone = format!("{TOP}/{TS}");
+    r.b.run(&Cmd::new(&["btrfs", "subvolume", "delete", &gone]));
+    let (code, _, err) = r.load(&["--only", "snapshots"]);
+    assert_eq!((code, parts(&r)), (EXIT_OK, [None, Some(false)]), "{err}");
+    assert_eq!(has(&r), [true, false], "{err}");
+}
+
+/// A part that the backup hasn't got doesn't keep the other from being listed; where it
+/// has neither, there is nothing to list.
+#[test]
+fn a_part_of_a_timeshift_snapshot_that_the_backup_hasnt_got() {
+    let home = TS.replace("/@", "/@home");
+    let dir = TS.strip_suffix("/@").unwrap();
+    for in_row in [false, true] {
+        let root = if in_row { ROW } else { "/mnt/top" };
+        for gone in [vec![&home[..]], vec![TS], vec![TS, &home]] {
+            let r = Restore::new("timeshift-gone", a_date(in_row));
+            let info = format!("{TOP}/{dir}/info.json");
+            if !in_row {
+                r.b.write(&info, "{}");
+            }
+            let all = gone.iter().map(|p| format!("1a2b3c4d:{root}/{p}\n"));
+            r.b.write("gone", &all.collect::<String>());
+            let (code, _, err) = r.load(&["--through", "snapshots"]);
+            let case = format!("{in_row} {gone:?}: {err}");
+            assert_eq!(code, EXIT_OK, "{case}");
+            assert_eq!(r.b.path(&info).exists(), gone.len() == 1, "{case}");
+            assert!(!r.b.path(&format!("{TOP}/{dir}/.bko-holt-info.json")).exists(), "{case}");
+            for p in [TS, &home] {
+                let is_there = !gone.contains(&p);
+                assert_eq!((r.b.id(p).is_some(), r.b.is_ro(p)), (is_there, false), "{case}");
+            }
+        }
+    }
+}
+
+/// Three snapshots that no mount showed, each of the one before it, where not all may
+/// fit: the newest is made first, from the live subvolume, and has its files from the
+/// backup's row.  One that fails costs no other its place.
+#[test]
+fn the_newest_of_those_that_no_mount_showed_come_first() {
+    let subs = [
+        (257, "@home", 0, false),
+        (258, "s/1", 257, true),
+        (259, "s/2", 258, true),
+        (260, "s/3", 259, true),
+    ];
+    let v = layout(&subs, &[("/home", "@home")], &[("/home", "subvol=@home")]);
+    let r = Restore::new("late-row-newest", short(with_row(v, &[])));
+    let at = |p: &str| format!("1a2b3c4d:{ROW}/{p}");
+    r.b.write("bad", &format!("{}\n", at("s/2")));
+    r.b.write("why", "error: writing /x: No space left on device (os error 28)");
+    let (code, _, err) = r.load(&["--through", "snapshots"]);
+    assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+    assert_eq!(r.restored(), ["s/3", "s/2", "s/1"].map(at), "{err}");
+    let ids = ["s/3", "s/2", "s/1"].map(|p| r.b.id(p));
+    assert_eq!(ids, [Some(260), None, Some(262)], "{err}");
+    assert!(r.b.is_ro("s/1") && r.b.is_ro("s/3"));
+}
+
+/// Snapper's, where no mount showed them: the files beside each come with it, those that
+/// the backup has, and it has them only once it is there.
+#[test]
+fn snappers_record_of_one_that_no_mount_showed() {
+    let snapshot = "@snapshots/1/snapshot";
+    let subs = [(257, "@home", 0, false), (258, "@snapshots", 0, false), (259, snapshot, 256, true)];
+    let v = layout(&subs, &[("/home", "@home")], &[("/home", "subvol=@home")]);
+    let r = Restore::new("late-row-snapper", with_row(v, &[]));
+    r.b.subvolume("@snapshots");
+    let at = |p: &str| format!("1a2b3c4d:{ROW}/@snapshots/1/{p}\n");
+    r.b.write("gone", &at("grub-snapshot.cfg"));
+    r.b.write("bad", &at("snapshot"));
+    let names = |r: &Restore| {
+        let all = std::fs::read_dir(r.b.top("@snapshots/1")).into_iter().flatten();
+        let mut all: Vec<_> = all.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    };
+    let (code, _, err) = r.load(&["--through", "snapshots"]);
+    assert_eq!((code, names(&r)), (EXIT_SNAPSHOTS, vec![]), "{err}");
+    r.b.write("bad", "");
+    let (code, _, err) = r.load(&["--through", "snapshots"]);
+    assert_eq!((code, names(&r)), (EXIT_OK, vec!["info.xml".into(), "snapshot".into()]), "{err}");
+    assert_eq!(r.b.read(&format!("{TOP}/@snapshots/1/info.xml")), at("info.xml"));
+    assert!(r.b.is_ro(snapshot));
+}
+
+/// The system starts from a snapshot that no mount showed: it is made in the restore
+/// stage, and is the default there.  The record beside it isn't needed to start: if it
+/// fails, load goes on, and says so.
+#[test]
+fn the_default_subvolume_that_no_mount_showed() {
+    let subs = [(257, "@home", 0, false), (258, TS, 256, false)];
+    let v = layout(&subs, &[("/home", "@home")], &[("/home", "subvol=@home")]);
+    let mut v = with_row(v, &[]);
+    let fs = v.at_mut(&["storage", "btrfs", "0"]).unwrap();
+    fs.put("default_subvolume", crate::json::parse(r#"{"id": 258}"#).unwrap());
+    let info = format!("{}/info.json", TS.strip_suffix("/@").unwrap());
+    for is_bad in [false, true] {
+        let r = Restore::new("live-row", v.clone());
+        if is_bad {
+            r.b.write("bad", &format!("1a2b3c4d:{ROW}/{info}\n"));
+        }
+        let (code, _, err) = r.load(&["--through", "restore"]);
+        let how = if is_bad { EXIT_SNAPSHOTS } else { EXIT_OK };
+        assert_eq!((code, r.b.id(TS), r.b.is_ro(TS)), (how, Some(258), false), "{err}");
+        assert!(r.ran(&format!("btrfs subvolume set-default {TOP}/{TS}\n")), "{err}");
+        assert_eq!(r.b.top(&info).exists(), !is_bad, "{err}");
+        assert_eq!(err.contains(&format!("{TS}: failed")), is_bad, "{err}");
     }
 }
 

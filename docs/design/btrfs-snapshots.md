@@ -629,13 +629,14 @@ how load watches it: live-first.md, 3.9.
   backup hasn't got it is deleted: no later try makes that.)  The run names each
   such file.  One with a mount leaves an empty subvolume in its place, so that
   fstab's line for it still mounts and the system starts.
-- *Timeshift's `info.json`* tells of the `@` and the `@home` of a snapshot.  It
-  gets another name only if neither is there and none is still to come.  Otherwise it stays,
-  and the run says that Timeshift still lists that snapshot.  Timeshift then
-  restores the subvolumes that it finds.  Without the file it would take the
-  snapshot for a broken one and delete all of it, the good subvolume too, the
-  next time it makes one (its source: `SnapshotRepo.remove_invalid`,
-  `restore_execute_btrfs`).
+- *Timeshift's `info.json`* tells of the `@` and the `@home` of a snapshot.  If one of
+  them fails, it gets another name, as Snapper's does, so that Timeshift doesn't list
+  the snapshot: to restore one without its `@` or `@home` would move the system's away.
+  Without the file Timeshift takes the snapshot for a broken one and deletes all of it
+  (its source: `SnapshotRepo.remove_invalid`), but it can't delete a read-only
+  subvolume.  So the good one stays read-only until a later try has made the other
+  (since 2027-01-02; docs/design/unreached-subvolumes.md, 3.6).  If the backup hasn't got
+  the other, no try makes it: then the snapshot is listed.
 - *One that finds no room is deleted, and the next is tried*, which may be smaller.  "No
   space left" and a full quota count, and that only the space is left that stays free for
   the system.

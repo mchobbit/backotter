@@ -577,6 +577,11 @@ impl Builder<'_> {
             DefaultSubvolume::Id(id) => id,
         };
         if let Some((path, _)) = list.iter().find(|(_, v)| v.get_u64("id") == Some(id)) {
+            let is_late = plan.rest.contains(path) && !plan.needed.contains_key(path);
+            if let Some((kind, _)) = NotMade::by_name(path).filter(|_| is_late) {
+                self.problems.push(format!("btrfs {uuid}: the default subvolume (ID {id}) is a {} that load can't restore before the system starts from it", kind.what()));
+                return;
+            }
             // (A shared one is set once it's made.)
             if !plan.is_shared(path) {
                 let path = format!("{top}/{path}");

@@ -21,6 +21,7 @@
 
 use super::commands::Cmd;
 use super::snapshots::{HIDDEN, Left};
+use super::toprow;
 use crate::json::{Obj, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -235,16 +236,23 @@ impl Failed {
         if left.is_listed {
             out.push("Timeshift still lists that snapshot, for its other subvolume".into());
         }
+        if !left.held.is_empty() {
+            out.push(format!(
+                "{} is there, but stays read-only until a later try makes this one too, so that Timeshift can't delete it (each time that Timeshift runs, it reports that)",
+                left.held.join(", ")
+            ));
+        }
         out.extend_from_slice(&left.wrong);
         out
     }
 
-    /// The files beside it that were deleted: by their places in the backup, where
-    /// `Late::beside` has them, or else by their names.
+    /// The files beside it that were deleted or renamed: by their places in the backup, where
+    /// `Late::beside` has them and a mount showed them, or else by their names.
     fn gone(&self) -> Vec<String> {
         let place = |name: &String| {
             let mut beside = self.late.beside.iter();
             let its = beside.find(|b| b.rsplit('/').next() == Some(name));
+            let its = its.filter(|b| !b.starts_with(toprow::DIR));
             its.unwrap_or(name).clone()
         };
         let names = self.left.iter().flat_map(|l| &l.gone);

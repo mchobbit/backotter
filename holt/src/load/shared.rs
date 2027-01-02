@@ -55,6 +55,9 @@ pub struct Shared {
     /// It has a mount of its own (`Own`), at `backup`: a live one
     /// is mounted there once it is made.
     pub mounted: bool,
+    /// No mount showed it: `backup` is in the btrfs's row (`InRow`), and no place in the
+    /// restored tree.
+    pub in_row: bool,
 }
 
 /// A mounted snapshot: a subvolume with a mount of its own that is a copy of
@@ -95,9 +98,16 @@ pub struct Facts<'a> {
     /// The IDs that a line of fstab goes by.
     pub line_ids: &'a BTreeSet<u64>,
     pub is_live: LiveRule<'a>,
+    /// Those that no mount showed, and the backup has all the same.
+    pub in_row: &'a InRow,
     /// Not all may fit: of those that the system starts without, the newest come first.
     pub is_short: bool,
 }
+
+/// Each subvolume that the backup has only in its btrfs's row (load/toprow.rs), by its
+/// path; and if it can be made as a snapshot, where the backup has it, and the mounted
+/// subvolume nearest to it, as in `Own::live`.
+pub type InRow = BTreeMap<String, Option<(String, (String, String))>>;
 
 /// Whether the snapshot with this path, read-only or not, is a part of the live
 /// system (`is_live`).
@@ -105,7 +115,8 @@ pub type LiveRule<'a> = &'a dyn Fn(&str, bool) -> bool;
 
 /// Whether the subvolume PATH, which isn't mounted, is the live system's: what it
 /// may start, STARTED, or has something of that nested in it; or a writable copy
-/// that no tool for snapshots made.
+/// that no tool for snapshots made.  (Call one that only the backup's row has
+/// READONLY, whatever it is: what no mount showed isn't in use.)
 pub(crate) fn is_live(started: &BTreeSet<String>, path: &str, readonly: bool) -> bool {
     let is_old = readonly || is_snappers(path) || timeshift_name(path).is_some();
     !is_old || started.iter().any(|s| under(s, path))
@@ -166,6 +177,9 @@ pub struct Plan {
     /// The subvolumes whose ID a line of fstab or a boot entry goes by, with what that
     /// is, and whether it is a line without `nofail` or `noauto`.
     pub by_id: BTreeMap<String, (String, bool)>,
+    /// The subvolumes that only the backup's row has (`InRow`), and that aren't made as
+    /// snapshots, in the dump's order.
+    pub rest: Vec<String>,
     /// What the temporary names of those not whole yet start with, if this has any
     /// (`snapshots::free_prefix`).
     pub unfinished: String,
@@ -241,7 +255,8 @@ impl Plan {
             .iter()
             .flat_map(|a| alias_globs(a, &self.mount_points))
             .collect();
-        for s in &self.shared {
+        // (It leaves out a row's with all there is at `toprow::DIR`.)
+        for s in self.shared.iter().filter(|s| !s.in_row) {
             let at = glob_literal(&s.backup);
             // One mounted later: not its directory either, which would go on
             // the directory of the filesystem below.
@@ -675,11 +690,8 @@ pub fn plan(subs: &[Sub], mounts: &[Mount]) -> Plan {
     plan_among(subs, mounts, &[], &BTreeSet::new(), (&|_, _| false, false))
 }
 
-/// The shared snapshots of a filesystem with these subvolumes and mounts,
-/// among every mount point the backup read (OTHERS, `backup_mount_points`:
-/// a path another filesystem covers holds its files, not a subvolume's),
-/// and the IDs everything gets.  One of LINE_IDS, which a line of fstab goes by, no
-/// other gets.  The last are `Facts::is_live` and `Facts::is_short`.
+/// `plan_making`, with no mounted snapshot (tests).
+#[cfg(test)]
 pub fn plan_among(
     subs: &[Sub],
     mounts: &[Mount],
@@ -687,16 +699,23 @@ pub fn plan_among(
     line_ids: &BTreeSet<u64>,
     order: (LiveRule<'_>, bool),
 ) -> Plan {
-    plan_making(subs, mounts, others, (&[], &[]), line_ids, order)
+    let own = (&[][..], &[][..]);
+    plan_making(subs, mounts, others, own, &InRow::new(), line_ids, order)
 }
 
-/// `plan_among`, with the mounted snapshots OWN made after the main restore
-/// too, each from its live subvolume; FILLED are filled in place.
-fn plan_making(
+/// The shared snapshots of a filesystem with these subvolumes and mounts,
+/// among every mount point the backup read (OTHERS, `backup_mount_points`:
+/// a path another filesystem covers holds its files, not a subvolume's),
+/// and the IDs everything gets.  One of LINE_IDS, which a line of fstab goes by, no
+/// other gets.  The last are `Facts::is_live` and `Facts::is_short`.  Of the mounted
+/// snapshots, OWN are made after the main restore too, each from its live subvolume,
+/// and FILLED are filled in place.  IN_ROW: `Facts::in_row`.
+pub(crate) fn plan_making(
     subs: &[Sub],
     mounts: &[Mount],
     others: &[String],
     (own, filled): (&[Own], &[Own]),
+    in_row: &InRow,
     line_ids: &BTreeSet<u64>,
     (is_live, is_short): (LiveRule<'_>, bool),
 ) -> Plan {
@@ -752,9 +771,16 @@ fn plan_making(
     let with_family = |o: &Own| (format!("mounted:{}", o.path), of_own(o));
     let mut accepted: Vec<(String, Shared)> = own.iter().map(with_family).collect();
     for s in cands {
-        let Some(backup) = backup_path(mounts, others, &s.path) else {
-            continue;
+        let (backup, nearest) = match in_row.get(&s.path) {
+            // (The note on the row says what becomes of it.)
+            Some(None) => continue,
+            Some(Some((at, live))) => (at.clone(), Some(live.clone())),
+            None => match backup_path(mounts, others, &s.path) {
+                Some(at) => (at, None),
+                None => continue,
+            },
         };
+        let is_in_row = nearest.is_some();
         // What is mounted below its place is mounted, and restored, before the
         // snapshots are made.
         let is_below = |p: &&String| trim(p) != trim(&backup) && under_dir(trim(p), trim(&backup));
@@ -792,6 +818,7 @@ fn plan_making(
         // The family's live subvolume: for snapper, the one mounted where
         // the .snapshots directory's parent is in the backup.
         let anchor = match snapper_slot(&s.path) {
+            _ if is_in_row => nearest,
             Some(_) => {
                 let x = backup
                     .strip_suffix("/snapshot")
@@ -855,6 +882,7 @@ fn plan_making(
                 clone_from: anchor,
                 children,
                 mounted: false,
+                in_row: is_in_row,
             },
         ));
     }
@@ -960,7 +988,7 @@ fn live_first<'a>(
     // but then a live one may wait for an old one. User, 2026-12-31.
     let (mut live, mut late): (Vec<_>, Vec<_>) = accepted
         .into_iter()
-        .partition(|(_, a)| is_live(&a.path, a.readonly));
+        .partition(|(_, a)| is_live(&a.path, a.readonly || a.in_row));
     let in_place = filled
         .iter()
         .filter(|o| !o.is_part && !is_live(&o.path, o.readonly))
@@ -1038,6 +1066,7 @@ fn of_own(o: &Own) -> Shared {
         clone_from: Some(o.live.clone()),
         children: vec![],
         mounted: true,
+        in_row: false,
     }
 }
 
@@ -1064,6 +1093,7 @@ pub fn plan_mounted(subs: &[Sub], mounts: &[Mount], others: &[String], f: &Facts
             mounts,
             others,
             (&make, &filled),
+            f.in_row,
             &line_ids,
             (f.is_live, f.is_short),
         );
@@ -1206,14 +1236,24 @@ fn live_of(
     if uuids.windows(2).any(|w| w[0] == w[1]) {
         return Err("two of the filesystem's subvolumes have one UUID".into());
     }
+    nearest_live(s, f.all, mounts, f.not_held).ok_or_else(|| "no live subvolume that it is a snapshot of, or that was made from it, is mounted where the backup has it".into())
+}
+
+/// The live subvolume, of ALL, that is nearest to S by the links between snapshots, and
+/// that the backup has at its mount (NOT_HELD: `Facts`): its mount point and its path.
+pub(crate) fn nearest_live(
+    s: &Sub,
+    all: &[Sub],
+    mounts: &[Mount],
+    not_held: &dyn Fn(&Mount) -> Option<String>,
+) -> Option<(String, String)> {
     let live = |o: &Sub| {
         let is_root = |m: &Mount| m.subvol == o.path && trim(&m.target) == "/";
         let m = mounts.iter().find(|m| m.subvol == o.path)?;
         let is_live = !is_copy(o) || mounts.iter().any(is_root);
-        (is_live && (f.not_held)(m).is_none())
-            .then(|| (trim(&m.target).to_string(), o.path.clone()))
+        (is_live && not_held(m).is_none()).then(|| (trim(&m.target).to_string(), o.path.clone()))
     };
-    nearest(s, f.all, live).ok_or_else(|| "no live subvolume that it is a snapshot of, or that was made from it, is mounted where the backup has it".into())
+    nearest(s, all, live)
 }
 
 /// What IS gives for the nearest of ALL to S that it gives anything for, by the

@@ -6,50 +6,17 @@ use super::names::{num, s};
 use super::sharing::default_subvolume;
 use crate::json::Value;
 use crate::load::layout::may_mount_btrfs;
-use crate::load::shared::{self, Mount, Own, Plan, Sub};
+use crate::load::shared::{self, InRow, Mount, Own, Plan, Sub};
 use crate::load::snapshots;
 use crate::load::toprow::{self, TopRow};
 use crate::mounts::{last_value, split_options};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// A Timeshift snapshot's subvolume (`BigLinux`'s; Mint's or Manjaro's with
-/// Timeshift in btrfs mode): `timeshift-btrfs/snapshots/NAME/@...` in the
-/// top level, mounted nowhere and in no backup path (shared.rs), so the
-/// backup has none of it.  Its NAME (Timeshift's date), or None.  Made, it
-/// would be an empty restore point: restoring it would empty `/`.
-pub(super) fn timeshift_snapshot<'a>(
-    path: &'a str,
-    mounts: &[Mount],
-    others: &[String],
-) -> Option<&'a str> {
-    let name = shared::timeshift_name(path)?;
-    unbacked(path, mounts, others).then_some(name)
-}
 
 /// The subvolume `path` is mounted nowhere and in no backup path
 /// (shared.rs): the backup has none of it, and load makes it empty.
 fn unbacked(path: &str, mounts: &[Mount], others: &[String]) -> bool {
     let mounted = mounts.iter().any(|m| m.subvol == path);
     !mounted && shared::backup_path(mounts, others, path).is_none()
-}
-
-/// A Nobara updater rollback subvolume (docs/design/nobara.md, gap (a)):
-/// `.nobara-updater/JOB/NAME` in the top level, JOB nobara-updater's job ID
-/// (32 lowercase hex digits), NAME `saved` (the read-only snapshot of `/`
-/// before an update), `root` (its writable snapshot, the recovery entry's
-/// root) or `displaced` (the old root, once a recovered root took its
-/// name): `update_recovery.py`'s `create_recovery` and `prune_recovery`,
-/// `update_btrfs.py`'s `MANAGED`.  Mounted nowhere and in no backup path,
-/// so the backup has none of it.  Its JOB, or None.  Made, it would be an
-/// empty rollback target: the recovery entry would boot an empty `/`.
-pub(super) fn nobara_updater_snapshot<'a>(
-    path: &'a str,
-    mounts: &[Mount],
-    others: &[String],
-) -> Option<&'a str> {
-    let (job, name) = nobara_job_path(path)?;
-    (matches!(name, "saved" | "root" | "displaced") && unbacked(path, mounts, others))
-        .then_some(job)
 }
 
 /// `.nobara-updater/JOB/NAME` split: JOB a nobara-updater job ID (32
@@ -61,28 +28,42 @@ pub(crate) fn nobara_job_path(path: &str) -> Option<(&str, &str)> {
 }
 
 /// A subvolume load doesn't make, since the backup has none of it: a
-/// snapshot tool's own copy of the system (`timeshift_snapshot`,
-/// `nobara_updater_snapshot`).
+/// snapshot tool's own copy of the system.  Made, it would be an empty one to
+/// go back to: restoring it would empty `/`, or the recovery entry boot an
+/// empty one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum NotMade {
+    /// A Timeshift snapshot's (`BigLinux`'s; Mint's or Manjaro's with Timeshift
+    /// in btrfs mode): `timeshift-btrfs/snapshots/NAME/@...` in the top level.
     Timeshift,
+    /// A Nobara updater rollback subvolume (docs/design/nobara.md, gap (a)):
+    /// `.nobara-updater/JOB/NAME` in the top level, JOB nobara-updater's job ID,
+    /// NAME `saved` (the read-only snapshot of `/` before an update), `root`
+    /// (its writable snapshot, the recovery entry's root) or `displaced` (the
+    /// old root, once a recovered root took its name): `update_recovery.py`'s
+    /// `create_recovery` and `prune_recovery`, `update_btrfs.py`'s `MANAGED`.
     NobaraUpdater,
 }
 
 impl NotMade {
     /// The kind of `path`'s subvolume and its snapshot's name (Timeshift's
-    /// NAME, nobara-updater's JOB), if it's one load doesn't make.
+    /// NAME, its date; nobara-updater's JOB), if it's one load doesn't make:
+    /// mounted nowhere and in no backup path (shared.rs).
     pub(super) fn of<'a>(
         path: &'a str,
         mounts: &[Mount],
         others: &[String],
     ) -> Option<(Self, &'a str)> {
-        // autorewritten
-        timeshift_snapshot(path, mounts, others)
-            .map(|n| (Self::Timeshift, n))
-            .or_else(|| {
-                nobara_updater_snapshot(path, mounts, others).map(|j| (Self::NobaraUpdater, j))
-            })
+        Self::by_name(path).filter(|_| unbacked(path, mounts, others))
+    }
+
+    /// The same, wherever the backup has its files.
+    pub(super) fn by_name(path: &str) -> Option<(Self, &str)> {
+        let timeshifts = shared::timeshift_name(path).map(|n| (Self::Timeshift, n));
+        timeshifts.or_else(|| {
+            let (job, name) = nobara_job_path(path)?;
+            matches!(name, "saved" | "root" | "displaced").then_some((Self::NobaraUpdater, job))
+        })
     }
 
     pub(super) fn what(self) -> &'static str {
@@ -197,17 +178,56 @@ impl Planned<'_> {
         .collect()
     }
 
-    /// The paths in the backup of the files beside each snapshot of PLAN.
-    fn beside(&self, plan: &Plan, mounts: &[Mount]) -> BTreeMap<String, Vec<String>> {
+    /// The paths in the backup, or in its ROW, of the files beside each snapshot of PLAN.
+    fn beside(
+        &self,
+        plan: &Plan,
+        mounts: &[Mount],
+        row: Option<&TopRow>,
+    ) -> BTreeMap<String, Vec<String>> {
         // autorewritten
-        let shared = plan.shared.iter().map(|x| &x.path);
-        let all = shared.chain(plan.filled.iter().map(|f| &f.path));
-        all.map(|p| {
+        let shared = plan.shared.iter().map(|x| (&x.path, x.in_row));
+        let all = shared.chain(plan.filled.iter().map(|f| (&f.path, false)));
+        all.map(|(p, in_row)| {
             let dir = p.rsplit_once('/').map_or("", |(dir, _)| dir);
             let files = shared::beside(p).split_whitespace();
-            let files = files
-                .filter_map(|f| shared::backup_path(mounts, self.others, &format!("{dir}/{f}")));
+            let files = files.filter_map(|f| {
+                let path = format!("{dir}/{f}");
+                match row.filter(|_| in_row) {
+                    Some(row) => row.backup_path(&path),
+                    None => shared::backup_path(mounts, self.others, &path),
+                }
+            });
             (p.clone(), files.collect())
+        })
+        .collect()
+    }
+
+    /// Those of its subvolumes that only ROW has (`Builder::in_row`), each with what it
+    /// takes to make it as a snapshot, if it can be one: it has files, as far as the dump
+    /// knows (an empty one may have to be there as the system starts, which copies it to
+    /// `/`, as NixOS does with a blank root), nothing is nested in it, and a live subvolume
+    /// that the backup has is a relative of it.
+    fn as_snapshots(
+        &self,
+        in_row: &BTreeSet<&str>,
+        row: Option<&TopRow>,
+        mounts: &[Mount],
+        not_held: &dyn Fn(&Mount) -> Option<String>,
+    ) -> InRow {
+        let is_empty = |path: &str| {
+            let mut all = self.entry.arr_at(&["subvolumes"]).iter();
+            let its = all.find(|v| v.get_str("path").map(from_the_top) == Some(path));
+            its.and_then(|v| v.bool_at(&["space", "has_files"])) == Some(false)
+        };
+        let all = self.subs.iter().filter(|s| in_row.contains(s.path.as_str()));
+        all.map(|s| {
+            let mut others = self.subs.iter().filter(|o| o.path != s.path);
+            let is_whole = !is_empty(&s.path) && !others.any(|o| shared::under(&o.path, &s.path));
+            let live = || shared::nearest_live(s, &self.subs, mounts, not_held);
+            let at = row.and_then(|r| r.backup_path(&s.path));
+            let how = at.filter(|_| is_whole).and_then(|at| Some((at, live()?)));
+            (s.path.clone(), how)
         })
         .collect()
     }
@@ -221,22 +241,16 @@ struct LeftOut {
 }
 
 /// What the notes say of LEFT, the subvolumes of the btrfs UUID that aren't
-/// made; MOUNTS: that btrfs's.  (`row_note` names those that are `IN_ROW`.)
-fn not_made_notes(
-    uuid: &str,
-    left: &[LeftOut],
-    in_row: &BTreeSet<&str>,
-    mounts: &[Mount],
-) -> Vec<String> {
+/// made; MOUNTS: that btrfs's.
+fn not_made_notes(uuid: &str, left: &[LeftOut], mounts: &[Mount]) -> Vec<String> {
     // autorewritten
-    let names = |kind, is_told: &dyn Fn(&LeftOut) -> bool| -> BTreeSet<&str> {
-        let its = left.iter().filter(|x| x.kind == kind && is_told(x));
+    let names = |kind| -> BTreeSet<&str> {
+        let its = left.iter().filter(|x| x.kind == kind);
         its.map(|x| x.name.as_str()).collect()
     };
-    let is_lacking = |x: &LeftOut| !in_row.contains(x.path.as_str());
     let list = |names: &BTreeSet<&str>| names.iter().copied().collect::<Vec<_>>().join(", ");
     let mut notes = Vec::new();
-    let snapshots = names(NotMade::Timeshift, &is_lacking);
+    let snapshots = names(NotMade::Timeshift);
     if !snapshots.is_empty() {
         let n = snapshots.len();
         let (s_, verb) = if n == 1 { ("", "is") } else { ("s", "are") };
@@ -247,7 +261,7 @@ fn not_made_notes(
     }
     // Each job holds two or three subvolumes (saved, root, displaced): the
     // note counts jobs.
-    let jobs = names(NotMade::NobaraUpdater, &is_lacking);
+    let jobs = names(NotMade::NobaraUpdater);
     if !jobs.is_empty() {
         let n = jobs.len();
         let (s_, their) = if n == 1 { ("", "its") } else { ("s", "their") };
@@ -256,7 +270,6 @@ fn not_made_notes(
             list(&jobs)
         ));
     }
-    let jobs = names(NotMade::NobaraUpdater, &|_| true);
     notes.extend(dead_entries_note(uuid, &jobs, mounts));
     notes
 }
@@ -329,13 +342,9 @@ fn recovery_root_note(uuid: &str, mounts: &[Mount], empty: &[String]) -> Option<
 }
 
 /// The note on what the backup has in ROW of the btrfs UUID, which isn't restored yet.
-/// SUBS: each subvolume that is in it, and whether it is made.
-fn row_note(uuid: &str, row: &TopRow, subs: &[(&str, bool)]) -> String {
-    let how = |is_made: bool| if is_made { "made empty" } else { "not made" };
-    let subs = subs.iter();
-    let subs: Vec<String> = subs
-        .map(|(path, is_made)| format!("{path} ({})", how(*is_made)))
-        .collect();
+/// REST: the subvolumes there that aren't made as snapshots (`Plan::rest`).
+fn row_note(uuid: &str, row: &TopRow, rest: &[String]) -> String {
+    let subs: Vec<String> = rest.iter().map(|p| format!("{p} (made empty)")).collect();
     let and = match subs.len() {
         0 => "",
         1 => ", and the subvolume ",
@@ -387,45 +396,48 @@ impl Builder<'_> {
         let uuid = fs.uuid;
         let (mounts, unmounted) = self.btrfs_mounts(fs);
         let needed = self.needed_subvolumes(fs, &mounts);
-        let left_out = fs.not_made(&mounts, &needed);
         let row = TopRow::of(&self.layout.v, fs.entry);
         let in_row = row.as_ref().map(|r| self.in_row(fs, r, &mounts));
         let in_row = in_row.unwrap_or_default();
-        let is_in_row = |path: &str| in_row.contains(path);
-        let notes = not_made_notes(uuid, &left_out, &in_row, &mounts);
+        let mut left_out = fs.not_made(&mounts, &needed);
+        left_out.retain(|l| !in_row.contains(l.path.as_str()));
+        let mut subs = fs.subs.clone();
+        subs.retain(|x| !left_out.iter().any(|l| l.path == x.path));
+        let snapshots = fs.as_snapshots(&in_row, row.as_ref(), &mounts, &|m| {
+            self.not_held(&fs.devs, m)
+        });
+        let mut plan = self.plan_of_snapshots(fs, &subs, &mounts, &needed, &snapshots);
+        let told = std::mem::take(&mut plan.notes);
+        if self.opts.btrfs_copy {
+            plan.shared.clear();
+            plan.filled.clear();
+        }
+        let rest = fs.subs.iter().map(|x| &x.path);
+        let rest = rest.filter(|p| in_row.contains(p.as_str()) && !plan.is_shared(p));
+        plan.rest = rest.cloned().collect();
+        let notes = not_made_notes(uuid, &left_out, &mounts);
         self.notes.extend(notes);
         if let Some(row) = &row {
-            let is_made = |path: &str| !left_out.iter().any(|l| l.path == path);
-            let its = fs.subs.iter().map(|x| x.path.as_str());
-            let its = its.filter(|p| is_in_row(p)).map(|p| (p, is_made(p)));
-            let its: Vec<(&str, bool)> = its.collect();
-            self.notes.push(row_note(uuid, row, &its));
+            self.notes.push(row_note(uuid, row, &plan.rest));
         }
-        let mut subs = fs.subs.clone();
         if !left_out.is_empty() {
-            subs.retain(|x| !left_out.iter().any(|l| l.path == x.path));
             let kinds = left_out.into_iter().map(|l| (l.path, l.kind));
             self.not_made.insert(uuid.to_string(), kinds.collect());
         }
-        let empty = self.made_empty(fs, &subs, &mounts, &unmounted);
-        let lacking = empty.iter().filter(|(path, _)| !is_in_row(path));
+        let mut empty = self.made_empty(fs, &subs, &mounts, &unmounted);
+        empty.retain(|(path, _)| !plan.is_shared(path));
+        let lacking = empty.iter().filter(|(path, _)| !plan.rest.contains(path));
         let lacking: Vec<String> = lacking.map(|(_, name)| name.clone()).collect();
         self.notes.extend(made_empty_note(uuid, &lacking));
         let empty: Vec<String> = empty.into_iter().map(|(_, name)| name).collect();
         self.notes.extend(recovery_root_note(uuid, &mounts, &empty));
-        let mut plan = self.plan_of_snapshots(fs, &subs, &mounts, &needed);
         plan.needed = needed;
         // (Not where the backup has other files at its own mount:
         // load/elsewhere.rs.)
         plan.aliases.retain(|a| !self.has_its_own(a));
         plan.alias_mounts.retain(|(a, _)| !self.has_its_own(a));
-        self.plan_notes(uuid, &plan);
-        plan.notes.clear();
-        if self.opts.btrfs_copy {
-            plan.shared.clear();
-            plan.filled.clear();
-        }
-        plan.beside = fs.beside(&plan, &mounts);
+        self.plan_notes(uuid, &plan, &told);
+        plan.beside = fs.beside(&plan, &mounts, row.as_ref());
         let a_name = shared::backup_path(&mounts, fs.others, "x");
         plan.top_at = a_name.map(|p| p[..p.len() - 1].to_string());
         // (The links between snapshots run through those not made too.)
@@ -590,13 +602,14 @@ impl Builder<'_> {
     }
 
     /// The plan of SUBS, the subvolumes of FS that are made, by MOUNTS, with
-    /// what goes by an ID.  NEEDED: `needed_subvolumes`.
+    /// what goes by an ID.  NEEDED: `needed_subvolumes`; IN_ROW: `as_snapshots`.
     fn plan_of_snapshots(
         &self,
         fs: &Planned<'_>,
         subs: &[Sub],
         mounts: &[Mount],
         needed: &BTreeMap<String, String>,
+        in_row: &InRow,
     ) -> Plan {
         // autorewritten
         // The IDs that a line of fstab or a boot entry goes by.
@@ -622,11 +635,13 @@ impl Builder<'_> {
                 needs_id: &|x| self.needs_id(fs, x),
                 line_ids: &line_ids,
                 is_live: &is_live,
+                in_row,
                 is_short,
             };
             shared::plan_mounted(subs, mounts, fs.others, &facts)
         } else {
-            shared::plan_among(subs, mounts, fs.others, &line_ids, (&is_live, is_short))
+            let (own, order) = ((&[][..], &[][..]), (&is_live as shared::LiveRule<'_>, is_short));
+            shared::plan_making(subs, mounts, fs.others, own, in_row, &line_ids, order)
         };
         for x in plan.shared.iter().filter(|x| x.id != Some(x.new_id)) {
             let (Some(id), Some((what, stops))) = (x.id, by_id.get(&x.path)) else {
@@ -640,14 +655,13 @@ impl Builder<'_> {
         plan
     }
 
-    /// The notes on PLAN, the btrfs UUID's.
-    fn plan_notes(&mut self, uuid: &str, plan: &Plan) {
+    /// The notes on PLAN, the btrfs UUID's: TOLD are its own.
+    fn plan_notes(&mut self, uuid: &str, plan: &Plan, told: &[String]) {
         // autorewritten
         let by_hand = self.opts.repo.is_none();
         if !self.opts.btrfs_copy {
-            let notes = plan.notes.iter();
             self.notes
-                .extend(notes.map(|n| format!("btrfs {uuid}: {n}")));
+                .extend(told.iter().map(|n| format!("btrfs {uuid}: {n}")));
             if by_hand && !plan.shared.is_empty() {
                 let list: Vec<&str> = plan.shared.iter().map(|x| x.path.as_str()).collect();
                 self.notes.push(format!(

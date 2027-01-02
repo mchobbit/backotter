@@ -747,8 +747,9 @@ hand, then `--only boot`.
   One with the path `/.bko-holt/btrfs/UUID` and no `from` is a btrfs's *row*: the
   backup has the top level of that btrfs there, without what its `exclude` names
   (holt-json.md, "What no mount showed of a btrfs").  `dump` writes none; a
-  backup tool that reads the top level adds it.  `load` doesn't restore those
-  files yet: its plan names them.  It asks before it erases the files of a
+  backup tool that reads the top level adds it.  Of what
+  that holds, `load` restores the snapshots that share with a mounted subvolume,
+  not yet the rest: its plan names that.  It asks before it erases the files of a
   subvolume that nothing mounted, as without a row.
 - On illumos `storage.backup_sources` are the mounted ZFS datasets, and those
   of each boot environment that isn't booted, at `/var/run/bko-be/NAME`.  Run

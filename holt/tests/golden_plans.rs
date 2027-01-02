@@ -443,10 +443,10 @@ fn toprow(text: &str) -> Result<String, String> {
     Ok(v.compact())
 }
 
-/// A row makes no difference to what load does, whichever the system: nothing but
-/// the notes on what the backup has changes.
+/// A row makes no difference to what load does but where it brings snapshots that no
+/// mount showed: elsewhere nothing but the notes on what the backup has changes.
 #[test]
-fn golden_a_row_changes_the_notes_alone() {
+fn golden_a_row_changes_the_notes_or_brings_snapshots() {
     let told = [
         "the backup also has",
         "made empty, the backup having none of",
@@ -457,7 +457,7 @@ fn golden_a_row_changes_the_notes_alone() {
         let lines = text.lines().filter(|l| !is_told(l));
         lines.map(str::to_string).collect()
     };
-    let (mut with_row, mut told_of) = (Vec::new(), 0);
+    let (mut with_row, mut told_of, mut changed) = (Vec::new(), 0, Vec::new());
     for e in entries(&corpus_dir())
         .unwrap()
         .iter()
@@ -469,7 +469,9 @@ fn golden_a_row_changes_the_notes_alone() {
         };
         let was = common::golden_text(&common::plan(&text, 0).unwrap());
         let now = common::golden_text(&common::plan(&edited, 0).unwrap());
-        assert_eq!(without_notes(&now), without_notes(&was), "{}", e.name);
+        if without_notes(&now) != without_notes(&was) {
+            changed.push(e.name.clone());
+        }
         told_of += usize::from(now.contains(told[0]));
         with_row.push(e.name.clone());
     }
@@ -479,6 +481,8 @@ fn golden_a_row_changes_the_notes_alone() {
         with_row.join(", ")
     );
     assert!(told_of > 5, "{with_row:?}");
+    // (`plan+toprow.txt` has what becomes of its three.)
+    assert_eq!(changed, ["biglinux"]);
 }
 
 /// How a plan differs from the one kept.

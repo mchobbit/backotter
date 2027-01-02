@@ -300,7 +300,8 @@ impl Builder<'_> {
         // autorewritten
         let t = &self.opts.target;
         let mut out = Vec::new();
-        for x in self.btrfs.values().flat_map(|p| &p.shared) {
+        let shared = self.btrfs.values().flat_map(|p| &p.shared);
+        for x in shared.filter(|x| !x.in_row) {
             let at = format!("{t}{}", x.backup);
             if x.readonly {
                 out.push(at);

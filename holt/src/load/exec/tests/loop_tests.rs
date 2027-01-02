@@ -38,6 +38,7 @@ const ARCHIVER: &str = r#"#!/bin/sh
 echo "restore $*" >>"$B/log"
 for a do from=$to; to=$a; done
 case " $* " in *" restore "*:*) ;; *) exit 0 ;; esac
+[ ! -f "$B/backup${from#*:}" ] || { cp -a "$B/backup${from#*:}" "$to"; exit; }
 find "$to" -mindepth 1 -delete || exit
 ! grep -qsxF -e "$from" "$B/fat" || while head -c 1000000 /dev/zero; do sleep .02; done >"$to/one"
 ! grep -qsxF -e "$from" "$B/bad" || { echo half >"$to/one"; cat "$B/why" >&2; exit 1; }
@@ -148,6 +149,27 @@ fn both() -> Value {
     v
 }
 
+/// `both`, where no mount showed the first's top level, and that has TS, a Timeshift
+/// snapshot, with its @home.
+fn with_a_date() -> Value {
+    let mut v = both();
+    for (key, name) in [("mounts", "target"), ("backup_sources", "path")] {
+        let all = v.at_mut(&["storage", key]).unwrap().as_array_mut();
+        all.unwrap().retain(|x| x.get_str(name) != Some("/mnt/top"));
+    }
+    let subs = v.at_mut(&["storage", "btrfs", "0", "subvolumes"]).unwrap();
+    // (What no mount showed isn't made as a snapshot of a read-only @home.)
+    subs.as_array_mut().unwrap()[1].put("readonly", false);
+    for (id, path, of) in [(261, TS.to_string(), 256), (262, TS.replace("/@", "/@home"), 257)] {
+        let sub = format!(
+            r#"{{"id": {id}, "gen": {id}, "top_level": 5, "path": "<FS_TREE>/{path}", "uuid": "u{id}", "parent_uuid": "u{of}", "readonly": false}}"#
+        );
+        let all = subs.as_array_mut().unwrap();
+        all.push(crate::json::parse(&sub).unwrap());
+    }
+    with_row(v, &[])
+}
+
 /// The machine that is restored: its disks are files.
 struct Machine {
     r: Restore,
@@ -159,7 +181,12 @@ impl Machine {
     /// The live system is restored but for its boot stage, and the late snapshots' places
     /// are there.
     fn new(name: &str) -> Self {
-        let mut r = Restore::new(name, both());
+        Self::of(name, both())
+    }
+
+    /// The same of the layout V, which is `both` with changes.
+    fn of(name: &str, v: Value) -> Self {
+        let mut r = Restore::new(name, v);
         mkfs_leaves(&r.t, &r.lay, &Cmd::new(&["mkfs.btrfs", "/dev/vdb2"]));
         r.mounts += "41 36 253:18 / /mnt/bko-target/srv rw,relatime - btrfs /dev/vdb2 rw\n";
         r.t.file(MOUNTINFO, r.mounts.as_str());
@@ -517,4 +544,85 @@ fn a_power_cut_anywhere_in_the_stage() {
     }
     println!("{ways:?}");
     assert!(ways["open mount snapshots close"] > 20, "{ways:?}");
+}
+
+/// A Timeshift snapshot of which no mount showed anything, on a btrfs whose top level is
+/// read-only.  Its @home fails: its @ is there, read-only, and it isn't listed; the next
+/// try makes all as on the source.  Then the same with the power failing before any
+/// command: it is never listed without one of its parts, and what is there without the
+/// record is read-only, but for the moment after it got its name.  Go on finishes it.
+#[test]
+#[ignore = "root only: loop devices, btrfs"]
+fn a_timeshift_snapshot_on_a_real_btrfs() {
+    let dir = TS.strip_suffix("/@").unwrap();
+    let info = format!("{dir}/info.json");
+    let new = |name| {
+        let m = Machine::of(name, with_a_date());
+        let one = format!(
+            "r=backup{ROW}; mkdir -p $r/{dir} $r/@s; cp -a backup/mnt/top/@s/2 backup/mnt/top/@s/3 $r/@s/
+             for p in @ @home; do cp -a backup/mnt/top/@s/2 $r/{dir}/$p; echo $p >$r/{dir}/$p/own; done
+             echo '{{}}' >$r/{info}; chmod 640 $r/{info}; chown 7:8 $r/{info}; touch -d @1300000000 $r/{info}"
+        );
+        sh(&m.dir, &one);
+        let (code, _, err) = m.r.load(&["--through", "boot"]);
+        assert_eq!(code, EXIT_OK, "{err}");
+        m
+    };
+    // What there is: each part with its flag, and the record by its name.
+    let there = |m: &Machine| {
+        let script = format!(
+            "cd {dir} 2>/dev/null || exit 0; for p in @ @home; do [ ! -d $p ] || echo $p $(btrfs property get -ts $p ro); done; ls -A | grep info || :"
+        );
+        m.on(FIRST, &script)
+    };
+    let done = "@ ro=false\n@home ro=false\ninfo.json\n";
+    let is_done = |m: &Machine, when: &str| {
+        assert_eq!(there(m), done, "{when}");
+        for p in ["@", "@home"] {
+            let path = format!("{dir}/{p}");
+            assert!(m.is_exact((FIRST, &path, &format!("{ROW}/{path}"))), "{when}: {p}");
+        }
+        let meta = |at: &str| format!("stat -c '%a %u:%g %Y' {at}; cat {at}");
+        let its = sh(&m.dir, &meta(&format!("backup{ROW}/{info}")));
+        assert_eq!(m.on(FIRST, &meta(&info)), its, "{when}");
+    };
+    let m = new("date-real");
+    m.r.b.write("bad", &format!("1a2b3c4d:{ROW}/{TS}home\n"));
+    let (code, _, err) = m.r.load(&["--through", "close"]);
+    assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+    assert_eq!(there(&m), "@ ro=true\n.bko-holt-info.json\n", "{err}");
+    m.r.b.write("bad", "");
+    let (code, _, err) = m.r.load(&["--through", "close"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    is_done(&m, "after a second try");
+    drop(m);
+
+    let mut m = new("date-cuts");
+    let n = m.copies();
+    let (code, _, err) = m.r.load(&["--through", "close"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    is_done(&m, "without a cut");
+    m.r.lay = known(with_a_date());
+    let (mut writable, mut cuts) = (0, 0);
+    for i in 0..n.get() {
+        m.attach(&format!("-{i}"));
+        m.r.restart();
+        let now = there(&m);
+        let parts = now.matches(" ro=").count();
+        let is_listed = now.contains("\ninfo.json");
+        assert!(!is_listed || parts == 2, "cut {i}: {now}");
+        writable += usize::from(!is_listed && now.contains("ro=false"));
+        cuts += usize::from(now != done);
+        let booted = "grep -qsx booted .bko-holt-state && echo yes || :";
+        if !m.on(FIRST, booted).is_empty() && !m.on(SECOND, booted).is_empty() {
+            for stage in ["open", "mount", "snapshots", "close"] {
+                let (code, _, err) = m.r.load(&["--only", stage]);
+                assert_eq!(code, EXIT_OK, "cut {i}, {stage}: {err}");
+            }
+            is_done(&m, &format!("cut {i}"));
+        }
+        sh(&m.dir, &format!("rm first-{i} second-{i}"));
+    }
+    println!("{cuts} cuts before it was done, {writable} just after a part got its name");
+    assert!(cuts > 15 && writable <= 2, "{cuts} {writable}");
 }

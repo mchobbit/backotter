@@ -787,6 +787,33 @@ class Older(Compare):
         dst["boot"]["initramfs"]["modules"] = "dep"
         self.differs(src, dst, "boot.initramfs.modules")
 
+    def test_initramfs_tools_keymap(self):
+        """KEYMAP without the packages' conf-hooks.d, until 2026-12-23 (lib-deepin-x13, 2027-01-01)."""
+        rule = "the start-up prompt's keymap, for which the source's older bko-holt didn't read conf-hooks.d: why "
+        name = " (luks_crypt0)"
+        hook = "conf-hooks.d/cryptsetup KEYMAP=y"
+        none = hook + ", but console-setup isn't installed" + name
+
+        def two(why, **more):
+            src, dst = pair("deepin25")
+            self.assertEqual(src["keyboard"]["boot_prompt"]["why"], "initramfs.conf KEYMAP=n" + name)
+            dst["keyboard"]["boot_prompt"].update(why=why, **more)
+            return src, dst
+
+        self.same(*two(none), rule)
+        self.assertIn("; us_fallback true -> false\n", self.same(*two(hook + name, us_fallback=False), rule))
+        why, us, layout = (f"keyboard.boot_prompt.{k}" for k in ("why", "us_fallback", "xkb.layout"))
+        self.differs(*two(none, us_fallback=False), us)
+        self.differs(*two(hook + name, us_fallback=False, xkb={"layout": "de", "variant": None}), layout)
+        for other in (none.replace("crypt0", "crypt1"), "initramfs.conf KEYMAP=y" + name, none.replace("=y", "=n"), "conf.d/x KEYMAP=y" + name):
+            with self.subTest(other):
+                self.differs(*two(other), why)
+        self.differs(*two(none, builder="dracut"), why, "keyboard.boot_prompt.builder")
+        src, dst = two(none)
+        self.differs(dst, src, why)                     # the hook's file lost
+        src["generated"] = "2026-12-30T00:00:00Z"       # a bko-holt that read it
+        self.differs(src, dst, why)
+
     def test_what_a_disk_holds_itself(self):
         """A FAT on the disk itself, an MBR with nothing but its code: a dump of
         2026-12-23 has neither's field, and is told by tool.features."""

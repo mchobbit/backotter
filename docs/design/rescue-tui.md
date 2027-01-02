@@ -3039,11 +3039,30 @@ Tried the same day, with the i20261231 images' own files:
 - Linux, in a chroot on cinqcent (no guest, no boot), on the two published
   layers: the package step and its checks.
 
-**No image with these tools has been built or booted yet.**
+**No image with these tools has been built yet.**  ("More tools", below, has
+what was started in QEMU.)
 
-What they add: 768 KiB to the Linux image (worked out from the new layer's
-size); and to the BSDs' roots, on the images' own file systems (UFS, FFS),
-FreeBSD 11.9 MiB, NetBSD 10.8 MiB, OpenBSD 8.3 MiB, DragonFly 14.1 MiB.
+What all the tools of 2027-01-01 and 2027-01-02 add, in one total for each image:
+
+| Image | More | Of that, ddrescue and smartctl |
+|---|---|---|
+| Linux (amd64) | 3.5 MiB, for the layer and for the image | - |
+| Linux (arm64) | 3.5 MiB, for the layer | - |
+| FreeBSD | 13.0 MiB | 1.2 MiB |
+| NetBSD | 12.1 MiB | 1.3 MiB |
+| OpenBSD | 9.6 MiB | 1.3 MiB |
+| DragonFly | 15.2 MiB | 1.2 MiB |
+
+The BSDs' figures are for the root, measured on the image's own kind of file
+system (UFS, FFS).  Each root still has the free space that its `build.sh`
+asks for.  Linux's for arm64 is from packing the layer with and without the
+tools, both without BackOtter's programs and the bcachefs module: 13,324,288
+and 9,695,232 bytes.  The size of the arm64 image isn't worked out.  Linux's
+for amd64 is from packing the i20261231 layer again with the tools:
+47,587,328 bytes, before 43,950,080.  From that the image is worked out, not built, at
+1,273,364,480 bytes (1214.4 MiB).  x13's stick has room for 1225 MiB, as its
+partition 4 starts there: 10.6 MiB would stay free.  New BackOtter
+programs or a new base change that, so look again at the next build.
 
 Where the images differ:
 
@@ -3055,6 +3074,162 @@ Where the images differ:
 - NetBSD and DragonFly: nobody signs their packages.  The check is HTTPS and
   the checksums on the same server.  FreeBSD's, OpenBSD's and Ubuntu's are
   signed.
+
+**More tools** (the user, 2027-01-02: eight more).  They are for whoever
+sits at the console.  No program of BackOtter's runs them, and none starts
+by itself.
+
+| | What for | Commands | Images |
+|---|---|---|---|
+| 1 | is the disk failing? | `smartctl` (names and options differ on the BSDs: see below) | Linux and the four BSDs |
+| 2 | copy a failing disk | `ddrescue` (GNU's; OpenBSD's needs the disk's size: see below) | Linux and the four BSDs |
+| 3 | reach a NAS: Windows (SMB) and NFS shares | `mount -t cifs`, `mount -t nfs` | Linux |
+| 4 | look at NVMe disks | `nvme` | Linux |
+| 5 | make, check and mount NTFS and exFAT | `mkntfs`, `ntfsfix`, `ntfs-3g`, `mkfs.exfat`, `fsck.exfat` | Linux |
+| 6 | see and set ACLs and extended attributes | `getfacl`, `setfacl`, `getfattr`, `setfattr` | Linux |
+| 7 | what keeps a disk busy? | `lsof`, `fuser`, `killall`, `pstree` | Linux |
+| 8 | partitions, and a disk's settings | `parted`, `hdparm` | Linux |
+
+The illumos and Haiku images have none of them.  **No image with them has
+been built yet**: they come with the next full build of each image.
+
+A share on a NAS, on the Linux image, in a folder of its own.  For a Windows
+(SMB) share, which asks for the password:
+
+```
+mkdir /run/nas
+mount -t cifs //192.168.1.10/backups /run/nas -o username=anna
+```
+
+For an NFS share:
+
+```
+mkdir /run/nas
+mount -t nfs 192.168.1.10:/volume1/backups /run/nas
+```
+
+To only read, add `,ro` after the name, or `-o ro` to the second.
+`umount /run/nas` ends either.
+
+**Mount nothing on `/mnt` itself.**  BackOtter's programs make their own
+folders there (`/mnt/bko-target` and others).  On a share that can be written
+they would land on the NAS.  On one that is read-only a restore can't make
+them, and it gets there only after it has erased the disks.
+
+What is off on the Linux image, and why.  The layer's build stops if one of
+these doesn't hold (`tame_tools` and `check_tools` in
+`build-backotter-layer.sh`), and every booted image is checked again
+(`user-tools`, `user-tools-off`, `user-tools-mounts`, `ro-boot-udev-masked`
+and, on arm64, `user-tools-fuse` in `stick/linux/checks.sh`):
+
+| Off | Else |
+|---|---|
+| `smartd` (masked) | it would watch the PC's disks from boot on |
+| hdparm's udev rule and its sleep hook | they would send a power setting to the PC's disks |
+| NVMe over the network: three units and a udev rule (masked) | disks that nobody asked for could be attached |
+| `rpcbind`, `nfs-client.target`, `uuidd` (not started at boot) | port 111 would be open to the network from boot on |
+| ntfs-3g's mount helpers (removed) | every `mount -t ntfs`, `bko-store`'s too, would go through FUSE instead of the kernel's driver |
+| setuid root on `ntfs-3g`, `mount.nfs`, `mount.cifs` and, on arm64, `fusermount3` (amd64's is the base's own, and stays as it was) | programs that run as root for any user; here only root uses them |
+| `/etc/nvme/hostnqn` and `hostid` (removed) | they are made from the build host's hardware number, and every stick would have the same |
+
+A running stick can still upgrade a package from Ubuntu, by itself too.  So
+dpkg is told to leave out the mount helpers and the sleep hook
+(`/etc/dpkg/dpkg.cfg.d/50-backotter-tools`), and to keep the three or four
+programs without setuid (`dpkg-statoverride`).  An upgrade of `nvme-cli` may make
+the two NVMe names again: from the PC that the stick runs on, and only until
+it is switched off.
+
+To install a package into an installed system from the stick, use
+`chroot DIR dpkg -i ...`, not `dpkg --root=DIR`.  The latter goes by the
+stick's own settings: without a word it leaves the same files out of that
+system too, and the firmware that the stick leaves out.
+
+What that means at the console, on Linux:
+
+- `mount /dev/sda3 /run/win` opens an NTFS with the kernel's driver, as before.
+  `ntfs-3g /dev/sda3 /run/win` is the other way.  (Make the folder first.)
+- On the arm64 image (kernel 7.0) that mount is read-only, and so is
+  `mount -t ntfs`.  To write there, use `mount -t ntfs3` or `ntfs-3g`.
+- One type in `fstab` works that failed before: `fuse.ntfs-3g`, by
+  `mount.fuse3` (the base's own on amd64).  `ntfs` and `ntfs3` are as they were.
+- So bko-holt could now mount an `fstab` line of that type too, where such a
+  mount failed before.  It does so only for an NTFS that it finds in place on a
+  disk it doesn't partition in that run, and what the backup has under that
+  folder then goes back into it.  This is read from the code; nobody has run it.
+- `ntfsfix` marks the NTFS for a check by Windows.  On amd64 a plain `mount` then
+  refuses it, as it does any NTFS with that mark ("wrong fs type, bad option,
+  bad superblock").  Use `mount -o ro` or `mount -t ntfs`, or clear the mark with
+  `ntfsfix -d`.  On arm64 a plain `mount` still works, read-only, and it is
+  `mount -t ntfs3` that refuses.
+- An NFS 4 mount needs no service.  An NFS 3 mount starts `rpcbind` and
+  `rpc-statd` by itself, and port 111 then stays open until you
+  stop them: `systemctl stop rpc-statd rpcbind.socket rpcbind.service`.
+  An upgrade of `nfs-common` later in the same boot can start them again.
+  You get NFS 3 with `-o vers=3`, and also without it from a NAS that has no
+  NFS 4: `findmnt /run/nas` then shows `vers=3`.  With `-o vers=4` the
+  mount fails instead.  With `-o vers=3,nolock` the services don't start.
+- `smartctl` needs no `smartd`.
+
+On the BSDs only `smartctl` is taken from smartmontools, and no `smartd`.
+`smartctl --scan` lists the disks by the names it takes.  What to know there:
+
+- **DragonFly, SATA disk: add `-d sat`**, as in `smartctl -d sat -a /dev/da0`.
+  Without it smartctl doesn't read the disk's SMART data, and `smartctl -H`
+  says "OK" all the same.
+- DragonFly, NVMe disk: smartctl can't read it.  Use `nvmectl info nvme0`.
+- FreeBSD, NVMe disk: name the controller, `/dev/nvme0`, not `/dev/nda0`.
+- NetBSD: `/dev/wd0` or `/dev/nvme0`.  OpenBSD: `/dev/sd0c`.
+- OpenBSD, NVMe disk: if its health can't be read, add `-d nvme,0xffffffff`.
+- **OpenBSD: give ddrescue the disk's size.**  It can't find it out, and on a
+  disk with many errors it then stops early, with most of the disk not copied.
+  Use the raw device (`/dev/rsd1c`), as it has no `-d` there.
+  The size in bytes is the two numbers of the first line, multiplied:
+
+```
+disklabel sd1 | grep -E 'bytes/sector|total sectors'
+ddrescue -s $((512 * 32768)) /dev/rsd1c copy.img copy.map
+```
+
+The tests without an image are `testvm/test2/tests/test_linux_tools.py`.
+Tried 2027-01-02, not with a built image:
+
+- Linux, amd64 (Ubuntu 26.10), on the i20261231 image's own two layers: the
+  builder's package step, `tame_tools` and `check_tools`, as they are now.  Then
+  that system was started in QEMU with the image's own kernel and initrd, from
+  a plain ISO data disk.  All the image's checks for a CD passed there, and each
+  fault put in on purpose was found.
+  Its SATA and NVMe disks were the same, byte for byte, before and after.
+- There, for real: smartctl and `nvme` on QEMU's disks; ddrescue on a disk
+  with a hole; parted; making and checking NTFS and exFAT; ACLs; `lsof` and
+  `fuser`; SMB 3.1.1, NFS 4.2 and NFS 3 shares, with a server that
+  has only NFS 3 too.
+- There too, the packages installed again over the tamed system, as an
+  upgrade does.  No removed helper or hook came back, and nothing was setuid
+  again.  Only `nvme-cli` made its two names again, as said above.
+- Linux, arm64, on the newest arm64 base, as no arm64 image is published: that
+  is Ubuntu 26.04, with other library names (`libntfs-3g89t64`) and no fuse3.  In a
+  chroot, the package step, its checks, and the packages installed again, all
+  with the same result as on amd64.  Then a small boot in QEMU, with the base's
+  own kernel but without systemd: `user-tools`, `user-tools-fuse`,
+  `user-tools-mounts` and `ro-boot-udev-masked` passed, and the NTFS mounts were
+  as said above.
+- The four BSDs, in test guests, each in a chroot of its i20261231 image's
+  root: `stick/bsd/tools.sh`, the menu's shell, and the image's two checks,
+  which failed as they should without a tool.  smartctl ran on QEMU's SATA and
+  NVMe disks.  ddrescue copied a disk with bad sectors, its map named
+  just those, and a stopped copy went on from its map.
+- Not tried, on any of them: a built image; real disks, failing ones above all.
+- Not tried on Linux: the layer's build from start to end, with the bcachefs
+  module; a start by GRUB, with UEFI or Secure Boot, or run from RAM; a backup or
+  a restore with the new system; a disk that has hdparm's power setting; NVMe over
+  a network; SMB and NFS with Kerberos; an upgrade to a newer version, by
+  itself or by hand.
+- Not tried on arm64 besides: a normal boot with systemd, and so
+  `user-tools-off` and `menu-bash` as a whole; SMB and NFS mounts; `smartctl`,
+  `nvme` and `hdparm` on a disk; a real arm64 PC.
+- Not tried on the BSDs: USB disks, and disks behind a RAID controller; on
+  OpenBSD, ddrescue's `-s` in bytes, as shown above (it ran with `-s 32768s`, in
+  sectors).
 
 **The menu stays.**  bko-rescue restores from a repository; the old menu's
 other items are the stick's.  What the menu offers that bko-rescue doesn't:

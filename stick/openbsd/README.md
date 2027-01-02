@@ -32,17 +32,27 @@ set of holt's builds), all built natively on OpenBSD: Go and Rust
 binaries there link libc dynamically, and the image's base has `ld.so` and
 `libc`.  `build-rustic.sh [--setup] [PORT]` builds rustic-bko so, in a
 throwaway copy of `openbsd8`, with Rust from OpenBSD's packages; see
-`../build-rustic-native.sh` for `SRC=` (local trees) and the rest.  The build takes about 2 minutes on choubox; the image is about
-770 MB (the root about 610 MB, of which the two binaries 74 MB).
+`../build-rustic-native.sh` for `SRC=` (local trees) and the rest.  The build takes about 2 minutes.
+The root's files take about 642 MiB (i20261231's, with the packages below, 2027-01-02).
 
-bash with TAB completion, nano and rsync aren't in the base system (ping, less and
-ifconfig are), so they come from OpenBSD's packages
+bash with TAB completion, ddrescue, nano, rsync and smartctl aren't in the base system
+(ping, less and ifconfig are), so they come from OpenBSD's packages
 (`packages-stable` first, for the fixes since the release), with the libraries
-they need, since 2027-01-01.  `fetch` runs `../bsd_pkgs.py`, which takes today's versions
+they need, since 2027-01-01 (ddrescue and smartctl: 2027-01-02).
+`fetch` runs `../bsd_pkgs.py`, which takes today's versions
 each time and keeps them in `tools/` beside the other media.  The lists are
 signed: they must be by the release's package key, which is in `bsd_pkgs.py`.
 `../bsd/tools.sh` unpacks them into `/usr/local` as `build.sh assemble` runs, without headers,
 translations, info pages and rsync's service script, and runs each in the image's root.
+Of smartmontools only `smartctl` is taken, with its manual page: not `smartd`, so nothing
+watches the disks by itself, and not the script that updates the drive database, as the
+root is read-only.  `smartctl` has that database built in, as new as the package.
+It takes names such as `/dev/sd0c`; `smartctl --scan` lists them.  If an NVMe disk's health can't
+be read, add `-d nvme,0xffffffff`.
+**Give ddrescue the disk's size**: `ddrescue -s BYTES /dev/rsd1c copy.img copy.map`, where BYTES is
+`disklabel sd1`'s "total sectors" times its "bytes/sector".  Here it can't find the size out, and
+on a disk with many errors it then stops early, with most of the disk not copied.  It has no `-d`.
+All these packages add 9.6 MiB to the root (measured on FFS), ddrescue and smartctl 1.3 of it.
 `/usr/local/lib/backotter/tools.txt` lists them, with where each came from.  root's login
 shell and `/bin/sh` stay the system's: bko-rescue's shell and the console menu start bash
 with `/usr/local/lib/backotter/bashrc`, which `/root/.bashrc` reads too.

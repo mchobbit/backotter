@@ -1,0 +1,4 @@
+# Masks /usr/lib/udev/rules.d/70-nvmf-autoconnect.rules: an /etc file of the same name replaces it.
+# That rule connects to NVMe disks over the network or Fibre Channel when one is announced.
+# BackOtter never attaches a disk that nobody asked for; a user can still run nvme connect.
+# See docs/design/rescue-tui.md, "More tools".

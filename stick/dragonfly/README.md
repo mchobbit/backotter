@@ -76,15 +76,24 @@ What changes from the official image:
   `/.disk/backotter.json` (mode 444).  `zfs` is null: DragonFly has no
   OpenZFS.
 
-bash with TAB completion, nano and rsync aren't in the base system (ping, less and
-ifconfig are), so they come from DragonFly's dports packages, with the libraries
-they need, since 2027-01-01.  `fetch` runs `../bsd_pkgs.py`, which takes today's versions
+bash with TAB completion, ddrescue, nano, rsync and smartctl aren't in the base system
+(ping, less and ifconfig are), so they come from DragonFly's dports packages, with the libraries
+they need, since 2027-01-01 (ddrescue and smartctl: 2027-01-02).
+`fetch` runs `../bsd_pkgs.py`, which takes today's versions
 each time and keeps them in `tools/` beside the other media.  **Nobody signs
 them**: the check is HTTPS, and the index's checksums on the same server, as for the image.
 `../bsd/tools.sh` unpacks them into `/usr/local` as `build.sh assemble` runs, without headers,
 translations, info pages and rsync's service script, and runs each in the image's root.
+ddrescue and smartctl use the base's C++ library (`/usr/lib/gcc80`).
 The image's own, older ncurses and gettext stay and serve them.  rsync needs a newer OpenSSL than the
 image's: only its `libcrypto.so.17` comes along, and the older one stays for DragonFly's programs.
+Of smartmontools only `smartctl` is taken, with its manual page and licence texts: not `smartd`, so nothing
+watches the disks by itself, and not the script that updates the drive database, as the
+root is read-only.  `smartctl` has that database built in, as new as the package.
+**For a SATA disk add `-d sat`**: `smartctl -d sat -a /dev/da0`.  Without it smartctl doesn't
+read the disk's SMART data, and `smartctl -H` says "OK" all the same.  It can't read an NVMe
+disk: use the base's `nvmectl info nvme0`.
+All these packages add 15.2 MiB to the root (measured on UFS), ddrescue and smartctl 1.2 of it.
 `/usr/local/lib/backotter/tools.txt` lists them, with where each came from.  root's login
 shell and `/bin/sh` stay the system's: bko-rescue's shell and the console menu start bash
 with `/usr/local/lib/backotter/bashrc`, which `/root/.bashrc` reads too.

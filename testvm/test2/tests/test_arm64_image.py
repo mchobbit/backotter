@@ -172,9 +172,12 @@ class CheckScript(unittest.TestCase):
         for n in ("initrd-plymouth", "plymouth-theme"):
             self.assertIn(n, names(amd64))
             self.assertNotIn(n, names(arm64))
+        # fusermount3 is the layer's own on arm64 alone (rescue-tui.md, "More tools").
+        self.assertIn("user-tools-fuse", names(arm64))
+        self.assertNotIn("user-tools-fuse", names(amd64))
         # The rest is the same for both, in the same order.
         common = lambda ls: [l for l in ls if "firmware-" not in l and "llvm-gone" not in l
-                             and not re.match(r"check (initrd-plymouth|plymouth-theme) ", l)]
+                             and not re.match(r"check (initrd-plymouth|plymouth-theme|user-tools-fuse) ", l)]
         self.assertEqual(common(amd64), common(arm64))
         self.assertIn("check modem-firmware-kept 'ls -d /usr/lib/firmware/qcom/sdx61'", arm64)
 

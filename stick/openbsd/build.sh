@@ -592,7 +592,7 @@ main(int argc, char *argv[])
 EOF
 cc -O2 -Wall -Werror -o "$root$LIB/autologin" autologin.c -lutil
 
-# bash, nano and rsync; before the root is measured.
+# bash, ddrescue, nano, rsync and smartctl; before the root is measured.
 in=$PWD/in
 . in/tools.sh
 tools_install "$root"

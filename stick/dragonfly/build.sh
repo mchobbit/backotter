@@ -106,7 +106,7 @@ assemble() {
     [ $((ESP_START + esp_sectors)) -eq "$root_start" ] && [ $((root_start % cyl)) -eq 0 ] ||
         die "the official image's slice 2 isn't where expected"
     in=$PWD/in
-    . in/tools.sh               # bash, nano and rsync
+    . in/tools.sh               # bash, ddrescue, nano, rsync and smartctl
     tools_stage
     used_kb=$(du -skx src | cut -f1)
     ours_kb=$(du -skL in/restic-bko in/rustic-bko in/bko-holt in/bko-rescue | awk '{ n += $1 } END { print n }')

@@ -4,6 +4,7 @@
 # pkg:* are the storage fields, whose change makes the panel due.  bin:* must have a line in
 # bko-bin.sha256, which names no bko-mondo: so its key is mondo, with the commit that it and
 # bko-holt are of; and unpackers are the two programs that it runs, whose change touches no storage.
+# The packages for whoever sits at the console are in three, as a VALUE is cut at 200 characters.
 mf kernel 'uname -r'
 mf zfs 'zfs version | head -n 1'
 mf image_id 'sed -n "s/.*\"image_id\": \"\([^\"]*\)\".*/\1/p" /cdrom/.disk/backotter.json | head -n 1'
@@ -14,6 +15,8 @@ mf bin:bko-rescue 'f=$(command -v bko-rescue) && sha256sum "$f" | cut -d" " -f1'
 mf mondo 'f=$(command -v bko-mondo) && echo "$(sed -n "s/^commit //p" /usr/lib/backotter/holt-mondo) $(sha256sum "$f" | cut -d" " -f1)"'
 mf unpackers 'dpkg-query -W -f="\${Package} \${Version} " bzip2 lzop'
 mf user-tools 'dpkg-query -W -f="\${Package} \${Version} " bash bash-completion iputils-ping less nano net-tools rsync'
+mf disk-tools 'dpkg-query -W -f="\${Package} \${Version} " exfatprogs gddrescue hdparm ntfs-3g nvme-cli parted smartmontools'
+mf file-tools 'dpkg-query -W -f="\${Package} \${Version} " acl attr cifs-utils lsof nfs-common psmisc'
 mf tool:mdadm 'f=$(command -v mdadm) && sha256sum "$f" | cut -d" " -f1'
 mf tool:cryptsetup 'f=$(command -v cryptsetup) && sha256sum "$f" | cut -d" " -f1'
 mf tool:lvm 'f=$(command -v lvm) && sha256sum "$f" | cut -d" " -f1'

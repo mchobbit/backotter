@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The packages with the tools that a BSD's base system lacks, for its rescue image: bash,
-bash-completion, nano and rsync, and the libraries they need (ifconfig, ping and less are in
-every base).  Each platform.conf's fetch runs this on the build host; stick/bsd/tools.sh puts
-them into the image.
+bash-completion, ddrescue, nano, rsync and smartmontools' smartctl, and the libraries they need
+(ifconfig, ping and less are in every base).  Each platform.conf's fetch runs this on the build
+host; stick/bsd/tools.sh puts them into the image.
 
 Usage: bsd_pkgs.py PLATFORM MEDIA_DIR      (freebsd, netbsd, openbsd or dragonfly)
 
@@ -42,36 +42,42 @@ import time
 import urllib.parse
 import urllib.request
 
-# want       the tools; NAME--FLAVOUR asks for that flavour (OpenBSD).
+# want       the tools; NAME--FLAVOUR asks for that flavour (OpenBSD).  ddrescue is GNU's
+#            everywhere (Ubuntu's gddrescue), not dd_rescue.
 # leave_out  dependencies the image doesn't need or has already, in its own version.
 # only       packages of which just these paths are taken (a directory: all in it).
+#            Of smartmontools: smartctl, which has its drive database built in.  Not smartd and
+#            what starts it or runs daily, nor the database's update script, as / is read-only.
 TABLE = {
     "freebsd": {
         "kind": "pkg",
         "url": "https://pkg.freebsd.org/FreeBSD:15:amd64/quarterly",
         # SHA-256 of the key file, as in FreeBSD's /usr/share/keys/pkg/trusted.
         "key": "b0170035af3acc5f3f3ae1859dc717101b4e6c1d0a794ad554928ca0cbb2f438",
-        "want": ["bash", "bash-completion", "nano", "rsync"],
+        "want": ["bash", "bash-completion", "ddrescue", "nano", "rsync", "smartmontools"],
         "leave_out": ["indexinfo"],     # only makes the index of the info pages, which stay out
-        "only": {},
+        "only": {"smartmontools": ["usr/local/sbin/smartctl", "usr/local/share/man/man8/smartctl.8.gz",
+                                   "usr/local/share/licenses"]},
     },
     "dragonfly": {
         "kind": "pkg",
         "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST",
         "key": None,
-        "want": ["bash", "bash-completion", "nano", "rsync"],
+        "want": ["bash", "bash-completion", "ddrescue", "nano", "rsync", "smartmontools"],
         # The official image has older ones, which its own programs (git, curl, pkg) use.
         "leave_out": ["indexinfo", "gettext-runtime", "ncurses"],
         # It has an older OpenSSL too: only the library that rsync needs, under its own name.
-        "only": {"openssl": ["usr/local/lib/libcrypto.so.17", "usr/local/share/licenses"]},
+        "only": {"openssl": ["usr/local/lib/libcrypto.so.17", "usr/local/share/licenses"],
+                 "smartmontools": ["usr/local/sbin/smartctl", "usr/local/share/man/man8/smartctl.8.gz",
+                                   "usr/local/share/licenses"]},
     },
     "netbsd": {
         "kind": "pkgsrc",
         "url": "https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/x86_64",
         "release": "11.0",              # 11.1 uses 11.0's packages
-        "want": ["bash", "bash-completion", "nano", "rsync"],
+        "want": ["bash", "bash-completion", "ddrescue", "nano", "rsync", "smartmontools"],
         "leave_out": [],
-        "only": {},
+        "only": {"smartmontools": ["usr/pkg/sbin/smartctl", "usr/pkg/man/man8/smartctl.8"]},
     },
     "openbsd": {
         "kind": "openbsd",
@@ -81,9 +87,9 @@ TABLE = {
         # From https://www.openbsd.org/80.html; base80.tgz's /etc/signify/openbsd-80-pkg.pub.
         "key": "RWRspL7ERnSFIscdEvBwVySymWNopP+CEZHbaB3IMJIt0bUXGBuIfUqC",
         # rsync's minimal flavour needs the base's libraries only.
-        "want": ["bash", "bash-completion", "nano", "rsync--minimal"],
+        "want": ["bash", "bash-completion", "ddrescue", "nano", "rsync--minimal", "smartmontools"],
         "leave_out": [],
-        "only": {},
+        "only": {"smartmontools": ["usr/local/sbin/smartctl", "usr/local/man/man8/smartctl.8"]},
     },
 }
 

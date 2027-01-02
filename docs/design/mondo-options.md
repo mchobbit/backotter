@@ -154,9 +154,9 @@ Each stops with a message that says what to use instead.
   `bko-store` (open question 2).  The store goes in `DIR/backotter/`.  A
   `DIR` on one of the disks being backed up is refused.
 - `-n`: the image must carry the clients for the three protocols Mondo knows
-  (`mount.nfs`, `mount.cifs`, `sshfs`).  Which of those the Linux image has
-  today is to be checked before this is built.  bko-rescue unmounts at the
-  end only what it mounted.
+  (`mount.nfs`, `mount.cifs`, `sshfs`).  The next Linux image has `mount.nfs`
+  and `mount.cifs` (rescue-tui.md, "More tools"), but no `sshfs`.  bko-rescue
+  unmounts at the end only what it mounted.
 - `-U`: see open question 3.
 
 The repository password is asked for on the terminal (twice for a new

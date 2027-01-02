@@ -105,7 +105,7 @@ class Base(stacks.LibBase):
 SNAP_ID= SNAP_CHECKED=no PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=BKOBACKUP
 STAMP=s MDIR= WROTE=no STORING=no RESULT=FAIL NEW_PART=no NEW_REPO=no HALF= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= OLD_AT= OLD_WHAT=
 OLD_BKO=no PARTNO=4 P4=/dev/sdb4 STICK_ID=x mid=m TAGQ=() INTERNAL=(vda nvme0n1) EXTERNALS=() RAWS=() RAW_ALL=0 HDR_FILES=() SRC_DOC=doc
-FLUSHES=yes FLUSH_WHY= FLUSH_CLEAN=yes UNCLEAR= ACCEPT=no MARK_LOST=no SYSFS=/sys LOG_REST= BK=/b STICK_SEQ= AWAY=() NEVER=()
+FLUSHES=yes FLUSH_WHY= FLUSH_DONE=no FLUSH_CLEAN=yes LATE= LATE_WHY= UNCLEAR= ACCEPT=no MARK_LOST=no SYSFS=/sys LOG_REST= BK=/b STICK_SEQ= AWAY=() NEVER=()
 host=love os="Ubuntu 26.04" used={10 * GIB} room={50 * GIB} GIB={GIB} STOREPY={stacks.BIN}/bko-store
 declare -A CAND=([/home]={2 * GIB})
 sync() {{ :; }}
@@ -349,7 +349,8 @@ STOREPY=store; store() {{ echo "$*" >>$WORK/store; echo "its words"; return $(se
                                        # Good at a later try, and what was written last reads back.
                                        ("7 7", "PASS", 0, False), ("7 0", "PASS", 0, False),
                                        # An error at the end is never a PASS, whatever it said after YES.
-                                       ("0 5", "PASS", 1, False), ("3 5", "PASS", 1, False), ("7 5", "PARTIAL", 1, False), ("0 6", "PASS", 1, False), ("3 6", "PASS", 1, False), ("0 8", "PASS", 1, False), ("3 8", "PASS", 1, False)):
+                                       ("0 5", "PASS", 1, False), ("3 5", "PASS", 1, False), ("7 5", "PARTIAL", 1, False), ("0 6", "PASS", 1, False), ("3 6", "PASS", 1, False), ("0 8", "PASS", 1, False), ("3 8", "PASS", 1, False),
+                                       ("4 3", "PASS", 0, True)):
             got, out = self.end(f"RCS='{rcs}'; {state}{wrote}; RESULT={result}; read_late() {{ echo READ >>$WORK/slept; }}; exit 0")
             out = " ".join(out.split())
             self.assertEqual(got, end, (rcs, out))
@@ -365,9 +366,14 @@ STOREPY=store; store() {{ echo "$*" >>$WORK/store; echo "its words"; return $(se
         # What was written last isn't on the stick after a reset, or not as it was.
         for end, want in (("exit 0", "Don't rely on this backup: what was written last doesn't read back from the stick as it was. Try again"),
                           ("REASON=x; exit 1", "Don't rely on this backup: x. And then what was written last doesn't read back")):
-            got, out = self.end(f"RCS='0 7'; {state}{wrote}; RESULT=PASS; read_late() {{ return 1; }}; {end}")
+            got, out = self.end(f"RCS='0 7'; {state}{wrote}; RESULT=PASS; read_late() {{ LATE_WHY=\"what was written last doesn't read back from the stick as it was\"; return 1; }}; {end}")
             self.assertEqual(got, 1)
             self.assertIn(want, " ".join(out.split()))
+        # "Done", and then "no such command": one of the two isn't so.
+        for first in 0, 7:
+            got, out = self.end(f"RCS='{first} 3'; {state}{wrote}; RESULT=PASS; read_late() {{ :; }}; exit 0")
+            self.assertEqual(got, 1, out)
+            self.assertIn("Don't rely on this backup: the stick said before that it has all that was written to it, and now that it has no such command. Try again", " ".join(out.split()))
         # The same unclear answer each time: without a terminal it stops before the first write,
         # unless it is told not to; that very answer then counts as no such command, no other.
         out = " ".join(self.end(f"RCS='8 0'; {state}{wrote}; RESULT=PASS; exit 0")[1].split())
@@ -394,18 +400,22 @@ STOREPY=store; store() {{ echo "$*" >>$WORK/store; echo "its words"; return $(se
         (b / "m" / "repo" / "snapshots").mkdir(parents=True)
         for f in "m/repo/snapshots/old", "m/repo/packs":
             (b / f).write_text("x")
-        make = f"BK={b} MDIR={b}/m P4=/dev/sdb4 STICK=sdb; : >$WORK/checked; sleep 0.1; echo a >$BK/restorable.json; echo b >$MDIR/run.log; echo c >$MDIR/repo/snapshots/new; late_files >$WORK/late.txt"
-        again = "blockdev() { echo \"blockdev $*\" >>$WORK/seen; }; mount() { echo \"mount $*\" >>$WORK/seen; %s; }; umount() { echo umount >>$WORK/seen; }; part_held() { return %d; }; release_store_mounts() { :; }; release_mnt() { :; }; sleep() { :; }; : >$WORK/seen; read_late; echo RC=$?"
-        self.assertIn("RC=0", self.go(f"{make}; " + again % (":", 1)).stdout)
-        late = (self.t / "work" / "late.txt").read_text()
+        make = f"BK={b} MDIR={b}/m P4=/dev/sdb4 STICK=sdb; : >$WORK/checked; sleep 0.1; echo a >$BK/restorable.json; echo b >$MDIR/run.log; echo c >$MDIR/repo/snapshots/new; LATE=$(late_files)"
+        again = "blockdev() { echo \"blockdev $*\" >>$WORK/seen; }; mount() { echo \"mount $*\" >>$WORK/seen; %s; }; umount() { echo umount >>$WORK/seen; }; part_held() { return %d; }; release_store_mounts() { :; }; release_mnt() { :; }; sleep() { :; }; : >$WORK/seen; read_late; echo RC=$?; echo \"$LATE_WHY\""
+        late = self.go(f"{make}; " + again % (":", 1) + "; echo \"$LATE\"").stdout
+        self.assertIn("RC=0", late)
         self.assertEqual([x in late for x in ("restorable.json", "run.log", "snapshots/new", "snapshots/old", "packs")], [True] * 4 + [False])
         self.assertEqual((self.t / "work" / "seen").read_text(), f"blockdev --flushbufs /dev/sdb\nmount -t btrfs -o ro,noatime /dev/sdb4 {b}\numount\n")
-        for lost in "echo z >$BK/restorable.json", "rm $MDIR/repo/snapshots/new", ": >$MDIR/run.log", "return 32":
-            self.assertIn("RC=1", self.go(f"{make}; " + again % (lost, 1)).stdout, lost)
-        # A program that holds the partition: that would read this PC's memory.
-        self.assertIn("RC=1", self.go(f"{make}; " + again % (":", 0)).stdout)
+        for lost in "echo z >$BK/restorable.json", "rm $MDIR/repo/snapshots/new", ": >$MDIR/run.log":
+            self.assertIn("RC=1\nwhat was written last doesn't read back from the stick as it was\n", self.go(f"{make}; " + again % (lost, 1)).stdout, lost)
+        # Where it can't be done, it says why, and not that it is different.  (A program that
+        # holds the partition: that would read this PC's memory.)
+        for more, mount, held, why in (("", ":", 0, "a program or a shell holds its partition 4"), ("", "return 32", 1, "its partition 4 can't be mounted"),
+                                       ("LATE=; ", ":", 1, "what it was isn't known (see the log)")):
+            self.assertIn(f"RC=1\nwhat was written last can't be read back from the stick: {why}\n", self.go(f"{make}; {more}" + again % (mount, held)).stdout)
+        self.assertIn('read_late || stick_gone || unconfirmed "$LATE_WHY"', function(TEXT, "confirm_stick"))
         self.assertRegex(TEXT, r"(?s)\nfar_run check .*?\n: >\"\$WORK/checked\".*?FIRST_ID=.*?tag --add .*?tag --remove bko-unchecked")
-        self.assertRegex(function(TEXT, "finish"), r"(?s)LOG=/dev/null\n.*! kept \|\| late_files >\"\$WORK/late.txt\".*?\n *why=\$\(btrfs filesystem sync")
+        self.assertRegex(function(TEXT, "finish"), r"(?s)LOG=/dev/null\n.*! kept \|\| LATE=\$\(late_files .*?\n *why=\$\(btrfs filesystem sync")
 
     def test_the_first_write_counts_as_one(self):
         # BACKOTTER mounted to write to it: no "Nothing was written" from there on.

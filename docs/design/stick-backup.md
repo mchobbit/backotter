@@ -268,6 +268,7 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
     command): the run waits 10 seconds by itself before the check and at the
     end.  The result, still PASS, has the line "This stick can't confirm that it
     has everything.  This run waited 10 seconds for it at the end."
+    After a "done" it is a FAIL: one of the two answers isn't so.
   - **No clear answer**: it was reset, it is busy or not ready, the command was
     aborted, an error on the bus, no answer in time, or a refusal with no reason
     given.  (usb-storage makes that last one host error 7 with a hardware error
@@ -277,7 +278,8 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
       everything" with the answer, and asks whether to go on; Enter stops.
       Without a terminal it stops, unless it has `--accept-unconfirmed`.  Where
       it goes on, that very answer counts as "no such command" from then on, and
-      no other.  Answers that differ stop the run.
+      no other.  Answers that differ stop the run.  A reset is no answer: it is
+      left out when they are compared.
     - Later: a FAIL.
   - **The stick's own error** (medium, hardware, or any error of an earlier
     command): the run stops at once, with a FAIL if it wrote something.  The
@@ -300,7 +302,8 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
     mark and the rest.  Where it didn't say so at the first try, or can't, what
     was written since the check (the mark, `restorable.json`, the README, the
     log) is read back from the stick as well, and must be the same: a stick that
-    was reset may have lost it, and say "done" all the same.
+    was reset may have lost it, and say "done" all the same.  If that can't be
+    done (a program holds partition 4, say), it is a FAIL too, and says why.
   - If that last confirmation fails, the screen says FAIL and the exit status is
     1.  The mark and the log's PASS may be on the stick all the same.  They are
     then true of the backup itself, which was confirmed and read back before;

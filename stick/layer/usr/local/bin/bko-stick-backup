@@ -183,7 +183,8 @@ STICK_SEQ=                          # the kernel's number of the stick (stick_go
 # MARK_LOST: the backup was marked as checked, and the stick didn't confirm that.
 # FLUSH_CLEAN: it said so at the first try.  UNCLEAR: what it answers instead,
 # which the person agreed to before the first write (ACCEPT: by the option).
-FLUSHES=yes FLUSH_WHY='' FLUSH_CLEAN=yes UNCLEAR='' ACCEPT=no MARK_LOST=no
+# FLUSH_DONE: it said "done" once, so it has the command.
+FLUSHES=yes FLUSH_WHY='' FLUSH_DONE=no FLUSH_CLEAN=yes UNCLEAR='' ACCEPT=no MARK_LOST=no
 STORING=no                          # whether the store may hold something of this run's
 # A switched-off deepin 25 (deepin_root), and what it mounts over its own root
 # (source_view's JSON; empty for every other system): resolve_in_src.
@@ -1613,9 +1614,14 @@ flush_stick() {
     say "the stick is told to write out its own memory (SYNCHRONIZE CACHE): exit $rc${why:+, ${why//$'\n'/; }}"
     FLUSH_SAYS=${why%%$'\n'*} FLUSH_CLEAN=no
     case $rc in
-        0 | 4) FLUSHES=yes FLUSH_CLEAN=yes ;;
-        7) FLUSHES=yes ;;
-        3) FLUSHES=no ;;
+        0) FLUSHES=yes FLUSH_DONE=yes FLUSH_CLEAN=yes ;;
+        4) FLUSHES=yes FLUSH_CLEAN=yes ;;
+        7) FLUSHES=yes FLUSH_DONE=yes ;;
+        3)
+            FLUSH_WHY="the stick said before that it has all that was written to it, and now that it has no such command"
+            [[ $FLUSH_DONE == no ]] || return 3
+            FLUSHES=no
+            ;;
         *)
             [[ $rc -eq 8 && -n $UNCLEAR && $FLUSH_SAYS == "$UNCLEAR" ]] && { FLUSHES=no; return 0; }
             FLUSH_WHY="the stick didn't say that it has all that was written to it${FLUSH_SAYS:+ ($FLUSH_SAYS)}"
@@ -1662,11 +1668,24 @@ late_files() {
         sort -z | xargs -0r sha256sum
 }
 
-# read_late: those read again, from the stick, are as they were (late.txt).
+# read_late: those read again, from the stick, are as they were (LATE, in a
+# variable: a full /run can't spoil it).  False with LATE_WHY.
+LATE='' LATE_WHY=''
 read_late() {
-    local rc=1
-    if (p4_free) >/dev/null && run blockdev --flushbufs "/dev/$STICK" && run mount -t btrfs -o ro,noatime "$P4" "$BK"; then
-        late_files >"$WORK/late-read.txt" 2>>"$LOG" && run cmp "$WORK/late.txt" "$WORK/late-read.txt" && rc=0
+    local now rc=1
+    LATE_WHY="what was written last can't be read back from the stick: "
+    if [[ -z $LATE ]]; then
+        LATE_WHY+="what it was isn't known (see the log)"
+    elif ! (p4_free) >/dev/null; then
+        LATE_WHY+="a program or a shell holds its partition $PARTNO"
+    elif ! run blockdev --flushbufs "/dev/$STICK"; then
+        LATE_WHY+="this PC's memory of the stick can't be emptied"
+    elif ! run mount -t btrfs -o ro,noatime "$P4" "$BK"; then
+        LATE_WHY+="its partition $PARTNO can't be mounted"
+    else
+        LATE_WHY="what was written last doesn't read back from the stick as it was"
+        now=$(late_files 2>>"$LOG") && [[ $now == "$LATE" ]] && rc=0
+        [[ $rc -eq 0 ]] || diff <(printf '%s\n' "$LATE") <(printf '%s\n' "$now") >>"$LOG" 2>&1
         run umount "$BK"
         release_mnt "$BK"
     fi
@@ -1688,7 +1707,7 @@ confirm_stick() {
     fi
     LOG=$WORK/run.log
     if [[ $FLUSH_CLEAN == no ]] && kept && ! stick_gone; then
-        read_late || stick_gone || unconfirmed "what was written last doesn't read back from the stick as it was"
+        read_late || stick_gone || unconfirmed "$LATE_WHY"
     fi
     LOG=/dev/null
     ! stick_gone || unconfirmed "the stick was taken out before it said that it has all that was written to it"
@@ -1779,7 +1798,7 @@ finish() {
     LOG=/dev/null
     if [[ $OWN_MNT == yes ]]; then
         if findmnt -rn "$BK" >/dev/null; then
-            ! kept || late_files >"$WORK/late.txt" 2>>"$WORK/run.log"
+            ! kept || LATE=$(late_files 2>>"$WORK/run.log") || LATE=
             why=$(btrfs filesystem sync "$BK" 2>&1 | tail -n 1; exit "${PIPESTATUS[0]}") ||
                 unconfirmed "the stick didn't take all that was written to it${why:+ (${why##*: })}"
             if ! umount "$BK" 2>"$WORK/umount.err"; then

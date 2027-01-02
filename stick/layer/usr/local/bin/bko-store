@@ -88,8 +88,8 @@ Commands (each reads and writes only what it names; none writes a disk but
       SD card: the kernel does it); 5: the disk reports an error, and may have
       lost data (it may report that only once); 6: no clear answer; 7: done, but
       not at the first try (after a reset, say: what it had in its memory may
-      be lost); 8: no clear answer, and the same one each time.  Its words for
-      that are the first line printed
+      be lost); 8: no clear answer, and the same one each time, resets
+      apart.  Its words for that are the first line printed
   write-speed DIR
       the bytes a second that DIR's filesystem takes: 64 MiB of random bytes,
       each MiB on the disk before the next (less when it is nearly full), in
@@ -1006,14 +1006,15 @@ def flush_answer(status, host, key, code, deferred):
 def flush_disk(fd, seconds=60, last=200, wait=time.sleep, clock=time.monotonic):
     """(flush's exit status, why) of the disk's own memory: SECONDS for an
     answer, and no more tries after LAST seconds."""
-    unclear, start = [], clock()
+    unclear, same, start = [], [], clock()
     for n in range(5):
         if n:
             wait(1)
             if clock() - start > last:
                 break
         try:
-            says, words = flush_answer(*sync_cache(fd, seconds))
+            answer = sync_cache(fd, seconds)
+            says, words = flush_answer(*answer)
         except OSError as e:
             if e.errno in (errno.ENOTTY, errno.EINVAL, errno.EOPNOTSUPP):
                 return 4, "it takes no SCSI commands"
@@ -1027,7 +1028,10 @@ def flush_disk(fd, seconds=60, last=200, wait=time.sleep, clock=time.monotonic):
         if says == "error":
             return 5, words
         unclear.append(words)
-    return 8 if len(unclear) > 1 and len(set(unclear)) == 1 else 6, unclear[-1]
+        # (A reset, the disk's or the host's, is no answer to the question.)
+        if answer[2] != 6 and answer[1] != 8:
+            same.append(words)
+    return (8, same[0]) if len(same) > 1 and len(set(same)) == 1 else (6, unclear[-1])
 
 
 def flush(dev, what, sysfs="/sys"):

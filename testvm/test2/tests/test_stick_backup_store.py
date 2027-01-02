@@ -954,12 +954,20 @@ esac
         # What passes is asked again, five times in all; done then, but not at the first try.
         made_up, cut = a(4, 0, status=0, host=7), a(4, None, status=0, host=7)
         self.assertEqual(go(a(status=8), a(6, 0x2900), a(2, 0x0401), a(11), ok)[0::2], (7, 0))
-        for passing in a(6, 0x2900), a(11), a(status=0, host=3), a(2, 0x0401), a(status=8), a(0), a(None), made_up, cut, a(0, deferred=True), a(6, 0x2900, status=0):
+        for passing in a(11), a(status=0, host=3), a(2, 0x0401), a(status=8), a(0), a(None), made_up, cut, a(0, deferred=True):
             self.assertEqual(go(passing, ok)[0::2], (7, 0), passing)
             # The same each time, or not.
             self.assertEqual(go(*[passing] * 6)[0::2], (8, 1), passing)
             self.assertEqual(go(*[passing] * 4, a(2, 0x3a00), ok)[0::2], (6, 1), passing)
         self.assertTrue(go(*[made_up] * 5)[1].startswith("write through"))
+        # A reset is no answer: left out when they are compared, its tries counted all the same.
+        for reset in a(6, 0x2900), a(6, 0x2800, status=0), a(status=0, host=8):
+            self.assertEqual(go(reset, *[made_up] * 6)[0::2], (8, 2), reset)
+            self.assertEqual(go(made_up, reset, *[made_up] * 5)[0::2], (8, 2), reset)
+            self.assertEqual(go(made_up, reset, a(11), *[made_up] * 5)[0::2], (6, 3), reset)
+            self.assertEqual(go(*[reset] * 4, *[made_up] * 2)[0::2], (6, 1), "one answer is not the same each time")
+            self.assertEqual(go(*[reset] * 6)[0::2], (6, 1))
+            self.assertEqual(go(reset, ok)[0::2], (7, 0))
         # The disk's own error, or one of an earlier command, counts at once, whatever it would say
         # next, and whatever the status or the host's error beside it.
         for bad in (a(3, 0x0c00), a(4), a(4, 0x4400), a(7), a(5, 0x2000, deferred=True), a(3, deferred=True), a(11, deferred=True), a(6, deferred=True),

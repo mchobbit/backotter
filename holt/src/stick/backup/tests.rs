@@ -381,6 +381,10 @@ impl Pc for Lab {
     fn stopped(&self) -> Option<&'static str> {
         self.stopped.then_some("SIGINT")
     }
+    fn wait(&mut self, secs: u64) {
+        self.did.push(format!("wait {secs}"));
+        self.gone |= self.pulled_after == Some("wait");
+    }
     fn now(&self) -> u64 {
         1_798_000_000 + self.made
     }
@@ -2013,7 +2017,33 @@ fn w3_a_backup_that_is_marked_counts() {
     std::fs::create_dir(&p).unwrap();
     assert!(matches!(l.go(&[]), End::Fail(_)));
     assert!(l.said("the backup itself is good") && !l.said("Don't rely"));
-    // But not while the stick can't be let go.
+    // But not where the stick hasn't confirmed the mark: an error, or it is
+    // pulled out, or it can't say.
+    let out = "Also: the stick was taken out before it said that it has all that was written to it.  Put it back in, start the PC from it, and back up again.";
+    let error = "Also: the stick didn't say that it has all that was written to it (Input/output error (os error 5)).  Put it back in, start the PC from it, and back up again.";
+    for (pulled, fails, why) in [
+        (None, Some("Input/output error (os error 5)"), error),
+        (Some("flush"), None, out),
+        (Some("close_stick"), None, out),
+        (None, Some("can't"), ""),
+    ] {
+        let mut l = Lab::second("w3texts2");
+        let p = l.top.p("/restorable.json");
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        l.pulled_after = pulled;
+        l.fails.extend(fails.map(|e| ("flush", e.to_string())));
+        assert!(matches!(l.go(&[]), End::Fail(_)));
+        assert!(
+            !l.said("is good") && !l.said("marked as checked"),
+            "{:#?}",
+            l.did
+        );
+        assert!(l.said("RESULT: FAIL.  Don't rely on this backup: "));
+        assert!(l.said(why) && l.log.contains(why), "{:#?}", l.did);
+        assert!(l.at("wait").is_none());
+    }
+    // Nor while the stick can't be let go.
     l.fails.push(("close_stick", "busy".into()));
     (l.answers, l.secrets) = ([Some("YES".into())].into(), [Some(PW.into())].into());
     l.did.clear();
@@ -2123,8 +2153,25 @@ fn w3_the_stick_writes_out_its_own_memory() {
         .iter()
         .filter(|d| d.contains("its own memory"))
         .count();
-    assert_eq!(n, 1, "{:#?}", l.did);
-    assert!(l.said("Leave it in for 10 more seconds."));
+    assert_eq!(n, 2, "{:#?}", l.did);
+    // The program waits, before the result; then it says only what is true.
+    let at = |w: &str| l.at(w).unwrap();
+    assert!(
+        at(
+            "say This stick can't say when it has written everything out of its own memory: waiting 10 seconds"
+        ) < at("wait 10")
+    );
+    assert!(at("wait 10") < at("say RESULT: PASS"));
+    assert!(at("say RESULT: PASS") < at("say This stick can't confirm that"));
+    assert!(l.said("You can turn this PC off now") && !l.said("Leave it in"));
+    // Pulled out while it waits.
+    let mut l = Lab::new("w3flush5");
+    l.fails.push(("flush", "can't".into()));
+    l.pulled_after = Some("wait");
+    assert!(matches!(l.go(&[]), End::Fail(_)));
+    assert!(l.said("the stick was taken out before") && !l.said("turn this PC off"));
+    // One that can tells at once.
+    assert_eq!(Lab::new("w3flush6").go(&[]), End::Pass);
     // A stick that couldn't be unmounted is still a FAIL.
     let mut l = Lab::new("w3flush3");
     l.fails.push(("close_stick", "Device busy".into()));

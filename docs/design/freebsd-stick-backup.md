@@ -885,8 +885,10 @@ first unmounts and closes what that one left.
   too early, nor while a wrong one is being tried.  (With `--password-file`
   nothing is hidden.)  The terminal is put back as it was before the confirm
   screen, and however the run ends before that: an error, a stop, a second
-  Ctrl-C, `Ctrl-\`, a panic in the program.  Only `kill -9` leaves it; `stty
-  sane`, or the stick's own menu, then puts it back.
+  Ctrl-C, `Ctrl-\`, a panic in the program.  Ctrl-Z does nothing until then.
+  Only the signals that no program can act on (`kill -9`, `kill -STOP`) leave
+  it; `stty sane`, or the stick's own menu, then puts it back.  The menu hides
+  what is typed from the choice on, until the program takes over.
 - A password is asked for up to three times.  One from a file or through a
   pipe gets one try.
 - The stick is named as the PC's disks are: `/dev/da0`, model, size and serial.
@@ -1123,9 +1125,13 @@ each is the choice that protects the data best.
   warning.  When the stick can't be unmounted, it is a FAIL.  So it is when
   the stick is pulled out after that, put back or not, before it has said that
   it has written out its own memory, or when it gives an error then: what was
-  written last may not be on it.  The Linux stick does the same.  A stick that
-  has no such command is no FAIL: the screen says in one line, not as a
-  warning, to leave it in for 10 more seconds.
+  written last may not be on it.  A run that failed already says that too, and
+  then no longer that "the backup itself is good".  The Linux stick does the
+  same with the branch `feat/linux-stick-screens` (`9ae761ff9`); without it, it
+  ends with PASS and a warning.  A stick that has no such command is no FAIL:
+  the program waits 10 seconds before the result and before it turns the PC
+  off, and then says in one line, not as a warning, that this stick can't
+  confirm it.
 - **D20.** The stick's speed is measured with a 64 MiB file, right after the
   `YES`; the first write to partition 4 but for making it.
 - **D21.** Left out, and still a PASS: `/.bko-holt` (a restore makes its own),

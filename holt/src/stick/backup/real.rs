@@ -504,6 +504,10 @@ impl Pc for Real {
         sys::stop_taken().then(sys::stop_signal_name)
     }
 
+    fn wait(&mut self, secs: u64) {
+        std::thread::sleep(Duration::from_secs(secs));
+    }
+
     fn now(&self) -> u64 {
         let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         d.map_or(0, |d| d.as_secs())

@@ -248,6 +248,7 @@ trait Pc {
     /// The stop signal that came.
     fn stopped(&self) -> Option<&'static str>;
     fn now(&self) -> u64;
+    fn wait(&mut self, secs: u64);
     /// What is on the way of a second run, or left of one that was killed: put
     /// away.
     fn tidy(&mut self) -> Result<(), String>;
@@ -301,6 +302,9 @@ trait Pc {
     /// finds its layout.
     fn read_back(&mut self, repo: &Path, snap: &str, id: &str) -> Result<(), String>;
 }
+
+/// How long a stick that can't say when it has written everything gets for it.
+const WAIT_S: u64 = 10;
 
 // ---- how it ends -----------------------------------------------------------
 
@@ -475,6 +479,8 @@ struct Run<'a> {
     warnings: Vec<String>,
     /// The same, when it is nothing to worry about.
     notes: Vec<String>,
+    /// The result says already that the stick was pulled out.
+    told_gone: bool,
 }
 
 /// The whole run on PC: everything is closed when it returns.
@@ -491,6 +497,7 @@ fn run(pc: &mut dyn Pc, o: &Opts) -> End {
         missing: Vec::new(),
         warnings: Vec::new(),
         notes: Vec::new(),
+        told_gone: false,
     };
     let end = r
         .before()
@@ -505,10 +512,13 @@ fn run(pc: &mut dyn Pc, o: &Opts) -> End {
     });
     // (Asked before everything else: closing takes its time.)
     let end = match end {
-        End::Fail(w) if r.pc.stick_gone() => End::Fail(format!(
-            "the stick isn't there any more.  Leave it in until the result; the next run repairs what this one left on it.  What failed: {}",
-            bare(&w)
-        )),
+        End::Fail(w) if r.pc.stick_gone() => {
+            r.told_gone = true;
+            End::Fail(format!(
+                "the stick isn't there any more.  Leave it in until the result; the next run repairs what this one left on it.  What failed: {}",
+                bare(&w)
+            ))
+        }
         e => e,
     };
     let end = r.close(end);
@@ -1810,33 +1820,46 @@ impl Run<'_> {
     /// The stick is unmounted, and is told to write out its own memory.  No
     /// PASS or PARTIAL after all when it isn't there any more, or doesn't say
     /// that it did: what this run wrote last may not be on it, the mark as
-    /// checked among it.
+    /// checked among it.  A run that failed already says so too.
     fn let_go(&mut self, end: End) -> End {
-        // (One that was pulled out is told of already.)
-        if self.pc.stick_gone() && matches!(end, End::Fail(_)) {
+        if self.told_gone {
+            self.marked = false;
             return end;
         }
+        let good = matches!(end, End::Pass | End::Partial);
         let flushed = self.pc.flush();
+        let mut error = String::new();
         if let Err(e) = &flushed {
             self.pc.log(&format!("the stick's own memory: {e}"));
+            error = format!(" ({e})");
+        }
+        if flushed == Ok(false) && good && !self.pc.stick_gone() {
+            self.pc.say(&format!("This stick can't say when it has written everything out of its own memory: waiting {WAIT_S} seconds"));
+            self.pc.wait(WAIT_S);
         }
         let why = if self.pc.stick_gone() {
+            error.clear();
             "the stick was taken out before it said that it has all that was written to it"
         } else if flushed.is_err() {
             "the stick didn't say that it has all that was written to it"
         } else {
             if flushed == Ok(false) {
-                self.notes.push("This stick can't say when it has written everything out of its own memory.  Leave it in for 10 more seconds.".into());
+                // (Nor has it confirmed the mark, where something failed after that.)
+                self.marked = false;
+                self.notes.push("This stick can't confirm that it has written everything out of its own memory.".into());
             }
             return end;
         };
-        if matches!(end, End::Fail(_)) {
-            return end;
-        }
         self.marked = false;
-        let end = End::Fail(format!(
-            "{why}.  Put it back in, start the PC from it, and back up again"
-        ));
+        let why = |error: &str| {
+            format!("{why}{error}.  Put it back in, start the PC from it, and back up again")
+        };
+        let end = End::Fail(match end {
+            // (A command to type stays a line of its own.)
+            End::Fail(w) if w.contains('\n') => format!("{w}\nAlso: {}.", why(&error)),
+            End::Fail(w) => format!("{}.  Also: {}", bare(&w), why(&error)),
+            _ => why(""),
+        });
         // (The log has the other result until here, and the one on the stick
         // keeps it: the one in memory is named.)
         self.logs = None;

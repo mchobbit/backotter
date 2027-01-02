@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q44 of docs/design/stick-backup.md.
+"""Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q45 of docs/design/stick-backup.md.
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
                             [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed [--keep-max GIB]]
@@ -125,7 +125,8 @@ never printed) nor in what the run printed, and that each run overlay holds no w
       file given with --key-file: PASS; checked, the opener's document, the LUKS2
       headers (each the disk's byte for byte) and D9's filesystems in the snapshot
       (ubuntu26-raid and proxmox9: esp_copy, vanilla3: abroot_init, solus49: esp_cbm, its
-      ESP nothing mounts backed up from plain disks (E6), arch-gptauto: esp_gpt_auto)
+      ESP nothing mounts backed up from plain disks (E6), arch-gptauto: esp_gpt_auto);
+      proxmox9, which has a virtual machine's ZFS volume, ends PARTIAL (ZVOL_GUESTS)
   Q36 D2, degraded: ubuntu26-raid and ubuntu26-zfsmirror with disk 1 left out: PASS,
       the warning before and after, tagged degraded:NAME, in RESULT and restorable.json
   Q37 D2, PARTIAL: rocky10-lvm's disks as raw copies, the one holding a file's data under
@@ -190,6 +191,9 @@ opens them read-only on the stick again:
       backup passes, both images in the snapshot
   Q44 the same disk with a thin volume and its snapshot, which LVM doesn't start
       (RAW_SNAP): refused, nothing written; with --leave-out it ends PARTIAL
+  Q45 ZFS volumes: ubuntu26-zfs with a volume of random bytes and one for swap that
+      nothing uses (ZVOLS): PARTIAL for the first alone, by its name; restored as Q40's
+      are, both are there again, of their size and empty
   Q43r Q43's backup restored as Q40's are (rt_restore, on a 64 GiB stick, rt-stick0),
       onto blank disks of the guest's and a blank second disk of the same size and serial:
       each rawvg LV (RAW_HASH: sha256, size) as the preparing boot hashed it on the
@@ -241,7 +245,7 @@ GiB, in Q10 (2026-12-06), so run it under `cmp-run.sh --reserve 17 8`
 (docs/design/stick-backup.md, "RAM disk").  A run of only the cases that use
 neither (each base is made only for the cases that use it) needs less:
 Q21,Q22 peaked at 10.0 GiB and Q23,Q24 at 2.9 GiB (2026-12-06).  The stacks
-cases (Q5, Q35-Q44) hold one guest's files at a time, and in Q40 and Q41 one
+cases (Q5, Q35-Q45) hold one guest's files at a time, and in Q40 and Q41 one
 backup and one restore of it at most: a restore's disks go when it ends, a
 backup's after its last restore (N5).  Each guest's peak is logged when it
 ends ("WORK_DIR's peak since the mark").  Measured with the bases and nothing
@@ -542,11 +546,12 @@ Q40_PEAK_GIB = {
 # Q41 13.8 (chopin 20261214og1h, its largest part ubuntu26-zfsmirror), Q42 10.0; Q43, Q44: a
 # guess, Q35's and their second disk (not run yet); Q43r, Q44r: a guess too, the part that
 # holds Q43's (Q44's) backup and its restore at once, Q42's 10.0 (the same guest's backup
-# and restore) and the two 512 MiB second disks; Q21,Q22 10.0
+# and restore) and the two 512 MiB second disks; Q45 8.5: Q40's ubuntu26-zfs and its
+# volume's 64 MiB; Q21,Q22 10.0
 # and Q23,Q24 2.9 (2026-12-06).  Any other case: a full run's 15.3 (in Q10, 2026-12-06), the
 # figure the full run's `--reserve 17 8` came from.
 CASE_PEAK_GIB = {"Q5": 6.0, "Q35": 6.0, "Q36": 4.4, "Q37": 4.4, "Q38": 4.4, "Q39": 4.4, "Q41": 13.8,
-                 "Q42": 10.0, "Q43": 7.0, "Q44": 7.0, "Q43r": 10.5, "Q44r": 10.5,
+                 "Q42": 10.0, "Q43": 7.0, "Q44": 7.0, "Q43r": 10.5, "Q44r": 10.5, "Q45": 8.5,
                  "Q21": 10.0, "Q22": 10.0, "Q23": 2.9, "Q24": 2.9}
 OTHER_PEAK_GIB = 15.3
 # Cases of several parts (guests, or Q41's drops) that free each part as it ends: with
@@ -1073,7 +1078,7 @@ def main() -> int:
     ap.add_argument("--old-img", help="an image from before the two-stick fix (no live-media=), for Q17")
     ap.add_argument("--holt", help="a bko-holt for the stick, in place of the image's")
     ap.add_argument("--vms", default=os.path.join(os.path.expanduser("~"), "backotter-work", "vms"),
-                    help="the guests' directories, for Q35-Q38 and Q40-Q44 (default ~/backotter-work/vms)")
+                    help="the guests' directories, for Q35-Q38 and Q40-Q45 (default ~/backotter-work/vms)")
     ap.add_argument("--stack-guests", help="Q35's guests, comma-separated (default: every one in STACKS)")
     ap.add_argument("--roundtrip-guests", help="Q40's guests, comma-separated (default: every one in ROUNDTRIP)")
     ap.add_argument("--save-repos", help="after each PASS or PARTIAL of Q5 and Q35-Q37, copy the machine folder "
@@ -1248,7 +1253,7 @@ def main() -> int:
         q5(a, res)
         jan.done(("Q5",), "q5-*.qcow2")
     for c, fn in (("Q35", q35), ("Q36", q36), ("Q37", q37), ("Q38", q38), ("Q39", q39), ("Q40", q40), ("Q41", q41),
-                  ("Q42", q42)):
+                  ("Q42", q42), ("Q45", q45)):
         if case(c):
             fn(a, res)
             jan.done((c,), f"{c.lower()}-*.qcow2", f"{c.lower()}-*.raw", f"{c.lower()}-*.fd")
@@ -2927,7 +2932,9 @@ STACKS = (("ubuntu26-luks", ()), ("alpine324-luks", ()), ("rocky10-lvm", ()), ("
           ("debian13-stack", ()), ("ubuntu26-zfs", ()), ("ubuntu26-zfsmirror", ()), ("void-zbm-enc", ("zfs_be",)),
           ("vanilla3", ("abroot_init",)), ("solus49", ("esp_cbm",)), ("proxmox9", ("esp_copy",)),
           (GPTAUTO_GUEST, ("esp_gpt_auto",)))
-STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42", "Q43", "Q44")
+STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42", "Q43", "Q44", "Q45")
+# Those of STACKS with a ZFS volume, whose content no backup has: theirs is PARTIAL (the user, 2027-01-02).
+ZVOL_GUESTS = ("proxmox9",)
 _SPIKE = None
 
 
@@ -3202,7 +3209,8 @@ def facts_checks(res: Results, case: str, who: str, f: dict, expect: str, want_e
               f"{who}: one degraded:NAME tag per degraded array or pool ({deg or 'none'}), in restorable.json and RESULT")
     part = [t for t in tags if t.startswith("partial:")]
     # A volume left out (excluded:VG/LV) is PARTIAL too, with no path unread, and a file system
-    # that isn't open, here one on a lost disk (not-open:PATH beside its excluded:PATH).
+    # that isn't open, here one on a lost disk (not-open:PATH beside its excluded:PATH), and a
+    # ZFS volume (excluded:POOL/NAME alone).
     volume = [t for t in tags if t.startswith("excluded:") and (not t.startswith("excluded:/") or "not-open:" + t[9:] in tags)]
     if expect == "PARTIAL" and volume and not part:
         res.check(case, all(t.split(":", 1)[1] in (f.get("result") or "") for t in volume), f"{who}: RESULT names {volume}")
@@ -3428,7 +3436,7 @@ def q35(a: argparse.Namespace, res: Results) -> None:
     want = dict(STACKS)
     for g in (a.stack_guests.split(",") if a.stack_guests else [g for g, _ in STACKS]):
         m = JANITOR.mark("Q35")
-        stack_run(a, res, "Q35", g, want_extra=want.get(g, ()))
+        stack_run(a, res, "Q35", g, want_extra=want.get(g, ()), expect="PARTIAL" if g in ZVOL_GUESTS else "PASS")
         JANITOR.done(("Q35",), f"q35-{g}-*.qcow2", since=m)
 
 
@@ -4535,6 +4543,69 @@ def q42(a: argparse.Namespace, res: Results) -> None:
     out = rt_restore(sub, res, case, g, want=("After the restore: ", "Enrol again: ", "systemd-tpm2",
                                               "--tpm2-device=auto"))
     res.check(case, names_tpm2_reenrol(out), f"{g}: the result screen names the TPM2 enrolment to make again")
+
+
+# Q45: in the guest's pool, a volume of random bytes and one with a swap area.  The pool is
+# imported under the hostid that its label has, the guest's: under the stick's, the restored
+# pool and zpool.cache have that too, as the source did, and the guest's first boot finds no rpool.
+ZVOLS = r"""set -e
+udevadm settle
+p=$(zpool import 2>/dev/null | awk '$1 == "pool:" && $2 != "bpool" { print $2; exit }')
+h=$(zdb -l "$(blkid -t LABEL="$p" -o device | head -n 1)" | awk '$1 == "hostid:" { print $2; exit }')
+[ -n "$h" ]
+echo "$h" >/sys/module/spl/parameters/spl_hostid
+zpool import -f -N -R /run/q45 "$p"
+zfs create -V 64M "$p/vm-100"
+zfs create -V 64M "$p/swap"
+for i in $(seq 30); do [ -b "/dev/zvol/$p/vm-100" ] && [ -b "/dev/zvol/$p/swap" ] && break; udevadm settle; sleep 1; done
+dd if=/dev/urandom of="/dev/zvol/$p/vm-100" bs=1M count=64 conv=fsync status=none
+mkswap "/dev/zvol/$p/swap" >/dev/null
+sync
+zpool export "$p"
+echo "zvols in $p"
+"""
+# The restored pool's volumes, read-only: "zvol NAME BYTES data|zeros".
+ZVOLS_READ = r"""p=$(zpool import 2>/dev/null | awk '$1 == "pool:" && $2 != "bpool" { print $2; exit }')
+zpool import -f -N -o readonly=on -R /run/q45 "$p" || exit 1
+udevadm settle
+for v in vm-100 swap; do
+    for i in $(seq 30); do [ -b "/dev/zvol/$p/$v" ] && break; sleep 1; done
+    n=$(blockdev --getsize64 "/dev/zvol/$p/$v") || continue
+    cmp -s -n "$n" "/dev/zvol/$p/$v" /dev/zero && w=zeros || w=data
+    echo "zvol $v $n $w"
+done
+zpool export "$p"
+"""
+
+
+def q45(a: argparse.Namespace, res: Results) -> None:
+    """Q45: ubuntu26-zfs with a ZFS volume of random bytes and one for swap that nothing uses
+    (ZVOLS): the backup is PARTIAL for the first, and names the second as no fault; its
+    restore says that the volume comes back empty, and makes both again."""
+    case, g = "Q45", "ubuntu26-zfs"
+    facts, out = stack_run(a, res, case, g, expect="PARTIAL", stick_base=rt_stick0(a),
+                           prep=lambda b: prep_boot(a, res, case, g, b, ZVOLS, "zvols in", cut=False))
+    lack = (r"\n  the content of the ZFS volume \S+/vm-100 \(64 MiB\): a ZFS volume \(a virtual machine's disk, say\): "
+            r"its content isn't saved, and a restore makes it again, empty\n")
+    res.check(case, re.search(r"NOT saved, so this backup will be PARTIAL:" + lack + r"\n", out) is not None,
+              f"{g}: the confirm screen names the volume, and it alone")
+    res.check(case, re.search(r"but it lacks:" + lack, out) is not None, f"{g}: the result names the volume")
+    res.check(case, re.search(r"Never saved, and that is no fault:\n(  .*\n)*  \S+/swap \(volume\): a ZFS volume for swap: nothing to back up\n",
+                              out) is not None, f"{g}: the swap volume is no fault")
+    tags = sorted(t for t in facts.get("tags") or [] if re.match("excluded:|chosen:|not-open:|partial:", t))
+    res.check(case, len(tags) == 1 and re.fullmatch(r"excluded:\S+/vm-100", tags[0]) is not None, f"{g}: tagged {tags}")
+    if not facts.get("id") or not tags:
+        return
+
+    def volumes(vm: VM, rwho: str) -> None:
+        r = vm.root(ZVOLS_READ, 600)
+        save_out(a, case, f"{rwho}: the volumes", r.stdout + r.stderr)
+        got = sorted(re.findall(r"^zvol (\S+) (\d+) (\w+)$", r.stdout, re.M))
+        res.check(case, got == [("swap", str(64 << 20), "zeros"), ("vm-100", str(64 << 20), "zeros")],
+                  f"{rwho}: both volumes are there again, of their size and empty ({got})")
+
+    name = tags[0].split(":", 1)[1]
+    rt_restore(a, res, case, g, want=(f"This backup left out the volume {name}: it comes back EMPTY.",), after=volumes)
 
 
 # Q43, Q44: a volume group on the second disk, BKOS1D9, that nothing of the guest's knows.

@@ -953,6 +953,9 @@ picture can come 10 s late. So a dark port counts only after 25 s.
 A monitor plugged in later at a port that went back can stay dark for 3 to 4 s
 while the other ports use all the pipes: only when it has been there for 3 s do
 they go back.
+One plugged in at a dark port during the 25 s stays dark until they
+are over, so about 30 s in all; an event in that time starts the 25 s again,
+and a late kernel adds 10 s.
 
 **A monitor plugged in or switched on later.** A port that is turned on
 reports `connected` whatever is plugged in. From Linux 7.3's source, the kernel
@@ -1015,6 +1018,9 @@ power.
   screen.
 - A PC with g3's fault and fewer pipes than ports stays dark if its monitor is
   on a port that had to go back: detection doesn't find it there.
+- A port that gives data but never lights, such as a VR headset's, makes the
+  lit ports without data go back after 25 s. On a PC with g3's fault the screen
+  then stays dark until the next boot.
 - A port wrongly reported as connected (some PCs have a built-in panel's port
   with no panel) counts as a display, so nothing is turned on.
 - A graphics card that appears after the picture was turned on, such as a USB

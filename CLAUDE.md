@@ -203,9 +203,8 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   resume them afterwards. Retest only the affected cells.
 - Never SendMessage a running workflow agent (it forks a duplicate); steer it
   through files or its next prompt.
-- In a series of restore tests, runs that need a person at the keyboard or a
-  console go first.  A testbed's USB keyboard does the typing where it can (see
-  "Farm etiquette"); those runs need not go first.
+- In a series of restore tests, runs that need a typed passphrase or a console
+  go first.
 
 ## Two controllers
 - A controller is the machine whose t2 drives the farm. t2's locks and run dirs

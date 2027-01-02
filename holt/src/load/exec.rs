@@ -1145,9 +1145,10 @@ fn run_cmd_json_out(
             }
             Some((true, l)) => {
                 if c.archiver {
-                    if let Some((text, item)) =
-                        jsonout::archiver_warning(&err_redacted(&l))
-                    {
+                    let warning = jsonout::archiver_warning(&err_redacted(&l));
+                    let says_nothing =
+                        |text: &str| is_list(c, "rest") && text == snapshots::rest::NOTE;
+                    if let Some((text, item)) = warning.filter(|(text, _)| !says_nothing(text)) {
                         warnings += 1;
                         ev.emit(
                             jsonout::event("warning")
@@ -8827,6 +8828,22 @@ mod tests {
         assert_eq!(r, Ok(Vec::new()));
         assert!(evs.is_empty(), "{evs:?}");
         assert!(log.contains("\"bytes_done\":100"), "{log}");
+    }
+
+    /// Of what no mount of a btrfs showed, one of the archiver's warnings is always
+    /// there, and says nothing: only the log has it.
+    #[test]
+    fn a_warning_that_says_nothing() {
+        let t = Tree::new("load-exec-ev-note");
+        let note = format!("[WARN] {}", snapshots::rest::NOTE);
+        let script = format!("echo '{note}' >&2; echo '{note}: x' >&2");
+        for (verb, told) in [("rest", 1), ("fill", 2)] {
+            let c = Cmd::new(&["sh", "-c", &script, snapshots::VERB, verb]).archiver();
+            let (r, evs, log) = stream(&t, &c, &|_| false);
+            assert_eq!(r, Ok(Vec::new()));
+            assert_eq!(of_kind(&evs, "warning").len(), told, "{evs:?}");
+            assert!(log.contains(&format!("{note}\n")), "{log}");
+        }
     }
 
     /// A stop while the archiver runs: SIGINT to its process group, inside

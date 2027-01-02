@@ -37,7 +37,7 @@ No released backup has a row yet. Stage 4 makes the backup tools write it. Until
 
 **Why R3 forbids `--exact`.** This is the most dangerous point of the stage. `--exact` also deletes what the backup doesn't have (rustic_core, `commands/restore.rs`: `resolved` sets `delete`).
 On openSUSE the unreached `@` holds the mounted `@/home` and `@/var`. The row's backup leaves those out. So an exact restore of `@` would delete the restored `/home`. It does: every file in it was gone [S0].
-A plain run doesn't go into a directory that it doesn't know. It deletes in one case only: where the backup has another type at a path (a file where a directory now stands), what is there goes (`replace_existing`). Load leaves every reached subvolume out by name (3.5), so that can't hit one.
+A plain run doesn't go into a directory that it doesn't know. It deletes in one case only: where the backup has another type at a path, what is there goes (`replace_existing`), but of directories only an empty one. A directory with something in it stays, the file isn't restored, and the run fails [tried in slice 4a]. Load leaves every reached subvolume out by name (3.5), so that can't hit one.
 
 **Why `--verify-existing`.** Without it the archiver takes a file with the right size and time for right, unread (`match_file`). It gives each file its full size first. So after a power cut, size and time may be on the disk and the contents not. In step 0 that was so for 19 of 300 files [S0]. The second try would accept such a file, and no later one would look again. The option exists. It costs reading what is there, so next to nothing on a first run.
 
@@ -133,6 +133,16 @@ The order differs from the design, which has the top level's own files last (DES
 ```
 rustic-bko ... restore --numeric-id --target-metadata --verify-existing --glob-file RUN_DIR/rest.globs SNAP:/.bko-holt/btrfs/<UUID> TOP
 ```
+
+**Built in slice 4a** (`load/snapshots/rest.rs`, and the words in `load/state.rs`); no plan has the step until slice 4b. What slice 4b needs to know, and what is different from the points below:
+
+- `rest TOP [--sub PATH]... [--leave PATH]... [--keep-free BYTES] --from SNAPSHOT:/.bko-holt/btrfs/UUID --run ARCHIVER...`. `--sub`: each subvolume of the rest. `--leave`: the reached ones, and each snapshot of the btrfs that isn't in the rest, also one that isn't made. The step itself leaves out the files beside all of these. Its environment needs `RUSTIC_STRICT_EXIT=true`, as `fill`'s does.
+- `list-begin TOP BACKUP LATE... --rest [PATH...]`: `--rest` also where the rest is only the top level's own files.
+- After a failure the step itself puts TOP's old times back. So one `keep_times` after it is right in both cases.
+- `top` is written once the archiver has ended well, also if a subvolume was left out by point 2. Later runs then touch nothing, but name that one again and fail. Else Go on would write over the user's files at each try, or end with 0.
+- A subvolume that holds only directories after the run is looked for in the backup. One that isn't there is named as missing, and the step fails: the dump says that the backup has it.
+- If the run ends well with less than the reserve free, it counts: all is there. While it runs, load stops it a little early, by as much as was written since the last look.
+- The warning in "One line to leave out" is dropped where load makes events of the archiver's warnings (exec.rs), not in the step. The log keeps it.
 
 1. If the list has the word `top`: done already.
 2. Look at each subvolume of the rest. Three are left out and named as missing:

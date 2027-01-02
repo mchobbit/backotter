@@ -9,7 +9,11 @@
 //!   - `ours UUID`: a subvolume in a late snapshot's place that load may fill or replace:
 //!     it was there when restore began, or load left it there, empty;
 //!   - `begun UUID`: one of those that had no files when it was first filled;
-//!   - `whole UUID "PATH"`: the late snapshot PATH, exact.
+//!   - `empty UUID`: one of those that load left empty: with files since, it is somebody
+//!     else's;
+//!   - `whole UUID "PATH"`: the late snapshot PATH, exact; or a subvolume that `rest`
+//!     (load/snapshots/rest.rs) filled;
+//!   - `top`: `rest` has restored all that it could.
 //!
 //! What it can't read, a damaged line or a newer load's word, counts as not said: then
 //! load does less, and names what is missing.
@@ -34,6 +38,11 @@ pub const DONE: &str = "snapshots.done";
 
 /// Its first line; an older or newer load's starts with the same word.
 const FIRST: &str = "bko-holt keeps this list while it restores this system, and deletes it once all snapshots are made. Don't change it.";
+/// The same where `rest` has something to do.  A load from before that (2027-01) would take
+/// the system for finished without it; this line it doesn't take for a list's.
+const FIRST_REST: &str = "This list is bko-holt's, while it restores this system. It goes once all snapshots and other subvolumes are restored. Don't change it.";
+/// How that starts, in a newer load's too.
+const REST: &str = "This list is bko-holt's";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct State {
@@ -46,6 +55,9 @@ pub struct State {
     pub empty: BTreeSet<String>,
     /// Each one's path, by its UUID.
     pub whole: BTreeMap<String, String>,
+    /// `rest` is to restore something, and has.
+    pub has_rest: bool,
+    pub top: bool,
 }
 
 /// The time that `changed` has, in seconds with nine decimals.
@@ -74,7 +86,11 @@ impl State {
         // (A last line without its end was cut off.)
         let (text, _) = text.rsplit_once('\n')?;
         let mut lines = text.lines();
-        lines.next().filter(|l| l.starts_with("bko-holt "))?;
+        let first = lines.next()?;
+        let has_rest = first.starts_with(REST);
+        if !has_rest && !first.starts_with("bko-holt ") {
+            return None;
+        }
         let quoted = |t: &str| json::parse(t).ok()?.as_str().map(str::to_string);
         let (mut out, mut backup) = (Self::default(), None);
         for line in lines {
@@ -82,6 +98,7 @@ impl State {
             match word {
                 "backup" => backup = quoted(rest),
                 "booted" => out.booted = true,
+                "top" => out.top = true,
                 "changed" => out.changed = time_of(rest),
                 "ours" => _ = out.ours.insert(rest.into()),
                 "begun" => _ = out.begun.insert(rest.into()),
@@ -94,14 +111,15 @@ impl State {
                 _ => {}
             }
         }
-        out.backup = backup?;
+        (out.backup, out.has_rest) = (backup?, has_rest);
         Some(out)
     }
 
     fn text(&self) -> String {
         use std::fmt::Write;
         let quoted = |t: &String| Value::from(t).compact();
-        let mut out = format!("{FIRST}\nbackup {}\n", quoted(&self.backup));
+        let first = if self.has_rest { FIRST_REST } else { FIRST };
+        let mut out = format!("{first}\nbackup {}\n", quoted(&self.backup));
         if self.booted {
             out += "booted\n";
         }
@@ -120,6 +138,9 @@ impl State {
         }
         for (uuid, path) in &self.whole {
             let _ = writeln!(out, "whole {uuid} {}", quoted(path));
+        }
+        if self.top {
+            out += "top\n";
         }
         out
     }

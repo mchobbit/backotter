@@ -40,9 +40,13 @@
 //!     (`HIDDEN`) get their names back; those beside a Timeshift snapshot only once all
 //!     its parts are there, which `--part ID:PATH` and `--rw ID:PATH` name (the second,
 //!     if the source had it writable);
-//!   - `list-begin TOP [--record FILE]... BACKUP PATH...`, as restore starts: a new list, by
-//!     which it may fill or replace what is at the PATHs, the late snapshots' places.  Each
-//!     FILE, one beside a snapshot that `fetch` restores, goes, but not if that is whole;
+//!   - `list-begin TOP [--record FILE]... BACKUP PATH... [--rest PATH...]`, as restore
+//!     starts: a new list, by which it may fill or replace what is at the PATHs, the late
+//!     snapshots' places.  Each FILE, one beside a snapshot that `fetch` restores, goes, but
+//!     not if that is whole.  `--rest`, also with no PATH: `rest` comes too, for the
+//!     subvolumes that follow;
+//!   - `rest TOP ...`: what the backup has of a btrfs that no mount showed, and that isn't
+//!     made as a snapshot (load/snapshots/rest.rs);
 //!   - `list-boot TOP...`, as boot starts: the live system isn't complete now;
 //!   - `list-booted TOP...`, before the first late snapshot: it is, if boot has ended;
 //!   - `list-end TOP...`, in close: the lists go, if nothing is missing.
@@ -70,6 +74,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+pub(super) mod rest;
 
 /// The word after bko-holt.
 pub const VERB: &str = "btrfs-snapshot";
@@ -1458,9 +1464,8 @@ fn flags<'a>(args: &'a [String]) -> Done<Vec<(&'a str, &'a str)>> {
                 ""
             }
             "--new-id" | "--unfinished" | "--base" | "--from" | "--clone-at" | "--clone-from"
-            | "--beside" | "--sibling" | "--later" | "--part" | "--rw" | "--fstab" | "--keep-free" => {
-                rest.next().ok_or_else(|| format!("{f} needs a value"))?
-            }
+            | "--beside" | "--sibling" | "--later" | "--part" | "--rw" | "--fstab" | "--keep-free"
+            | "--sub" | "--leave" => rest.next().ok_or_else(|| format!("{f} needs a value"))?,
             _ => return Err(format!("unknown option {f}")),
         };
         out.push((f, value));
@@ -1493,6 +1498,12 @@ fn read_list(top: &Path) -> Done<Option<State>> {
     State::read(top).map_err(of(&top.join(state::NAME)))
 }
 
+/// Whether all of the btrfs at TOP is made, and its list gone (`ENDED`).
+fn has_ended(host: &dyn Host, top: &Path) -> Done<bool> {
+    let all = fs::read_to_string(host.run_dir().join(ENDED)).unwrap_or_default();
+    Ok(read_list(top)?.is_none() && all.lines().any(|t| Path::new(t) == top))
+}
+
 /// LIST is on the disks of the btrfs at TOP.
 fn save(host: &dyn Host, top: &Path, list: &State) -> Done {
     let done = list.write(top).and_then(|()| host.sync(top));
@@ -1502,8 +1513,16 @@ fn save(host: &dyn Host, top: &Path, list: &State) -> Done {
 /// The list for a restore of BACKUP that begins on the btrfs at TOP, where the late
 /// snapshots' places are PATHS.  What an earlier restore of the same backup made whole
 /// stays so, but not once the system was complete: it may have been used since.  RECORDS:
-/// the files beside snapshots that `fetch` restores, which leaves one that is there.
-fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String], records: &[&str]) -> Done {
+/// the files beside snapshots that `fetch` restores, which leaves one that is there.  REST:
+/// the subvolumes that `rest` fills, where that comes too.
+fn begin(
+    host: &dyn Host,
+    top: &Path,
+    backup: &str,
+    paths: &[String],
+    records: &[&str],
+    rest: Option<&[String]>,
+) -> Done {
     let old = read_list(top).unwrap_or_else(|e| {
         host.warn(&format!("warning: {e}; so a new one is made"));
         None
@@ -1513,10 +1532,12 @@ fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String], records: &
     let stays = is_known && !old.booted && !snapid::differ(&old.backup, backup);
     let mut new = State {
         backup: backup.into(),
+        has_rest: rest.is_some(),
         ..State::default()
     };
     let _ = fs::remove_file(host.run_dir().join(ABSENT));
-    for path in paths {
+    let rest = rest.unwrap_or_default();
+    for (i, path) in paths.iter().chain(rest).enumerate() {
         let s = Snap {
             host,
             top: top.into(),
@@ -1541,6 +1562,10 @@ fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String], records: &
         if old.begun.contains(&its) && !old.whole.contains_key(&its) {
             new.begun.insert(its.clone());
         }
+        // (Files that come into it before `rest` runs are somebody else's.)
+        if i >= paths.len() && is_empty(&place) {
+            new.empty.insert(its.clone());
+        }
         new.ours.insert(its);
     }
     for record in records {
@@ -1558,6 +1583,8 @@ fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String], records: &
             _ => times.put_back()?,
         }
     }
+    let is_whole = |p: &String| new.whole.values().any(|w| w == p);
+    new.top = new.has_rest && stays && old.top && rest.iter().all(is_whole);
     save(host, top, &new)
 }
 
@@ -1681,7 +1708,20 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
         };
         // (By hand there is only what the plan has.)
         let backup = host.backup().unwrap_or_else(|| backup.to_string());
-        return begin(host, Path::new(top), &backup, args.as_slice(), &records).map(|()| 0);
+        let paths = args.as_slice();
+        let (late, rest) = match paths.iter().position(|p| p == "--rest") {
+            Some(i) => (&paths[..i], Some(&paths[i + 1..])),
+            None => (paths, None),
+        };
+        return begin(host, Path::new(top), &backup, late, &records, rest).map(|()| 0);
+    }
+    if verb == "rest" {
+        let is_over = has_ended(host, Path::new(top))?;
+        return if is_over {
+            Ok(0)
+        } else {
+            rest::run(host, Path::new(top), rest)
+        };
     }
     if verb == "ensure" {
         // Each of them, whatever becomes of the others.
@@ -1732,11 +1772,8 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
             "{path}: a name that load gives a snapshot that isn't whole"
         ));
     }
-    if s.is_late && read_list(&s.top)?.is_none() {
-        let all = fs::read_to_string(host.run_dir().join(ENDED)).unwrap_or_default();
-        if all.lines().any(|t| t == top) {
-            return Ok(0);
-        }
+    if s.is_late && has_ended(host, &s.top)? {
+        return Ok(0);
     }
     let mut parts: Vec<Part<'_>> = Vec::new();
     for (flag, part) in flags.iter().filter(|(f, _)| ["--part", "--rw"].contains(f)) {

@@ -23,6 +23,17 @@ fn list() -> State {
         begun: set(&["u2"]),
         empty: set(&["u1"]),
         whole: [("u3".into(), "@s/a \"b\"\nbooted".into())].into(),
+        has_rest: false,
+        top: false,
+    }
+}
+
+/// One for which `rest` has something to do.
+fn with_rest() -> State {
+    State {
+        has_rest: true,
+        top: true,
+        ..list()
     }
 }
 
@@ -36,7 +47,7 @@ fn it_is_read_as_it_was_written() {
     let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
     let since_then = || fs::File::open(top).unwrap().set_modified(old).unwrap();
     since_then();
-    for all in [State::default(), list()] {
+    for all in [State::default(), list(), with_rest()] {
         all.write(top).unwrap();
         assert_eq!(State::read(top).unwrap(), Some(all));
     }
@@ -52,11 +63,24 @@ fn it_is_read_as_it_was_written() {
     assert_eq!(fs::metadata(top).unwrap().modified().unwrap(), old);
 }
 
+/// A load from before `rest` takes a list's first line by its first word, and doesn't read
+/// this one.  Without a rest the list is as that load writes it.
+#[test]
+fn an_older_load_doesnt_read_one_with_a_rest() {
+    let is_read = |s: &State| s.text().starts_with("bko-holt ");
+    assert!(is_read(&list()) && !is_read(&with_rest()));
+    assert!(!list().text().contains("top"));
+    let newer = with_rest()
+        .text()
+        .replace(FIRST_REST, &format!("{REST}, and more"));
+    assert_eq!(State::parse(&newer), Some(with_rest()));
+}
+
 /// One that was cut off says no more than what is there; what isn't a list is none, and
 /// a new one never goes where a symlink leads.
 #[test]
 fn what_is_half_written() {
-    let text = list().text();
+    let text = with_rest().text();
     for end in 0..text.len() {
         let Some(got) = State::parse(&text[..end]) else {
             continue;
@@ -65,7 +89,8 @@ fn what_is_half_written() {
         assert_eq!(got.backup, all.backup);
         assert!(got.ours.is_subset(&all.ours) && got.begun.is_subset(&all.begun));
         assert!(got.empty.is_subset(&all.empty));
-        assert!(got.whole.is_empty(), "{end}");
+        assert!(!got.top && got.has_rest, "{end}");
+        assert!(got.whole.is_empty() || got.whole == all.whole);
         assert!(got.changed.is_none() || got.changed == all.changed);
     }
     assert!(State::parse(&text.replace("\nbooted\n", "\nboo\n")).is_some_and(|s| !s.booted));

@@ -5897,6 +5897,19 @@ class TopRow(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertIn("@old 258 -> 261", out)
 
+    def test_a_live_root_made_from_a_snapshot(self):
+        """After `timeshift --restore` @ is a copy of a date, which load makes after it: @ has no parent here, the date has."""
+        ts = self.TS[0]
+        src = self.parents(self.biglinux(["@", "@home", ts, "@old"]), **{"@": "u2", ts: "u3"})
+        dst = self.parents(src, **{"@": None, ts: "u0", "@old": "u0"})
+        rc, out = self.judge(src, dst, self.row(src))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("made before it here, so with no parent: @\n", out)
+        for name, a, b, row in (("no row", src, dst, None), ("the row leaves the date out", src, dst, self.row(src, ["/@", "/@home", "/" + ts, "/@old"])),
+                                ("it is a copy of a live one", self.parents(src, **{"@": "u1"}), dst, self.row(src)),
+                                ("the other way round", self.parents(src, **{"@": None}), self.parents(dst, **{"@": "u2"}), self.row(src))):
+            self.assertRegex(self.judge(a, b, row)[1], r"DIFF storage\.btrfs\.0\.subvolumes\.0\.parent_uuid", name)
+
 
 class TopSnaps(unittest.TestCase):
     """judge.py snaps: what ht1.sh's SNAPS said with HT_TOP_ROW."""
@@ -6931,7 +6944,8 @@ class FsTop(unittest.TestCase):
     DATE = "timeshift-btrfs/snapshots/2026-11-14_04-34-40"
 
     SUBS = [("@", None), ("@home", None), ("@/var/lib/portables", None), (f"{DATE}/@", "@"), (f"{DATE}/@home", "@home"), ("@snap/new", "@"),
-            ("@old", None), ("@of-old", "@old"), ("@nested", "@"), ("@nested/x", None)]
+            ("@old", None), ("@of-old", "@old"), ("@nested", "@"), ("@nested/x", None),
+            ("@data", None), ("@data/.snapshots", None), ("@data/.snapshots/1/snapshot", "@data")]
 
     def judge(self, before, after, live_before=None, live_after=None):
         layout = {"storage": {"btrfs": [{"uuid": "u", "mounted_subvolumes": [{"target": "/", "subvol": "/@"}, {"target": "/home", "subvol": "/@home"}],
@@ -6985,7 +6999,7 @@ class FsTop(unittest.TestCase):
     def test_the_time_of_a_nested_subvolumes_folder(self):
         rest = "var/lib/portables"
         for sub, path, inside, ok in ((f"{self.DATE}/@", rest, None, True), ("@nested", rest, None, True), (f"{self.DATE}/@", "var/lib/other", None, False),
-                                      (f"{self.DATE}/@home", rest, None, False), ("@old", rest, None, False), (f"{self.DATE}/@", rest, "x", False)):
+                                      ("@data/.snapshots/1/snapshot", ".snapshots", None, True), (f"{self.DATE}/@home", rest, None, False), ("@old", rest, None, False), (f"{self.DATE}/@", rest, "x", False)):
             p = f"{sub}/{path}"
             src = {p: meta("dir")}
             if inside:

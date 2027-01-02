@@ -1891,10 +1891,17 @@ load must bring it back (docs/design/unreached-subvolumes.md):
   and the size of `/boot`: snapshots that share with each other, but not with
   the live system, fail.
 
-A subvolume that fstab names and the source had not mounted can't be tested this
-way yet.  `vm-mount` mounts it all the same, so the backup would hold it twice;
-the run is then a harness failure.  With `noauto` in its line
-`vm-mount` leaves it alone, but load treats such a line in another way.
+`vm-mount` mounts all that fstab names.  A subvolume that the source had not
+mounted would so be in the backup twice; the run is then a harness failure.
+`HT_NOT_MOUNTED=/data`, also set for every phase, has `vm-mount` leave that one
+line out.  Verify then checks that the restored system has mounted it, with files
+in it, and unmounts it again before the dump, as the source's dump was made.
+
+`prep/biglinux-unreached.sh` makes one of each kind that load treats in its own
+way: a Timeshift date with `@home`, an old root, a volume and its snapshot, such
+a `/data`, odd names, and files of the top level itself:
+
+    HT_TOP_ROW=1 HT_NOT_MOUNTED=/data HT_SOURCE_PREP=prep/biglinux-unreached.sh ht1.sh biglinux RUN
 
 It goes with a plain run or `HT_VARIANT=smaller`, also with the settings of
 "Late snapshots", and writes no ledger row: its lines are `# t2-only: top-row`

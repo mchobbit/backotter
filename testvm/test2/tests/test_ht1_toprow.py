@@ -126,6 +126,15 @@ class Row(unittest.TestCase):
         self.source("biglinux", lambda st: st["btrfs"][0]["mounted_subvolumes"].append({"target": "/odd", "subvol": "/@homes old"}))
         self.assertEqual(self.sh("top_row_add >/dev/null; top_only /mnt/src; echo rc=$?", EXTRA=r"/@homes\x20old"), "rc=0\n")
 
+    def test_data_that_the_source_had_not_mounted(self):
+        self.source("biglinux")
+        sshk = 'sshk() { printf "%s\\n" "$*" >> "$R/did"; printf "$SAID"; }; HT_NOT_MOUNTED=/data; top_not_mounted key'
+        said = "/data, which the source hadn't mounted: the restored system"
+        self.assertEqual(self.sh(sshk, SAID="/@data\\n12\\n"), f"PASS {said}'s fstab mounts /@data, files: 12\n")
+        self.assertEqual(self.did(), ["key findmnt -no FSROOT '/data' && find '/data' -type f | wc -l && umount '/data'"])
+        for bad in ("", "/@data\\n0\\n", "/@data\\n12\\numount: /data: target is busy.\\n"):
+            self.assertRegex(self.sh(sshk, SAID=bad), rf"^FAIL {said} should mount it, with files: .*\n$")
+
     def test_what_fails_is_said(self):
         self.source("biglinux")
         for script, env, said in (("top_mount /mnt/src", {"UU": "BBBB"}, f"mount the top level of the btrfs {UUID} that /mnt/src shows"),
@@ -153,6 +162,19 @@ class Row(unittest.TestCase):
 
 
 class Settings(unittest.TestCase):
+    def test_the_line_that_vm_mount_leaves_out(self):
+        script = "VARIANT= RF_VARIANT= JSON_RUN= RESCUE= ROLOG= LUNREAD=\n" + block("exit 2") + "env | grep ^VM_MOUNT_SKIP\n"
+        for env, rc, said in (({"HT_TOP_ROW": "1", "HT_NOT_MOUNTED": "/data"}, 0, "VM_MOUNT_SKIP=/data\n"), ({"HT_TOP_ROW": "1"}, 1, ""),
+                              ({"HT_NOT_MOUNTED": "/data"}, 2, ""), ({"HT_TOP_ROW": "1", "HT_NOT_MOUNTED": "data"}, 2, ""), ({"HT_TOP_ROW": "1", "HT_NOT_MOUNTED": "/"}, 2, "")):
+            r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=dict({"PATH": os.environ["PATH"]}, **env))
+            self.assertEqual((r.returncode, r.stdout), (rc, said), (env, r.stderr))
+        vm_mount = (REPO / "testvm/vm-mount").read_text()
+        [skip] = re.findall(r"^# t2-only: top-row\n(.*?)^# t2-only-end\n", vm_mount, re.M | re.S)
+        for env, left in (({}, "/home /data /data2 "), ({"VM_MOUNT_SKIP": "/data"}, "vm-mount: skipping /data: VM_MOUNT_SKIP\n/home /data2 ")):
+            r = subprocess.run(["bash", "-c", "set -euo pipefail\nfor target in /home /data /data2; do\n" + skip + "x+=\"$target \"; done; printf %s \"$x\""],
+                               capture_output=True, text=True, env=dict({"PATH": os.environ["PATH"], "x": ""}, **env))
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, left, ""))
+
     def test_what_it_goes_with(self):
         script = "set -uo pipefail\nVARIANT=${V-} RF_VARIANT= JSON_RUN=${J-} RESCUE= ROLOG= LUNREAD=\nht_t2_row() { echo row; }\n" + block("exit 2") + "ht_t2_row\n"
         for env, rc, said in (({}, 0, "row\n"), ({"HT_TOP_ROW": "1"}, 0, ""), ({"HT_TOP_ROW": "1", "V": "smaller"}, 0, ""), ({"HT_TOP_ROW": "yes"}, 2, ""),
@@ -163,7 +185,7 @@ class Settings(unittest.TestCase):
     def test_no_cell_keys_it(self):
         for variant in (None, "smaller", "oneshot", "json", "bs2"):
             left = keys.only_text(HT1.read_bytes(), variant)
-            for word in (b"HT_TOP_ROW", b"top_row", b"top_mount", b"top_umount", b"toprec", b"srctop"):
+            for word in (b"HT_TOP_ROW", b"top_row", b"top_mount", b"top_umount", b"toprec", b"srctop", b"NOT_MOUNTED", b"not_mounted"):
                 self.assertNotIn(word, left, (word, variant))
 
     def test_every_line_asks_for_the_setting(self):

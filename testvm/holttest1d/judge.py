@@ -2989,7 +2989,8 @@ def row_has(rows, uuid, path):
 
 def row_kin(d):
     """{btrfs UUID: {a subvolume that D's row for its top level covers: (whether
-    load makes it as a snapshot, its relatives among the mounted live ones)}}.
+    load makes it as a snapshot, its relatives among the mounted live ones, all of
+    its relatives)}}.
     Load does where it has files, nothing is nested in it and it has such a
     relative, by the parent UUIDs, either way, in any number of steps (rule R2 of
     docs/design/unreached-subvolumes.md).  The others come back with "the rest":
@@ -3014,26 +3015,35 @@ def row_kin(d):
                 step += new
             live = sorted(q for q in kin & mounted if not subs[q].get("readonly"))
             nested = any(q.startswith(p + "/") for q in subs)
-            out[uuid][p] = (bool(live) and not nested and unmounted_has_files(subs[p]) is not False, live)
+            out[uuid][p] = (bool(live) and not nested and unmounted_has_files(subs[p]) is not False, live, kin)
     return out
 
 
 def row_parents(src, dst, kin):
     """What KIN (row_kin) says of a subvolume's parent, put into SRC where DST
-    has it so: a snapshot that comes back with the rest has none any more, and
-    an old root that had none is made as a snapshot.  The paths of each."""
-    full, made = [], []
+    has it so: a snapshot that comes back with the rest has none any more, an
+    old root that had none is made as a snapshot, and a live subvolume that was
+    made from one of them (`timeshift --restore`'s @) is made first here, so it
+    has none.  The paths of each."""
+    full, made, first = [], [], []
     there = {(fs.get("uuid"), v.get("path")): v for fs in (dst.get("storage") or {}).get("btrfs") or [] for v in fs.get("subvolumes") or []}
     for fs in (src.get("storage") or {}).get("btrfs") or []:
+        covered = {v["uuid"] for v in fs.get("subvolumes") or []
+                   if v.get("uuid") and str(v.get("path")).removeprefix("<FS_TREE>/") in kin.get(fs.get("uuid"), {})}
+        mounted = {str(m.get("subvol")).lstrip("/") for m in fs.get("mounted_subvolumes") or []}
         for v in fs.get("subvolumes") or []:
             p = str(v.get("path")).removeprefix("<FS_TREE>/")
             new = there.get((fs.get("uuid"), v.get("path")))
-            snapshot, _ = kin.get(fs.get("uuid"), {}).get(p, (None, None))
+            if p in mounted and v.get("parent_uuid") in covered and new is not None and new.get("parent_uuid") is None:
+                v["parent_uuid"] = None
+                first.append(p)
+                continue
+            snapshot = kin.get(fs.get("uuid"), {}).get(p, (None,))[0]
             if new is None or snapshot is None or bool(v.get("parent_uuid")) == bool(new.get("parent_uuid")) or snapshot != bool(new.get("parent_uuid")):
                 continue
             v["parent_uuid"] = new.get("parent_uuid")
             (made if snapshot else full).append(p)
-    return full, made
+    return full, made, first
 
 
 def timeshift_left_out(src, rows):
@@ -3711,7 +3721,7 @@ def snapshot_holes_why(kind, p, before, after, top=None):
         return None
     if top:
         sub, rest = top.split(p)
-        snapshot, kin = top.kin.get(sub, (False, ()))
+        snapshot, kin, _ = top.kin.get(sub, (False, (), ()))
         lives = [(top.places[q] + "/" + rest).lstrip("/") for q in kin] if snapshot and rest else []
         before_live, after_live = (top.before, top.after) if lives else ({}, {})
     else:
@@ -3777,7 +3787,7 @@ def stub_why(kind, p, before, after, top):
     related to.  Btrfs shows a folder of its own there, made anew with the time of
     each first look, so no two records agree."""
     sub, rest = top.split(p)
-    if kind != "mtime (dirs)" or not rest or not any(f"{q}/{rest}" in top.subs for q in top.kin.get(sub, (False, ()))[1]):
+    if kind != "mtime (dirs)" or not rest or not any(f"{q}/{rest}" in top.subs for q in top.kin.get(sub, (False, (), ()))[2]):
         return None
     if any(r.get(p, {}).get("type") != "dir" or any(k.startswith(p + "/") for k in r) for r in (before, after)):
         return None
@@ -6796,11 +6806,13 @@ def main():
     fs_thins = {w for w in fs_thin_lvs(src) & fs_thin_lvs(dst) if (w[0], src_thins[w][1].get("thin_pool")) not in snap_pools}
     fs_pools = fs_thin_pools(src, fs_thins) & fs_thin_pools(dst, fs_thins)
     timeshift = timeshift_left_out(src, rows)
-    in_full, made_one = row_parents(src, dst, kin)
+    in_full, made_one, made_first = row_parents(src, dst, kin)
     if in_full:
         print(f"btrfs snapshots that can't be made as such, restored in full, so with no parent (rule R2 of docs/design/unreached-subvolumes.md): {', '.join(in_full)}")
     if made_one:
         print(f"btrfs subvolumes with no parent on the source, made as snapshots of a relative here: {', '.join(made_one)}")
+    if made_first:
+        print(f"live btrfs subvolumes made from a snapshot on the source, made before it here, so with no parent: {', '.join(made_first)}")
     shared_moved = shared_snapshot_ids(src, dst, plan, ids)
     if shared_moved:
         print("btrfs snapshots load made after the main restore, sharing their bases' extents, compared with their IDs here "

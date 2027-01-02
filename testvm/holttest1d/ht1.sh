@@ -419,6 +419,13 @@ if [[ -n ${HT_TOP_ROW:-} ]]; then
         { echo "HT_TOP_ROW goes with a plain run or HT_VARIANT=smaller" >&2; exit 2; }
     ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_TOP_ROW is not the plain cell's run)" >&2; }
 fi
+# HT_NOT_MOUNTED=/data, with it: a subvolume that the source's fstab names, without noauto,
+# and that wasn't mounted when the backup ran (HT_SOURCE_PREP=prep/biglinux-unreached.sh).
+if [[ -n ${HT_NOT_MOUNTED:-} ]]; then
+    [[ -n ${HT_TOP_ROW:-} && $HT_NOT_MOUNTED =~ ^(/[A-Za-z0-9._-]+)+$ ]] ||
+        { echo "HT_NOT_MOUNTED: a mount point of the source's fstab, with HT_TOP_ROW=1" >&2; exit 2; }
+    export VM_MOUNT_SKIP=$HT_NOT_MOUNTED
+fi
 # t2-only-end
 # t2-only: uc24-fde
 # (uc24-fde, HoltTest1's cell c, below: no Test2 cell, so no ledger row.)
@@ -1181,7 +1188,7 @@ dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_
 [[ -z ${HT_LACKS:-}${HT_LATE_CUT:-} ]] || ht_note "set for a test:${HT_LACKS:+ HT_LACKS=$HT_LACKS}${HT_LATE_DAMAGE:+ HT_LATE_DAMAGE=$HT_LATE_DAMAGE}${HT_LATE_CUT:+ HT_LATE_CUT=$HT_LATE_CUT}"
 # t2-only-end
 # t2-only: top-row
-[[ -z ${HT_TOP_ROW:-} ]] || ht_note "set for a test: HT_TOP_ROW=1"
+[[ -z ${HT_TOP_ROW:-} ]] || ht_note "set for a test: HT_TOP_ROW=1${HT_NOT_MOUNTED:+ HT_NOT_MOUNTED=$HT_NOT_MOUNTED}"
 # t2-only-end
 # t2-only: redump
 ((${#REDUMP_NAMES[@]} == 0)) || ht_note "set for a test: HT_SOURCE_REDUMP=$HT_SOURCE_REDUMP"
@@ -1469,6 +1476,17 @@ top_mount() {  # MP
     bad "mount the top level of the btrfs ${uuid:-(no row in dumps/src-row.json)} that $1 shows"; return 1
 }
 top_umount() { ! mountpoint -q "$TOP_MP" 2>/dev/null || umount "$TOP_MP" || umount -l "$TOP_MP"; rmdir "$TOP_MP" 2>/dev/null; }
+# HT_NOT_MOUNTED on the restored system: its fstab mounts it there, with its files.  It is
+# unmounted again, as it was on the source, for the dump that is compared with the source's.
+top_not_mounted() {  # KEY
+    local said
+    said=$(TMO=120 sshk "$1" "findmnt -no FSROOT '$HT_NOT_MOUNTED' && find '$HT_NOT_MOUNTED' -type f | wc -l && umount '$HT_NOT_MOUNTED'" 2>&1)
+    if [[ $said =~ ^/[^$'\n']*$'\n'[1-9][0-9]*$ ]]; then
+        ok "$HT_NOT_MOUNTED, which the source hadn't mounted: the restored system's fstab mounts ${said/$'\n'/, files: }"
+    else
+        bad "$HT_NOT_MOUNTED, which the source hadn't mounted: the restored system should mount it, with files: ${said//$'\n'/; }"
+    fi
+}
 top_record() {  # src|dst
     local x skip=()
     while IFS= read -r x; do skip+=(--skip "${x#/}"); done < <(top_row | tail -n +2)
@@ -2467,6 +2485,8 @@ btrfs() {
 '"${SNAPS%echo end}"'whole() { echo "$1 $(btrfs filesystem du -s --raw "$2" 2>/dev/null | awk "NR == 2 {print \"total=\" \$1, \"excl=\" \$2, \"shared=\" \$3}")"; }
 whole ALL "$top"; whole BOOT "$top$(findmnt -no FSROOT /)/boot"
 umount "$top" && rmdir "$top" && echo end'
+# (A name's white space at its ends is the name's.)
+[[ -z ${HT_TOP_ROW:-} ]] || SNAPS=${SNAPS/while read -r p; do/while IFS= read -r p; do}
 # t2-only-end
 # Tiny Hat (docs/design/tinyhat.md, "Tests": HoltTest1 1Obscure, TH6;
 # tinyhat64): / is an overlay of TINYHAT's squashfs and THDATA's upper, so
@@ -6370,6 +6390,9 @@ phase_verify() {
     [[ -z $JSON_RUN ]] || json_restored_log "$gkey"
     # t2-only-end
     if ! th_offline; then   # (Tiny Hat's 32-bit image: dumped offline by tinyhat_verify)
+# t2-only: top-row
+    [[ -z ${HT_TOP_ROW:-} || -z ${HT_NOT_MOUNTED:-} ]] || top_not_mounted "$gkey"
+# t2-only-end
     gput "$gkey" "$S/bko-holt" /root/bko-holt
     ! gnomeos_is || gnomeos_check
     solus_mount_boot restored "$gkey"

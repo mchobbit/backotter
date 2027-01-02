@@ -1795,6 +1795,11 @@ while read -r spec target type options; do
         [[ $target != /boot/efi ]] || options=defaults
     fi
     [[ $target == / || $type == swap || $target != /* || ,$options, == *,noauto,* ]] && continue
+# t2-only: top-row
+    # VM_MOUNT_SKIP=/data: as on a machine where that line of its fstab wasn't mounted
+    # (ht1.sh's HT_NOT_MOUNTED).
+    if [[ $target == "${VM_MOUNT_SKIP:-}" ]]; then echo "vm-mount: skipping $target: VM_MOUNT_SKIP"; continue; fi
+# t2-only-end
     if [[ -n $legacy_root && $type == zfs ]]; then
         # TrueNAS's boot-pool/grub at /boot/grub: the guest's pool name is
         # the temporary one here.

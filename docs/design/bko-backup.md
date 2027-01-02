@@ -288,6 +288,7 @@ bko-backup status [--json]
 bko-backup stick [--stick ID] [--allow-fixed-disk /dev/X]
 bko-backup stick repair [--stick ID]
 bko-backup stick write [--manifest FILE] [--device /dev/X] IMAGE
+bko-backup stick update [--manifest FILE | --sha256 SUM] [--serial SERIAL] [IMAGE]
 bko-backup check [--full] [--repair]
 bko-backup prune [--dry-run]
 bko-backup verify-release [--older] [--list] MANIFEST [FILE...]
@@ -327,6 +328,12 @@ bko-backup --version [--json]
   settings and records back.  Then `stick`, when setup was done.  It needs no setup.
   Its 5 means: the image is good, but the settings or this computer's record aren't on
   the stick (distribution.md, "Writing the USB stick" and "Built (DI5)").
+- `stick update`: replaces the rescue system (partitions 1 to 3) of a stick that holds
+  backups.  It keeps the stick's settings, and never writes in partition 4.  Without
+  `--serial` it lists the sticks and the command to type.  It asks for the backup password,
+  and starts only after the user types `UPDATE` at a terminal.  Stopped, it is finished by
+  the same command.  It needs no setup.  Its 5 means: the rescue system is good, but the
+  backups couldn't be opened again to prove them (stick-update.md, "As built").
 - `check`: `check --read-data` of the newest snapshot (`--full`: of the
   whole repository).  Never untags anything.  `--repair`: the damaged
   repository path (Run step 13, open question 19).

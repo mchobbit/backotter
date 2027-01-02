@@ -1,6 +1,7 @@
 # Updating a rescue stick and keeping its backups (`bko-backup stick update`)
 
-Status: approved by the user 2027-01-02, with U1 to U4 as recommended. Being built.
+Status: approved by the user 2027-01-02, with U1 to U4 as recommended. Built
+("As built", at the end); not yet tried in QEMU or on a real stick.
 
 Words used here: partitions 1 to 3 are the **rescue system**; partition 3 also holds the stick's
 **settings**; partition 4, `BKOBACKUP`, holds the **backups**. "The PC" is the computer the command
@@ -148,3 +149,91 @@ Not in this version. What they would need:
   4. The updated stick starts by UEFI and by BIOS, `bko-stick-backup` adds a backup to it, and the
      **older** backup is restored, started, and compared with its source.
 - **Not without the user's word:** a real stick in a real computer.
+
+## As built
+
+All of it is in `bko-backup`, in Rust. It adds no program and no library.
+
+### Files
+
+| File in `backup/src/stick/` | What it does |
+|---|---|
+| `renew.rs` | the command: the list, the checks, the question, the order of work, the messages |
+| `gpt.rs` | reads and makes the partition tables |
+| `carry.rs` | every write, in the order above, each through `Guard`, which refuses partition 4's bytes |
+| `pending.rs` | the copy saved on the PC |
+| `proof.rs` | finds the computers on partition 4, asks for the password, opens the backups with the bundled rustic-bko |
+| `iso.rs` | reads the image's marker from its partition 1, without mounting it |
+| `raw.rs`, `live.rs`, `find.rs`, `kept.rs`, `image.rs` | shared with `stick write` |
+
+Writes go past Linux's cache (`O_DIRECT`), so they touch the sectors they name and no other.
+Through the cache, Linux writes whole pages, and a page can reach into partition 4.
+
+### The saved copy
+
+It is in `/var/lib/backotter/stick-update/STICK_ID/`, for root only:
+
+| Name | What it holds |
+|---|---|
+| `note.json` | format `bko-backup-stick-update`, schema 1: the stick in words, the time, the stick's ID, partition 4's entry and its file system's ID, the GUIDs of partitions 1 to 3, whether the settings were saved |
+| `files/` | the settings |
+| `start.bin`, `end.bin` | the stick's first 64 and last 63 sectors. No program reads them. They are for a person, if all else fails |
+| `started` | empty. It is there once the stick may have been written. A copy without it is removed by the next run |
+| `whole` | the SHA-256 sum of the image that is complete on the stick: only the last look at the backups is missing |
+| `p3.img` | the new partition 3, removed when the writes end |
+
+`stick write` keeps its copy in another folder, `stick-saved`. Neither command reads, changes or
+removes the other's.
+
+A saved copy is used only when partition 4's entry and its file system's ID are the same too. When
+the stick has settings of its own, those count. A saved copy with files that the stick lacks is then
+moved to `STICK_ID.old-1`, and the command says so.
+
+### What was chosen without asking
+
+Each is marked `DECISION(name)` in the code.
+
+| Name | Chosen |
+|---|---|
+| `stick-update-usb-only` | Only a disk on USB, as for `stick write`. |
+| `stick-update-mounted` | A mounted stick is refused. The command unmounts nothing by itself. |
+| `stick-update-rescue-system` | Refused on any rescue system, also one that runs from memory. |
+| `stick-update-no-skip` | Only `UPDATE`, typed at a terminal, starts it. |
+| `stick-update-not-proven` | Exit 0 when the person pressed Enter at the password. The result says "not proven". |
+| `stick-update-status-5` | Exit 5 when the rescue system is good, but the backups couldn't be mounted again. The same command then only proves them. |
+| `stick-update-unfinished-repo` | A computer's folder with no `config` and no snapshot is passed over: a first backup was stopped there. |
+
+Also chosen:
+
+- **Another PC, or no saved copy:** the word for that question is `NOSETTINGS`. After it comes the
+  usual question, with `UPDATE`.
+- **Several computers:** a password that opened one is tried on the next. Otherwise each is asked for,
+  three times at most. Each computer is reported as "proven" or "not proven".
+- **Hidden backups:** it looks for a `BKOBACKUP` file system at each whole MiB before partition 4, or
+  in the first 9 GiB when the table names no partition 4.
+- **The processor:** the image's `.disk/info` must name this PC's, as `stick write` asks of a release.
+
+### Known limits
+
+- **The first table damaged:** Linux then shows no partitions, and partition 4 is mounted through a
+  loop device at its place on the disk. A `mount` from busybox may not be able to do that. Another
+  PC can finish it.
+- **`stick write` on a stopped stick:** it knows backups by what Linux shows. While the first table is
+  damaged it may not see them. Finish the update first.
+- **A rerun of step 7:** partition 4's entry and its file system's ID are compared with the saved note.
+  Its first and last MiB and the list of backups are not, as the note doesn't hold them.
+- **The first and last MiB** are compared, not all of partition 4. The guard, the writes past the cache
+  and the opened backups stand for the rest.
+- **Opening a backup** proves the password and the list of snapshots. It doesn't read every file.
+- **The image is read twice** before the question when it is signed: for the release, and for the sums
+  of its pieces.
+
+### Tests
+
+- `backup/src/stick/carry.rs`, `gpt.rs`, `pending.rs`, `proof.rs`, `iso.rs`, `live.rs`: unit tests.
+- `backup/tests/stick_update.rs`: the whole command on a stick that is a file, without root. It is cut
+  at every write and every flush, with four ways in which the last write may have landed, and run again.
+  With `BKO_BACKUP_TEST_RUSTIC=/path/rustic-bko` it also opens a real repository that can't be written.
+  With `BKO_BACKUP_TEST_IMAGE=/path/IMAGE.img`, `iso.rs`'s test reads a real rescue image.
+- `backup/tests/stick_update_root.rs`: real loop devices, mounts and a real btrfs. It needs root.
+- The QEMU tests above aren't written yet.

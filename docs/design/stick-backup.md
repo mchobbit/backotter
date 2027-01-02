@@ -773,10 +773,12 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   FreeBSD tells one by the property `org.freebsd:swap`.  Linux has no such
   mark, so `bko-holt source open` looks at what is on the volume: a swap area
   and nothing else known is swap, in use or not, as with a partition or a
-  logical volume.  A volume that fstab swaps on is swap too if nothing else
-  known is on it (encrypted swap shows no swap area).  Anything less sure
-  counts as a lack: a volume that can't be read, a partition table, a swap area
-  that doesn't fit the volume, or a hibernated system that fstab doesn't name.
+  logical volume.  A hibernated system is swap if fstab swaps on the volume.
+  Encrypted swap shows no swap area, so a volume that fstab swaps on through
+  `/dev/mapper` is swap too if nothing known, or only LUKS, is on it.
+  Anything less sure counts as a lack: a volume that can't be read, all or in
+  part, one that holds something unknown though fstab names the volume itself,
+  a partition table, or a swap area that doesn't fit the volume.
   Other boot environments stay as they were, no fault.
 - **PARTIAL (D2).** When rustic-bko leaves files out (exit 3 under
   RUSTIC_STRICT_EXIT; only on stacked disks: a plain run still stops), the

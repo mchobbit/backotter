@@ -332,6 +332,25 @@ pub struct Opener<'a> {
     pub created: bool,
 }
 
+/// A device's bytes, and whether a read gave less than is there.
+struct Noticing {
+    of: Box<dyn crate::bytes::ByteSource>,
+    failed: std::cell::Cell<bool>,
+}
+
+impl crate::bytes::ByteSource for Noticing {
+    fn size(&self) -> u64 {
+        self.of.size()
+    }
+    fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+        let b = self.of.read_at(offset, len);
+        if (b.len() as u64) < (len as u64).min(self.size().saturating_sub(offset)) {
+            self.failed.set(true);
+        }
+        b
+    }
+}
+
 impl<'a> Opener<'a> {
     pub fn new(h: &'a dyn Host, o: &'a Opts) -> Self {
         Self {
@@ -4986,14 +5005,20 @@ impl<'a> Opener<'a> {
     /// Whether the ZFS volume VOL, one of VOLUMES, is for swap, so nothing
     /// of it is to keep: a swap area and nothing else known is on it, in use
     /// or not, as with a partition or an LV (`coverage`); or one of fstab's
-    /// LINES swaps on it, and nothing else known is there (dm-crypt's swap
-    /// has no signature, or LUKS's).  Else it isn't sure: what can't be read,
-    /// a partition table, a swap area that doesn't fit the volume, or a
-    /// hibernation image that no line swaps on.  (FreeBSD says it with
-    /// `org.freebsd:swap`.)
+    /// LINES swaps on it, and nothing known but a swap area is there; through
+    /// `/dev/mapper`, LUKS or nothing known is too, as dm-crypt's swap has no
+    /// signature.  Else it isn't sure: what can't be read, all or in part, what
+    /// nothing here knows, a partition table, a swap area that doesn't fit the
+    /// volume, or a hibernation image that no line swaps on.  (FreeBSD says it
+    /// with `org.freebsd:swap`.)
     fn for_swap(&self, vol: &str, volumes: &[String], lines: &[crate::mounts::FstabEntry]) -> bool {
+        use crate::bytes::ByteSource;
         let Some(src) = self.h.direct(&zvol_link(vol)) else {
             return false;
+        };
+        let src = Noticing {
+            of: src,
+            failed: std::cell::Cell::new(false),
         };
         let head = src.read_at(0, 1024);
         if head.len() < 1024
@@ -5002,7 +5027,10 @@ impl<'a> Opener<'a> {
         {
             return false;
         }
-        let found = crate::wholedisk::signatures(&*src);
+        let found = crate::wholedisk::signatures(&src);
+        if src.failed.get() {
+            return false;
+        }
         if let [c] = &found[..]
             && c.kind == "swap"
             && c.to_json().get_str("hibernation_image").is_none()
@@ -5010,11 +5038,12 @@ impl<'a> Opener<'a> {
             return true;
         }
         lines.iter().any(|e| {
-            let luks = e.spec.starts_with("/dev/mapper/");
+            let mapped = e.spec.starts_with("/dev/mapper/");
             e.vfstype == "swap"
+                && (mapped || !found.is_empty())
                 && found
                     .iter()
-                    .all(|c| c.kind == "swap" || (luks && c.kind == "crypto_LUKS"))
+                    .all(|c| c.kind == "swap" || (mapped && c.kind == "crypto_LUKS"))
                 && self.volume_of(&e.spec, volumes).as_deref() == Some(vol)
         })
     }

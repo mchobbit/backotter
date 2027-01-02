@@ -79,6 +79,8 @@ struct Fake {
     dev_bytes: BTreeMap<String, Vec<u8>>,
     /// Devices that can't be opened (`direct`).
     unopenable: BTreeSet<String>,
+    /// Devices whose reads fail from this byte on.
+    torn: BTreeMap<String, u64>,
     /// Another `source open` or `close` holds the lock.
     lock_held: bool,
     /// Pools whose `zpool export` answers "pool is busy" this many more
@@ -115,6 +117,22 @@ fn lsblk_key(paths: &[&str]) -> String {
     let mut v = vec!["lsblk", "-J", "-p", "-o", LSBLK_COLUMNS];
     v.extend(paths);
     key(&v)
+}
+
+/// A device whose reads fail from a byte on, if one is given.
+struct Torn(crate::bytes::MemSource, Option<u64>);
+
+impl crate::bytes::ByteSource for Torn {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+    fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+        let mut b = self.0.read_at(offset, len);
+        if let Some(at) = self.1 {
+            b.truncate(usize::try_from(at.saturating_sub(offset)).unwrap());
+        }
+        b
+    }
 }
 
 /// `zfs list` of rpool's file systems with COLS.
@@ -555,7 +573,8 @@ impl Host for Fake {
         // (Zeros where nothing is said.)
         let b = self.dev_bytes.get(path).cloned();
         let b = b.unwrap_or_else(|| vec![0; 1 << 20]);
-        Some(Box::new(crate::bytes::MemSource(b)))
+        let at = self.torn.get(path).copied();
+        Some(Box::new(Torn(crate::bytes::MemSource(b), at)))
     }
 
     fn lexists(&self, path: &str) -> bool {
@@ -9037,6 +9056,9 @@ fn a_zfs_volume_for_swap_is_no_lack() {
         ("LUKS's", Some(luks()), mapped, false),
         ("hibernated", Some(with(4086, b"S1SUSPEND\0")), named, false),
         ("nothing known", Some(vec![7; 1 << 20]), "", true),
+        ("nothing known, its own line", Some(vec![7; 1 << 20]), named, true),
+        ("a read fails later on", Some(swap()), named, true),
+        ("dm-crypt's, a read fails later on", Some(vec![7; 1 << 20]), mapped, true),
         (
             "nothing known, another's line",
             Some(vec![7; 1 << 20]),
@@ -9081,6 +9103,9 @@ fn a_zfs_volume_for_swap_is_no_lack() {
         match holds {
             Some(b) => {
                 f.dev_bytes.insert(dev.into(), b);
+                if what.ends_with("a read fails later on") {
+                    f.torn.insert(dev.into(), 2048);
+                }
             }
             None => {
                 f.unopenable.insert(dev.into());

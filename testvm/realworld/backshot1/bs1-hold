@@ -83,7 +83,8 @@ dnf-automatic.timer dnf-automatic-install.timer dnf-automatic-download.timer dnf
 dnf5-automatic.timer packagekit.service packagekit-offline-update.service fwupd-refresh.timer
 pamac-mirrorlist.timer pamac-cleancache.timer tuxedo-tomte.timer tuxedo-tomte.service
 transactional-update.timer rebootmgr.service pve-daily-update.timer pop-system-updater.service
-mintupdate-automation-upgrade.timer mintupdate-automation-autoremove.timer snapd.service snapd.socket"
+mintupdate-automation-upgrade.timer mintupdate-automation-autoremove.timer snapd.service snapd.socket
+cachyos-rate-mirrors.timer"
 LISTED=$(echo $HOLD_UNITS)
 USER_UNITS="gnome-software.service"
 # pearOS's (package pear-temp-fix): once the network is up it rates the

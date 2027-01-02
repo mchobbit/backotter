@@ -1381,6 +1381,44 @@ def alc_ok(label, rel, old, new):
     return bool(m) and stat.S_ISREG(int(new[rel][0], 8)) and src in old and stat.S_ISREG(int(old[src][0], 8))
 
 
+# CachyOS's cachyos-rate-mirrors.timer (enabled by the package; every ten
+# days, Persistent=true) is overdue in an older backup, so it fires at the
+# restored system's first boot: /usr/bin/cachyos-rate-mirrors, run by root,
+# rates the mirrors and puts each new list in place with `install -m 0644
+# --backup=simple --suffix=-backup`, which renames the old one to
+# LIST-backup (x13, cachyos-20261116-163026 restored on 2027-01-02: the four
+# lists changed and four -backup files new, where the strict comparison
+# before that boot had no difference).  The renamed file is the restored list
+# itself, so it has to prove that: only with the script and its timer's link
+# in the baseline, a list may be another regular file of the same mode, owner
+# and attributes while LIST-backup is the baseline's LIST in every field
+# (content and mtime too), and LIST-backup may be new or changed so.  A list
+# changed without that, and anything else in etc/pacman.d, stays unexpected;
+# so is a second run's, which renames the first one's list over the proof.
+CACHYOS_RATER = "usr/bin/cachyos-rate-mirrors"
+CACHYOS_RATER_LINK = "etc/systemd/system/timers.target.wants/cachyos-rate-mirrors.timer"
+CACHYOS_LISTS = [f"etc/pacman.d/{n}" for n in ("mirrorlist", "cachyos-mirrorlist", "cachyos-v3-mirrorlist", "cachyos-v4-mirrorlist")]
+
+
+def cachyos_rated(old, new):
+    """The lists of CACHYOS_LISTS that cachyos-rate-mirrors wrote anew since
+    the backup, each with the baseline's list kept as LIST-backup."""
+    if CACHYOS_RATER not in old or CACHYOS_RATER_LINK not in old:
+        return []
+    def kept_whole(rel):
+        a, b, c = old.get(rel), new.get(rel), new.get(f"{rel}-backup")
+        return (bool(a and b and c) and stat.S_ISREG(int(a[0], 8)) and stat.S_ISREG(int(b[0], 8))
+                and a[:7] == c[:len(a[:7])] and links_same(a, c))
+    return [rel for rel in CACHYOS_LISTS if kept_whole(rel)]
+
+
+def cachyos_ok(label, rel, rated):
+    """Whether REL's difference is that run's: a list of RATED changed, or its
+    LIST-backup new or changed."""
+    return (label == "changed" and rel in rated
+            or label in ("added", "changed") and rel.endswith("-backup") and rel.removesuffix("-backup") in rated)
+
+
 # udisks2's automount directory.  udisksd mounts a filesystem for a user at
 # /media/USER/LABEL (or /run/media/USER/LABEL); /media/USER, when it isn't
 # there, it makes (calculate_mount_point, udiskslinuxfilesystem.c, the same
@@ -4448,6 +4486,10 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
         n = sum(1 for p in added if not kept(p, held) and alc_ok("added", p, old, new))
         print(f"apt-listchanges: its hourly timer ran apt-listchanges.service since the backup ({alc}), which disabled the timer: "
               f"{ALC_TIMER_LINK} gone and {n} new bytecode files in {ALC_PYCACHE} (their .py in the baseline): expected")
+    rated = cachyos_rated(old, new)
+    if rated:
+        print(f"CachyOS: cachyos-rate-mirrors wrote {' '.join(rated)} anew since the backup, and kept each one's baseline file, "
+              "the same in every field, as its -backup: expected")
     users = read_passwd(new_path)
     media = {p: m for p in added if not kept(p, held) and (m := udisks_media(p, new, users))}
     for p, (name, uid) in sorted(media.items()):
@@ -4514,6 +4556,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
                        and not gcov_ok(label, p, old, new)
                        and not lvm_ok(p, label, old, new, lvm_free)
                        and not (alc and alc_ok(label, p, old, new))
+                       and not cachyos_ok(label, p, rated)
                        and not (label == "added" and p in media)
                        and not (label == "missing" and greeter and p == PARROT_GREETER)
                        and not (label == "missing" and p in archived)

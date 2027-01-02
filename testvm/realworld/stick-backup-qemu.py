@@ -198,9 +198,10 @@ opens them read-only on the stick again:
   Q46 a boot environment that isn't saved: void-zbm-enc with its other one hidden from
       the boot menu, and a dataset with files that nothing mounts (HIDE_BE): PARTIAL for
       both, by their names; restored as Q40's are, both are there again, empty
-  Q47 a btrfs subvolume that nothing mounts: fedora44 (Q35 and Q40: PASS as it is) with one
-      that has files, an empty one in it and a read-only snapshot of it (OLD_SUBVOL):
-      PARTIAL for the first alone; restored as Q40's are, it is there again, empty
+  Q47 btrfs subvolumes that nothing mounts: fedora44 (Q35 and Q40: PASS as it is) with one
+      that has files, an empty one in it and a read-only snapshot of it, two that were
+      received, and one with a file where /home is mounted (OLD_SUBVOL): PARTIAL for the
+      first, the received ones and the last; restored as Q40's are, they are there, empty
   Q48 a volume that LVM doesn't start by itself: rocky10-lvm (Q35 and Q40: PASS as it is)
       with one in its own group, an ext4 with a file in it (SKIPPED_LV): refused, nothing
       written; with --leave-out PARTIAL; restored as Q40's are, it is there again, empty
@@ -4690,7 +4691,9 @@ def q46(a: argparse.Namespace, res: Results) -> None:
 
 
 # Q47: beside the guest's subvolumes, one with 4 MiB in it, an empty one in that, and a read-only
-# snapshot of the first.
+# snapshot of the first; two backups of another PC as btrbk leaves them (btrfs receive), the second
+# received on top of the first, so btrfs knows its parent; and one with a file at the root's /home,
+# which fstab mounts the home subvolume over.
 OLD_SUBVOL = r"""set -e
 udevadm settle
 mkdir -p /run/q47
@@ -4699,13 +4702,30 @@ btrfs subvolume create /run/q47/old-data
 dd if=/dev/urandom of="/run/q47/old-data/f" bs=1M count=4 conv=fsync status=none
 btrfs subvolume create /run/q47/old-data/empty
 btrfs subvolume snapshot -r /run/q47/old-data /run/q47/old-snapshot
+cd /run/q47
+btrfs subvolume create work
+echo 1 >work/one
+btrfs subvolume snapshot -r work first
+echo 2 >work/two
+btrfs subvolume snapshot -r work second
+mkdir backups
+btrfs send first | btrfs receive backups
+btrfs send -p first second | btrfs receive backups
+btrfs subvolume delete work first second
+mv root/home was
+btrfs subvolume create root/home
+python3 -c 'import os; k = "security.selinux"; os.setxattr("root/home", k, os.getxattr("was", k))'
+rmdir was
+echo hidden >root/home/f
+btrfs subvolume list -qR .
+cd /
 umount /run/q47
 echo "old-data in"
 """
 OLD_SUBVOL_READ = r"""mkdir -p /run/q47
 mount -o ro,subvolid=5 "$(blkid -t TYPE=btrfs -o device | head -n 1)" /run/q47 || exit 1
 btrfs subvolume list /run/q47 | sed 's/.* path /subvolume /'
-echo "files $(find /run/q47/old-data ! -type d | wc -l)"
+echo "files $(find /run/q47/old-data /run/q47/backups /run/q47/root/home ! -type d | wc -l)"
 umount /run/q47
 """
 
@@ -4716,32 +4736,38 @@ def lack_tags(facts: dict) -> list[str]:
 
 
 def q47(a: argparse.Namespace, res: Results) -> None:
-    """Q47: fedora44 with a btrfs subvolume that nothing mounts and that has a file in it
-    (OLD_SUBVOL): the backup is PARTIAL for it alone, not for an empty one or a snapshot; its
-    restore says that it comes back empty, and makes it again."""
+    """Q47: fedora44 with btrfs subvolumes that hold files and that nothing mounts, two of them
+    received, or that /home hides (OLD_SUBVOL): the backup is PARTIAL for them alone, not for an
+    empty one or a snapshot; its restore says that they come back empty, and makes them again."""
     case, g = "Q47", "fedora44"
+    lost = ("old-data", "backups/first", "backups/second", "root/home")
     facts, out = stack_run(a, res, case, g, expect="PARTIAL", stick_base=rt_stick0(a),
                            prep=lambda b: prep_boot(a, res, case, g, b, OLD_SUBVOL, "old-data in", cut=False))
-    lack = (r"\n  the btrfs subvolume old-data: this PC doesn't mount it: its files aren't saved, "
-            r"and a restore makes it again, empty\n")
-    res.check(case, re.search(r"NOT saved, so this backup will be PARTIAL:" + lack + r"\n", out) is not None,
-              f"{g}: the confirm screen names the subvolume, and it alone")
-    res.check(case, re.search(r"but it lacks:" + lack, out) is not None, f"{g}: the result names it")
+    def named(head: str) -> list[str]:
+        m = re.search(re.escape(head) + r"\n((?:  .*\n)*)", out)
+        return sorted(m.group(1).splitlines()) if m else []
+
+    lack = sorted(f"  the btrfs subvolume {x}: this PC {'mounts /home over it' if x == 'root/home' else 'doesn' + chr(39) + 't mount it'}"
+                  ": its files aren't saved, and a restore makes it again, empty" for x in lost)
+    res.check(case, named("NOT saved, so this backup will be PARTIAL:") == lack,
+              f"{g}: the confirm screen names the subvolumes, and them alone")
+    res.check(case, named("but it lacks:") == lack, f"{g}: the result names them")
     never = r"Never saved, and that is no fault:\n(  .*\n)*  "
     res.check(case, re.search(never + r"old-data/empty \(subvolume\): this PC doesn't mount it: it holds no files\n", out)
               and re.search(never + r"old-snapshot \(subvolume\): a snapshot that this PC doesn't mount: not backed up\n", out),
               f"{g}: the empty one and the snapshot are no fault")
-    res.check(case, lack_tags(facts) == ["excluded:old-data"], f"{g}: tagged {lack_tags(facts)}")
+    res.check(case, lack_tags(facts) == sorted(f"excluded:{x}" for x in lost), f"{g}: tagged {lack_tags(facts)}")
     if not facts.get("id"):
         return
 
     def again(vm: VM, rwho: str) -> None:
         r = vm.root(OLD_SUBVOL_READ, 600)
         save_out(a, case, f"{rwho}: the subvolumes", r.stdout + r.stderr)
-        res.check(case, re.search(r"^subvolume old-data$", r.stdout, re.M) and re.search(r"^files 0$", r.stdout, re.M),
-                  f"{rwho}: it is there again, empty")
+        res.check(case, all(f"subvolume {x}\n" in r.stdout for x in lost) and re.search(r"^files 0$", r.stdout, re.M),
+                  f"{rwho}: they are there again, empty")
 
-    rt_restore(a, res, case, g, after=again, want=("This backup doesn't have what is in old-data: it comes back EMPTY.",))
+    rt_restore(a, res, case, g, after=again,
+               want=tuple(f"This backup doesn't have what is in {x}: it comes back EMPTY." for x in lost))
 
 
 # Q48: in the guest's volume group (its swap made smaller for it), an ext4 with a file in a volume

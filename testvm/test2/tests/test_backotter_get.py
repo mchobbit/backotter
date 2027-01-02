@@ -647,14 +647,41 @@ def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)
 
 
+class Counted(server.Server):
+    """It logs a request after its answer, so a client can be done before its line is there: all_lines() waits for that."""
+
+    def __init__(self, *args, **options):
+        self.open, self.change = 0, threading.Condition()
+        super().__init__(*args, **options)
+
+    def process_request(self, *args):
+        with self.change:
+            self.open += 1
+        super().process_request(*args)
+
+    def process_request_thread(self, *args):
+        try:
+            super().process_request_thread(*args)
+        finally:
+            with self.change:
+                self.open -= 1
+                self.change.notify_all()
+
+    def all_lines(self):
+        with self.change:
+            if not self.change.wait_for(lambda: self.open == 0, 10):
+                raise AssertionError(f"the test server is still busy with {self.open} request(s); its log: {self.lines}")
+        return self.lines
+
+
 @contextlib.contextmanager
 def site(release=None, **options):
     """A server for RELEASE's folder; the address for BACKOTTER_BASE, with .lines (what was asked)."""
-    s = server.Server((release or R2).folder, **options)
+    s = Counted((release or R2).folder, **options)
     threading.Thread(target=s.serve_forever, args=(0.05,), daemon=True).start()
 
     class Address(str):
-        lines = s.lines
+        lines = property(lambda _: s.all_lines())
 
     try:
         yield Address(f"http://127.0.0.1:{s.server_address[1]}/release")
@@ -2662,11 +2689,14 @@ class Server(Case):
                 def get(path, **headers):
                     c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                     c.request("GET", path, headers=headers)
-                    r = c.getresponse()
-                    try:
-                        return r.status, r.read()
-                    except http.client.IncompleteRead as e:
-                        return r.status, b"cut " + e.partial
+                    with c.sock.dup() as s:  # (getresponse() lets go of c's own)
+                        r = c.getresponse()
+                        try:
+                            body = r.read()
+                        except http.client.IncompleteRead as e:
+                            body = b"cut " + e.partial
+                        self.assertEqual(s.recv(1), b"")  # closed, and so logged
+                    return r.status, body
 
                 self.assertEqual(get("/a"), (200, b"cut 0123"))
                 self.assertEqual(get("/a", Range="bytes=4-"), (206, b"456789"))

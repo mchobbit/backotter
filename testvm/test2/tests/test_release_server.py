@@ -34,9 +34,13 @@ class Paths(unittest.TestCase):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         self.addCleanup(c.close)
         c.request(method, path)
-        r = c.getresponse()
-        self.length = r.getheader("Content-Length")
-        return r.status, r.read().decode()
+        with c.sock.dup() as s:  # (getresponse() lets go of c's own)
+            r = c.getresponse()
+            self.length = r.getheader("Content-Length")
+            body = r.read().decode()
+            # The server logs a request after its answer and then closes the connection: once it is closed, the line is there.
+            self.assertEqual(s.recv(1), b"", f"{method} {path}: more than the answer")
+        return r.status, body
 
     def test_every_depth(self):
         for p in SITE:

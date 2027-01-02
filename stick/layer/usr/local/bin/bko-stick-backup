@@ -2590,8 +2590,8 @@ opts=()
 for p in "${EXCL[@]}"; do
     g=$(sed 's/[][*?{}\\!]/\\&/g' <<<"$SRC$p")
     if [[ $p == "$HOME_REAL" ]]; then opts+=(--glob "!$g/*/*"); else opts+=(--glob "!$g/*"); fi
-    opts+=(--tag "excluded:$(tag_name "$p")")
-    SNAPOPTS+=(--tag "excluded:$(tag_name "$p")")
+    opts+=(--tag "excluded:$(tag_name "$p")" --tag "chosen:$(tag_name "$p")")
+    SNAPOPTS+=(--tag "excluded:$(tag_name "$p")" --tag "chosen:$(tag_name "$p")")
     say "NOT BACKED UP: the contents of $p ($(hsize "${CAND[$p]}"))"
 done
 # A volume left out (VG/LV), or a file system that isn't open here (its path),

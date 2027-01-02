@@ -594,7 +594,7 @@ folder out so it does.
    `--glob '!/mnt/bko-src/home/*/*'` for /home, `--glob '!/mnt/bko-src/P/*'`
    for any other P (glob characters in P escaped).  A relative glob
    (`!home/*/*`) matches nothing when the source is an absolute path.
-5. **Recorded loudly**: a snapshot tag `excluded:<path>` (blanks, commas and
+5. **Recorded loudly**: a snapshot tag `excluded:<path>`, and `chosen:<path>` (blanks, commas and
    backslashes in it as fstab writes them, `\040`, `\054`, `\134`, since
    rustic-bko and bko-stick-restore split tags there), a PARTIAL
    paragraph at the top of the machine's README.txt, `excluded.txt` beside

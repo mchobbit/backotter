@@ -991,10 +991,11 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   (a partition left out by choice; shown since 2027-01), `degraded:NAME`,
   `restore-refused` and `restore-asks` (`Snap::gaps`).
 - Since 2027-01 what the person chose to leave out is said as that: "You left
-  this out when you backed up".  That is a folder, a partition
-  (`left-empty:`), and a volume that the tags call `chosen:VG/LV`.  A file
-  system that wasn't open then (`not-open:PATH` beside its `excluded:`), and a
-  volume without `chosen:`, keep "Left out of it, so empty after a restore".
+  this out when you backed up".  That is a partition (`left-empty:`), and a
+  folder or volume that the tags call `chosen:` beside its `excluded:`.  All
+  else keeps "Left out of it, so empty after a restore": a file system that
+  wasn't open then (`not-open:PATH`), and whatever an older backup left out, as
+  its tags don't say which it was.
   The mark and the question are the same for both.
 - Its tag column says "incomplete", or "degraded" when a degraded array or
   pool is all, after "unchecked" and before "newest"; a

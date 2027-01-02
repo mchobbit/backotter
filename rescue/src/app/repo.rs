@@ -457,11 +457,12 @@ pub enum Gap {
     /// doesn't say how many (partial all the same).
     Partial(Option<u64>),
     /// `excluded:WHAT`: a file system that wasn't open when it was made, or
-    /// a volume of which the tags don't say that it was a choice (`chosen`).
+    /// what the tags don't say was a choice (`chosen:WHAT`): a folder, a file
+    /// system that wasn't open or a volume, in a backup from before 2027.
     LeftOut(String),
-    /// Left out by the person who backed up: `excluded:WHAT`, a folder's
-    /// contents (`/home`) or a raw volume (`VG/LV`), or `left-empty:NAME`, a
-    /// partition.  No damage.
+    /// Left out by the person who backed up: `excluded:WHAT` beside
+    /// `chosen:WHAT`, a folder's contents (`/home`) or a raw volume
+    /// (`VG/LV`), or `left-empty:NAME`, a partition.  No damage.
     Chosen(String),
     /// `degraded:NAME`: an array or pool with a disk missing or failing.
     Degraded(String),
@@ -503,12 +504,11 @@ impl Snap {
     }
 }
 
-/// Whether WHAT, of an `excluded:` tag among ALL, was left out by choice: a
-/// folder, unless `not-open:WHAT` says that it wasn't open; anything else (a
-/// volume) only if `chosen:WHAT` says so.
+/// Whether WHAT, of an `excluded:` tag among ALL, was left out by choice: only
+/// if `chosen:WHAT` says so.  An older backup has neither that nor
+/// `not-open:`, and its path may be a folder or a file system that wasn't open.
 fn chosen(what: &str, all: &[String]) -> bool {
-    let has = |kind: &str| all.iter().any(|t| t.strip_prefix(kind) == Some(what));
-    has("chosen:") || what.starts_with('/') && !has("not-open:")
+    all.iter().any(|t| t.strip_prefix("chosen:") == Some(what))
 }
 
 /// What TAG, one of ALL, says a backup lacks; None for any other tag.
@@ -1099,10 +1099,10 @@ mod tests {
             ("partial:x", Gap::Partial(None), "incomplete"),
             ("partial:", Gap::Partial(None), "incomplete"),
             ("partial:3:4", Gap::Partial(None), "incomplete"),
-            ("excluded:/home", Gap::Chosen("/home".into()), "incomplete"),
+            ("excluded:/home", Gap::LeftOut("/home".into()), "incomplete"),
             (
                 "excluded:/srv/a:b",
-                Gap::Chosen("/srv/a:b".into()),
+                Gap::LeftOut("/srv/a:b".into()),
                 "incomplete",
             ),
             (
@@ -1136,9 +1136,15 @@ mod tests {
             assert_eq!((x.gaps(), x.mark()), (vec![], None), "{tag}");
         }
         // What the person left out, and what wasn't open when it was made.
+        // A backup from before 2027 doesn't say which its paths were.
+        assert_eq!(
+            tagged(&["excluded:/home", "excluded:/data"]).gaps(),
+            [Gap::LeftOut("/home".into()), Gap::LeftOut("/data".into())]
+        );
         assert_eq!(
             tagged(&[
                 "excluded:/home",
+                "chosen:/home",
                 "excluded:/data",
                 "not-open:/data",
                 "excluded:pve/vm",
@@ -1174,7 +1180,7 @@ mod tests {
         // autorewritten
         assert_eq!(
             tagged(&["excluded:/a\u{1b}[31mb", "degraded:a\u{1b}b"]).gaps(),
-            [Gap::Chosen("/a?[31mb".into()), Gap::Degraded("a?b".into())]
+            [Gap::LeftOut("/a?[31mb".into()), Gap::Degraded("a?b".into())]
         );
         let (fits, cut) = ("x".repeat(40), format!("{}>", "x".repeat(39)));
         assert_eq!(

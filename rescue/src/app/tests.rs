@@ -6842,7 +6842,7 @@ fn snapshots_tagged(tagged: &[(usize, &[&str])]) -> Vec<u8> {
 
 #[test]
 fn a_backup_that_lacks_something_is_marked_and_agreed_to_first() {
-    let tags: &[(usize, &[&str])] = &[(0, &["partial:3", "excluded:/home"]), (1, &["degraded:md0"]), (2, &["bko-unchecked", "partial:1"])];
+    let tags: &[(usize, &[&str])] = &[(0, &["partial:3", "excluded:/home", "chosen:/home"]), (1, &["degraded:md0"]), (2, &["bko-unchecked", "partial:1"])];
     let app = || t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_tagged(tags)));
     let first = [Pick(0), Sec(PASSWORD.to_vec()), P, P];
     // The newest: marked in "newest"'s place and still chosen first; No
@@ -6900,12 +6900,14 @@ fn a_question_with_every_gap_fits_its_screen() {
 
 #[test]
 fn plain_mode_asks_about_a_backup_that_lacks_something() {
-    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_tagged(&[(0, &["excluded:/home"])])));
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.snapshots = Some(snapshots_tagged(&[(0, &["excluded:/home", "excluded:/data"])])));
     let mut pl = Plain::new(FakeLine::typed("1\ncorrect horse\n1\nn\n1\ny\n"), Lines::Utf8);
     t.app.run(&mut pl);
     let out = pl.into_line().out;
     assert!(out.contains("  1) 22 Nov 2026 02:00 UTC+01:00    61.2 GB   incomplete   a7f3c901"), "{out}");
-    assert_eq!(out.matches("You left this out when you backed up: /home.").count(), 2, "{out}");
+    // An older backup's tags: /data may be a file system that wasn't open.
+    assert_eq!(out.matches("so empty after a restore: /home and /data.").count(), 2, "{out}");
+    assert!(!out.contains("You left this out"), "{out}");
     assert!(out.contains("y) use this backup") && out.contains("n) choose another"), "{out}");
     assert_eq!(t.app.snap.as_deref().map(|s| &s[..8]), Some("a7f3c901"));
 }

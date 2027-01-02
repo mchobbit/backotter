@@ -14,9 +14,11 @@ As built, beside the spec:
   rewritten from the repository at each run's end.  TAGS are the snapshot's
   own of what it lacks: `excluded:NAME` (a folder's path, or a volume
   VG/LV), `partial:N`, `degraded:NAME`, `restore-refused`, `restore-asks`
-  (stick-backup.md).  Beside an `excluded:` the snapshot itself may have
-  `chosen:VG/LV` (the person left the volume out) or `not-open:PATH` (the file
-  system wasn't open): bko-rescue says by them which was a choice.
+  (stick-backup.md).  Beside an `excluded:` the snapshot itself has, since
+  2027-01, `chosen:NAME` (the person left the folder or volume out) or
+  `not-open:PATH` (the file system wasn't open).  bko-rescue says "You left this
+  out" only by `chosen:` (and `left-empty:`): an older backup doesn't say which
+  its paths were.
   `machine-info` counts a checked backup with one of
   them, but `excluded:` a path and `left-empty:`, in `checked_partial`, never
   in `checked`.  (bko-stick-backup ends PARTIAL for those two as well since

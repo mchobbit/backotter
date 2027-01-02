@@ -1367,7 +1367,7 @@ a LUKS container that was closed at the dump, a member of an md array that
 wasn't running then, an old member of one that ran without it, and an LVM PV
 of no volume group in the dump.  A member that the array had is still wanted,
 also where the array was degraded: if more of them are missing than its level
-can do without, close fails.  If fewer are, the array still starts, so close
+can do without, close fails.  Otherwise the array still starts, so close
 doesn't name them (`open.rs` `can_miss`; as before): of a RAID1, one member
 is enough.  Close's
 row then reads done and says which isn't there and why ("/dev/vdb2 has no

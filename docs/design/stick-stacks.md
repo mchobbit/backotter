@@ -1885,7 +1885,8 @@ What was found:
   before anything is written, so the stick gets checked bytes.
 - **Where the backup goes.**  `bko-stick-backup` keeps its repository on
   the booted stick's own partition 4 (btrfs `BKOBACKUP`, made by its first
-  run from the first MiB after partition 3 to the stick's end), never the
+  run from the first MiB after partition 3 to the stick's end; since
+  2027-01-01 from 5 GiB on, stick-backup.md), never the
   REST store (`BACKUP_REPO` is BackShot1's phase 1's).  The password:
   `~/.ssh/backshot1/stick-backup-password`, into the stick's `/run`.
 - **The conflict.**  Any other partition 4, or any partition after 4,

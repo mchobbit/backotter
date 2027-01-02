@@ -321,7 +321,7 @@ export LC_ALL=C PATH={t}/bin:$PATH FAKE_T={t}
 RUN={t}/run WORK={t}/work LOG={t}/work/run.log LOGDIR={t}/work BIN={t}/bin SRC={t}/src BK={t} MDIR={t}/m THIS=bko-stick-backup
 STOREPY={STOREPY} DRY=no TRY=no STEP=test REASON= SRC_DOC= SNAP_BYTES= GIB={GIB} STACKED=no ON_STICK=no SNAP_ID= PARTIAL=0 LEFT_OUT=0 PARTIAL_UNNAMED=no RESTORE=
 {between(x, "RAWS=() RAW_ALL=0", "KEYS=()")}
-EXCL=() PREV=() SNAPOPTS=(--tag excluded:x --host h) merged=() prev_json=$WORK/snapshots-tree.json tree_snap=({snap(1)["id"]})
+NEW_PART=no EXCL=() PREV=() SNAPOPTS=(--tag excluded:x --host h) merged=() prev_json=$WORK/snapshots-tree.json tree_snap=({snap(1)["id"]})
 declare -A CAND=()
 SYSFS={t}/sys
 RUSTIC=("$BIN/rustic-bko")

@@ -1527,7 +1527,7 @@ class TestInputsFromStore(Base):
 
 
 class TestNotReady(Base):
-    """A lane whose conf says TESTBED_READY=no (g3, out of use since 2027-01-01)."""
+    """A lane whose conf says TESTBED_READY=no (as g3's did on 2027-01-01)."""
 
     def two(self):
         return self.rows([lib("lib-x", "x13", "x-1", X13), lib("lib-g", "g3", "g-1", G3)], lanes=("x13", "g3"))

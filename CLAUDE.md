@@ -308,4 +308,3 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   anything unexpected: data that doesn't look like a test install, or another
   session using the machine. A request that names an OS or layout:
   testvm/realworld/backshot1/README.md, "Asking for a run".
-  g3 is disabled for now (user, 2027-01-01): its screen goes black while booting.

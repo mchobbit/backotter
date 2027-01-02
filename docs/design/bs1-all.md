@@ -870,7 +870,7 @@ except the REST free-space probe below and a bootstrap's inputs' lookup.
     bs1-all dry-run [--lanes ...] [--only ROW...] [--rows FILE]
     bs1-all check [--lanes ...] [--only ROW...] [--rows FILE]
 
-A lane whose conf says `TESTBED_READY=no` (g3 since 2027-01-01) is left out of
+A lane whose conf says `TESTBED_READY=no` (as g3's did on 2027-01-01) is left out of
 `start`, `dry-run` and `check`, with a line that says so; naming it (`--lanes`)
 or a row of it (`--only`) is refused. `resume` leaves it out too, with a line
 there and in the journal, and keeps its queue: a resume once the conf says yes

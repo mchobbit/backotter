@@ -1324,7 +1324,7 @@ class G3(unittest.TestCase):
             conf = dict(l.split("=", 1) for l in (self.setup(d) / "qemu.conf").read_text().splitlines() if not l.startswith("#"))
         g3 = dict(l.split("=", 1) for l in (QEMU.parent / "backshot1" / "g3.conf").read_text().splitlines() if re.match(r"[A-Z_]+=", l))
         # No Pi types at the VM: TYPIST is the real g3's alone.
-        self.assertEqual(set(conf), set(g3) - {"ONBOARD_MACS", "FORMER_NAMES", "TYPIST", "TYPIST_SERIAL"})
+        self.assertEqual(set(conf), set(g3) - {"ONBOARD_MACS", "FORMER_NAMES", "TYPIST", "TYPIST_SERIAL", "TYPIST_BACKUP"})
         self.assertEqual(conf["TESTBED_READY"], "yes")        # the VM is, also while g3 is out of use
         for same in ("BACKUP_FSTYPE", "STICK_SWITCH"):
             self.assertEqual(conf[same], g3[same])

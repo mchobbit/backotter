@@ -66,6 +66,7 @@ PW = "fsb-test-password"   # a test value
 BACKUP = rb"BackOtter: backing this PC up to this stick\."
 ASK = rb"(?:[Pp]assword[^\n]*|The same again): $"
 YES = rb"Type YES[^\n]*: ?$"
+MORE = rb"-- Enter: go on --$"
 # On UEFI the firmware's own console is on the serial port too, so the loader's
 # text comes there twice, letter by letter.
 AUTOBOOT = rb"A+u+t+o+b+o+t+ +i+n+ +\d"
@@ -224,7 +225,15 @@ def dialog(v: Vm, new: bool, pw: str = PW) -> str:
     said = s.answer(ASK, pw)
     if new:
         said += s.answer(ASK, pw)
-    said += s.answer(YES, "YES")
+    page = s.to(MORE + b"|" + YES)
+    while re.search(MORE, page.encode()):    # A confirm screen longer than the terminal.
+        said += page
+        time.sleep(0.5)
+        v.con.send("\n")
+        page = s.to(MORE + b"|" + YES)
+    time.sleep(0.5)
+    v.con.send("YES\n")
+    said += page
     return said + s.to(PASSED + b"|" + OTHER, 1800)
 
 

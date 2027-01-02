@@ -1,0 +1,16 @@
+# NightOtter's timer (testvm/nightotter/README.md, "Set it up").
+[Unit]
+Description=NightOtter at 22:00, and after a restart of this machine
+
+[Timer]
+# Local time.
+OnCalendar=*-*-* 22:00:00
+# After a restart: a night that was cut off goes on before 03:30; later, its report is sent, and that
+# of a night that never started.  At any other time this start does nothing.
+OnStartupSec=5min
+AccuracySec=1s
+# (not Persistent: a night missed is reported, never run by day)
+Persistent=false
+
+[Install]
+WantedBy=timers.target

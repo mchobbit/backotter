@@ -60,6 +60,53 @@ class FarmClaim(unittest.TestCase):
         with open(p, "w") as f:
             json.dump(c, f)
 
+    def raw(self):
+        try:
+            with open(os.path.join(self.dir, "claim.json")) as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def test_only_the_claim_that_was_taken(self):
+        """--if-started, --if-purpose: the label is every session's, so they name the one claim."""
+        c = self.run_("take", "--purpose", "NightOtter", owner="a")[1]["claim"]
+        it = ("--if-started", c["started"], "--if-purpose", "NightOtter")
+        rc, out = self.run_("refresh", "--hours", "3", *it, owner="a")
+        self.assertEqual((rc, out["claim"]["started"], out["claim"]["hours"]), (0, c["started"], 3))
+        before = self.raw()
+        for op in ("refresh", "release"):
+            for bad in (("--if-started", "2026-01-01T00:00:00Z"), ("--if-purpose", "x"), ("--if-purpose", ""),
+                        ("--if-started", c["started"], "--if-purpose", "x")):
+                rc, out = self.run_(op, *bad, owner="a")
+                self.assertEqual((rc, self.raw()), (2, before), (op, bad))
+                self.assertIn("not the claim you took", out["said"])
+            self.assertEqual(self.run_(op, *it, owner="b")[0], 2)
+            self.assertEqual(self.run_(op, *it, owner="a", machine="m2")[0], 2)
+        self.assertEqual(self.raw(), before)
+        self.assertEqual(self.run_("release", *it, owner="a")[0], 0)
+        self.assertIsNone(self.raw())
+        for op in ("refresh", "release"):
+            rc, out = self.run_(op, *it, owner="a")
+            self.assertEqual((rc, out["said"], self.raw()), (2, "there is no claim now", None))
+
+    def test_only_the_claim_that_was_taken_expired(self):
+        c = self.run_("take", "--purpose", "NightOtter", owner="a")[1]["claim"]
+        it = ("--if-started", c["started"])
+        self.expire()
+        before = self.raw()
+        rc, out = self.run_("refresh", *it, owner="a")
+        self.assertEqual((rc, self.raw()), (2, before))
+        self.assertIn("it has expired", out["said"])
+        self.assertEqual(self.run_("release", *it, owner="a")[0], 0)        # its own leftover
+        self.run_("take", "--purpose", "NightOtter", owner="a")
+        self.expire()
+        self.assertEqual(self.run_("refresh", owner="a")[0], 0)             # without the option: taken again, as ever
+
+    def test_the_condition_goes_with_refresh_and_release_only(self):
+        for args in (("take", "--if-started", "x"), ("show", "--if-purpose", "x"), ("release", "--if-started", "x", "--force"),
+                     ("refresh", "--if-started", "x", "--testbed", "S1")):
+            self.assertEqual(self.run_(*args, owner="a")[0], 3, args)
+
     def test_own_claim_for_another_job(self):
         """Two sessions of one controller have one label: the second's take is refused, and changes nothing."""
         self.assertEqual(self.run_("take", "--purpose", "ultramarine45", "--hours", "20", owner="a")[0], 0)

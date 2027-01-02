@@ -7,12 +7,16 @@ beside its machines, ping and ssh-keyscan answer for the names in a file, and
 the clock moves only as the driver sleeps."""
 
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_bs1_all as ALL  # noqa: E402
@@ -581,13 +585,30 @@ class Driver(ALL.Base):
         # The shell's own is never passed on.
         self.env.update(BS1ALL_CONF_DIR=str(confs), BS1_TYPE_KEY="rest-password")
 
-    def typed(self, typist, lane="x13", sleep=1.5, **kw):
+    def steps(self, *steps, asked=False):
+        """These steps take a while; asked: each goes on once a person was asked at it (or after 30 s), so
+        that the driver has looked while it ran, however busy this machine is."""
+        for n in (1, 2):
+            (self.fake / f"asked-{n}").unlink(missing_ok=True)
+        self.rules([{"step": s, "times": 1, "until": f"asked-{n}"} for s in steps for n in (1, 2)] if asked else
+                   [{"step": s, "sleep": 1.5} for s in steps])
+
+    def done(self):
+        """wait_done, letting steps' asked ones go on."""
+        def over():
+            for n in range(1, min(self.journal_text().count(" NEED-PASSPHRASE "), 2) + 1):
+                (self.fake / f"asked-{n}").touch()
+            return (self.rundir / "ALL-DONE").exists()
+        self.wait_for(over, what="ALL-DONE")
+        return self.wait_done()
+
+    def typed(self, typist, lane="x13", asked=False, **kw):
         kw = {"unlock": "attended", "mode": "steps", "prompts": 1, **kw}
         rows = self.rows([ALL.lib("lib-k", lane, "k-1", ALL.X13 if lane == "x13" else ALL.A100, **kw)], lanes=(lane,))
         (self.fake / "typist").write_text(typist)
-        self.rules([{"step": "wait-host", "sleep": sleep}])
+        self.steps("wait-host", asked=asked)
         self.start(rows)
-        self.assertIn("passed=1", self.wait_done())
+        self.assertIn("passed=1", self.done())
         self.assert_no_driver_errors()
         for p in self.home.rglob("*"):
             if p.is_file():
@@ -598,12 +619,12 @@ class Driver(ALL.Base):
         """The steps that got BS1_TYPE_KEY, and it."""
         return [tuple(x) for x in map(json.loads, (self.fake / "keys.jsonl").read_text().splitlines()) if x[1]]
 
-    def untyped(self, typist, parked=False, **kw):
+    def untyped(self, typist, parked=False, asked=False, **kw):
         rows = self.rows([ALL.lib("lib-k", "x13", "k-1", ALL.X13, **kw)], lanes=("x13",))
         (self.fake / "typist").write_text(typist)
-        self.rules([{"step": s, "sleep": 1.5} for s in ("cycle", "wait-host")])
+        self.steps("cycle", "wait-host", asked=asked)
         self.start(rows)
-        self.assertIn("parked=1" if parked else "passed=1", self.wait_done())
+        self.assertIn("parked=1" if parked else "passed=1", self.done())
         self.assert_no_driver_errors()
         return [(l[2], l[3], l[4]) for l in self.jlines() if l[3] in ("TYPED", "NEED-PASSPHRASE") or l[2] == "row" and l[3] == "OK"]
 
@@ -616,7 +637,7 @@ class Driver(ALL.Base):
                                ("row", "OK", "passed A,B; x13keyboard typed at A.cycle, B.cycle, which should have needed no one")])
 
     def test_it_typed_in_vain(self):
-        got = self.untyped("TYPIST=typed 1\nTYPIST=gave-up after 1 tries; the last: typed\n", unlock="drive")
+        got = self.untyped("TYPIST=typed 1\nTYPIST=gave-up after 1 tries; the last: typed\n", asked=True, unlock="drive")
         self.assertEqual([x[1] for x in got], ["TYPED", "NEED-PASSPHRASE"] * 2 + ["OK"])
         self.assertIn("type x13's own keys/disk-passphrase at x13", got[1][2])
 
@@ -624,7 +645,7 @@ class Driver(ALL.Base):
         """The drive, and so the restored volume, has mybig512's key then."""
         for unlock in ("mybig512-label", "mybig512-xfs"):
             with self.subTest(unlock=unlock):
-                got = self.untyped("TYPIST=gave-up after 1 tries; the last: typed\n", unlock=unlock)
+                got = self.untyped("TYPIST=gave-up after 1 tries; the last: typed\n", asked=True, unlock=unlock)
                 self.assertIn("type ~/.ssh/backshot1/mybig512-disk-passphrase at x13", got[0][2])
 
     def test_never_without_encryption(self):
@@ -649,18 +670,37 @@ class Driver(ALL.Base):
         self.assertEqual(self.passed(), [("wait-host", "drive")] * 2)
 
     def test_gave_up(self):
-        got = self.typed("TYPIST=typed 1\nTYPIST=gave-up after 1 tries; the last: typed\n", **{"import": "none"})
+        got = self.typed("TYPIST=typed 1\nTYPIST=gave-up after 1 tries; the last: typed\n", asked=True, **{"import": "none"})
         self.assertEqual([l[3] for l in got], ["TYPED", "NEED-PASSPHRASE"] * 2)
         self.assertIn("type x13's own keys/disk-passphrase at x13: 1 prompt (x13keyboard won't type: after 1 tries;", got[1][4])
         self.assertEqual(self.passed(), [("wait-host", "drive")] * 2)
 
     def test_gave_up_but_up_already(self):
-        """Nobody is asked for a system that is up by then."""
-        self.assertEqual(self.typed("TYPIST=gave-up x\n", sleep=0), [])
+        """Nobody is asked for a system that is up by then.  The driver's own exec, here, and no whole run:
+        the step has ended before the driver first looks, which no sleep makes certain on a busy machine."""
+        loader = importlib.machinery.SourceFileLoader("bs1_all_driver", str(ALL.DRIVER))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("bs1_all_driver", loader))
+        loader.exec_module(mod)
+
+        class Ended(subprocess.Popen):
+            def __init__(self, *args, **kw):
+                super().__init__(*args, **{**kw, "pass_fds": ()})       # (the driver's lock: none here)
+                self.wait()
+
+        (self.fake / "typist").write_text("TYPIST=typed 1\nTYPIST=gave-up x\n")
+        self.rules([])
+        said = []
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(subprocess, "Popen", Ended):
+            lane = mod.Lane("x13", {"conf": "x13", "serial": ALL.X13}, run=mod.Run(self.tmp / "run"))
+            lane.journal = lambda *a, **kw: said.append(a)
+            rc = lane.exec([lane.bs1, "--on", "x13", "wait-host"], self.tmp / "log", lane.typed_env(), "type it", "A.wait-host")
+        self.assertEqual(rc, 0, (self.tmp / "log").read_text())
+        self.assertEqual(self.passed(), [("wait-host", "drive")])
+        self.assertEqual(said, [("A.wait-host", "TYPED", "by x13keyboard, try 1")])     # it read what the Pi said
 
     def test_without_a_typist(self):
         self.no_typist()
-        got = self.typed("", lane="a100")
+        got = self.typed("", lane="a100", asked=True)
         self.assertEqual([x[3] for x in got], ["NEED-PASSPHRASE"] * 2)
         self.assertNotIn("won't type", got[0][4])
         self.assertEqual(self.passed(), [])

@@ -467,7 +467,7 @@ class Gone(Case):
 
     def test_what_never_came_back(self):
         for rel in ("var/lib/NetworkManager", "var/lib/NetworkManager/secret_key", "var/lib/selinux/targeted/active/policy.kern", "var/lib/AccountsService/users/m",
-                    "var/lib/bluetooth/00:11/settings", "var/lib/fwupd/pending.db", "var/spool/cron/crontabs/m", "var/spool/cron", "var/log/wtmp", "var/log/journal",
+                    "var/lib/bluetooth/00:11/settings", "var/lib/fwupd/pending.db", "var/lib/snapd/state.json", "var/spool/cron/crontabs/m", "var/spool/cron", "var/log/wtmp", "var/log/journal",
                     "var/log/journal/32984b89bf5845c38eff22b4f43d5b3c/system.journal", "var/log/dpkg.log", "var/backups/dpkg.status", "home/m/.config/autostart/x.desktop",
                     "home/m/.local/share/keyrings/login.keyring", "home/m/.local/share/flatpak/app/org.x/current", "home/m/.bash_history", "root/.config/x", "root/.ssh/known_hosts",
                     "etc/NetworkManager/system-connections/wifi.nmconnection", "etc/cups/printers.conf", "etc/ssh/ssh_host_rsa_key", "etc/resolv.conf", "etc/selinux/x/active/y",
@@ -485,7 +485,7 @@ class Gone(Case):
                     "root/.cache/keyring-4B2S01", "home/m/.cache/x", "var/lib/lightdm/.cache/x", "home/m/.local/share/gvfs-metadata/root-be827500.log",
                     "var/lib/lightdm/.local/share/gvfs-metadata/root-1be0d2a1.log", "home/default/.config/pearOS NiceC0re Installer/blob_storage/9ab6140f",
                     "home/m/.local/share/flatpak/repo/tmp/staging-e8e23e72/x", "home/m/.local/share/gnome-shell/notifications", "var/lib/chrony/192.0.2.1.nts",
-                    "var/lib/sudo/ts/1000", "var/vlogs/x", "boot/grub/grub-btrfs.cfg", "boot/grub/locale/en_AU.mo", "boot/grub2/i386-pc/pkcs1_v15.mod",
+                    "var/lib/snapd/maintenance.json", "var/lib/sudo/ts/1000", "var/vlogs/x", "boot/grub/grub-btrfs.cfg", "boot/grub/locale/en_AU.mo", "boot/grub2/i386-pc/pkcs1_v15.mod",
                     STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var/tmp-FWNC03", STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var/tmp-FWNC03/usr/bin/x",
                     STEAM + "config/htmlcache/Default/blob_storage/e21819ab-b720-439e-835d-066a619730e3",
                     STEAM + "appcache/httpcache/3f/3f1c0e5b_0", STEAM + "config/htmlcache/Default/Code Cache/js/b0236e0ed9ec20d2_0",
@@ -611,6 +611,46 @@ class Gone(Case):
         self.lacks("nix/var/nix/temproots/1714", 0, others={"etc/NIXOS": row()})
         self.lacks("var/run/bs1-cron/6415", 0, others={M.FREEBSD_SOURCE: row()})
         self.lacks("var/lib/x", 1, others={"etc/NIXOS": row()})
+
+    def test_udisks_mount_points(self):
+        """zorin-18-20261116-181641 on x13, 2027-01-02: backed up with one
+        drive and stick in, verified with others."""
+        head = f"{M.PASSWD_USERS}\t" + json.dumps({"root": 0, "m": 1000}) + "\n"
+        user = row("0o40750", size=4096, **{ACL: acl((1, 7), (2, 5, 1000), (4, 5), (16, 5), (32, 0))})
+        point = row("0o40700", size=4096)
+        state, gone, new = M.UDISKS_STATE, "media/m/mybig512", "media/m/Ubuntu-Server 26.10 amd64"
+        was = {"media/m": user, state: row(), gone: point, "media/m/BACKOTTER": point}
+        now = {"media/m": user, state: row(extra="bb"), new: point, "media/m/BACKOTTER": point}
+        rc, out = self.compare(was, now, head=head)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("missing: 1, of which unexpected: 0\n", out)
+        self.assertIn("added: 1, of which unexpected: 0\n", out)
+        self.assertIn(f"udisks: {gone}, an empty mount point of udisksd's, is gone", out)
+        self.assertIn(f"udisks: {new}, an empty mount point of udisksd's, is new", out)
+
+        def but(d, *without, **rows):
+            return {**{k: v for k, v in d.items() if k not in without}, **rows.get("more", {})}
+        other = row("0o40750", size=4096, **{ACL: acl((1, 7), (2, 5, 1001), (4, 5), (16, 5), (32, 0))})
+        for why, a, b, line in (
+                ("held a file", but(was, more={gone + "/x": row()}), now, f"missing: {gone}"),
+                ("has a file", was, but(now, more={new + "/x": row()}), f"added: {new}"),
+                ("mode, gone", but(was, more={gone: row(DIR)}), now, f"missing: {gone}"),
+                ("mode, new", was, but(now, more={new: row(DIR)}), f"added: {new}"),
+                ("owner, gone", but(was, more={gone: row("0o40700", uid=1000)}), now, f"missing: {gone}"),
+                ("owner, new", was, but(now, more={new: row("0o40700", uid=1000)}), f"added: {new}"),
+                ("attributes", but(was, more={gone: row("0o40700", **{"user.x": b"1"})}), now, f"missing: {gone}"),
+                ("a file", but(was, more={gone: row("0o100700")}), now, f"missing: {gone}"),
+                ("another's directory", but(was, more={"media/m": other}), but(now, more={"media/m": other}), f"missing: {gone}"),
+                ("no record before", but(was, state), now, f"missing: {gone}"),
+                ("the record as it was", was, but(now, more={state: row()}), f"missing: {gone}"),
+                ("the record lost", was, but(now, state), f"missing: {gone}"),
+                ("no record now", was, but(now, state), f"added: {new}"),
+                ("elsewhere", but(was, more={"mnt/m/x": point}), now, "missing: mnt/m/x"),
+                ("deeper", but(was, more={"media/m/a/b": point}), now, "missing: media/m/a/b")):
+            with self.subTest(why=why):
+                rc, out = self.compare(a, b, head=head)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"\n{line}\n", out)
 
     def test_by_the_path_the_running_system_has(self):
         # deepin's var and homes.

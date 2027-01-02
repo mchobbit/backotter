@@ -4380,7 +4380,10 @@ that was 0700 may be 0755 (`steam_rewritten`).  A user's journal
 `user-UID@...` file beside it is the same journal by its creation time
 (`user.crtime_usec`), mode, owner and attributes (`journal_archived`).  The
 comparison names the two; with no such file the journal is lost, and `verify`
-fails.  Anything else that is
+fails.  An empty mount point udisksd made for a drive
+(`/media/USER/LABEL`) may be gone, or be new: udisksd removes, when it starts,
+those of drives that aren't mounted, and makes one for each drive the desktop
+mounts (`udisks_mount_point`).  Anything else that is
 gone, from `/var/lib`, `/var/spool` or a home too, fails `verify`.  The systems' own lists
 still take what those systems remove.
 

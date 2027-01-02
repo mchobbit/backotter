@@ -15,7 +15,7 @@ prints, or the first words of several (refuse, cut-pull); none: all of GUEST's.
 
   W=~/backotter-work; D=$W/NAME-wt/testvm       (full paths: cmp-run.sh starts it in ~/backotter-work)
   WEAR_TAG=bko-backup:RUN $W/cmp-run.sh --reserve 3 6 $D/stick-update-check.py build OUT
-  WEAR_TAG=bko-backup:RUN $W/cmp-run.sh --reserve 17 8 $D/stick-update-check.py run RUN debian13 OUT OLD_IMG NEW_IMG
+  WEAR_TAG=bko-backup:RUN $W/cmp-run.sh --reserve 14 8 $D/stick-update-check.py run RUN debian13 OUT OLD_IMG NEW_IMG
 
 Each run first makes its stick: OLD_IMG, a real backup of GUEST2 on it by this checkout's bko-stick-backup, and
 every kind of setting.  Each case gets a copy of that stick.  It is a sparse file in TMPDIR, given to GUEST as a
@@ -132,21 +132,28 @@ NO_LIMITS = "bps-total=0,iops-write=0,iops-read=0"
 SLOW = 25_000_000
 
 
-def moment(name: str, when: str, system: int) -> list[str]:
-    """The steps from the password to the moment WHEN on stick NAME; SYSTEM: the rescue system's bytes.  The
-    tables are written in six writes, one a second here, and each is read back before the next."""
+ALL4 = "1,2,3,4"
+# The partitions that the two tables list, at the start and at the end, at the moments between their writes.
+TABLES = {"close1": (ALL4, "4"), "close2": ("4", "4"), "open1": ("4", ALL4), "open2": (ALL4, ALL4), "proof": (ALL4, ALL4)}
+
+
+def moment(name: str, when: str, system: int, stick: str) -> list[str]:
+    """The steps from the password to the moment WHEN on stick NAME, the file STICK; SYSTEM: the rescue system's
+    bytes.  Linux makes one to nine writes of a table.  They come one a second here, so the next table isn't
+    there yet when the file shows that one is."""
     go = "type:UPDATE\\n"
+    shows = shlex.join(["python3", "-I", os.path.abspath(__file__), "await", stick, *TABLES.get(when, ())])
     first = [*PASSWORD, ASKED]
     return first + {
         "save": [f"limit:{name}:bps-total=10000000", go, f"next-read:{name}:{20 * MIB}"],
-        "close1": [f"limit:{name}:iops-write=1", go, f"next-writes:{name}:1"],
-        "close2": [f"limit:{name}:iops-write=1", go, f"next-writes:{name}:2"],
+        "close1": [f"limit:{name}:iops-write=1", go, f"run:{shows}"],
+        "close2": [f"limit:{name}:iops-write=1", go, f"run:{shows}"],
         "write5": [f"limit:{name}:bps-total={SLOW}", go, f"next-wrote:{name}:{system // 20}"],
         "write50": [f"limit:{name}:bps-total={SLOW}", go, f"next-wrote:{name}:{system // 2}"],
         "compare": [go, "say:comparing: 10%", f"limit:{name}:bps-total={SLOW}", "say:comparing: 30%"],
-        "open1": [go, "say:comparing: 80%", f"limit:{name}:iops-write=1", f"next-writes:{name}:1"],
-        "open2": [go, "say:comparing: 80%", f"limit:{name}:iops-write=1", f"next-writes:{name}:2"],
-        "proof": [go, "say:comparing: 80%", f"limit:{name}:iops-write=1", f"next-writes:{name}:2",
+        "open1": [go, "say:comparing: 80%", f"limit:{name}:iops-write=1", f"run:{shows}"],
+        "open2": [go, "say:comparing: 80%", f"limit:{name}:iops-write=1", f"run:{shows}"],
+        "proof": [go, "say:comparing: 80%", f"limit:{name}:iops-write=1", f"run:{shows}",
                   f"limit:{name}:iops-read=20", "say:opened once more", "sleep:1"],
     }[when]
 
@@ -257,6 +264,17 @@ def tables(path: str) -> dict:
             except gpt.Refused:
                 out[name] = None
     return out
+
+
+def awaited(path: str, start: str, end: str, seconds: int = 100) -> int:
+    """Waits until PATH's two tables list START and END."""
+    last = time.monotonic() + seconds
+    while time.monotonic() < last:
+        t = tables(path)
+        if (listed(t["start"]), listed(t["end"])) == (start, end):
+            return 0
+        time.sleep(0.05)
+    return 1
 
 
 def entry(table: dict, n: int) -> bytes:
@@ -370,8 +388,10 @@ def settings_wrong(got: dict[str, bytes], image: dict[str, bytes], own: dict[str
     return bad
 
 
-def update_wrong(stick: str, before: str, image: str, own: dict[str, bytes], stick_id: str, scratch: str) -> list[str]:
-    """What is wrong with STICK, a file that held what BEFORE holds and was updated to IMAGE."""
+def update_wrong(stick: str, before: str, image: str, own: dict[str, bytes], stick_id: str, scratch: str,
+                 new_guids: bool = False) -> list[str]:
+    """What is wrong with STICK, a file that held what BEFORE holds and was updated to IMAGE.  NEW_GUIDS: the old
+    ones of partitions 1 to 3 were lost (finished on another PC), so they have new ones."""
     bad = []
     size = os.path.getsize(before)
     if os.path.getsize(stick) != size:
@@ -396,7 +416,9 @@ def update_wrong(stick: str, before: str, image: str, own: dict[str, bytes], sti
             e, want, mine = entry(t, n), entry(new, n), entry(old, n)
             if e[:16] + e[32:] != want[:16] + want[32:]:
                 bad.append(f"partition {n}'s entry isn't the image's ({name})")
-            if e[16:32] != mine[16:32]:
+            if new_guids and e[16:32] in (bytes(16), want[16:32], mine[16:32]):
+                bad.append(f"partition {n}'s GUID isn't a new one ({name})")
+            elif not new_guids and e[16:32] != mine[16:32]:
                 bad.append(f"partition {n}'s GUID is another ({name})")
     start, config = span(entry(new, 1))[0], span(entry(new, 3))
     backups = span(entry(was["start"] or was["end"], 4))
@@ -665,10 +687,10 @@ class Check:
                  f"own; partition 4 at {at // MIB} MiB, {(end - at) // MIB} MiB; {os.stat(self.base).st_blocks * 512 / GIB:.1f} GiB of bytes")
 
     def checked(self, name: str, before: str = "", settings: bool = True) -> None:
-        """Stick NAME, pulled out, is the updated stick that BEFORE was."""
+        """Stick NAME, pulled out, is the updated stick that BEFORE was.  Not SETTINGS: they were lost."""
         self.pc.unplug(name)
         own = self.own if settings else {}
-        self.need(update_wrong(self.stick(name), before or self.base, self.a.new, own, self.stick_id, f"{self.t}/tree"))
+        self.need(update_wrong(self.stick(name), before or self.base, self.a.new, own, self.stick_id, f"{self.t}/tree", not settings))
 
     def nothing_left(self) -> None:
         self.pc.sh('for d in "$PENDING"/*; do [ ! -e "$d" ] || fail "left on the PC: $d"; done; '
@@ -870,7 +892,7 @@ class Check:
                "kill": [f"run:sh {self.t}/kill9"], "power": [f"run:kill -KILL {pc.qemu}", "end:"]}[how]
         if how in ("int", "kill"):
             end += ["say:SW-EXIT", f"limit:a:{NO_LIMITS}"]
-        self.update(cut_exit(how, when), [*moment("a", when, self.system), *end], *self.words())
+        self.update(cut_exit(how, when), [*moment("a", when, self.system, stick), *end], *self.words())
         if how == "pull":
             pc.plugged.discard("a")
         elif how == "power":
@@ -888,6 +910,11 @@ class Check:
         if last and how != "power":
             self.note(f"it said: {last[-1][:300]}")
         self.need(cut_wrong(stick, self.base))
+        if how in ("pull", "power") and when in TABLES:
+            # (At the first of two writes the other table may be half written.)
+            # (Not asked of Ctrl-C and kill: a write that Linux has already lands all the same.)
+            got = listed(now["start"]), listed(now["end"])
+            self.need([] if got == TABLES[when] or when.endswith("1") and got[1] == TABLES[when][1] else ["the cut wasn't at that moment"])
         if when == "save":
             self.need([] if fingerprint(stick) == fingerprint(self.base) else ["THE STICK CHANGED before anything was to be written"])
             pc.sh('for f in "$PENDING"/*/started; do [ ! -e "$f" ] || fail "$f is there"; done')
@@ -1168,7 +1195,12 @@ def main(argv: list[str]) -> int:
         p.add_argument(n, type=os.path.abspath)
     p.add_argument("case", nargs="*")
     p.add_argument("--source", default="ubuntu26-uefi")
+    p = sub.add_parser("await", help="(the driver's own)")
+    for n in ("stick", "start", "end"):
+        p.add_argument(n)
     a = ap.parse_args(argv)
+    if a.word == "await":
+        return awaited(a.stick, a.start, a.end)
     if a.word == "build":
         return build(a.out)
     if a.word == "list":

@@ -117,12 +117,12 @@ class Updated(unittest.TestCase):
             f.write(Path(scratch).read_bytes()[NEW[3][0] * SECTOR:(NEW[3][1] + 1) * SECTOR])
         self.entries({**NEW, 4: P4})
 
-    def entries(self, parts):
-        """Both tables: PARTS, with the image's names and the old GUIDs."""
+    def entries(self, parts, guid=None):
+        """Both tables: PARTS, with the image's names and the old GUIDs, or GUID."""
         was, new = suc.tables(self.before)["start"], suc.tables(self.image)["start"]
         ents = bytearray(len(was["entries"]))
         for n in parts:
-            e = suc.entry(was, n) if n == 4 else suc.entry(new, n)[:16] + suc.entry(was, n)[16:32] + suc.entry(new, n)[32:]
+            e = suc.entry(was, n) if n == 4 else suc.entry(new, n)[:16] + (guid or suc.entry(was, n)[16:32]) + suc.entry(new, n)[32:]
             ents[(n - 1) * 128:n * 128] = e
         with open(self.stick, "r+b") as f:
             for name, lba in (("start", 1), ("end", SIZE // SECTOR - 1)):
@@ -136,8 +136,8 @@ class Updated(unittest.TestCase):
     def own(self):
         return suc.kept(suc.tree(self.before, str(self.d / "t")))
 
-    def wrong(self, own=None):
-        return suc.update_wrong(self.stick, self.before, self.image, self.own() if own is None else own, ID, str(self.d / "t"))
+    def wrong(self, own=None, **more):
+        return suc.update_wrong(self.stick, self.before, self.image, self.own() if own is None else own, ID, str(self.d / "t"), **more)
 
     def spoil(self, at, b=b"!"):
         with open(self.stick, "r+b") as f:
@@ -170,9 +170,17 @@ class Updated(unittest.TestCase):
         self.spoil(SECTOR + 88)
         self.assertEqual(self.wrong(), ["its tables: start bad, end 1,2,3"])
 
+    def test_new_guids(self):
+        self.assertEqual(len(self.wrong(new_guids=True)), 6)    # the old ones aren't new
+        self.entries({**NEW, 4: P4}, guid=b"n" * 16)
+        self.assertEqual(self.wrong(new_guids=True), [])
+        self.assertEqual(len(self.wrong()), 6)
+
     def test_after_a_cut(self):
         self.entries({4: P4})
         self.assertEqual(suc.cut_wrong(self.stick, self.before), [])
+        self.assertEqual(suc.awaited(self.stick, "4", "4", 1), 0)
+        self.assertEqual(suc.awaited(self.stick, suc.ALL4, "4", 0), 1)
         self.assertTrue(suc.settings_gone(self.stick))
         self.assertFalse(suc.starts_nothing(self.stick))
         self.spoil(0, bytes(440))
@@ -210,7 +218,7 @@ class Cases(unittest.TestCase):
         for c in suc.WHAT:
             if c.startswith("cut-"):
                 how, when = c.split("-")[1:]
-                steps = suc.moment("a", when, 1000 * MIB)
+                steps = suc.moment("a", when, 1000 * MIB, "/t/a.img")
                 self.assertEqual(steps.count("type:UPDATE\\n"), 1, c)
                 self.assertRegex(suc.cut_exit(how, when), r"^[0-9|]+$")
             else:

@@ -753,7 +753,7 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   So whatever a checked backup lacks makes it `RESULT: PARTIAL`, exit 3, and
   the result screen names each thing on a line of its own: what couldn't be
   read, what a restore will refuse or ask about, a file system that isn't
-  open here, a ZFS volume (below), and what the person left out: a folder, a
+  open here, a ZFS volume or another boot environment (below), and what the person left out: a folder, a
   volume or `--leave-empty`.  Those say "you left it out": a choice, no
   damage.  After a PARTIAL, Enter on the console opens the menu instead of powering the PC
   off, and `--poweroff` doesn't.  The backup is kept, listed and restored as
@@ -779,7 +779,52 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   Anything less sure counts as a lack: a volume that can't be read, all or in
   part, one that holds something unknown though fstab names the volume itself,
   a partition table, or a swap area that doesn't fit the volume.
-  Other boot environments stay as they were, no fault.
+- **Another boot environment whose files aren't saved** is a lack too, since
+  2027-01-02 (the user; the FreeBSD stick saves only the one that the PC
+  starts, and says so).  The Linux stick saves the other ZFS boot environments
+  that the boot menu offers (stick-stacks.md, F6), and one that is saved is no
+  lack.  `bko-holt source open` lists the others, and each makes the run
+  PARTIAL:
+  - its key, or that of a dataset in it, isn't loaded;
+  - it won't mount, or its name or mount point can't be written in the state
+    file;
+  - `org.zfsbootmenu:active=off` hides it from the boot menu;
+  - it lies beside the installed system's in the pool's `ROOT`, but nothing
+    marks it as one that can be started (`mountpoint=legacy`, or TrueNAS's
+    next one);
+  - it is ABRoot's other root (Vanilla OS);
+  - the installed system has no `/run` to keep them in, or its own
+    `/run/bko-be`: then none of them is saved.
+
+  In one that is saved, each dataset whose files aren't saved is a lack by
+  itself: one that no mount point leads to, or that another covers.  A dataset
+  that holds no files is none (the stick looks into it, read-only); one that
+  can't be looked into is.  The confirm screen and the result name each with
+  its size and why.  RESULT, README.txt and backups.txt name it, and the
+  snapshot is tagged `excluded:NAME`, alone, as for a volume.  A restore makes
+  it again, empty: bko-holt load makes every dataset and ABRoot's root of the
+  layout.
+- **A ZFS dataset that the PC doesn't mount at its start** is a lack too, since
+  2027-01-02, as on the FreeBSD stick, unless it is known to hold no files.
+  That is one with `canmount=off` or `noauto`, with `mountpoint=none`, or with
+  `mountpoint=legacy` and no line in fstab (Docker or a script may mount it).
+  The stick looks into each, read-only.  One without files is no fault: most
+  ZFS PCs have a few that only hold others (`rpool/ROOT`).  One with files is a
+  lack, and so is one that can't be looked into, as its key isn't loaded or it
+  won't mount.  It is named and tagged as a boot environment is, and a restore
+  makes it again, empty.
+- **A disk or partition of a ZFS pool that isn't opened** is a lack: its ZFS
+  label can't be read, or `zpool import` doesn't list its pool.  It is tagged
+  `excluded:/dev/NAME`.  A restore doesn't make that pool again, and may refuse
+  until you accept that.  A pool that was destroyed is no fault, and neither is
+  a spare or a cache disk.
+- Still no fault, and only listed: btrfs subvolumes that nothing mounts
+  (snapshots, other roots).
+- **The volumes, or the boot environments, can't be listed** (`zfs list`
+  fails): some that aren't saved may be there, so the run ends PARTIAL since
+  2027-01-02.  It says which pools, and why.  The snapshot is tagged
+  `unlisted:volumes` or `unlisted:boot-environments`, since there is no name
+  to give.
 - **PARTIAL (D2).** When rustic-bko leaves files out (exit 3 under
   RUSTIC_STRICT_EXIT; only on stacked disks: a plain run still stops), the
   run lists them (`unreadable.txt` in its log dir, the first 20 on the
@@ -966,6 +1011,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q43 | Raw volumes, written 2026-12-22, not run: `ubuntu26-luks` with a second disk, a VG on it holding a 200 MiB LV of random bytes and one with a GPT | PASS; both images in the one snapshot, the disks unchanged |
 | Q44 | The same disk with a thin volume and its snapshot, which LVM doesn't start; written 2026-12-22, not run | refused, naming the snapshot and `--leave-out`, nothing written; with `--leave-out` exit 3, `RESULT: PARTIAL`, tagged `excluded:rawvg/snap` |
 | Q45 | `ubuntu26-zfs` with a ZFS volume of random bytes and one for swap that nothing uses | PARTIAL for the first alone, named on the confirm screen and in the result, tagged `excluded:POOL/NAME`; restored as Q40's are, both volumes are there again, of their size and empty |
+| Q46 | `void-zbm-enc` with its other boot environment hidden from the boot menu (`org.zfsbootmenu:active=off`), a dataset without files in it, and a `mountpoint=legacy` dataset with files outside it | PARTIAL for the boot environment and the one with files, and nothing else: both named on the confirm screen and in the result, tagged `excluded:zroot/ROOT/void-6.18` and `excluded:zroot/docker`; restored as Q40's are, both are there again, empty |
 | Q43r | Q43's backup restored as Q40's are (`rt_restore`), onto blank disks of the guest's and a blank second disk of its size and serial; written 2026-12-23 for the fsmeta/judge comparisons, not run | PASS, D8's compare 0 unexpected; each `rawvg` LV hashes (sha256) as the preparing boot hashed it on the source; `judge.py` of bko-holt's dump of the restored disks (boot B, before their first boot) against its dump of the source exits 0; the restored guest boots |
 | Q44r | Q44's `--leave-out` backup restored the same way, the volume the backup hasn't answered `y`; written 2026-12-23, not run | PASS; `rawvg/snap` comes back all zeros, its size kept; `thin` hashes as the source's |
 | Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |

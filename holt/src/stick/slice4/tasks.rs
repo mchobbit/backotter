@@ -269,6 +269,32 @@ impl Store {
     }
 }
 
+/// Slice 4 of DISK mounted again after `Store::close`, read-only, to read from
+/// the stick what was written to it, until `read_ends`.
+///
+/// # Errors
+///
+/// When it can't be mounted.
+pub fn read_again(sys: &Sys, disk: &str) -> Result<(), Failed> {
+    let dev = format!("/dev/{disk}s4");
+    match sys.run_said("mount", &["-t", "ufs", "-o", "ro,noatime", &dev, AT], LONG) {
+        Some((0, _)) => Ok(()),
+        said => {
+            let why = said.map_or("no answer".into(), |(_, e)| last_words(&e));
+            failed(format!("its partition 4 can't be mounted: {why}"))
+        }
+    }
+}
+
+/// Ends `read_again`.
+///
+/// # Errors
+///
+/// When it stays mounted.
+pub fn read_ends(sys: &Sys) -> Result<(), Failed> {
+    umount(sys, AT).or_else(failed)
+}
+
 /// The room on slice 4.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Free {

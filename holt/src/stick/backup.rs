@@ -23,6 +23,7 @@ use crate::json::{Obj, Value};
 use crate::sys::Sys;
 use archive::Unread;
 use room::{Adds, Folder};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -201,6 +202,8 @@ impl Ran {
 #[derive(Debug, PartialEq)]
 enum Said {
     Done,
+    /// Only after this answer, which may pass: a reset, say, that lost data.
+    DoneAfter(String),
     /// It has no such command, or none of this form: for sure.
     NoCommand,
     /// An error of its own.  It may have lost data, and may say so only once.
@@ -208,9 +211,13 @@ enum Said {
     /// What may pass: it was reset, is busy or not ready, or gave up this
     /// command.  Or no answer.
     Passing(String),
-    /// `first_flush`'s only: the same error at every try.
+    /// The same answer at every try: `first_flush` found it so, and then the
+    /// person agreed to that very one.
     Odd(String),
 }
+
+/// Files, and the sum of each.
+type Late = BTreeMap<PathBuf, String>;
 
 /// How far a rustic-bko command is, on the screen or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,10 +308,14 @@ trait Pc {
     fn put_on(&mut self) -> Result<(), String>;
     fn free(&mut self) -> Option<Free>;
     fn close_stick(&mut self) -> Result<(), String>;
+    /// Partition 4 mounted read-only after that, at `top`, until
+    /// `read_ends`: what is read then comes from the stick.
+    fn read_again(&mut self) -> Result<(), String>;
+    fn read_ends(&mut self) -> Result<(), String>;
     /// What the stick has still in its own memory, written.  An error of its
     /// own is the answer whatever it says next, as it may say only once that
     /// it lost data; what may pass, only after five tries.
-    /// ODD: `first_flush`'s, which counts as "no such command".
+    /// ODD: the answer that the person agreed to, which is then `Odd`.
     fn flush(&mut self, odd: Option<&str>) -> Said;
     /// The same before the first write, when no error can be of this run's
     /// data.
@@ -1286,7 +1297,8 @@ impl Run<'_> {
                 ));
             }
             Said::Odd(e) => self.unconfirmed(e)?,
-            said => (self.can, self.mute) = (said == Said::Done, said == Said::NoCommand),
+            Said::NoCommand => self.mute = true,
+            Said::Done | Said::DoneAfter(_) => self.can = true,
         }
         self.go_on()?;
         self.wrote = true;
@@ -1688,7 +1700,6 @@ impl Run<'_> {
         self.pc.take_off()?;
         // Only what the stick has confirmed is read back, and marked after it.
         let flushed = self.flush();
-        self.mute = flushed == Said::NoCommand;
         if self.mute {
             // (Time to write it: the check then reads less from its memory.)
             self.pc.wait(WAIT_S);
@@ -1698,7 +1709,7 @@ impl Run<'_> {
         if on.is_err() {
             self.logs = None;
         }
-        if let Said::Error(e) | Said::Passing(e) | Said::Odd(e) = flushed {
+        if let Said::Error(e) | Said::Passing(e) = flushed {
             return Err(format!("{NOT_SAID} ({e}).  {}", self.advice()));
         }
         on?;
@@ -1848,15 +1859,18 @@ impl Run<'_> {
         }
     }
 
-    /// `Pc::flush`.  A stick that had the command and hasn't it now isn't one
-    /// that can't say: something is wrong with it.
+    /// `Pc::flush`.  A stick that did it once and has no such command now isn't
+    /// one that can't say: something is wrong with it.
     fn flush(&mut self) -> Said {
-        match self.pc.flush(self.odd.as_deref()) {
-            Said::NoCommand if self.can => Said::Error(
-                "it says that it has no such command, and it did it before the writing".into(),
-            ),
+        let said = match self.pc.flush(self.odd.as_deref()) {
+            Said::NoCommand if self.can => {
+                Said::Error("it says that it has no such command, and it did it before".into())
+            }
             said => said,
-        }
+        };
+        self.can |= matches!(said, Said::Done | Said::DoneAfter(_));
+        self.mute = matches!(said, Said::NoCommand | Said::Odd(_));
+        said
     }
 
     /// The stick answers with the error E each time: on with it?
@@ -1912,11 +1926,12 @@ impl Run<'_> {
             self.pc.log(&l);
         }
         self.keep_log();
+        let late = self.late();
         let closed = self.pc.close_stick();
         // (Until it is closed, some of it may be in memory only.)
         self.marked &= closed.is_ok();
         match (closed, end) {
-            (Ok(()), end) => self.let_go(end),
+            (Ok(()), end) => self.let_go(end, late),
             // (A command to type stays a line of its own.)
             (Err(e), End::Fail(w)) if w.contains('\n') => End::Fail(format!("{w}\nAlso: {e}")),
             (Err(e), End::Fail(w)) => End::Fail(format!("{w}.  Also: {e}")),
@@ -1926,35 +1941,82 @@ impl Run<'_> {
         }
     }
 
+    /// What is on the stick since the check, or may be: the mark, the texts
+    /// and this run's log, each file's sum.
+    fn late(&self) -> R<Late> {
+        let top = self.pc.top();
+        let m = top
+            .join(store::STORE)
+            .join(store::MACHINES)
+            .join(&self.f.id);
+        let mut all = vec![top.join(store::RESTORABLE)];
+        // (A run that failed after the mark may not have got to it.)
+        all.retain(|p| p.is_file());
+        let dirs = [Some(m.join(store::REPO).join("snapshots")), Some(m)];
+        for d in dirs.iter().flatten().chain(&self.logs) {
+            let e = |e| format!("{}: {e}", d.display());
+            for f in std::fs::read_dir(d).map_err(e)? {
+                let f = f.map_err(e)?;
+                if f.file_type().map_err(e)?.is_file() {
+                    all.push(f.path());
+                }
+            }
+        }
+        let sum = |p: PathBuf| match crate::bytes::sha256_file(&p) {
+            Ok(s) => Ok((p, s)),
+            Err(e) => Err(format!("{}: {e}", p.display())),
+        };
+        all.into_iter().map(sum).collect()
+    }
+
+    /// That is read again, from the stick, and is as it was: LATE.
+    fn read_late(&mut self, late: &R<Late>) -> R<()> {
+        const CANT: &str = "what was written last can't be read back from the stick";
+        let was = late.as_ref().map_err(|e| format!("{CANT}: {e}"))?;
+        self.pc.read_again().map_err(|e| format!("{CANT}: {e}"))?;
+        let now = self.late();
+        let ends = self.pc.read_ends();
+        if now.map_err(|e| format!("{CANT}: {e}"))? != *was {
+            return Err("what was written last doesn't read back from the stick as it was".into());
+        }
+        ends.map_err(|e| format!("the stick can't be let go: {e}"))?;
+        self.pc
+            .log("what was written last reads back from the stick as it was");
+        Ok(())
+    }
+
     /// The stick is unmounted, and is told to write out its own memory.  No
     /// PASS or PARTIAL after all when it isn't there any more, or doesn't say
     /// that it did: what this run wrote last may not be on it, the mark as
-    /// checked among it.  A run that failed already says so too.
-    fn let_go(&mut self, end: End) -> End {
+    /// checked among it.  Where it didn't say so at once, that (LATE) is read
+    /// back: after a reset a good answer says nothing of what was lost.  A run
+    /// that failed already says so too.
+    fn let_go(&mut self, end: End, late: R<Late>) -> End {
         if self.told_gone {
             self.marked = false;
             return end;
         }
-        let good = matches!(end, End::Pass | End::Partial);
+        let kept = self.marked || matches!(end, End::Pass | End::Partial);
         let was = self.mute;
         let flushed = self.flush();
-        self.mute = flushed == Said::NoCommand;
-        let mut error = String::new();
-        if let Said::Error(e) | Said::Passing(e) | Said::Odd(e) = &flushed {
+        let mut error = None;
+        if let Said::Error(e) | Said::Passing(e) = &flushed {
             self.pc.log(&format!("the stick's own memory: {e}"));
-            error = format!(" ({e})");
+            error = Some(format!("{NOT_SAID} ({e})"));
         }
-        if self.mute && (good || self.marked) && !self.pc.stick_gone() {
+        if self.mute && kept && !self.pc.stick_gone() {
             self.pc.say(&format!("This stick can't confirm that it has everything: waiting {WAIT_S} seconds for it."));
             self.pc.wait(WAIT_S);
         }
+        if error.is_none() && flushed != Said::Done && kept && !self.pc.stick_gone() {
+            error = self.read_late(&late).err();
+        }
         let why = if self.pc.stick_gone() {
-            error.clear();
-            "the stick was taken out before it said that it has all that was written to it"
-        } else if !error.is_empty() {
-            NOT_SAID
+            "the stick was taken out before it said that it has all that was written to it".into()
+        } else if let Some(e) = error {
+            e
         } else {
-            if self.mute && (good || self.marked) {
+            if self.mute && kept {
                 self.notes.push(format!("This stick can't confirm that it has everything.  This run waited {WAIT_S} seconds for it at the end."));
             }
             if self.mute != was {
@@ -1963,7 +2025,7 @@ impl Run<'_> {
             return end;
         };
         self.marked = false;
-        let why = format!("{why}{error}.  {}", self.advice());
+        let why = format!("{why}.  {}", self.advice());
         let end = End::Fail(match end {
             // (It did say so before the read-back.)
             End::Fail(w) if w.starts_with(NOT_SAID) && why.starts_with(NOT_SAID) => w,

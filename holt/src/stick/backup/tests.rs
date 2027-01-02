@@ -57,6 +57,8 @@ struct Lab {
     stop_by: &'static str,
     /// The stick is unmounted.
     off: bool,
+    /// What the stick lost of what was written last, by the file's name.
+    loses: Option<&'static str>,
     /// The stick is pulled out once this is done.
     pulled_after: Option<&'static str>,
     /// What may be refused or fail, by the call's name.
@@ -144,6 +146,7 @@ impl Lab {
             quiet: false,
             stop_by: "SIGINT",
             off: true,
+            loses: None,
             pulled_after: None,
             fails: Vec::new(),
             stop_in: None,
@@ -220,6 +223,7 @@ impl Lab {
         match r {
             Ok(()) => Said::Done,
             Err(e) if e == "can't" => Said::NoCommand,
+            Err(e) if e.starts_with("done after ") => Said::DoneAfter(e),
             Err(e) if ["it was reset", "odd"].iter().any(|w| e.starts_with(w)) => Said::Passing(e),
             Err(e) => Said::Error(e),
         }
@@ -488,9 +492,27 @@ impl Pc for Lab {
     fn flush(&mut self, odd: Option<&str>) -> Said {
         assert!(self.off);
         match self.flushed(if self.mounted { "flush1" } else { "flush2" }) {
-            Said::Passing(e) if odd == Some(&e) => Said::NoCommand,
+            Said::Passing(e) if odd == Some(&e) => Said::Odd(e),
             s => s,
         }
+    }
+    fn read_again(&mut self) -> R<()> {
+        assert!(self.off && !self.mounted);
+        self.gone |= self.pulled_after == Some("read_again");
+        self.call("read_again")?;
+        self.off = false;
+        if self.loses == Some("a folder") {
+            let d = newest(self.top.root(), "config").with_file_name("snapshots");
+            std::fs::remove_dir_all(d).unwrap();
+        } else if let Some(n) = self.loses {
+            let p = newest(self.top.root(), n);
+            std::fs::write(p, "\0").unwrap();
+        }
+        Ok(())
+    }
+    fn read_ends(&mut self) -> R<()> {
+        self.off = true;
+        self.call("read_ends")
     }
     fn stick_gone(&self) -> bool {
         self.gone
@@ -2781,7 +2803,104 @@ fn w3_a_stick_that_can_not_confirm_is_asked_about_before_the_writing() {
         let mut l = Lab::new("w3odd7");
         l.fails.push((at, "can't".into()));
         assert_eq!(l.go(&[]).code(), 1);
-        assert!(l.said("(it says that it has no such command, and it did it before the writing)"));
+        assert!(l.said("(it says that it has no such command, and it did it before)"));
         assert!(l.at("wait").is_none() && !l.said("can't confirm"));
     }
+    // It did it only before the read-back, and that counts too; but the answer
+    // that the person agreed to is no contradiction.
+    for (first, done, last, code) in [
+        ("can't", "", "can't", 1),
+        ("odd (x)", "", "can't", 1),
+        ("odd (x)", "done after a reset", "can't", 1),
+        ("odd (x)", "", "odd (x)", 0),
+    ] {
+        let mut l = Lab::new("w3odd8");
+        l.fails
+            .extend([("flush0", first.into()), ("flush2", last.into())]);
+        if !done.is_empty() {
+            l.fails.push(("flush1", done.into()));
+        }
+        l.answers = [Some("YES".into()), Some("y".into())].into();
+        assert_eq!(l.go(&[]).code(), code, "{first} {last}: {:#?}", l.did);
+        let no = "(it says that it has no such command, and it did it before)";
+        assert_eq!(l.said(no), code == 1);
+    }
+}
+
+/// The file NAME, or the last one in the folder NAME, under TOP.
+fn newest(top: &Path, name: &str) -> PathBuf {
+    let mut found = Vec::new();
+    let mut dirs = vec![top.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for f in std::fs::read_dir(d).unwrap() {
+            let p = f.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.ends_with(name) || p.parent().unwrap().ends_with(name) {
+                found.push(p);
+            }
+        }
+    }
+    found.sort();
+    found.pop().unwrap_or_else(|| panic!("no {name}"))
+}
+
+#[test]
+fn w3_what_was_written_last_is_read_back_where_the_stick_didnt_confirm_it_at_once() {
+    let lab = |answer: &str| {
+        let mut l = Lab::new("w3late");
+        l.fails.push(("flush2", answer.into()));
+        l
+    };
+    let yes = || [Some("YES".into()), Some("y".into())].into();
+    // At the first try: nothing to read.
+    let mut l = Lab::new("w3late0");
+    assert_eq!(l.go(&[]), End::Pass);
+    assert!(l.at("read_again").is_none());
+    let differs = "what was written last doesn't read back from the stick as it was";
+    for answer in ["done after a reset", "can't", "odd (x)"] {
+        let lab = || {
+            let mut l = lab(answer);
+            if answer != "done after a reset" {
+                l.fails.push(("flush0", answer.into()));
+                l.fails.push(("flush1", answer.into()));
+            }
+            l.answers = yes();
+            l
+        };
+        let mut l = lab();
+        assert_eq!(l.go(&[]), End::Pass, "{answer}: {:#?}", l.did);
+        let at = ["flush2", "read_again", "read_ends", "say RESULT: PASS"];
+        assert!(at.map(|w| l.at(w).unwrap()).is_sorted(), "{:#?}", l.did);
+        assert!(l.log.contains("what was written last reads back"));
+        // Any of it lost.
+        for lost in [
+            "repo/snapshots",
+            store::RESTORABLE,
+            store::README,
+            store::BACKUPS_TXT,
+            "backup.log",
+        ] {
+            let mut l = lab();
+            l.loses = Some(lost);
+            l.failed(differs);
+            assert!(l.at("read_ends").is_some(), "{lost}");
+        }
+        // Or it can't be read.
+        let mut l = lab();
+        l.loses = Some("a folder");
+        l.failed("what was written last can't be read back from the stick: ");
+        assert!(l.at("read_ends").is_some());
+        let mut l = lab();
+        l.fails.push(("read_again", "it can't be mounted".into()));
+        l.failed("what was written last can't be read back from the stick: it can't be mounted");
+        let mut l = lab();
+        l.fails.push(("read_ends", "busy".into()));
+        l.failed("the stick can't be let go: busy");
+    }
+    // Pulled out meanwhile: that is the reason.
+    let mut l = lab("done after a reset");
+    l.fails.push(("read_again", "not there".into()));
+    l.pulled_after = Some("read_again");
+    l.failed("the stick was taken out before it said that it has all that was written to it");
 }

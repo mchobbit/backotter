@@ -47,7 +47,7 @@ use crate::parttable;
 use crate::probe;
 use crate::sys::Sys;
 
-pub use tasks::{Failed, Free, Store, guarded, put_away};
+pub use tasks::{Failed, Free, Store, guarded, put_away, read_again, read_ends};
 
 /// Where slice 4 starts, in sectors: 4 GiB, whatever the image's size, so
 /// that a newer image written over the stick doesn't reach the backups.

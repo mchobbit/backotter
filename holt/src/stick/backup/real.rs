@@ -287,8 +287,49 @@ const WAS_RESET: &str = "it was reset";
 /// How often a stick is asked, a second apart.
 const TRIES: usize = 5;
 
+/// How long a stick may take: seconds for an answer, and seconds after which
+/// it isn't asked again (but once, before the writing).
+struct Limit(u64, u64);
+/// (One that hung before hangs again.)
+const FIRST: Limit = Limit(10, 30);
+const LATER: Limit = Limit(60, 120);
+/// For camcontrol to end by itself, over the time for an answer.
+const SPARE: u64 = 30;
+
+impl Limit {
+    /// The longest it can take, in minutes: the last question asked just
+    /// before the end, or the second one.
+    fn minutes(&self) -> u64 {
+        let one = self.0 + SPARE;
+        (self.1.max(one) + 1 + one).div_ceil(60)
+    }
+
+    fn says(&self) -> String {
+        format!(
+            "Waiting for the stick to answer (up to {} minutes)",
+            self.minutes()
+        )
+    }
+}
+
+/// What WORK gives.  TELL, if it takes longer than AFTER.
+fn told<T>(after: Duration, tell: impl FnOnce() + Send, work: impl FnOnce() -> T) -> T {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            if rx.recv_timeout(after) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                tell();
+            }
+        });
+        let r = work();
+        drop(tx);
+        r
+    })
+}
+
 /// PC's stick asked (ASK) until it gives a sure answer, `TRIES` times at most,
-/// not once it is GONE, and not for long if it hangs.  ODD: `first`'s.
+/// not once it is GONE, and not for long if it hangs.  ODD, `first`'s, is the
+/// same again; a reset is asked about once more, and another answer spoils it.
 fn flush_scsi<T>(
     pc: &mut T,
     odd: Option<&str>,
@@ -296,24 +337,29 @@ fn flush_scsi<T>(
     gone: impl Fn(&T) -> bool,
     unclear: impl Fn(&mut T, &str),
 ) -> Said {
-    let (mut last, start) = (String::new(), Instant::now());
-    for n in 1..=TRIES {
-        match ask(pc) {
-            Said::Passing(e) if odd == Some(&e) => return Said::NoCommand,
-            Said::Passing(e) => last = e,
-            sure => return sure,
+    let (mut last, mut other, start) = (None, false, Instant::now());
+    let mut n = 0;
+    loop {
+        n += 1;
+        let e = match (ask(pc), last) {
+            (Said::Passing(e), _) if odd == Some(&e) && !other => return Said::Odd(e),
+            (Said::Passing(e), _) => e,
+            (Said::Done, Some(e)) => return Said::DoneAfter(e),
+            (sure, _) => return sure,
+        };
+        other |= !e.starts_with(WAS_RESET);
+        let end = n == TRIES || gone(pc) || start.elapsed() > Duration::from_secs(LATER.1);
+        if end {
+            return Said::Passing(e);
         }
-        if n == TRIES || gone(pc) || start.elapsed() > Duration::from_secs(120) {
-            break;
-        }
-        unclear(pc, &last);
+        unclear(pc, &e);
+        last = Some(e);
     }
-    Said::Passing(last)
 }
 
-/// The same before the first write.  The same unclear answer each time may be a
-/// good stick's (`Odd`); a reset in between, which its own silence brings,
-/// doesn't count as another one.
+/// The same before the first write.  The same unclear answer each time, twice
+/// at least, may be a good stick's (`Odd`).  A reset is no answer: its own
+/// silence may bring one.
 fn first<T>(
     pc: &mut T,
     ask: impl Fn(&T) -> Said,
@@ -326,16 +372,14 @@ fn first<T>(
             Said::Passing(e) => all.push(e),
             sure => return sure,
         }
-        if n == TRIES || gone(pc) || (n > 1 && start.elapsed() > Duration::from_secs(30)) {
+        if n == TRIES || gone(pc) || (n > 1 && start.elapsed() > Duration::from_secs(FIRST.1)) {
             break;
         }
         unclear(pc, &all[n - 1]);
     }
     let last = all[all.len() - 1].clone();
-    if all.iter().any(|e| !e.starts_with(WAS_RESET)) {
-        all.retain(|e| !e.starts_with(WAS_RESET));
-    }
-    if !gone(pc) && all.iter().all(|e| *e == all[0]) {
+    all.retain(|e| !e.starts_with(WAS_RESET));
+    if !gone(pc) && all.len() > 1 && all.iter().all(|e| *e == all[0]) {
         return Said::Odd(all.remove(0));
     }
     Said::Passing(last)
@@ -448,7 +492,7 @@ impl Real {
         };
         let t = secs.to_string();
         let a = ["cmd", d, "-v", "-t", &t, "-c", "35 0 0 0 0 0 0 0 0 0"];
-        let limit = Duration::from_secs(secs + 30);
+        let limit = Duration::from_secs(secs + SPARE);
         said(self.sys.run_said("camcontrol", &a, limit))
     }
 
@@ -456,6 +500,23 @@ impl Real {
         (self.disk.as_ref()).map_or(Said::Error(NO_STICK.into()), |d| {
             flush(&format!("/dev/{d}s4"))
         })
+    }
+
+    /// F, and a line on the screen when the stick is slow.  (No limit is known
+    /// of a disk that the kernel asks.)
+    fn waiting(&mut self, limit: &Limit, f: impl FnOnce(&mut Self) -> Said) -> Said {
+        let l = if self.scsi() {
+            limit.says()
+        } else {
+            "Waiting for the stick to answer".into()
+        };
+        let lines = if std::io::stdout().is_terminal() {
+            self.folded(&l)
+        } else {
+            vec![l]
+        };
+        let tell = move || lines.iter().for_each(|l| println!("{l}"));
+        told(Duration::from_secs(3), tell, || f(self))
     }
 
     fn unclear(&mut self, why: &str) {
@@ -471,6 +532,9 @@ impl Real {
         self.asked_again = false;
         match &said {
             Said::Done => self.log("the stick has written out its own memory"),
+            Said::DoneAfter(e) => self.log(&format!(
+                "the stick has written out its own memory, but not at the first try: {e}"
+            )),
             Said::NoCommand => self.log("the stick can't be told to write out its own memory"),
             // (One that was just pulled out: the kernel takes a moment until
             // it says so.)
@@ -482,7 +546,7 @@ impl Real {
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
-            Said::Odd(_) => {}
+            Said::Odd(e) => self.log(&format!("the stick can't confirm it: {e}")),
         }
         said
     }
@@ -851,30 +915,43 @@ impl Pc for Real {
         }
     }
 
+    fn read_again(&mut self) -> R<()> {
+        let d = self.disk.as_ref().ok_or(NO_STICK)?;
+        slice4::read_again(&self.sys, d).map_err(|e| e.why)
+    }
+
+    fn read_ends(&mut self) -> R<()> {
+        slice4::read_ends(&self.sys).map_err(|e| e.why)
+    }
+
     fn flush(&mut self, odd: Option<&str>) -> Said {
-        let done = match self.scsi() {
-            // (One that hung before hangs again.)
+        let done = self.waiting(&LATER, |r| match r.scsi() {
             true => flush_scsi(
-                self,
+                r,
                 odd,
-                |r| r.sync_cache(60),
+                |r| r.sync_cache(LATER.0),
                 Real::stick_gone,
                 Real::unclear,
             ),
-            false => self.flush_other(),
-        };
+            false => r.flush_other(),
+        });
         self.noted(done)
     }
 
     fn first_flush(&mut self) -> Said {
-        let done = match self.scsi() {
-            true => first(self, |r| r.sync_cache(10), Real::stick_gone, Real::unclear),
+        let done = self.waiting(&FIRST, |r| match r.scsi() {
+            true => first(
+                r,
+                |r| r.sync_cache(FIRST.0),
+                Real::stick_gone,
+                Real::unclear,
+            ),
             // (Partition 4 may not be there yet, to ask the disk through.)
-            false => match self.flush_other() {
+            false => match r.flush_other() {
                 Said::Passing(_) => Said::NoCommand,
                 said => said,
             },
-        };
+        });
         self.noted(done)
     }
 
@@ -1304,7 +1381,14 @@ mod flush_tests {
             assert_eq!(n, asked);
         }
         // What passes is asked again, five times in all.
-        assert_eq!(later(&[RESET, RESET, ""], false), (Said::Done, 3));
+        // And a good answer after that isn't one at the first try.
+        for a in [
+            &[RESET, RESET, ""][..],
+            &["NOT READY asc:4,1 (x)", RESET, ""],
+        ] {
+            let after = Said::DoneAfter(text(sense(RESET)));
+            assert_eq!(later(a, false), (after, 3));
+        }
         for (answers, gone, asked) in [(&[RESET][..], false, 5), (&[RESET, ""], true, 1)] {
             let (r, n) = later(answers, gone);
             assert!(matches!(r, Said::Passing(e) if e.starts_with("it was reset (")));
@@ -1317,12 +1401,22 @@ mod flush_tests {
         const ODD: &str = "ABORTED COMMAND asc:0,0 (No additional sense information)";
         const BUSY: &str = "NOT READY asc:4,1 (Logical unit is in process of becoming ready)";
         let before = |a: &[&str]| flushed(a, None, false, true);
-        for a in [&[ODD][..], &[RESET], &[ODD, RESET, ODD], &[RESET, ODD]] {
+        for a in [&[ODD][..], &[ODD, RESET, ODD], &[RESET, ODD]] {
             let (r, n) = before(a);
             assert!(matches!(r, Said::Odd(_)), "{a:?}: {r:?}");
             assert_eq!(n, 5);
         }
         assert_eq!(text(before(&[RESET, ODD]).0), text(sense(ODD)));
+        // A reset is no answer, and one answer isn't the same one each time.
+        for a in [
+            &[RESET][..],
+            &[RESET, RESET, RESET, RESET, ODD],
+            &[ODD, RESET],
+        ] {
+            let (r, n) = before(a);
+            assert!(matches!(r, Said::Passing(_)), "{a:?}: {r:?}");
+            assert_eq!(n, 5);
+        }
         // What passed.
         assert_eq!(before(&[""]), (Said::Done, 1));
         assert_eq!(before(&[RESET, ""]), (Said::Done, 2));
@@ -1341,10 +1435,37 @@ mod flush_tests {
         // Later the same answer is "can't confirm", at once; any other counts.
         let odd = text(sense(ODD));
         let later = |a: &[&str]| flushed(a, Some(&odd), false, false);
-        assert_eq!(later(&[ODD]), (Said::NoCommand, 1));
-        assert_eq!(later(&[RESET, ODD]), (Said::NoCommand, 2));
+        assert_eq!(later(&[ODD]), (Said::Odd(odd.clone()), 1));
+        assert_eq!(later(&[RESET, ODD]), (Said::Odd(odd.clone()), 2));
+        assert!(matches!(later(&[BUSY, ODD]), (Said::Passing(_), 5)));
         assert_eq!(later(&[""]), (Said::Done, 1));
         assert!(matches!(later(&[MEDIUM]), (Said::Error(_), 1)));
         assert!(matches!(later(&[RESET]), (Said::Passing(_), 5)));
+    }
+
+    #[test]
+    fn a_slow_stick_is_waited_for_in_words() {
+        use std::sync::atomic::AtomicBool;
+        let (said, ms) = (AtomicBool::new(false), Duration::from_millis);
+        let tell = || said.store(true, Ordering::SeqCst);
+        // (It ends well before the time is up, too.)
+        let start = Instant::now();
+        assert_eq!(told(Duration::from_secs(60), tell, || 1), 1);
+        assert!(!said.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(30));
+        let work = || {
+            let start = Instant::now();
+            while !said.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(ms(1));
+            }
+            2
+        };
+        assert_eq!(told(ms(5), tell, work), 2);
+        assert!(said.load(Ordering::SeqCst));
+        // The limits: 40 s, 1 s and 40 s; 120 s, 1 s and 90 s.
+        assert_eq!((FIRST.minutes(), LATER.minutes()), (2, 4));
+        assert_eq!(
+            LATER.says(),
+            "Waiting for the stick to answer (up to 4 minutes)"
+        );
     }
 }

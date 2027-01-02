@@ -834,7 +834,7 @@ name, those known to mean nothing are passed over, and any other makes the
 backup PARTIAL in its own words.
 
 **How the stick is asked.**  The rules and the words are the Linux stick's
-(stick-backup.md on the branch `feat/linux-stick-screens`, `e8cacc8c3`).  Three
+(stick-backup.md on the branch `feat/linux-stick-screens`, `456d4387f`).  Three
 times the stick gets the SCSI command to write out its own memory (SYNCHRONIZE
 CACHE): after the `YES`, before the first write; after the saving, once
 partition 4 is unmounted and before the check reads it back; and at the end.
@@ -845,26 +845,33 @@ stick's own system still runs from it.  Its answer:
 - **No such command** (any ILLEGAL REQUEST, but not one of an earlier command):
   the run waits 10 seconds by itself before the check and at the end.  The
   result, still PASS, has the line "This stick can't confirm that it has
-  everything.  This run waited 10 seconds for it at the end."  After a "done"
-  before the writing it is a FAIL.
+  everything.  This run waited 10 seconds for it at the end."  After any "done"
+  in this run it is a FAIL: one of the two answers isn't so.
 - **No clear answer**: it was reset, it is busy or not ready, the command was
   aborted, an error on the bus, or no answer in time.  The stick is asked again,
   five times in all, a second apart, and the screen says so.
-  - After the `YES`: the same answer each time may be a good stick's that hasn't
-    the command; a reset in between doesn't count as another answer.  The run
+  - After the `YES`: the same answer each time, and at least twice, may be a good
+    stick's that hasn't the command.  A reset is no answer: it is left out when
+    they are compared, and a stick that gives only resets stops the run.  The run
     says "This stick can't confirm that it has saved everything" with the
     answer, and asks whether to go on; Enter stops.  Without a terminal it
     stops, unless it has `--accept-unconfirmed`.  Where it goes on, that very
-    answer counts as "no such command" from then on, and no other.  Answers that
-    differ stop the run.
-  - Later: a FAIL.
+    answer counts as "can't confirm" from then on, with the same two waits, and no
+    other.  Answers that differ stop the run.
+  - Later: a FAIL, unless the stick says "done" in the end.  That counts before
+    the read-back.  At the end, what was written last is then read back too
+    (below).
 - **The stick's own error** (medium, hardware, or any error of an earlier
   command): the run stops at once, with a FAIL if it wrote something.  The stick
   isn't asked again, as it says that only once, and its next answer could be good
   with the data lost.
 
 A stick that hangs: no more tries after the `YES` once 30 seconds are over (10
-for each answer), later after 2 minutes (60 for each answer).
+for each answer, and it is asked twice at least), later after 2 minutes (60 for
+each answer).  `camcontrol` gets 30 seconds more to end by itself.  So it takes
+at most about 1½ minutes after the `YES`, and about 3½ later.  After 3 seconds
+the screen says "Waiting for the stick to answer (up to 2 minutes)", or 4.  For a
+disk that the kernel asks, no limit is known, and the line names none.
 
 It is asked with `camcontrol cmd`, which asks once and shows the stick's answer.
 The kernel's own flush (`DIOCGFLUSH`, da(4)) isn't used for a stick: it asks
@@ -899,15 +906,20 @@ was written, or once it has found that the stick has no such command.
   README, `backups.txt`, `restorable.json` and the PASS in the log on the stick
   come after that mark.
 - PASS and PARTIAL on the screen say also that the stick then confirmed the mark
-  and the rest.  If that last confirmation fails, the screen says FAIL and the
-  exit status is 1.  The mark and the log's PASS may be on the stick all the
+  and the rest.  Where it didn't say so at the first try, or can't, what was
+  written last is read back from the stick as well, and must be the same: the
+  mark (the files in `repo/snapshots`), `restorable.json`, the README,
+  `backups.txt` and the machine's other texts, and this run's log.  A stick that
+  was reset may have lost some of it, and say "done" all the same.  Partition 4 is
+  mounted read-only for that; FreeBSD keeps nothing of it in the PC's memory once
+  it is unmounted.  If it can't be read, that is a FAIL too, and says why.
+- If that last confirmation fails, the screen says FAIL and the exit status is
+  1.  The mark and the log's PASS may be on the stick all the
   same.  They are then true of the backup itself, which was confirmed and read
   back before; what was written after it isn't confirmed.
 - Of a stick without the command, or one whose unclear answer the person agreed
-  to, the run has only what the kernel reports and the read-back.  A read-back may come from the stick's own memory.
-- After a reset a good answer doesn't say that nothing was lost by it.  Before
-  the read-back, that finds it.  At the end, the mark, the texts and the log
-  aren't read again here; the Linux stick reads them back then.
+  to, the run has only what the kernel reports and what it reads back.  That may
+  come from the stick's own memory.
 - Nothing can say what a stick doesn't report, or what it loses later.
 
 **The command** (`bko-holt stick-backup`; `bko-stick-backup` on the stick):

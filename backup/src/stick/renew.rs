@@ -1550,6 +1550,7 @@ fn with_backups<T>(
 /// SCAN, the IMAGE fits, and the backups open.
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "each is another thing that was found"
 )]
 fn look(

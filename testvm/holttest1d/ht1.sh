@@ -1446,6 +1446,19 @@ top_row() {  # its UUID, then each path that it leaves out, a line each
 b = next(b for b in json.load(open(sys.argv[1]))["storage"]["backup_sources"] if b["path"].startswith("/.bko-holt/btrfs/"))
 print(b["path"].rpartition("/")[2], *b["exclude"], sep="\n")' "$R/dumps/src-row.json"
 }
+# vm-mount mounts all that fstab names.  A subvolume that the source had not mounted (a
+# /data) would then be in the backup at its usual place as well as under the row, and the
+# run would not be the case that it is meant to be.
+top_only() {  # MP
+    local uuid x y out=() extra=()
+    uuid=$(top_row | head -n 1); mapfile -t out < <(top_row | tail -n +2)
+    while read -r x; do
+        x=$(printf %b "$x")   # (findmnt -r writes a space as \x20)
+        for y in "${out[@]}"; do [[ $x/ != "$y"/* ]] || continue 2; done
+        extra+=("$x")
+    done < <(findmnt -Rrno UUID,FSROOT "$1" | sed -n "s/^$uuid //p")
+    ((${#extra[@]} == 0)) || { harness "mount the source: vm-mount mounted ${extra[*]} of its btrfs, which the running source had not (README, \"The btrfs's top level\")"; return 1; }
+}
 # The top level of the disk that vm-mount has at MP, read-only at TOP_MP, and top_umount.
 top_mount() {  # MP
     local uuid dev
@@ -1482,6 +1495,15 @@ top_judge() {
         ok "fsmeta: the btrfs's top level, and the subvolumes that no mount shows, as the source's ($(tail -n 1 "$f"))"
     else
         bad "fsmeta: the btrfs's top level: $(grep '^DIFF' "$f" | head -5 | tr '\n' ' ')(logs/fsjudge-top.txt)"
+    fi
+}
+# snaps_check's judge for these runs: of writable snapshots and unmounted ones too.
+top_snaps_judge() {
+    local f=$R/logs/snaps-judge.txt
+    if python3 "$HERE/judge.py" snaps "$R/dumps/src-row.json" "$R/logs/source-snaps.txt" "$R/logs/restored-snaps.txt" > "$f" 2>&1; then
+        ok "btrfs snapshots: $(grep -c . "$f") checks, extents shared, with the live system too: $(tail -n 1 "$f") (logs/snaps-judge.txt)"
+    else
+        bad "btrfs snapshots: $(grep '^FAIL' "$f" | head -5 | tr '\n' ' ')(logs/snaps-judge.txt)"
     fi
 }
 # t2-only-end
@@ -2435,15 +2457,16 @@ EOF
 done
 echo end'
 # t2-only: top-row
-# HT_TOP_ROW: writable snapshots too (Timeshift's), and those that no mount shows, by a
-# mount of the top level while SNAPS runs.
+# HT_TOP_ROW: every subvolume, those that no mount shows too, by a mount of the top level
+# while SNAPS runs; then the whole btrfs (ALL) and /boot (BOOT).  judge.py snaps reads it.
 [[ -z ${HT_TOP_ROW:-} ]] || SNAPS='top=$(mktemp -d) && mount -t btrfs -o noatime,subvolid=5 "$(findmnt -no SOURCE / | sed "s/\[.*//")" "$top" || exit 1
 btrfs() {
-    if [ "$1 $2 $3" = "subvolume list -r" ]; then
-        { command btrfs subvolume list -r "$4"; command btrfs subvolume list -s "$4"; } | sed "s/.* path /x path /" | sort -u
+    if [ "$1 $2 $3" = "subvolume list -r" ]; then command btrfs subvolume list "$4"
     else command btrfs "$@"; fi
 }
-'"${SNAPS%echo end}"'umount "$top" && rmdir "$top" && echo end'
+'"${SNAPS%echo end}"'whole() { echo "$1 $(btrfs filesystem du -s --raw "$2" 2>/dev/null | awk "NR == 2 {print \"total=\" \$1, \"excl=\" \$2, \"shared=\" \$3}")"; }
+whole ALL "$top"; whole BOOT "$top$(findmnt -no FSROOT /)/boot"
+umount "$top" && rmdir "$top" && echo end'
 # t2-only-end
 # Tiny Hat (docs/design/tinyhat.md, "Tests": HoltTest1 1Obscure, TH6;
 # tinyhat64): / is an overlay of TINYHAT's squashfs and THDATA's upper, so
@@ -2928,6 +2951,9 @@ snaps_check() {
     grep -q '^SNAP ' "$R/logs/source-snaps.txt" || return 0
     TMO=1800 sshk "$1" "$SNAPS" > "$R/logs/restored-snaps.txt" 2>&1
     record_whole "btrfs read-only snapshots" end restored-snaps.txt || return 0
+# t2-only: top-row
+    [[ -z ${HT_TOP_ROW:-} ]] || { top_snaps_judge; return; }
+# t2-only-end
     local out rc=0
     # HT_REFORMAT: a snapshot of a btrfs made another type isn't restored
     # (docs/design/reformat.md); one that is still there is judged as ever.
@@ -5217,7 +5243,7 @@ phase_backup() {
     ((recorded)) || python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
 # t2-only: top-row
     if [[ -n ${HT_TOP_ROW:-} ]]; then
-        top_mount "$SRC_MP" && top_backup "${rustic[@]}" && top_record src
+        top_only "$SRC_MP" && top_mount "$SRC_MP" && top_backup "${rustic[@]}" && top_record src
         top_umount
     fi
 # t2-only-end

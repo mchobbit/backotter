@@ -28,6 +28,7 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
        judge.py steamos-baseline SLOT=STATE.txt...
        judge.py steamos-boot SRC-STATE.txt DST-STATE.txt SLOT
        judge.py rawparts SRC.json DST.json
+       judge.py snaps LAYOUT.json SRC-SNAPS.txt DST-SNAPS.txt
        judge.py parrot SRC.txt DST.txt
        judge.py --fit-plan BYTES [--fit-pct PCT | --fit-lv] LAYOUT.json
 
@@ -70,11 +71,15 @@ fs form it says whether load makes snapshots after boot (boot_stage_holds).
 ht1.sh's HT_TOP_ROW adds the row that says the backup has a btrfs's top level
 (docs/design/unreached-subvolumes.md).  What a row covers must come back: none
 of Timeshift's snapshots is left out (timeshift_left_out), and no subvolume
-that had files is empty (emptied_subvolumes).  With `fs ... --top LAYOUT.json
-SRC-META DST-META`, the records compared are the top level's, without what the
-row leaves out, and those two are the systems' own: no rule of the boot stage
-holds there, and a snapshot's file may have its live copy's holes
-(snapshot_holes_why).
+that had files is empty (emptied_subvolumes).  Whether it comes back as a
+snapshot follows the plan's rule R2 (row_kin, row_parents).  With `fs ... --top
+LAYOUT.json SRC-META DST-META`, the records compared are the top level's,
+without what the row leaves out, and those two are the systems' own: no rule of
+the boot stage or of a distribution holds there, a snapshot's file may have its
+live copy's holes (snapshot_holes_why), and an empty folder that stands for a
+nested subvolume any time (stub_why).  The snaps form holds what ht1.sh's SNAPS
+said on the two systems to that row: the snapshots share their extents, with the
+live system too (judge_snaps).
 
 --grow BYTES is for a restore onto disks BYTES bigger than the source's: a
 disk's size, GPT's last usable LBA and backup header, and the protective MBR's
@@ -2965,8 +2970,6 @@ def btrfs_by_path(d):
 TIMESHIFT_SNAPSHOT = re.compile(r"^(<FS_TREE>/)?timeshift-btrfs/snapshots/[^/]+/@[^/]*$")
 
 
-# A path in such a snapshot of the top level: its subvolume, and the rest.
-TIMESHIFT_TREE = re.compile(r"^timeshift-btrfs/snapshots/[^/]+/(@[^/]*)/(.+)$")
 TOP_ROW = "/.bko-holt/btrfs/"
 
 
@@ -2982,6 +2985,55 @@ def top_rows(d):
 def row_has(rows, uuid, path):
     """Whether the row of the btrfs UUID covers the subvolume PATH."""
     return uuid in rows and not any(f"/{path}/".startswith(x.rstrip("/") + "/") for x in rows[uuid])
+
+
+def row_kin(d):
+    """{btrfs UUID: {a subvolume that D's row for its top level covers: (whether
+    load makes it as a snapshot, its relatives among the mounted live ones)}}.
+    Load does where it has files, nothing is nested in it and it has such a
+    relative, by the parent UUIDs, either way, in any number of steps (rule R2 of
+    docs/design/unreached-subvolumes.md).  The others come back with "the rest":
+    in full, as no snapshot of anything."""
+    out, rows = {}, top_rows(d)
+    for fs in (d.get("storage") or {}).get("btrfs") or []:
+        uuid = fs.get("uuid")
+        if uuid not in rows:
+            continue
+        subs = {str(v.get("path")).removeprefix("<FS_TREE>/"): v for v in fs.get("subvolumes") or []}
+        mounted = {str(m.get("subvol")).lstrip("/") for m in fs.get("mounted_subvolumes") or []}
+        out[uuid] = {}
+        for p in subs:
+            if not row_has(rows, uuid, p):
+                continue
+            kin, step = {p}, [p]
+            while step:
+                x = subs[step.pop()]
+                new = [q for q, v in subs.items() if q not in kin and
+                       (x.get("uuid") and x["uuid"] == v.get("parent_uuid") or v.get("uuid") and v["uuid"] == x.get("parent_uuid"))]
+                kin.update(new)
+                step += new
+            live = sorted(q for q in kin & mounted if not subs[q].get("readonly"))
+            nested = any(q.startswith(p + "/") for q in subs)
+            out[uuid][p] = (bool(live) and not nested and unmounted_has_files(subs[p]) is not False, live)
+    return out
+
+
+def row_parents(src, dst, kin):
+    """What KIN (row_kin) says of a subvolume's parent, put into SRC where DST
+    has it so: a snapshot that comes back with the rest has none any more, and
+    an old root that had none is made as a snapshot.  The paths of each."""
+    full, made = [], []
+    there = {(fs.get("uuid"), v.get("path")): v for fs in (dst.get("storage") or {}).get("btrfs") or [] for v in fs.get("subvolumes") or []}
+    for fs in (src.get("storage") or {}).get("btrfs") or []:
+        for v in fs.get("subvolumes") or []:
+            p = str(v.get("path")).removeprefix("<FS_TREE>/")
+            new = there.get((fs.get("uuid"), v.get("path")))
+            snapshot, _ = kin.get(fs.get("uuid"), {}).get(p, (None, None))
+            if new is None or snapshot is None or bool(v.get("parent_uuid")) == bool(new.get("parent_uuid")) or snapshot != bool(new.get("parent_uuid")):
+                continue
+            v["parent_uuid"] = new.get("parent_uuid")
+            (made if snapshot else full).append(p)
+    return full, made
 
 
 def timeshift_left_out(src, rows):
@@ -3022,6 +3074,65 @@ def emptied_subvolumes(src, dst, rows):
             for fs in (src.get("storage") or {}).get("btrfs") or [] for v in fs.get("subvolumes") or []
             if row_has(rows, fs.get("uuid"), v.get("path")) and unmounted_has_files(v) is True
             and unmounted_has_files(there.get((fs.get("uuid"), v.get("path")))) is False]
+
+
+def judge_snaps(layout, src_path, dst_path):
+    """What ht1.sh's SNAPS said with HT_TOP_ROW on the source (SRC_PATH) and on the
+    restored system: `btrfs filesystem du` of every subvolume, of the whole btrfs
+    (ALL) and of /boot (BOOT).  Each snapshot must be there, read-only if it was,
+    with at most twice the source's exclusive bytes plus 64 MiB, as ht1.sh's
+    snaps_check has it.  That alone doesn't see snapshots that share with each
+    other and not with the live system.  So also: what the btrfs holds beside the
+    live subvolumes (the row's "exclude") may be at most 64 MiB more than on the
+    source, and /boot's size, as load writes the live one anew.  What
+    comes back with the rest (row_kin) is in full, so its size is allowed."""
+    d = load_json(layout)
+    [(uuid, kin)] = row_kin(d).items()
+    left_out = [x.strip("/") for x in top_rows(d)[uuid]]
+    mounted = {str(m.get("subvol")).lstrip("/") for fs in d["storage"]["btrfs"] for m in fs.get("mounted_subvolumes") or []}
+    subs = {str(v.get("path")).removeprefix("<FS_TREE>/"): v for fs in d["storage"]["btrfs"] for v in fs.get("subvolumes") or []}
+    snapshots = {p for p, v in subs.items() if v.get("readonly") or v.get("parent_uuid") and p not in mounted}
+
+    def read(path):
+        out = {}
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            for line in f:
+                m = re.match(r"(?:SNAP (.*) ro=(\S+)|(ALL|BOOT)) total=(\d+) excl=(\d+) shared=(\d+)(?: bootx=(\d+))?$", line)
+                if m:
+                    out[m[1] or "/" + m[3]] = dict(zip(("total", "excl", "shared", "bootx"), map(int, m.groups("0")[3:])), ro=m[2])
+        return out
+
+    src, dst = read(src_path), read(dst_path)
+    bad, slack = 0, 64 * MIB
+
+    def say(is_ok, text):
+        nonlocal bad
+        bad += not is_ok
+        print(("ok " if is_ok else "FAIL ") + text)
+
+    full = 0
+    for p in sorted(kin.keys() | snapshots):
+        a, b = src.get(p), dst.get(p)
+        if not a or not b:
+            say(False, f"{p}: no sizes from the {'restored system: missing?' if a else 'source'}")
+            continue
+        if p in kin and not kin[p][0]:
+            full += a["total"]
+            say(True, f"{p} restored in full, {b['total'] / MIB:.1f} MiB")
+            continue
+        if a["ro"] == "true" != b["ro"]:
+            say(False, f"{p} not read-only")
+            continue
+        say(b["excl"] - b["bootx"] <= 2 * a["excl"] + slack,
+            f"{p} ro={b['ro']} excl {b['excl'] / MIB:.1f} MiB (source {a['excl'] / MIB:.1f} MiB) of {b['total'] / MIB:.1f} MiB")
+    lacks = [f"{x} ({who})" for who, r in (("source", src), ("restored", dst)) for x in ("/ALL", "/BOOT", *left_out) if x not in r]
+    if lacks:
+        say(False, f"no sizes, so what the snapshots share with the live system isn't checked: {', '.join(lacks)}")
+    else:
+        was, here = (sum(r["/ALL"][k] - sum(r[x][k] for x in left_out) for k in ("excl", "shared")) for r in (src, dst))
+        more = slack + src["/BOOT"]["total"] + full
+        say(here <= was + more, f"beside the live subvolumes the btrfs holds {here / MIB:.1f} MiB (source {was / MIB:.1f} MiB, and up to {more / MIB:.1f} MiB more is right)")
+    sys.exit(1 if bad else 0)
 
 
 def _subvol_id(v):
@@ -3583,8 +3694,8 @@ FS_NOCOW_FL = 0x00800000
 
 def snapshot_holes_why(kind, p, before, after, top=None):
     """judge_fs's excuse for KIND, a sparseness difference of P, a file in
-    a snapshot tree (SNAPSHOT_TREE; with TOP, top_live's, one of Timeshift's:
-    TIMESHIFT_TREE), or None.  Load makes such a snapshot as
+    a snapshot tree (SNAPSHOT_TREE; with TOP, a subvolume that load makes as
+    a snapshot, by row_kin), or None.  Load makes such a snapshot as
     a snapshot of the restored live subvolume, then restores the snapshot's
     own files into it with --exact --clone-from: a file whose bytes already
     match is kept as it is, its extents shared with the live copy (the
@@ -3598,44 +3709,79 @@ def snapshot_holes_why(kind, p, before, after, top=None):
     size, SHA-256, blocks and holes."""
     if kind not in SNAPSHOT_HOLE_KINDS:
         return None
-    m = (TIMESHIFT_TREE if top else SNAPSHOT_TREE).match(p)
-    if not m:
-        return None
     if top:
-        places, before_live, after_live = top()
-        if m.group(1) not in places:
-            return None
-        live = (places[m.group(1)] + "/" + m.group(2)).lstrip("/")
+        sub, rest = top.split(p)
+        snapshot, kin = top.kin.get(sub, (False, ()))
+        lives = [(top.places[q] + "/" + rest).lstrip("/") for q in kin] if snapshot and rest else []
+        before_live, after_live = (top.before, top.after) if lives else ({}, {})
     else:
-        before_live, after_live, live = before, after, m.group(1) + m.group(2)
-    b, a, bl, al = (r.get(x) or {} for r, x in ((before, p), (after, p), (before_live, live), (after_live, live)))
+        m = SNAPSHOT_TREE.match(p)
+        lives, before_live, after_live = [m.group(1) + m.group(2)] if m else [], before, after
+    return next((SNAPSHOT_HOLES_WHY for x in lives if has_lives_holes(before.get(p), after.get(p), before_live.get(x), after_live.get(x))), None)
+
+
+SNAPSHOT_HOLES_WHY = ("a snapshot's file with its live copy's bytes but not its holes on the source: load makes the snapshot from the restored "
+                      "live tree and the restore keeps a file whose bytes match as it is (--clone-from), so it has the restored live copy's "
+                      "allocation, which it does")
+
+
+def has_lives_holes(*records):
+    """Whether the records of a snapshot's file, before and after, and of its
+    live copy, before and after, are as snapshot_holes_why asks."""
+    b, a, bl, al = (e or {} for e in records)
     if not all(e.get("type") == "file" for e in (b, a, bl, al)):
-        return None
+        return False
     if any(not isinstance(e.get("flags"), int) or e.get("flags") & FS_NOCOW_FL for e in (b, a)):
-        return None
+        return False
     if b.get("sha256") is None or (b.get("size"), b.get("sha256")) != (bl.get("size"), bl.get("sha256")):
-        return None
+        return False
     alloc = ("holes", "hole_blocks", "blocks")
     if all(b.get(f) == bl.get(f) for f in alloc):
-        return None
+        return False
     if any(a.get(f) is None or a.get(f) != al.get(f) for f in ("size", "sha256") + alloc) or a.get("sha256") != b.get("sha256"):
-        return None
-    return ("a snapshot's file with its live copy's bytes but not its holes on the source: load makes the snapshot from the restored "
-            "live tree and the restore keeps a file whose bytes match as it is (--clone-from), so it has the restored live copy's "
-            "allocation, which it does")
+        return False
+    return True
 
 
-def top_live(layout, src, dst):
-    """For --top: ({a mounted subvolume: where}, by the dump LAYOUT, and the two
-    systems' own records SRC and DST), read when they are first asked for."""
-    @functools.lru_cache(None)
-    def read():
+class Top:
+    """For --top: the subvolumes that the row of the dump LAYOUT covers (KIN, by
+    row_kin), where each mounted one is (PLACES), every one's path (SUBS), and the
+    two systems' own records (BEFORE and AFTER)."""
+
+    def __init__(self, layout, src, dst):
         d = load_json(layout)
-        rows = top_rows(d)
-        places = {str(m.get("subvol")).lstrip("/"): str(m.get("target")).rstrip("/") for fs in d["storage"]["btrfs"] if fs.get("uuid") in rows
-                  for m in fs.get("mounted_subvolumes") or []}
-        return places, load_json(src), load_json(dst)
-    return read
+        kin = row_kin(d)
+        if not kin:
+            sys.exit(f"judge.py fs: --top: {layout} has no row for a btrfs's top level")
+        [(uuid, self.kin)] = kin.items()
+        [fs] = [fs for fs in d["storage"]["btrfs"] if fs.get("uuid") == uuid]
+        self.places = {str(m.get("subvol")).lstrip("/"): str(m.get("target")).rstrip("/") for m in fs.get("mounted_subvolumes") or []}
+        self.subs = {str(v.get("path")).removeprefix("<FS_TREE>/") for v in fs.get("subvolumes") or []}
+        self.src, self.dst = src, dst
+
+    # (Large, and mostly not asked for.)
+    before = functools.cached_property(lambda self: load_json(self.src))
+    after = functools.cached_property(lambda self: load_json(self.dst))
+
+    def split(self, p):
+        """The subvolume that the path P is in, and P's path in it; ("", P) in the top level itself."""
+        sub = p
+        while sub and sub not in self.kin:
+            sub = sub.rpartition("/")[0]
+        return sub, p[len(sub):].lstrip("/")
+
+
+def stub_why(kind, p, before, after, top):
+    """With TOP: the excuse for the time of a folder P that is empty in both
+    records and stands for a subvolume nested in the one that its snapshot is
+    related to.  Btrfs shows a folder of its own there, made anew with the time of
+    each first look, so no two records agree."""
+    sub, rest = top.split(p)
+    if kind != "mtime (dirs)" or not rest or not any(f"{q}/{rest}" in top.subs for q in top.kin.get(sub, (False, ()))[1]):
+        return None
+    if any(r.get(p, {}).get("type") != "dir" or any(k.startswith(p + "/") for k in r) for r in (before, after)):
+        return None
+    return "an empty folder in a snapshot, where its origin has a nested subvolume: btrfs gives it the time when it is first looked at"
 
 
 # Snapper's slot of the booted root, the root itself again (openSUSE's /:
@@ -3702,9 +3848,12 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             before, after = kdelinux_record(before, kdelinux), kdelinux_record(after, kdelinux)
         except ValueError as e:
             sys.exit(f"judge.py fs: --kdelinux: {e}")
+    # What tells a distribution by its files.  (--top: nothing.  An old root there, or
+    # the files of one, is no system that load makes bootable.)
+    marks = {} if top else before
     # GNOME OS (GNOMEOS_SOURCE's comment): its UKIs judged without their boot
     # counters; renamed, the ones that lost or gained one.
-    gos = any(re.search(GNOMEOS_SOURCE, p) for p in before)
+    gos = any(re.search(GNOMEOS_SOURCE, p) for p in marks)
     if gnomeos and not gos:
         sys.exit(f"judge.py fs: --gnomeos is for a GNOME OS tree, and {src_path} has no boot/EFI/org.gnome.os/shimx64.efi nor boot/EFI/Linux/gnomeos_*.efi")
     renamed = []
@@ -3715,23 +3864,23 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     diff = fsmeta.differences(before, after)
     # rEFInd (PikaOS) is kept, not reinstalled: on a source that has it, its
     # ESP files and refind_linux.conf get no boot-stage excuse.
-    refind = any(re.search(REFIND_SOURCE, p) for p in before)
-    anduin = any(re.search(ANDUINOS_SOURCE, p) for p in before)
-    abroot = any(re.search(ABROOT_SOURCE, p) for p in before)
-    solus = any(re.search(SOLUS_SOURCE, p) for p in before)
-    tu = any(re.search(TU_SOURCE, p) for p in before)
-    snapcore = before.get(SNAPCORE_SOURCE, {}).get("type") == "file"
-    deepin = before.get(DEEPIN_SOURCE, {}).get("type") == "file"
-    tinyhat = before.get(TINYHAT_SOURCE, {}).get("type") == "file"
+    refind = any(re.search(REFIND_SOURCE, p) for p in marks)
+    anduin = any(re.search(ANDUINOS_SOURCE, p) for p in marks)
+    abroot = any(re.search(ABROOT_SOURCE, p) for p in marks)
+    solus = any(re.search(SOLUS_SOURCE, p) for p in marks)
+    tu = any(re.search(TU_SOURCE, p) for p in marks)
+    snapcore = marks.get(SNAPCORE_SOURCE, {}).get("type") == "file"
+    deepin = marks.get(DEEPIN_SOURCE, {}).get("type") == "file"
+    tinyhat = marks.get(TINYHAT_SOURCE, {}).get("type") == "file"
     if (th_booted or th_grow) and not tinyhat:
         sys.exit(f"judge.py fs: --tinyhat-booted and --tinyhat-grow are for a Tiny Hat source, and {src_path} has no {TINYHAT_SOURCE}")
-    opensuse = not tu and any(re.search(OPENSUSE_SOURCE, p) for p in before)
-    mageia = any(re.search(MAGEIA_SOURCE, p) for p in before)
-    zbm = any(re.search(ZBM_SOURCE, p) for p in before)
+    opensuse = not tu and any(re.search(OPENSUSE_SOURCE, p) for p in marks)
+    mageia = any(re.search(MAGEIA_SOURCE, p) for p in marks)
+    zbm = any(re.search(ZBM_SOURCE, p) for p in marks)
     # Slackware's loaders (S6): LILO's own rules, mkinitrd's, ELILO kept.
-    lilo = all(before.get(p, {}).get("type") == "file" for p in LILO_SOURCE)
-    slack = before.get("etc/slackware-version", {}).get("type") == "file"
-    elilo = any(re.search(ELILO_SOURCE, p) for p in before)
+    lilo = all(marks.get(p, {}).get("type") == "file" for p in LILO_SOURCE)
+    slack = marks.get("etc/slackware-version", {}).get("type") == "file"
+    elilo = any(re.search(ELILO_SOURCE, p) for p in marks)
     copies = elilo_initrd_copies(before) if elilo else set()
     own_stage = (LILO_STAGE if lilo else []) + (MKINITRD_STAGE if slack else []) + (MAGEIA_STAGE if mageia else []) + (KDELINUX_STAGE if kdelinux else [])
     if gos:
@@ -3739,12 +3888,12 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if tinyhat:
         own_stage = own_stage + TINYHAT_STAGE + (TINYHAT_BOOTED if th_booted else []) + (TINYHAT_GROW if th_grow else [])
     # EasyOS (EASYOS_UPPER's comment): its own stage only, as Tiny Hat's.
-    eos = easyos_trees(before)
+    eos = easyos_trees(marks)
     eos_flags, eos_wrong, eos_reset = easyos_flags(before, after, eos, *eos_dump)
     own_stage = own_stage + easyos_stage(eos) + eos_flags
     # SteamOS (STEAMOS_SOURCE's comment): load regenerates nothing, so its
     # own stage only, as theirs.
-    sos = steamos_is(before)
+    sos = steamos_is(marks)
     if sos_origins and not sos:
         sys.exit(f"judge.py fs: --steamos-origins is for a SteamOS tree, and {src_path} has no {STEAMOS_SOURCE}")
     own_stage = own_stage + (STEAMOS_EXPECTED if sos else [])
@@ -3770,7 +3919,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if lilo and LILO_COPY in after:
         real.setdefault("left behind by load (lilo's copy of lilo.conf)", []).append(LILO_COPY)
     pclos = None
-    if before.get(PCLOS_SOURCE, {}).get("type") == "file":
+    if marks.get(PCLOS_SOURCE, {}).get("type") == "file":
         pstage, preal, pclos = pclos_rules(before, after, ids_kept=not (new_uuids or reforms))
         own_stage = own_stage + pstage
         for k, v in preal.items():
@@ -3903,7 +4052,9 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 why = "--new-uuids: load rewrites what names the new identifiers"
             if not why and no_atime and kind.startswith("atime"):
                 why = "the filesystem's driver here updates atimes on every read (RedoxFS's FUSE driver): the source's moved as it was backed up"
-            if not why and kind in ("mtime (dirs)", "atime (dirs)", "selinux") and re.search(r"^(.*/)?\.snapshots/\d+/snapshot/.", p) \
+            if not why and top:
+                why = stub_why(kind, p, before, after, top)
+            if not why and not top and kind in ("mtime (dirs)", "atime (dirs)", "selinux") and re.search(r"^(.*/)?\.snapshots/\d+/snapshot/.", p) \
                     and before.get(p, {}).get("type") == "dir" and not any(k.startswith(p + "/") for k in before):
                 why = ("a mount point hidden under its mount in a btrfs subvolume mounted elsewhere too (openSUSE's root, again at .snapshots/N/snapshot): "
                        "the backup holds it only through that alias, which load leaves out (docs/design/btrfs-snapshots.md)")
@@ -4000,7 +4151,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     if deepin:
         print("deepin: no boot-stage excuse but load's log in /persistent/var/log/bko-holt: /boot, the ESP and the layers held to the source's")
     n = sum(len(v) for v in real.values())
-    print(f"{n} differences, {sum(len(v) for v in allowed.values())} from the boot stage")
+    print(f"{n} differences, {sum(len(v) for v in allowed.values())} " + (f"excused, in {len(set(before) | set(after))} paths" if top else "from the boot stage"))
     sys.exit(1 if n else 0)
 
 
@@ -6532,6 +6683,8 @@ def main():
 # t2-only-end
     if sys.argv[1] == "rawparts":
         judge_rawparts(*sys.argv[2:4])
+    if sys.argv[1] == "snaps":
+        judge_snaps(*sys.argv[2:5])
     if sys.argv[1] == "fs":
         rest = sys.argv[5:]
         swaps_dump = rest[rest.index("--swap-files-of") + 1] if "--swap-files-of" in rest[:-1] else None
@@ -6543,7 +6696,7 @@ def main():
                  kdelinux=rest[rest.index("--kdelinux") + 1] if "--kdelinux" in rest[:-1] else None,
                  gnomeos="--gnomeos" in rest, eos_dump=easyos_dump(eos_dump), drifted="--drifted" in rest,
                  late=plan_is_late(rest[rest.index("--plan") + 1] if "--plan" in rest[:-1] else None),
-                 top=top_live(*rest[rest.index("--top") + 1:][:3]) if "--top" in rest[:-3] else None,
+                 top=Top(*rest[rest.index("--top") + 1:][:3]) if "--top" in rest[:-3] else None,
                  sos_origins=tuple(load_json(p) for p in rest[rest.index("--steamos-origins") + 1:][:2]) if "--steamos-origins" in rest[:-2] else None)
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()
@@ -6597,6 +6750,7 @@ def main():
     if degraded:
         del sys.argv[1]
     src, dst = (md_by_name(illumos_normalise(load_json(p))) for p in sys.argv[1:3])
+    rows, kin = top_rows(layout or src), row_kin(layout or src)
     ids = btrfs_ids(src), btrfs_ids(dst)
     sn_bad, sn_count = snapper_ids(src, dst, plan)
     src, dst = btrfs_by_path(src), btrfs_by_path(dst)
@@ -6641,8 +6795,12 @@ def main():
     src_thins = thin_lvs(src)
     fs_thins = {w for w in fs_thin_lvs(src) & fs_thin_lvs(dst) if (w[0], src_thins[w][1].get("thin_pool")) not in snap_pools}
     fs_pools = fs_thin_pools(src, fs_thins) & fs_thin_pools(dst, fs_thins)
-    rows = top_rows(layout or src)
     timeshift = timeshift_left_out(src, rows)
+    in_full, made_one = row_parents(src, dst, kin)
+    if in_full:
+        print(f"btrfs snapshots that can't be made as such, restored in full, so with no parent (rule R2 of docs/design/unreached-subvolumes.md): {', '.join(in_full)}")
+    if made_one:
+        print(f"btrfs subvolumes with no parent on the source, made as snapshots of a relative here: {', '.join(made_one)}")
     shared_moved = shared_snapshot_ids(src, dst, plan, ids)
     if shared_moved:
         print("btrfs snapshots load made after the main restore, sharing their bases' extents, compared with their IDs here "

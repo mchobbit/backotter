@@ -5852,6 +5852,128 @@ class TopRow(unittest.TestCase):
         # (A name that only begins with an excluded one isn't excluded.)
         self.assertIn(why.replace("data:", "database:"), self.judge(full, self.files(plain, data=True, database=False), self.row(full, ["/@", "/data"]))[1])
 
+    def parents(self, d, **of):
+        d = copy.deepcopy(d)
+        for v in d["storage"]["btrfs"][0]["subvolumes"]:
+            name = v["path"].removeprefix("<FS_TREE>/")
+            if name in of:
+                v["parent_uuid"] = of[name]
+        return d
+
+    def test_a_snapshot_that_comes_back_with_the_rest_has_no_parent(self):
+        """Rule R2: load makes one as a snapshot only if it has files, nothing is nested in it and a mounted live one is related to it."""
+        ts = self.TS[0]
+        nested = self.biglinux(["@", "@home", ts, ts + "/var/lib/machines"])
+        nested = self.parents(nested, **{ts + "/var/lib/machines": None})
+        alone = self.parents(self.biglinux(["@", "@home", "vol", "snap"]), snap="u2")
+        empty = self.files(self.biglinux(["@", "@home", ts]), **{ts: False})
+        for name, src, gone in (("nested", nested, ts), ("its origin isn't mounted", alone, "snap"), ("empty", empty, ts)):
+            rc, out = self.judge(src, self.parents(src, **{gone: None}), self.row(src))
+            self.assertEqual(rc, 0, f"{name}: {out}")
+            self.assertIn(f"restored in full, so with no parent (rule R2 of docs/design/unreached-subvolumes.md): {gone}\n", out)
+            self.assertEqual(self.judge(src, self.parents(src, **{gone: None}))[0], 1, f"{name}, with no row")
+        plain = self.biglinux(["@", "@home", ts])
+        self.assertIn("parent_uuid: true -> false", self.judge(plain, self.parents(plain, **{ts: None}), self.row(plain))[1])
+
+    def test_an_old_root_made_as_a_snapshot(self):
+        """It has no parent on the source, and gets one here, and the ID that load's plan says."""
+        src = self.parents(self.biglinux(["@", "@home", "@old", "later", "other"]), **{"@": "u2"})
+        dst = self.parents(src, **{"@old": "u0", "@": "u2"})
+        rc, out = self.judge(src, dst, self.row(src))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("with no parent on the source, made as snapshots of a relative here: @old\n", out)
+        self.assertIn("parent_uuid: false -> true", self.judge(src, self.parents(src, other="u0"), self.row(src))[1])
+        vs = dst["storage"]["btrfs"][0]["subvolumes"]
+        vs[2]["id"] = 262
+        with tempfile.NamedTemporaryFile("w", suffix=".txt") as plan, tempfile.NamedTemporaryFile("w", suffix=".json") as row:
+            plan.write(f"# bko-holt load plan for x\n#   - btrfs {self.UUID}: @old: ID 258 on the source, 261 here (a subvolume made after it on the source is made first here)\n")
+            json.dump(self.row(src), row)
+            plan.flush()
+            row.flush()
+            args = ["--row", row.name, "--plan", plan.name]
+            self.assertIn("subvolumes.2.id: 261 -> 262", Fit.judge(self, src, dst, *args)[1])
+            vs[2]["id"] = 261
+            rc, out = Fit.judge(self, src, dst, *args)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("@old 258 -> 261", out)
+
+
+class TopSnaps(unittest.TestCase):
+    """judge.py snaps: what ht1.sh's SNAPS said with HT_TOP_ROW."""
+
+    MIB = 1 << 20
+    TS = TimeshiftLeftOut.TS
+    row, biglinux, UUID, parents = TopRow.row, TopRow.biglinux, TopRow.UUID, TopRow.parents
+
+    def said(self, **sizes):
+        """In MiB: (total, excl, shared[, ro])."""
+        out = []
+        for name, (total, excl, shared, *ro) in sizes.items():
+            size = f"total={total * self.MIB} excl={excl * self.MIB} shared={shared * self.MIB}"
+            out.append(f"{name} {size}" if name in ("ALL", "BOOT") else f"SNAP {name} ro={ro[0] if ro else 'false'} {size} bootx=0")
+        return "\n".join(out) + "\nend\n"
+
+    def judge(self, src, dst, layout=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = [os.path.join(tmp, str(i)) for i in range(3)]
+            for path, text in zip(f, (json.dumps(layout or self.row(self.biglinux(["@", "@home", *self.TS]))), src, dst)):
+                with open(path, "w") as o:
+                    o.write(text)
+            r = subprocess.run([sys.executable, "-I", JUDGE, "snaps", *f], capture_output=True, text=True)
+        self.assertEqual(r.stderr, "")
+        return r.returncode, r.stdout
+
+    def sizes(self, **other):
+        a, b = self.TS
+        return dict({"@": (200, 3, 197), "@home": (10, 10, 0), a: (200, 2, 198), b: (200, 2, 198), "ALL": (610, 17, 200), "BOOT": (50, 0, 50)}, **other)
+
+    def test_all_shared(self):
+        src = self.said(**self.sizes())
+        rc, out = self.judge(src, src)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines()[-1], "ok beside the live subvolumes the btrfs holds 7.0 MiB (source 7.0 MiB, and up to 114.0 MiB more is right)")
+
+    def test_snapshots_that_share_only_with_each_other(self):
+        """Nothing is any one's alone, and the live system's extents are there twice."""
+        a, b = self.TS
+        rc, out = self.judge(self.said(**self.sizes()), self.said(**self.sizes(**{"@": (200, 200, 0), a: (200, 0, 200), b: (200, 0, 200), "ALL": (610, 210, 200)})))
+        self.assertEqual((rc, out.count("FAIL")), (1, 1), out)
+        self.assertIn("FAIL beside the live subvolumes the btrfs holds 200.0 MiB (source 7.0 MiB", out)
+
+    def test_growth_of_the_live_system_is_no_fault(self):
+        rc, out = self.judge(self.said(**self.sizes()), self.said(**self.sizes(**{"@home": (900, 900, 0), "ALL": (1500, 907, 200)})))
+        self.assertEqual(rc, 0, out)
+
+    def test_one_in_full_missing_or_writable(self):
+        a = self.TS[0]
+        ro = self.said(**self.sizes(**{a: (200, 2, 198, "true")}))
+        self.assertIn(f"FAIL {a} ro=false excl 190.0 MiB (source 2.0 MiB) of 200.0 MiB", self.judge(self.said(**self.sizes()), self.said(**self.sizes(**{a: (200, 190, 10)})))[1])
+        self.assertIn(f"FAIL {a} not read-only", self.judge(ro, self.said(**self.sizes()))[1])
+        less = self.sizes()
+        del less[a]
+        self.assertIn(f"FAIL {a}: no sizes from the restored system", self.judge(self.said(**self.sizes()), self.said(**less))[1])
+
+    def test_no_whole_btrfs(self):
+        less = self.sizes()
+        del less["ALL"], less["@home"]
+        rc, out = self.judge(self.said(**self.sizes()), self.said(**less))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("isn't checked: /ALL (restored), @home (restored)", out)
+
+    def test_one_that_comes_back_with_the_rest_is_in_full(self):
+        a, sub = self.TS[0], self.TS[0] + "/var/lib/machines"
+        layout = self.row(self.parents(self.biglinux(["@", "@home", *self.TS, sub]), **{sub: None}))
+        full = self.sizes(**{a: (200, 200, 0), sub: (0, 0, 0), "ALL": (610, 215, 200)})
+        rc, out = self.judge(self.said(**self.sizes(**{sub: (0, 0, 0)})), self.said(**full), layout)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"ok {a} restored in full, 200.0 MiB", out)
+
+    def test_an_odd_name(self):
+        layout = self.row(self.biglinux(["@", "@home", "a b ro=x"]))
+        rc, out = self.judge(*[self.said(**self.sizes(**{"a b ro=x": (1, 1, 0)}))] * 2, layout)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ok a b ro=x restored in full", out)
+
 
 class SharedSnapshotIds(unittest.TestCase):
     """kdelinux (K7): @system/.etc.EPOCH, a read-write snapshot of
@@ -6808,9 +6930,13 @@ class FsTop(unittest.TestCase):
     H = FsSnapshotHoles
     DATE = "timeshift-btrfs/snapshots/2026-11-14_04-34-40"
 
+    SUBS = [("@", None), ("@home", None), ("@/var/lib/portables", None), (f"{DATE}/@", "@"), (f"{DATE}/@home", "@home"), ("@snap/new", "@"),
+            ("@old", None), ("@of-old", "@old"), ("@nested", "@"), ("@nested/x", None)]
+
     def judge(self, before, after, live_before=None, live_after=None):
-        layout = {"storage": {"btrfs": [{"uuid": "u", "mounted_subvolumes": [{"target": "/", "subvol": "/@"}, {"target": "/home", "subvol": "/@home"}]}],
-                              "backup_sources": [{"path": "/.bko-holt/btrfs/u", "from": None, "fstype": "btrfs"}]}}
+        layout = {"storage": {"btrfs": [{"uuid": "u", "mounted_subvolumes": [{"target": "/", "subvol": "/@"}, {"target": "/home", "subvol": "/@home"}],
+                                         "subvolumes": [{"path": p, "uuid": p, "parent_uuid": o} for p, o in self.SUBS]}],
+                              "backup_sources": [{"path": "/.bko-holt/btrfs/u", "from": None, "fstype": "btrfs", "exclude": ["/@", "/@home"]}]}}
         with tempfile.TemporaryDirectory() as tmp:
             f = [os.path.join(tmp, str(i)) for i in range(5)]
             for path, d in zip(f, (before, after, layout, live_before or {}, live_after or {})):
@@ -6822,7 +6948,8 @@ class FsTop(unittest.TestCase):
     def test_no_rule_of_the_boot_stage_holds(self):
         src = {".": meta("dir"), "boot": meta("dir"), "boot/grub": meta("dir"), "boot/grub/grub.cfg": meta("file"), "boot/initramfs-7.0-x86_64.img": meta("file"),
                f"{self.DATE}/@/boot/grub/grub.cfg": meta("file"), f"{self.DATE}/info.json": meta("file")}
-        self.assertEqual(self.judge(src, src)[0], 0)
+        rc, out = self.judge(src, src)
+        self.assertEqual((rc, out), (0, f"0 differences, 0 excused, in {len(src)} paths\n"))
         for p in src:
             new = copy.deepcopy(src)
             new[p]["mtime"] += 1
@@ -6832,21 +6959,62 @@ class FsTop(unittest.TestCase):
         gone = {k: v for k, v in src.items() if not k.endswith("info.json")}
         self.assertIn(f"DIFF missing: 1: {self.DATE}/info.json", self.judge(src, gone)[1])
 
-    def holes(self, snap, live, rsnap, rlive, sub="@", at=""):
-        p = f"{self.DATE}/{sub}/{self.H.LIVE}"
+    def test_no_rule_of_a_distribution_holds(self):
+        """An old root in the top level itself, or its files, turn on no rule by their names."""
+        for marks, p in ((("etc/slackware-version",), "boot/initrd.gz"), (("etc/slackware-version",), "boot/initrd-tree/x"),
+                         (("etc/lilo.conf", "boot/map"), "boot/map"), (("etc/mageia-release",), "etc/mageia-release"),
+                         (("usr/sbin/tukit",), ".snapshots/1/snapshot/var/lib/x")):
+            src = {q: meta("file") for q in (*marks, p)}
+            if "var" in p:
+                src.update({"var": meta("dir"), ".snapshots/1/snapshot/var": meta("dir"), ".snapshots/1/snapshot/var/lib": meta("dir")})
+            self.assertEqual(self.judge(src, src)[0], 0, marks)
+            rc, out = self.judge(src, {k: v for k, v in src.items() if k != p})
+            self.assertEqual(rc, 1, f"{p}: {out}")
+            self.assertIn(f"DIFF missing: 1: {p}\n", out)
+            new = copy.deepcopy(src)
+            new[p]["sha256"] = "changed"
+            self.assertIn(f"DIFF content: 1: {p}\n", self.judge(src, new)[1])
+
+    def test_an_empty_folder_in_a_snapper_slot(self):
+        p = "old/.snapshots/1/snapshot/emptydir"
+        src = {p: meta("dir")}
+        new = copy.deepcopy(src)
+        new[p]["mtime"] += 1
+        self.assertIn(f"DIFF mtime (dirs): 1: {p}\n", self.judge(src, new)[1])
+
+    def test_the_time_of_a_nested_subvolumes_folder(self):
+        rest = "var/lib/portables"
+        for sub, path, inside, ok in ((f"{self.DATE}/@", rest, None, True), ("@nested", rest, None, True), (f"{self.DATE}/@", "var/lib/other", None, False),
+                                      (f"{self.DATE}/@home", rest, None, False), ("@old", rest, None, False), (f"{self.DATE}/@", rest, "x", False)):
+            p = f"{sub}/{path}"
+            src = {p: meta("dir")}
+            if inside:
+                src[f"{p}/{inside}"] = meta("file")
+            new = copy.deepcopy(src)
+            new[p]["mtime"] += 1
+            rc, out = self.judge(src, new)
+            self.assertEqual(rc, 0 if ok else 1, f"{p}: {out}")
+            self.assertEqual("where its origin has a nested subvolume" in out, ok, out)
+            new[p].update(mtime=src[p]["mtime"], mode="0o700")
+            self.assertEqual(self.judge(src, new)[0], 1, p)
+
+    def holes(self, snap, live, rsnap, rlive, sub=None, at=""):
+        p = f"{sub or self.DATE + '/@'}/{self.H.LIVE}"
         return self.judge({p: meta("file", **snap)}, {p: meta("file", **rsnap)},
                           {at + self.H.LIVE: meta("file", **live)}, {at + self.H.LIVE: meta("file", **rlive)})
 
     def test_holes_of_the_live_copy(self):
         H = self.H
-        for sub, at in (("@", ""), ("@home", "home/")):
+        for sub, at in ((None, ""), (f"{self.DATE}/@home", "home/"), ("@snap/new", "")):
             rc, out = self.holes(H.DENSE, H.SPARSE, H.RESTORED, H.RESTORED, sub, at)
             self.assertEqual(rc, 0, out)
             self.assertIn(H.WHY, out)
         for name, args in (("other bytes", (dict(H.DENSE, sha256="aa"), H.SPARSE, dict(H.RESTORED, sha256="aa"), H.RESTORED)),
                            ("not the live copy's", (H.DENSE, H.SPARSE, H.RESTORED, dict(H.RESTORED, blocks=83040, hole_blocks=128))),
-                           ("mounted nowhere", (H.DENSE, H.SPARSE, H.RESTORED, H.RESTORED, "@old")),
-                           ("another's live copy", (H.DENSE, H.SPARSE, H.RESTORED, H.RESTORED, "@home"))):
+                           ("no relative is mounted", (H.DENSE, H.SPARSE, H.RESTORED, H.RESTORED, "@of-old")),
+                           ("restored in full", (H.DENSE, H.SPARSE, H.RESTORED, H.RESTORED, "@nested")),
+                           ("in no subvolume", (H.DENSE, H.SPARSE, H.RESTORED, H.RESTORED, "folder")),
+                           ("another's live copy", (H.DENSE, H.SPARSE, H.RESTORED, H.RESTORED, f"{self.DATE}/@home"))):
             rc, out = self.holes(*args)
             self.assertEqual(rc, 1, f"{name}: {out}")
             self.assertNotIn(H.WHY, out, name)

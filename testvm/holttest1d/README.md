@@ -1877,11 +1877,24 @@ load must bring it back (docs/design/unreached-subvolumes.md):
 - **backup**: rustic-bko backs up the top level too, and merges the two
   snapshots into one.  fsmeta records it (`srctop-meta.json`).
 - **verify**: the restored top level's record must be the source's
-  (`logs/fsjudge-top.txt`).  No rule of the boot stage excuses a difference
-  there.  The judge of the dumps no longer excuses a missing Timeshift
-  snapshot, nor a subvolume that had files and has none.  The check that
-  snapshots share their extents takes in the writable ones and those that no
-  mount shows.
+  (`logs/fsjudge-top.txt`, whose last line says how many paths it compared).
+  No rule of the boot stage or of a distribution excuses a difference there.
+  Two things are excused: a snapshot's file that has the holes of its live copy,
+  and the time of an empty folder that stands for a nested subvolume.
+  The judge of the dumps no longer excuses a missing Timeshift
+  snapshot, nor a subvolume that had files and has none.  It lets a snapshot
+  lose its parent only where the plan's rule R2 says that it can't be made as
+  a snapshot.
+- **verify**, the extents (`logs/snaps-judge.txt`, by `judge.py snaps`): the
+  check takes in the writable snapshots and those that no mount shows.  What
+  the btrfs holds beside the live subvolumes may not grow by more than 64 MiB
+  and the size of `/boot`: snapshots that share with each other, but not with
+  the live system, fail.
+
+A subvolume that fstab names and the source had not mounted can't be tested this
+way yet.  `vm-mount` mounts it all the same, so the backup would hold it twice;
+the run is then a harness failure.  With `noauto` in its line
+`vm-mount` leaves it alone, but load treats such a line in another way.
 
 It goes with a plain run or `HT_VARIANT=smaller`, also with the settings of
 "Late snapshots", and writes no ledger row: its lines are `# t2-only: top-row`

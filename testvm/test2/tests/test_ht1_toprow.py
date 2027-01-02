@@ -36,7 +36,12 @@ def block(word):
 STUBS = """set -uo pipefail
 ok() { echo "PASS $*"; }; bad() { echo "FAIL $*"; }; harness() { echo "HARNESS $*"; }
 ht_meta() { echo "$1-meta"; }; ht_meta_new() { echo "$1-meta"; }
-findmnt() { printf '%s\\n' "AAAA /dev/other" "$UU /dev/mapper/root[/@]" "$UU /dev/mapper/root[/@home]"; }
+findmnt() {
+    case $* in
+    *FSROOT*) printf '%s\\n' "AAAA /data" "$UU /@" "$UU /@home/x" "$UU /@swapfile" ${EXTRA:+"$UU $EXTRA"} ;;
+    *) printf '%s\\n' "AAAA /dev/other" "$UU /dev/mapper/root[/@]" "$UU /dev/mapper/root[/@home]" ;;
+    esac
+}
 mount() { echo "mount $*" >> "$R/did"; }; umount() { echo "umount $*" >> "$R/did"; }; mountpoint() { [[ -d ${*: -1} ]]; }
 python3() {
     case $* in
@@ -111,6 +116,16 @@ class Row(unittest.TestCase):
             f"/t/compare/fsmeta.py record {top} srctop-meta --skip @ --skip @home --skip @swapfile --skip a [b]*", f"umount {top}"])
         self.assertFalse((self.t / "top-mnt").exists())
 
+    def test_a_mount_that_the_source_had_not(self):
+        """vm-mount mounts what fstab names, so also a /data that wasn't mounted on the source."""
+        self.source("biglinux")
+        self.assertEqual(self.sh("top_row_add >/dev/null; top_only /mnt/src; echo rc=$?"), "rc=0\n")
+        for extra, said in (("/@data", "/@data"), (r"/@homes\x20old", "/@homes old")):
+            out = self.sh("top_row_add >/dev/null; top_only /mnt/src; echo rc=$?", EXTRA=extra)
+            self.assertRegex(out, rf"^HARNESS mount the source: vm-mount mounted {said} of its btrfs, which the running source had not .*\nrc=1\n$")
+        self.source("biglinux", lambda st: st["btrfs"][0]["mounted_subvolumes"].append({"target": "/odd", "subvol": "/@homes old"}))
+        self.assertEqual(self.sh("top_row_add >/dev/null; top_only /mnt/src; echo rc=$?", EXTRA=r"/@homes\x20old"), "rc=0\n")
+
     def test_what_fails_is_said(self):
         self.source("biglinux")
         for script, env, said in (("top_mount /mnt/src", {"UU": "BBBB"}, f"mount the top level of the btrfs {UUID} that /mnt/src shows"),
@@ -124,6 +139,12 @@ class Row(unittest.TestCase):
                          ("1", "FAIL fsmeta: the btrfs's top level: DIFF a (logs/fsjudge-top.txt)\n")):
             self.assertEqual(self.sh("top_judge", RC=rc), said)
         self.assertEqual(self.did()[0], f"/here/judge.py fs /t/compare/fsmeta.py srctop-meta dsttop-meta --top {self.t}/dumps/src-row.json src-meta dst-meta")
+
+    def test_the_snapshots_judge(self):
+        for rc, said in (("0", "PASS btrfs snapshots: 2 checks, extents shared, with the live system too: last (logs/snaps-judge.txt)\n"),
+                         ("1", "FAIL btrfs snapshots: (logs/snaps-judge.txt)\n")):
+            self.assertEqual(self.sh("top_snaps_judge", RC=rc), said)
+        self.assertEqual(self.did()[0], f"/here/judge.py snaps {self.t}/dumps/src-row.json {self.t}/logs/source-snaps.txt {self.t}/logs/restored-snaps.txt")
 
     def test_a_cut_run_unmounts_it_first(self):
         rel = "ht_release() { echo rest; }\n" + block("ht_release_rest")
@@ -153,13 +174,14 @@ class Settings(unittest.TestCase):
 
 @unittest.skipUnless(BASH, "needs bash 4.4 or newer")
 class Snaps(unittest.TestCase):
-    """SNAPS on a fake BigLinux: Timeshift's snapshot is writable, and no mount of the system shows it."""
+    """SNAPS on a fake BigLinux: Timeshift's snapshot is writable, and no mount of the system shows it.  data is no snapshot."""
 
     def run_snaps(self, **env):
         with tempfile.TemporaryDirectory(prefix="ht1-snaps-") as t:
             top = Path(t, "top")
             (top / TS).mkdir(parents=True)
             (top / "ro").mkdir()
+            (top / "data").mkdir()
             tools = Path(t, "bin")
             tools.mkdir()
             for name, text in {
@@ -167,11 +189,13 @@ class Snaps(unittest.TestCase):
                     "mount": f'echo "$*" > {t}/mounted',
                     "umount": f"rm {t}/mounted",
                     "rmdir": "",
-                    "findmnt": f'case $* in *SOURCE*) echo "/dev/vda2[/@]" ;; *) echo "u / /@"; [ ! -e {t}/mounted ] || echo "u {top} /" ;; esac',
+                    "findmnt": f'case $* in *SOURCE*) echo "/dev/vda2[/@]" ;; *"FSROOT /") echo /@ ;; *) echo "u / /@"; [ ! -e {t}/mounted ] || echo "u {top} /" ;; esac',
                     "btrfs": f'''case "$*" in
 "subvolume list -r "*) echo "ID 300 gen 4 top level 5 path ro" ;;
-"subvolume list -s "*) echo "ID 300 gen 4 cgen 4 top level 5 otime 2026-11-14 04:34:40 path ro"; echo "ID 259 gen 3 cgen 3 top level 5 otime 2026-11-14 04:34:40 path {TS}" ;;
+"subvolume list "*) echo "ID 258 gen 4 top level 5 path data"; echo "ID 259 gen 3 top level 5 path {TS}"; echo "ID 300 gen 4 top level 5 path ro" ;;
 "property get"*ro) case "$*" in */@*) echo ro=false ;; *) echo ro=true ;; esac ;;
+"filesystem du"*" {top}") echo "Total Exclusive Shared Filename"; echo "300 30 90 x" ;;
+"filesystem du"*" {top}/@/boot") echo "Total Exclusive Shared Filename"; echo "5 1 4 x" ;;
 "filesystem du"*) echo "Total Exclusive Shared Filename"; echo "100 10 90 x" ;;
 esac'''}.items():
                 (tools / name).write_text("#!/bin/sh\n" + text + "\n")
@@ -185,8 +209,9 @@ esac'''}.items():
             return r.stdout
 
     def test_with_the_setting(self):
-        self.assertEqual(self.run_snaps(HT_TOP_ROW="1"), "SNAP ro ro=true total=100 excl=10 shared=90 bootx=10\n"
-                         f"SNAP {TS} ro=false total=100 excl=10 shared=90 bootx=10\nend\n")
+        size = "total=100 excl=10 shared=90 bootx=10"
+        self.assertEqual(self.run_snaps(HT_TOP_ROW="1"), f"SNAP data ro=true {size}\nSNAP {TS} ro=false {size}\nSNAP ro ro=true {size}\n"
+                         "ALL total=300 excl=30 shared=90\nBOOT total=5 excl=1 shared=4\nend\n")
 
     def test_without_it(self):
         self.assertEqual(self.run_snaps(), "SNAP ro unmounted\nend\n")

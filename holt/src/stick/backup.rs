@@ -28,8 +28,9 @@ use std::time::Instant;
 
 pub const USAGE: &str = "Usage: bko-stick-backup [--dry-run] [--exclude FOLDER]...
                         [--leave-empty PARTITION]... [--leave-out VOLUME]...
-                        [--try-anyway] [--wipe-old-backups]
-                        [--password-file FILE] [--poweroff]
+                        [--try-anyway] [--accept-unconfirmed]
+                        [--wipe-old-backups] [--password-file FILE]
+                        [--poweroff]
        (the same as: bko-holt stick-backup ...; as root, on FreeBSD's rescue stick)
 
 Backs this PC up to the stick it was started from: a FreeBSD, GhostBSD or
@@ -46,6 +47,9 @@ written to the PC's own disks, and nothing to the stick before you type YES.
                    says that you know that the content of the ZFS volume
                    (POOL/NAME) isn't saved.  It never is in this version
   --try-anyway     goes ahead when it may not fit
+  --accept-unconfirmed
+                   goes on with a stick that gives the same error each time it
+                   is asked to write out its own memory
   --wipe-old-backups
                    writes over something else, or over damaged backups, in the
                    place of partition 4.  They are LOST
@@ -70,6 +74,7 @@ struct Opts {
     leave_empty: Vec<String>,
     leave_out: Vec<String>,
     anyway: bool,
+    accept: bool,
     wipe: bool,
     password_file: Option<String>,
     poweroff: bool,
@@ -83,6 +88,7 @@ impl Opts {
         for (flag, on) in [
             ("--dry-run", self.dry),
             ("--try-anyway", self.anyway),
+            ("--accept-unconfirmed", self.accept),
             (WIPE_FLAG, self.wipe),
             ("--poweroff", self.poweroff),
         ] {
@@ -130,6 +136,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--leave-out" => o.leave_out.push(value()?),
             "--try-anyway" => o.anyway = true,
+            "--accept-unconfirmed" => o.accept = true,
             WIPE_FLAG => o.wipe = true,
             "--password-file" => o.password_file = Some(value()?),
             "--poweroff" => o.poweroff = true,
@@ -201,6 +208,8 @@ enum Said {
     /// What may pass: it was reset, is busy or not ready, or gave up this
     /// command.  Or no answer.
     Passing(String),
+    /// `first_flush`'s only: the same error at every try.
+    Odd(String),
 }
 
 /// How far a rustic-bko command is, on the screen or not.
@@ -295,7 +304,11 @@ trait Pc {
     /// What the stick has still in its own memory, written.  An error of its
     /// own is the answer whatever it says next, as it may say only once that
     /// it lost data; what may pass, only after five tries.
-    fn flush(&mut self) -> Said;
+    /// ODD: `first_flush`'s, which counts as "no such command".
+    fn flush(&mut self, odd: Option<&str>) -> Said;
+    /// The same before the first write, when no error can be of this run's
+    /// data.
+    fn first_flush(&mut self) -> Said;
     /// Whether the stick was pulled out; put back since `take_off` or not.
     fn stick_gone(&self) -> bool;
     /// Where partition 4 is mounted.
@@ -499,6 +512,8 @@ struct Run<'a> {
     told_gone: bool,
     /// The stick says that it can't write out its own memory when told to.
     mute: bool,
+    /// Or it answers with this error each time, and the person goes on.
+    odd: Option<String>,
 }
 
 /// The whole run on PC: everything is closed when it returns.
@@ -517,6 +532,7 @@ fn run(pc: &mut dyn Pc, o: &Opts) -> End {
         notes: Vec::new(),
         told_gone: false,
         mute: false,
+        odd: None,
     };
     let end = r
         .before()
@@ -1252,15 +1268,21 @@ impl Run<'_> {
     // ---- after the YES ---------------------------------------------------------
 
     fn back_up(&mut self) -> R<End> {
-        // (One that gives no clear answer yet is asked again before the
-        // read-back and at the end: that is a FAIL then.)
-        match self.pc.flush() {
+        // (Not found out after hours: a stick that can't confirm anything.)
+        match self.pc.first_flush() {
             Said::Error(e) => {
                 return Err(format!(
-                    "the stick reports an error of its own ({e}).  {}",
+                    "the stick reports an error of its own: {e}.  {}",
                     self.advice()
                 ));
             }
+            Said::Passing(e) => {
+                return Err(format!(
+                    "the stick doesn't answer as it should: {e}.  {}",
+                    self.advice()
+                ));
+            }
+            Said::Odd(e) => self.unconfirmed(e)?,
             said => self.mute = said == Said::NoCommand,
         }
         self.go_on()?;
@@ -1662,7 +1684,7 @@ impl Run<'_> {
         self.pc.say("Checking the backup: taking the stick's partition off and on again, so that everything is read from the stick");
         self.pc.take_off()?;
         // Only what the stick has confirmed is read back, and marked after it.
-        let flushed = self.pc.flush();
+        let flushed = self.pc.flush(self.odd.as_deref());
         self.mute = flushed == Said::NoCommand;
         if self.mute {
             // (Time to write it: the check then reads less from its memory.)
@@ -1673,7 +1695,7 @@ impl Run<'_> {
         if on.is_err() {
             self.logs = None;
         }
-        if let Said::Error(e) | Said::Passing(e) = flushed {
+        if let Said::Error(e) | Said::Passing(e) | Said::Odd(e) = flushed {
             return Err(format!("{NOT_SAID} ({e}).  {}", self.advice()));
         }
         on?;
@@ -1823,6 +1845,30 @@ impl Run<'_> {
         }
     }
 
+    /// The stick answers with the error E each time: on with it?
+    fn unconfirmed(&mut self, e: String) -> R<()> {
+        const CANT: &str = "this stick can't confirm that it has saved everything";
+        if !self.o.accept && !self.pc.terminal() {
+            return Err(format!(
+                "{CANT}: {e}.  Use another stick, or add --accept-unconfirmed: the backup is then still read back and checked"
+            ));
+        }
+        self.pc.say(&format!(
+            "T{}: {e}.  The backup will still be read back and checked.",
+            &CANT[1..]
+        ));
+        if !self.o.accept {
+            self.pc.drop_typed();
+            let a = self.pc.ask("Go on?  y: go on   Enter: stop: ");
+            self.go_on()?;
+            if !a.is_some_and(|a| a.trim().eq_ignore_ascii_case("y")) {
+                return Err(format!("you chose to stop, as {CANT}"));
+            }
+        }
+        (self.odd, self.mute) = (Some(e), true);
+        Ok(())
+    }
+
     // ---- the end -----------------------------------------------------------------
 
     /// TEXT in this run's folder on the stick.
@@ -1877,10 +1923,10 @@ impl Run<'_> {
         }
         let good = matches!(end, End::Pass | End::Partial);
         let was = self.mute;
-        let flushed = self.pc.flush();
+        let flushed = self.pc.flush(self.odd.as_deref());
         self.mute = flushed == Said::NoCommand;
         let mut error = String::new();
-        if let Said::Error(e) | Said::Passing(e) = &flushed {
+        if let Said::Error(e) | Said::Passing(e) | Said::Odd(e) = &flushed {
             self.pc.log(&format!("the stick's own memory: {e}"));
             error = format!(" ({e})");
         }

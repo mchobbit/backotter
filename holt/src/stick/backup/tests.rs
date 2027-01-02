@@ -210,6 +210,21 @@ impl Lab {
         }
     }
 
+    /// ("flush": each one.  "flush0": after the YES; 1: before the read-back;
+    /// 2: at the end.)
+    fn flushed(&mut self, which: &'static str) -> Said {
+        let r = self.call("flush");
+        let r = r.and(self.call(which));
+        self.gone |= [Some("flush"), Some(which)].contains(&self.pulled_after)
+            || r.as_ref().is_err_and(|e| e.contains("not configured"));
+        match r {
+            Ok(()) => Said::Done,
+            Err(e) if e == "can't" => Said::NoCommand,
+            Err(e) if e.starts_with("it was reset") => Said::Passing(e),
+            Err(e) => Said::Error(e),
+        }
+    }
+
     fn at(&self, what: &str) -> Option<usize> {
         self.did.iter().position(|d| d.starts_with(what))
     }
@@ -464,25 +479,17 @@ impl Pc for Lab {
         self.gone |= self.pulled_after == Some("close_stick");
         self.call("close_stick")
     }
-    fn flush(&mut self) -> Said {
-        // ("flush": each one.  0: after the YES; 1: before the read-back; 2: at
-        // the end.)
-        let last = |d: &&String| ["close_stick", "flush2"].contains(&d.as_str());
-        let which = match self.did.iter().rev().find(last) {
-            _ if self.mounted => "flush1",
-            Some(d) if d == "close_stick" => "flush2",
-            _ => "flush0",
-        };
-        assert!(self.off || which == "flush0");
-        let r = self.call("flush");
-        let r = r.and(self.call(which));
-        self.gone |= [Some("flush"), Some(which)].contains(&self.pulled_after)
-            || r.as_ref().is_err_and(|e| e.contains("not configured"));
-        match r {
-            Ok(()) => Said::Done,
-            Err(e) if e == "can't" => Said::NoCommand,
-            Err(e) if e.starts_with("it was reset") => Said::Passing(e),
-            Err(e) => Said::Error(e),
+    fn first_flush(&mut self) -> Said {
+        match self.flushed("flush0") {
+            Said::Error(e) if e.starts_with("odd") => Said::Odd(e),
+            s => s,
+        }
+    }
+    fn flush(&mut self, odd: Option<&str>) -> Said {
+        assert!(self.off);
+        match self.flushed(if self.mounted { "flush1" } else { "flush2" }) {
+            Said::Error(e) | Said::Passing(e) if odd == Some(&e) => Said::NoCommand,
+            s => s,
         }
     }
     fn stick_gone(&self) -> bool {
@@ -2243,11 +2250,9 @@ fn w3_the_stick_writes_out_its_own_memory() {
 fn w3_only_what_the_stick_confirmed_is_checked_and_marked() {
     let why = "the stick didn't say that it has all that was written to it (medium error)";
     let reset = "the stick didn't say that it has all that was written to it (it was reset)";
-    // (No clear answer after the YES doesn't stop it, but each time does.)
     for (verb, said, why) in [
         ("flush1", "medium error", why),
         ("flush1", "it was reset", reset),
-        ("flush", "it was reset", reset),
     ] {
         let mut l = Lab::new("w3early");
         l.fails.push((verb, said.into()));
@@ -2263,11 +2268,8 @@ fn w3_only_what_the_stick_confirmed_is_checked_and_marked() {
     // An error of its own after the YES: nothing is written.
     let mut l = Lab::new("w3early0");
     l.fails.push(("flush0", "medium error".into()));
-    l.refused(&[], "the stick reports an error of its own (medium error).  Try again, and use another stick if it happens again");
+    l.refused(&[], "the stick reports an error of its own: medium error.  Try again, and use another stick if it happens again");
     assert!(l.at("carry_out").is_none());
-    let mut l = Lab::new("w3early00");
-    l.fails.push(("flush0", "it was reset".into()));
-    assert_eq!(l.go(&[]), End::Pass);
     let mut l = Lab::new("w3early2");
     l.pulled_after = Some("flush1");
     l.fails.push(("flush1", "no answer".into()));
@@ -2343,13 +2345,14 @@ fn the_command_line() {
         "--leave-out",
         "t/v",
         "--try-anyway",
+        "--accept-unconfirmed",
         "--wipe-old-backups",
         "--password-file",
         "/tmp/p",
         "--poweroff",
     ])
     .unwrap();
-    assert!(o.dry && o.anyway && o.wipe && o.poweroff);
+    assert!(o.dry && o.anyway && o.accept && o.wipe && o.poweroff);
     assert_eq!(
         (o.exclude, o.leave_empty, o.leave_out),
         (vec!["/a".into()], vec!["ada0p5".into()], vec!["t/v".into()])
@@ -2712,5 +2715,65 @@ fn w9_ctrl_backslash_is_a_stop_as_ctrl_c_is() {
         (l.stop_by, l.stop_in) = (by, Some("speed"));
         assert!(matches!(l.go(&[]), End::Fail(_)));
         assert!(l.said(words), "{:#?}", l.did);
+    }
+}
+
+/// A stick that gives the same error each time it is asked: the person is told
+/// before the writing, and decides.
+#[test]
+fn w3_a_stick_that_can_not_confirm_is_asked_about_before_the_writing() {
+    let cant = "say This stick can't confirm that it has saved everything: odd (x).  The backup will still be read back and checked.";
+    let lab = |name: &str, answer: Option<&str>| {
+        let mut l = Lab::new(name);
+        l.fails.push(("flush", "odd (x)".into()));
+        l.answers = [Some("YES".into()), answer.map(Into::into)].into();
+        l
+    };
+    for a in ["y", "Y"] {
+        let mut l = lab("w3odd", Some(a));
+        assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
+        let at = [
+            "ask Type YES",
+            cant,
+            "ask Go on?  y: go on   Enter: stop: ",
+            "carry_out",
+        ];
+        assert!(at.map(|w| l.at(w).unwrap()).is_sorted(), "{:#?}", l.did);
+        assert_eq!(l.did.iter().filter(|d| *d == "wait 10").count(), 2);
+        assert!(l.said("This run waited 10 seconds for it at the end.") && !l.said("WARNING"));
+    }
+    let chose = "you chose to stop, as this stick can't confirm that it has saved everything";
+    for a in [None, Some(""), Some("n"), Some("x")] {
+        let mut l = lab("w3odd2", a);
+        l.refused(&[], chose);
+        assert!(l.at("carry_out").is_none());
+    }
+    // No terminal: it stops, unless the option says so.
+    let mut l = lab("w3odd3", None);
+    (l.terminal, l.answers) = (false, [Some("YES".into())].into());
+    l.refused(
+        &["--password-file", "/tmp/pw"],
+        "or add --accept-unconfirmed: the backup is then still read back and checked",
+    );
+    let mut l = lab("w3odd4", None);
+    assert_eq!(l.go(&["--accept-unconfirmed"]), End::Pass);
+    assert!(l.did.contains(&cant.to_string()) && !l.said("Go on?"));
+    // Not the same one each time.
+    let mut l = Lab::new("w3odd6");
+    l.fails.push(("flush0", "it was reset".into()));
+    l.refused(
+        &[],
+        "the stick doesn't answer as it should: it was reset.  Try again",
+    );
+    // Another error later is a FAIL all the same.
+    for at in ["flush1", "flush2"] {
+        let mut l = Lab::new("w3odd5");
+        l.fails
+            .extend([("flush0", "odd (x)".into()), (at, "medium error".into())]);
+        l.answers = [Some("YES".into()), Some("y".into())].into();
+        assert_eq!(l.go(&[]).code(), 1);
+        assert!(
+            l.said("Don't rely on this backup: the stick didn't say") && l.said("(medium error)")
+        );
     }
 }

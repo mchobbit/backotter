@@ -726,7 +726,7 @@ AGAIN = "Try again, and use another stick if it happens again"
 
 def case_letgo(b: Bench) -> None:
     """The stick is told to write out its own memory: after the YES, before the read-back and at the end.  It gives up the
-    command each time; it says once that it lost data, the first, second or third time; it is pulled out at the third
+    command each time, and the person goes on or doesn't; it says once that it lost data, the first, second or third time; it is pulled out at the third
     (QEMU stops the PC at the error, until the stick is out)."""
     rule = '[inject-error]\nevent = "flush_to_disk"\nerrno = "%d"\nonce = "%s"\n'
 
@@ -737,8 +737,9 @@ def case_letgo(b: Bench) -> None:
     lost = "(medium error (MEDIUM ERROR asc:"
     # (QEMU's answers on a USB stick: EIO is ABORTED COMMAND, ENODATA is MEDIUM ERROR.)
     for name, conf, why in (
-            ("medium1", rule % (61, "on"), f"STOPPED: the stick reports an error of its own {lost}"),
-            ("error", rule % (5, "off"), f"{NOT_SAID} (aborted (ABORTED COMMAND asc:0,6: "),
+            ("medium1", rule % (61, "on"), f"STOPPED: the stick reports an error of its own: {lost[1:]}"),
+            ("same-n", rule % (5, "off"), "STOPPED: you chose to stop, as this stick can't confirm that it has saved everything."),
+            ("same-y", rule % (5, "off"), ""),
             ("medium2", at(2) + rule % (61, "on") + 'state = "2"\n', f"{NOT_SAID} {lost}"),
             ("medium3", at(3) + rule % (61, "on") + 'state = "3"\n', f"{NOT_SAID} {lost}"),
             ("pulled", at(3) + rule % (5, "off") + 'state = "3"\n', TAKEN)):
@@ -752,6 +753,10 @@ def case_letgo(b: Bench) -> None:
                 t.answer(ASK, PW)
             t.answer(YES, "YES")
             said = ""
+            if name.startswith("same"):
+                said = t.answer(r"Go on\?  y: go on   Enter: stop: ", name[-1], 120)
+                print(said[-900:], flush=True)
+                check("This stick can't confirm that it has saved everything: aborted (ABORTED COMMAND asc:0,6: " in said, name)
             if name == "pulled":
                 said = t.wait("Reading back what a restore needs", 900)
                 for _ in range(600):
@@ -767,13 +772,20 @@ def case_letgo(b: Bench) -> None:
             rc, out = t.end(900)
             said += out
             print(name, rc, tail(out, 1200), flush=True)
+            unwritten(v)
+            if name == "same-y":
+                check(rc == 0 and "RESULT: PASS" in out and "This run waited 10 seconds for it at the end." in out, f"{name}: {rc}")
+                v.cut()
+                for p in (pc, s):
+                    p.unlink()
+                continue
             check(rc == 1, f"{name}: exit status {rc}")
-            if name == "medium1":
+            if name in ("medium1", "same-n"):
                 check(why in out and "Nothing was written: the stick and this PC's disks are as they were." in out, name)
             else:
                 check(f"RESULT: FAIL.  Don't rely on this backup: {why}" in out, name)
             check(("Put it back in, start the PC from it, and back up again." in out) == (name == "pulled"), name)
-            check((AGAIN in out) == (name != "pulled"), name)
+            check((AGAIN in out) == (name not in ("pulled", "same-n")), name)
             check("PASS" not in out and "turn this PC off" not in out and "WARNING" not in out, name)
             check(("Reading back what a restore needs" in said) == (name in ("medium3", "pulled")), f"{name}: the read-back")
             unwritten(v)

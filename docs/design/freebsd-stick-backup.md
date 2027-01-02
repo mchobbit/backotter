@@ -848,20 +848,44 @@ it.  Its answer:
   This run waited 10 seconds for it at the end."
 - **What passes** (it was reset, it is busy or not ready, the command was
   aborted, an error on the bus): it is asked again, five times in all, a second
-  apart.  No good answer then is a FAIL, but not after the `YES`: nothing is
-  written yet, and it is asked again later.
+  apart (but not for more than about two minutes, if the stick hangs).  No good
+  answer then is a FAIL.
 - **Its own error** (medium, hardware, or any error of an earlier write): a
   FAIL at once.  It isn't asked again, as a stick says that only once, and its
-  next answer could be good with the data lost.  After the `YES` the run stops,
-  and nothing is written.
+  next answer could be good with the data lost.
+
+**After the `YES`** nothing is written yet, so no error can be of this run's
+data, and the stick is asked on after any error, for about 30 seconds at most:
+
+- The same error at every try (a reset in between doesn't count) is how this
+  stick is.  A good stick may be so, and its backup shouldn't FAIL after hours.
+  So the screen says "This stick can't confirm that it has saved everything", the
+  error, and "The backup will still be read back and checked", and asks whether
+  to go on.  Enter stops.  Without a terminal the run stops, unless `--accept-unconfirmed` is given.  If
+  it goes on, the same error later counts as "no such command" does, and any
+  other error is a FAIL.  What it costs: a real loss that the stick tells of in
+  just those words isn't taken for one.  The read-back still finds what was lost
+  before it.
+- An error that it gives once, or several different ones: the run stops, and
+  nothing is written.
 
 It is asked with `camcontrol cmd`, which asks once and shows the stick's answer.
-The kernel's own flush (`DIOCGFLUSH`) asks again by itself after an error.
+The kernel's own flush (`DIOCGFLUSH`, da(4)) isn't used for a stick: it asks
+once more by itself after an error, and passes on only the last answer, as a
+plain number; and it says "done" without asking where it believes that nothing
+was written, or once it has found that the stick has no such command.
 
-**Where FreeBSD can't tell the answers apart:**
+**Where FreeBSD can't tell the answers apart** (read in 15.0's `scsi_da.c`,
+`umass.c` and `usb_msctest.c`):
 
 - A USB stick that failed this command when it was plugged in isn't given it
-  again.  The kernel answers "no such command" for it, whatever the failure was.
+  again.  The kernel answers "no such command" for it (code 24h), whatever the
+  failure was.
+- A stick that says that the command failed, and then, asked why, that there is
+  no error (NO SENSE): the kernel makes "done" of it.
+- A stick that hangs, an error on the bus and a stick pulled out look alike:
+  "request completed with an error".  The run then looks whether the stick is
+  still there.
 - An SD card in a card slot, or another disk that isn't a SCSI one, is asked
   through the kernel.  Its errors don't say whether they may pass: each is
   taken as the disk's own.  A disk that has no such command gets the 10 seconds;
@@ -884,6 +908,9 @@ The kernel's own flush (`DIOCGFLUSH`) asks again by itself after an error.
   back before; what was written after it isn't confirmed.
 - Of a stick without the command, the run has only what the kernel reports and
   the read-back.  A read-back may come from the stick's own memory.
+- After a reset a good answer doesn't say that nothing was lost by it.  Before
+  the read-back, that finds it.  At the end it is only the mark, the texts and
+  the log that aren't read again.
 - Nothing can say what a stick doesn't report, or what it loses later.
 
 **The command** (`bko-holt stick-backup`; `bko-stick-backup` on the stick):
@@ -895,6 +922,7 @@ The kernel's own flush (`DIOCGFLUSH`) asks again by itself after an error.
 | `--leave-empty PARTITION` | goes on without a partition that it can't save; PARTIAL (W12, W15) |
 | `--leave-out POOL/VOLUME` | says that you know this ZFS volume's contents aren't saved; they never are (W5) |
 | `--try-anyway` | goes on when it may not fit (W13) |
+| `--accept-unconfirmed` | goes on with a stick that gives the same error each time it is asked to write out its own memory (W3) |
 | `--wipe-old-backups` | writes over something else, or over damaged backups, in partition 4's place (N11) |
 | `--password-file FILE` | the password, from a file in memory only |
 | `--poweroff` | turns the PC off after PASS or PARTIAL |
@@ -1352,7 +1380,7 @@ disks, and that nothing of the PC is left open.
 | `two` | a UFS PC and a ZFS PC on one stick; an external disk | two stores; the disk is listed and unchanged |
 | `stops` | INT, KILL, TERM and HUP, 8 times at 4 points | the next run is good each time; all 9 finished backups whole |
 | `pull` | the stick pulled out while files are saved | FAIL, and why, is on the screen; both PCs' finished backups whole; the next run is good |
-| `letgo` | the stick is told to write out its own memory: a medium error, said once, after the `YES`, before the read-back, and after the mark; it gives up the command each time; it is pulled out at the end; it has no such command | FAIL, and why, exit status 1, nothing about turning the PC off, and no read-back where it isn't confirmed; after the `YES`: STOPPED, and nothing written; the next run is good.  Without the command: two waits, PASS |
+| `letgo` | the stick is told to write out its own memory: a medium error, said once, after the `YES`, before the read-back, and after the mark; it gives up the command each time, and the person goes on or doesn't; it is pulled out at the end; it has no such command | FAIL, and why, exit status 1, nothing about turning the PC off, and no read-back where it isn't confirmed; after the `YES`: STOPPED, and nothing written; the next run is good.  Without the command, and with the same error each time after a `y`: two waits, PASS |
 
 | System (`full`) | Stick starts by | Restored disk boots by |
 |---|---|---|

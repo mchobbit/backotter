@@ -47,6 +47,8 @@ struct Real {
     quiet: Option<Quiet>,
     /// The stick's disk, open for reading since before it was let go.
     held: Option<std::fs::File>,
+    /// The screen says that the stick is asked again.
+    asked_again: bool,
 }
 
 pub(super) fn main(o: &Opts) -> u8 {
@@ -257,7 +259,7 @@ fn said(ran: Option<(i32, String)>) -> Said {
         "NOT READY" => "not ready",
         "MEDIUM ERROR" => "medium error",
         "HARDWARE ERROR" => "hardware error",
-        "UNIT ATTENTION" => "it was reset",
+        "UNIT ATTENTION" => WAS_RESET,
         "ABORTED COMMAND" => "aborted",
         _ => "an error",
     };
@@ -279,25 +281,69 @@ fn said(ran: Option<(i32, String)>) -> Said {
     }
 }
 
-/// ASK until it gives a sure answer, five times at most, and not once GONE.
-fn flush_scsi(
-    mut ask: impl FnMut() -> Said,
-    gone: impl Fn() -> bool,
-    log: &mut dyn FnMut(&str),
+const WAS_RESET: &str = "it was reset";
+
+/// How often a stick is asked, a second apart.
+const TRIES: usize = 5;
+
+/// PC's stick asked (ASK) until it gives a sure answer, `TRIES` times at most,
+/// not once it is GONE, and not for long if it hangs.  ODD: `first`'s.
+fn flush_scsi<T>(
+    pc: &mut T,
+    odd: Option<&str>,
+    ask: impl Fn(&T) -> Said,
+    gone: impl Fn(&T) -> bool,
+    unclear: impl Fn(&mut T, &str),
 ) -> Said {
-    let mut last = String::new();
-    for _ in 0..5 {
-        match ask() {
+    let (mut last, start) = (String::new(), Instant::now());
+    for n in 1..=TRIES {
+        match ask(pc) {
+            Said::Error(e) | Said::Passing(e) if odd == Some(&e) => return Said::NoCommand,
             Said::Passing(e) => last = e,
             sure => return sure,
         }
-        log(&format!("the stick gives no clear answer: {last}"));
-        if gone() {
+        if n == TRIES || gone(pc) || start.elapsed() > Duration::from_secs(120) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(if cfg!(test) { 1 } else { 1000 }));
+        unclear(pc, &last);
     }
     Said::Passing(last)
+}
+
+/// The same before the first write.  Errors aren't of this run's data, so the
+/// stick is asked on: the same one each time (but for a reset in between, which
+/// its own silence brings) is how this stick is (`Odd`).
+fn first<T>(
+    pc: &mut T,
+    ask: impl Fn(&T) -> Said,
+    gone: impl Fn(&T) -> bool,
+    unclear: impl Fn(&mut T, &str),
+) -> Said {
+    let (mut all, start) = (Vec::<String>::new(), Instant::now());
+    let mut own = None;
+    for n in 1..=TRIES {
+        let e = match ask(pc) {
+            Said::Error(e) => {
+                own.get_or_insert_with(|| e.clone());
+                e
+            }
+            Said::Passing(e) | Said::Odd(e) => e,
+            sure => return own.map_or(sure, Said::Error),
+        };
+        all.push(e);
+        if n == TRIES || gone(pc) || (n > 1 && start.elapsed() > Duration::from_secs(30)) {
+            break;
+        }
+        unclear(pc, &all[n - 1]);
+    }
+    let last = all[all.len() - 1].clone();
+    if all.iter().any(|e| !e.starts_with(WAS_RESET)) {
+        all.retain(|e| !e.starts_with(WAS_RESET));
+    }
+    if !gone(pc) && all.iter().all(|e| *e == all[0]) {
+        return Said::Odd(all.remove(0));
+    }
+    own.map_or(Said::Passing(last), Said::Error)
 }
 
 /// The slice DEV of a disk that isn't a SCSI one, told by the kernel to write
@@ -393,6 +439,57 @@ fn dies_with_us(c: &mut Command) {
 fn dies_with_us(_: &mut Command) {}
 
 impl Real {
+    /// Whether the stick is a SCSI disk, as one on USB is.
+    fn scsi(&self) -> bool {
+        let n = self.disk.as_ref().and_then(|d| d.strip_prefix("da"));
+        n.is_some_and(|n| n.parse::<u32>().is_ok())
+    }
+
+    /// SYNCHRONIZE CACHE, once.  (The kernel's own flush asks a stick again
+    /// that says it lost data, and passes on only the next, good answer.)
+    fn sync_cache(&self, secs: u64) -> Said {
+        let Some(d) = &self.disk else {
+            return Said::Done;
+        };
+        let t = secs.to_string();
+        let a = ["cmd", d, "-v", "-t", &t, "-c", "35 0 0 0 0 0 0 0 0 0"];
+        let limit = Duration::from_secs(secs + 30);
+        said(self.sys.run_said("camcontrol", &a, limit))
+    }
+
+    fn flush_other(&self) -> Said {
+        (self.disk.as_ref()).map_or(Said::Done, |d| flush(&format!("/dev/{d}s4")))
+    }
+
+    fn unclear(&mut self, why: &str) {
+        self.log(&format!("the stick gives no clear answer: {why}"));
+        if !self.asked_again {
+            self.asked_again = true;
+            self.say("The stick gives no clear answer yet: asking it again");
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    fn noted(&mut self, said: Said) -> Said {
+        self.asked_again = false;
+        match &said {
+            Said::Done => self.log("the stick has written out its own memory"),
+            Said::NoCommand => self.log("the stick can't be told to write out its own memory"),
+            // (One that was just pulled out: the kernel takes a moment until
+            // it says so.)
+            Said::Error(_) | Said::Passing(_) => {
+                for _ in 0..15 {
+                    if self.stick_gone() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            Said::Odd(_) => {}
+        }
+        said
+    }
+
     /// The disk, kept open from before the first unmount: `stick_gone` asks it.
     fn hold_stick(&mut self) {
         if let (None, Some(d)) = (&self.held, &self.disk) {
@@ -420,6 +517,7 @@ impl Real {
             whole: Vec::new(),
             quiet: None,
             held: None,
+            asked_again: false,
         }
     }
 
@@ -756,42 +854,31 @@ impl Pc for Real {
         }
     }
 
-    fn flush(&mut self) -> Said {
-        let Some(d) = self.disk.clone() else {
-            return Said::Done;
+    fn flush(&mut self, odd: Option<&str>) -> Said {
+        let done = match self.scsi() {
+            // (One that hung before hangs again.)
+            true => flush_scsi(
+                self,
+                odd,
+                |r| r.sync_cache(60),
+                Real::stick_gone,
+                Real::unclear,
+            ),
+            false => self.flush_other(),
         };
-        // (The kernel's own flush asks a stick again that says it lost data,
-        // and then passes on the next, good answer.  camcontrol asks once.)
-        let done = if d
-            .strip_prefix("da")
-            .is_some_and(|n| n.parse::<u32>().is_ok())
-        {
-            let a = ["cmd", &d, "-v", "-t", "60", "-c", "35 0 0 0 0 0 0 0 0 0"];
-            let mut lines = Vec::new();
-            let ask = || said(self.sys.run_said("camcontrol", &a, Duration::from_secs(90)));
-            let done = flush_scsi(ask, || self.stick_gone(), &mut |l| {
-                lines.push(l.to_string())
-            });
-            lines.iter().for_each(|l| self.log(l));
-            done
-        } else {
-            flush(&format!("/dev/{d}s4"))
+        self.noted(done)
+    }
+
+    fn first_flush(&mut self) -> Said {
+        let done = match self.scsi() {
+            true => first(self, |r| r.sync_cache(10), Real::stick_gone, Real::unclear),
+            // (Partition 4 may not be there yet, to ask the disk through.)
+            false => match self.flush_other() {
+                Said::Passing(_) => Said::Done,
+                said => said,
+            },
         };
-        match &done {
-            Said::Done => self.log("the stick has written out its own memory"),
-            Said::NoCommand => self.log("the stick can't be told to write out its own memory"),
-            // (One that was just pulled out: the kernel takes a moment until
-            // it says so.)
-            Said::Error(_) | Said::Passing(_) => {
-                for _ in 0..15 {
-                    if self.stick_gone() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-        }
-        done
+        self.noted(done)
     }
 
     fn stick_gone(&self) -> bool {
@@ -1184,34 +1271,99 @@ mod flush_tests {
         );
     }
 
-    /// What ANSWERS come to (the last one again and again), and how often it asked.
-    fn flushed(answers: &[&str], gone: bool) -> (Said, usize) {
-        let mut n = 0;
-        let ask = || {
-            n += 1;
-            match answers[(n - 1).min(answers.len() - 1)] {
+    /// What ANSWERS come to (the last one again and again), and how often it
+    /// asked.  FIRST: before the first write.
+    fn flushed(answers: &[&str], odd: Option<&str>, gone: bool, before: bool) -> (Said, usize) {
+        let n = std::cell::Cell::new(0);
+        let ask = |_: &()| {
+            n.set(n.get() + 1);
+            match answers[(n.get() - 1).min(answers.len() - 1)] {
                 "" => Said::Done,
                 s => sense(s),
             }
         };
-        let r = flush_scsi(ask, || gone, &mut |_| {});
-        (r, n)
+        let r = if before {
+            first(&mut (), ask, |()| gone, |(), _| {})
+        } else {
+            flush_scsi(&mut (), odd, ask, |()| gone, |(), _| {})
+        };
+        (r, n.get())
+    }
+
+    fn text(s: Said) -> String {
+        match s {
+            Said::Error(e) | Said::Passing(e) | Said::Odd(e) => e,
+            s => format!("{s:?}"),
+        }
     }
 
     #[test]
     fn a_good_answer_never_wipes_out_an_error() {
-        assert_eq!(flushed(&[""], false), (Said::Done, 1));
+        let later = |a: &[&str], gone| flushed(a, None, gone, false);
+        assert_eq!(later(&[""], false), (Said::Done, 1));
         for (answers, asked) in [(&[MEDIUM, ""][..], 1), (&[RESET, MEDIUM, ""], 2)] {
-            let (r, n) = flushed(answers, false);
+            let (r, n) = later(answers, false);
             assert!(matches!(r, Said::Error(e) if e.starts_with("medium error (")));
             assert_eq!(n, asked);
         }
         // What passes is asked again, five times in all.
-        assert_eq!(flushed(&[RESET, RESET, ""], false), (Said::Done, 3));
+        assert_eq!(later(&[RESET, RESET, ""], false), (Said::Done, 3));
         for (answers, gone, asked) in [(&[RESET][..], false, 5), (&[RESET, ""], true, 1)] {
-            let (r, n) = flushed(answers, gone);
+            let (r, n) = later(answers, gone);
             assert!(matches!(r, Said::Passing(e) if e.starts_with("it was reset (")));
             assert_eq!(n, asked);
         }
+    }
+
+    #[test]
+    fn a_stick_that_answers_oddly_each_time_is_found_before_the_first_write() {
+        const ODD: &str = "ABORTED COMMAND asc:0,0 (No additional sense information)";
+        const LBA: &str = "ILLEGAL REQUEST asc:21,0 (Logical block address out of range)";
+        let before = |a: &[&str]| flushed(a, None, false, true);
+        for a in [
+            &[ODD][..],
+            &[LBA],
+            &[MEDIUM],
+            &[RESET],
+            &[ODD, RESET, ODD],
+            &[RESET, ODD],
+        ] {
+            let (r, n) = before(a);
+            assert!(matches!(r, Said::Odd(_)), "{a:?}: {r:?}");
+            assert_eq!(n, 5);
+        }
+        assert_eq!(text(before(&[RESET, ODD]).0), text(sense(ODD)));
+        // What passed.
+        assert_eq!(before(&[""]), (Said::Done, 1));
+        assert_eq!(before(&[RESET, ""]), (Said::Done, 2));
+        // No way of this stick's: an error that it said once, or several.
+        for a in [
+            &[MEDIUM, ""][..],
+            &[RESET, MEDIUM, ""],
+            &[ODD, MEDIUM, ODD],
+            &[MEDIUM, ODD],
+        ] {
+            let r = before(a).0;
+            assert!(
+                matches!(&r, Said::Error(e) if e.starts_with("medium")),
+                "{a:?}: {r:?}"
+            );
+        }
+        assert!(matches!(
+            flushed(&[ODD], None, true, true),
+            (Said::Passing(_), 1)
+        ));
+        // Later the same answer is "can't confirm", at once; any other counts.
+        let odd = text(sense(ODD));
+        let later = |a: &[&str]| flushed(a, Some(&odd), false, false);
+        assert_eq!(later(&[ODD]), (Said::NoCommand, 1));
+        assert_eq!(later(&[RESET, ODD]), (Said::NoCommand, 2));
+        assert_eq!(later(&[""]), (Said::Done, 1));
+        assert!(matches!(later(&[MEDIUM]), (Said::Error(_), 1)));
+        assert!(matches!(later(&[RESET]), (Said::Passing(_), 5)));
+        assert_eq!(
+            flushed(&[MEDIUM], Some(&text(sense(MEDIUM))), false, false),
+            (Said::NoCommand, 1)
+        );
     }
 }

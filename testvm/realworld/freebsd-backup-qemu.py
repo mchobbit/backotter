@@ -15,7 +15,7 @@ as much as the store holds, and a pack damaged on the stick is found by it);
 pages (a terminal of 20 rows: folded lines, pages, and keys typed ahead);
 full:GUEST:MODE (two backups, one with a folder left out, then a
 restore onto a blank disk, booted, its files compared; MODE bios or uefi);
-dry, wrong, small, unread, gone, pull, letgo, stops, two, partial, degraded, fullstick.
+dry, wrong, small, unread, gone, pull, letgo, stops, two, partial, folders, degraded, fullstick.
 In each the PC's disks have 0 writes, by QEMU's count.  Exit 1 when a case
 fails.  Run on a KVM host under cmp-run.sh --reserve 4 3 (fullstick: 11 3)."""
 
@@ -936,9 +936,9 @@ def case_folders(b: Bench) -> None:
     sparse_copy(b.base, t)
     with b.vm(t, [pc]) as v:
         # (Mounted again at the end: the PC then has /tank/data in its root too, as after any start.)
-        v.ok(". /tmp/t/help.sh; src rw vtbd0 && zfs create -o mountpoint=/tank zroot/tank && zfs create zroot/tank/data && zfs unmount zroot/tank/data && "
-             "zfs unmount zroot/tank && zfs set canmount=off zroot/tank && mkdir -p /tmp/look && mount -t zfs -o ro zroot/tank /tmp/look && "
-             "[ \"$(ls -A /tmp/look)\" = data ] && umount /tmp/look && zfs mount zroot/tank/data && zfs list -o name,canmount,mounted,mountpoint; r=$?; srcend; (exit $r)", 200)
+        v.ok(". /tmp/t/help.sh; src rw vtbd0 && zfs create -o mountpoint=/tank zroot/tank && zfs create zroot/tank/data && zfs unmount zroot/tank/data && zfs unmount zroot/tank && "
+             "zfs set canmount=off zroot/tank && mkdir -p /tmp/look && mount -t zfs -o ro zroot/tank /tmp/look", 200)
+        v.ok('[ "$(ls -A /tmp/look)" = data ] && umount /tmp/look && zfs mount zroot/tank/data && date >/mnt/s/tank/data/now; r=$?; srcend; (exit $r)', 200)
         v.poweroff()
     t.unlink()
     with b.vm(s, [pc]) as v:

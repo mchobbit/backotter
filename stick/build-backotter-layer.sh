@@ -89,6 +89,8 @@
 #     RAM at most 8 GiB (docs/design/rescue-ram.md, R4); never a disk's
 #   - tty1 and serial consoles run /usr/lib/backotter/console as root;
 #     tty2-tty6 are root shells
+#   - a PC whose graphics driver finds no display gets the picture turned on at
+#     its HDMI, DVI and VGA ports (docs/design/plymouth.md, "No display found")
 #   - DHCP on wired interfaces; nothing waits for the network at boot
 #   - sshd installed but off, with no host keys in the image; remote access
 #     is turned on from the console with a one-time password, or at boot if
@@ -903,6 +905,12 @@ if [[ -e $root/usr/lib/systemd/system/thermald.service ]]; then
     cmp -s "$here/layer/$f" "$root/$f" ||
         die "thermald.service's unsupported-pc drop-in is missing, or isn't stick/layer's"
 fi
+# The picture turned on when no display is found (docs/design/plymouth.md, "No
+# display found"): nothing enables it, its udev rule starts it.
+for f in usr/lib/backotter/force-screen etc/systemd/system/backotter-force-screen.service \
+         etc/udev/rules.d/62-backotter-force-screen.rules; do
+    cmp -s "$here/layer/$f" "$root/$f" || die "/$f is missing, or isn't stick/layer's"
+done
 vermagic=$(in_root modinfo -k "$KVER" -F vermagic bcachefs) || die "no bcachefs module for $KVER"
 [[ $vermagic == "$KVER "* ]] || die "the bcachefs module is for ${vermagic%% *}, not $KVER"
 for u in "${MASK_UNITS[@]}"; do
@@ -924,6 +932,7 @@ in_root bash -n /usr/lib/backotter/console
 in_root bash -n /usr/lib/backotter/remote-access
 in_root bash -n /usr/lib/backotter/key-access
 in_root sh -n /usr/lib/backotter/lowmem-zram
+in_root sh -n /usr/lib/backotter/force-screen
 check_bins_run
 
 in_root dpkg-query -W -f '${binary:Package}\t${Version}\n' >"$OUT/$LAYER.manifest"

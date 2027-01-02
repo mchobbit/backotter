@@ -836,7 +836,122 @@ low-RAM splash boot measures it.
   open: whether `--retain-splash` is better there (not tested); PL10's
   screendumps show it again.
 - The DRM hand-over (simpledrm to a native driver) can blink during the splash.
-  Accepted: drivers keep loading (rescue-ram.md).
+  Accepted: drivers keep loading (rescue-ram.md). A driver that then finds no
+  display leaves the screen dark: the next section.
+
+## No display found: the picture is turned on
+
+Built 2027-01-02 on branch `feat/rescue-force-screen`; in no image yet.
+
+**The fault.** GRUB and the splash show on the firmware's picture
+(simpledrm). Then the PC's own graphics driver loads, takes the screen over
+and looks for displays itself. On the testbed g3 (GMKtec NucBox G3 Pro, i915)
+it found none, about 20 s into the boot: both HDMI ports said `disconnected`,
+with no data from the monitor (a 0-byte EDID), and the kernel logged "Cannot
+find any crtc or sizes". The monitor was plugged in and said "No signal".
+Any user's PC can have this.
+
+**The fix.** The kernel lets root say that a port has a display:
+`echo on > /sys/class/drm/CARD-PORT/status`. With no data from the monitor it
+sends 1024x768. `/usr/lib/backotter/force-screen` does that.
+
+What it will do:
+
+- It looks when a graphics card appears and when a display comes or goes
+  (`62-backotter-force-screen.rules` starts `backotter-force-screen.service`).
+  So a driver that loads late is seen too.
+- When no port of any card has a display, it waits 3 s, lets udev finish
+  loading drivers (30 s at most), makes the kernel look again at every
+  external port (`detect`), and waits 2 s. Each change starts the wait anew.
+- If there is still no display, it turns on **every** HDMI, DVI and VGA port
+  of every card, and writes one line to the journal: "No display was found:
+  the picture was turned on at ...".
+- It keeps a list of its ports (`/run/backotter-screen/forced`). When a port
+  that is not on the list gets a display and keeps it for 3 s, it puts its own
+  ports back to `detect`, the kernel's normal detection, and logs one line.
+- Once a display was found and stayed, it does nothing more until the next
+  boot: detection works on that PC. Unplugging that monitor later turns
+  nothing on.
+
+What it won't do:
+
+- It changes nothing when any display is connected, a built-in panel or a
+  virtual machine's screen included. While the firmware's picture is still up
+  (simpledrm, efidrm or vesadrm: a port of type `Unknown`), it does nothing
+  either. So safe graphics (`nomodeset`) is unchanged.
+- It never turns on DisplayPort (below), built-in panels (eDP, LVDS, DSI), TV
+  outputs, Writeback, Virtual or other ports.
+- It does nothing with a serial console on the kernel's command line (any
+  `console=` that isn't a `ttyN`): whoever chose that entry has a console, and
+  such PCs often have no monitor.
+- It does nothing with `bko.no-force-screen` on the kernel's command line (in
+  GRUB: `e`, then add the word to the `linux` line).
+- It never delays the boot, the consoles or ssh, and never counts as a failed
+  unit. Nothing is ordered after the unit. It is no `oneshot`, since its wait
+  would then be a job, and tty1's getty (`Type=idle`) waits up to 5 s for jobs.
+- It writes nothing to a disk, and nothing in a restore's output changes: only
+  `/sys` and `/run/backotter-screen`, both gone at the next boot.
+
+**DisplayPort.** HDMI, DVI and VGA send a picture whether or not anyone
+answers. A DisplayPort output must first agree with the monitor on speed and
+lanes (link training, over the AUX channel). A monitor the PC can't see
+doesn't answer, so turning the port on would rarely help. It can also harm
+(Linux 7.3's source):
+
+- i915 gives one socket two ports, `DP-n` and `HDMI-A-n`, and refuses a
+  setting in which both are on (`check_digital_port_conflicts`). HDMI could
+  then stay dark as well. A passive DisplayPort-to-HDMI adapter is covered on
+  such a PC through its `HDMI-A-n`.
+- amdgpu gives a DisplayPort turned on without a monitor a virtual signal
+  (`amdgpu_dm_emulated_link_detect`), so nothing leaves the socket.
+
+On a PC with DisplayPort only, it logs that and does nothing.
+
+**`on` or `on-digital`.** On DVI-I and HDMI-B, `on` means the analogue output
+(nouveau, radeon), so these get `on-digital` (the kernel's
+Documentation/fb/modedb.rst). All others get `on`. A VGA monitor on a DVI-I
+adapter is therefore not helped.
+
+**A monitor plugged in or switched on later.** A port that is turned on
+reports `connected` whatever is plugged in, and the kernel's regular check
+skips it (`output_poll_execute`).
+
+- On a port that was turned on, a monitor shows the picture at once, at
+  1024x768. i915 and amdgpu still react to the plug itself and may then change
+  to the monitor's own size (from the source, not tried).
+- On any other port, DisplayPort included, detection works as ever, and the
+  ports that were turned on go back to it.
+- By hand: `/usr/lib/backotter/force-screen --release` puts all its ports back
+  to `detect`, and it then does nothing until the next boot. `echo detect`
+  into one port's `status` does it for that port, and that is left alone.
+
+**A PC with no monitor at all** gets its ports turned on as well: nothing can
+tell it from g3. That costs a picture of 1024x768 in memory and a little
+power.
+
+**Known limits.**
+
+- amdgpu, from its source, sends a virtual signal when it can read no data
+  from the monitor at all (`create_fake_sink`). Such a PC probably stays dark.
+  Safe graphics is the way out there.
+- A port wrongly reported as connected (some PCs have a built-in panel's port
+  with no panel) counts as a display, so nothing is turned on.
+- A graphics card that appears after the picture was turned on, such as a USB
+  one: its monitor is found, but the text console probably stays on the first
+  card (not tried).
+
+**Tried on g3, 2027-01-02**, in the running rescue system, with the files in
+`/run`. After `detect` both ports said `disconnected`, no modes. By the rule
+and the unit both were `connected`, `enabled`, 1024x768 after 5.3 s. The other
+port taken for a real display, and `--release`, gave `detect` back. Not tried:
+a whole boot with it, so not the splash either; other drivers than i915;
+other PCs.
+
+**Tests.** `testvm/test2/tests/test_force_screen.py` runs the script on a fake
+`/sys/class/drm` for each promise above, and checks the unit and the rule.
+checks.sh's `force-screen` checks in QEMU that an image has it and that it
+turned nothing on. QEMU's cards always have a display, so QEMU can't show it
+acting.
 
 ## Hand-off to the GUI (later, not built here)
 

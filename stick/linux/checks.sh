@@ -92,6 +92,9 @@ check sshd-off-at-boot '! systemctl is-active -q ssh.service && ! systemctl is-a
 check remote-access '/usr/lib/backotter/remote-access >/run/ra.out 2>&1 || { tail -n 3 /run/ra.out; exit 1; }; pw=$(sed -n "s/^Password: //p" /run/backotter/remote-access); printf "#!/bin/sh\necho %s\n" "$pw" >/root/.askpass; chmod 700 /root/.askpass; who=$(SSH_ASKPASS=/root/.askpass SSH_ASKPASS_REQUIRE=force setsid -w ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null backotter@127.0.0.1 whoami </dev/null 2>/run/ssh.err); rm -f /root/.askpass; if test "$who" = backotter; then echo "password login over SSH works"; else tail -n 3 /run/ssh.err; journalctl -u ssh -n 4 --no-pager -o cat; exit 1; fi'
 check root-ssh-refused '! SSH_ASKPASS=/bin/false SSH_ASKPASS_REQUIRE=force setsid -w ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o NumberOfPasswordPrompts=1 root@127.0.0.1 true </dev/null 2>/dev/null'
 check failed-units 'n=$(systemctl --failed --no-legend | wc -l); systemctl --failed --no-legend | cut -c1-60; test $n -eq 0'
+# The picture turned on when no display is found (docs/design/plymouth.md, "No display found"): the
+# image has it, and it turned nothing on here (QEMU's card always has a display; a serial entry).
+check force-screen 'test -x /usr/lib/backotter/force-screen || { echo "no /usr/lib/backotter/force-screen"; exit 1; }; p=$(grep -H . /sys/class/drm/card*-*/status 2>/dev/null | sed "s|/sys/class/drm/||; s|/status:| |" | tr "\n" " "); echo "ports: ${p:-none}; turned on: $(cat /run/backotter-screen/forced 2>/dev/null | tr "\n" " ")"; test ! -e /run/backotter-screen/forced'
 # A boot with no splash stays plain (docs/design/plymouth.md, "Kernel line per entry"): no
 # splash on the command line, and plymouth-start.service skipped by its condition (or not
 # there: an image from before the plymouth slim).  boot-test.py --screen splash leaves it out.

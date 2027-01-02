@@ -7,6 +7,7 @@
 use super::anew;
 use super::codes::{Note, NoteCode, Problem, ProblemCode, Problems};
 use super::commands;
+use super::found::{Facts, Found};
 use super::late::Missing;
 use super::layout::Layout;
 use super::snapid;
@@ -1047,16 +1048,10 @@ pub(crate) struct Reading<'a> {
     /// it: `next_stage` names the first of mount, restore, boot and snapshots
     /// not done even once close's row reads done.
     pub left_unfinished: bool,
-    /// The boot stage ran in this session on files that no mark tells of (`--only boot`
-    /// after a restart), so none says that the system is complete; but its snapshots
-    /// are still to come, by a list there, or by one that can't be seen.
-    pub booted_alone: bool,
+    /// Whether the system there is complete while snapshots are still to come, or may be.
+    pub found: Found,
     /// --erase is given for a target.
     pub erases: bool,
-    /// --erase is given for a target that may be the source machine's own disk as it
-    /// was: what it holds is closed, nothing there tells of a restore, and the open
-    /// stage doesn't take it (`target::resumable`).
-    pub may_be_old: bool,
     /// The restored system's files are in the tree, and no mark says that a
     /// load of this session copied them, or began to: an earlier session's
     /// copy, whole or not, one made by hand, or the old system's own disk.
@@ -1470,7 +1465,8 @@ pub(crate) fn read_as<'a>(
     .then(|| {
         let why = "opened here, with no record that its copy ended";
         // (A copy over a system in use isn't advised.)
-        if let Some(doubt) = snapshots.as_ref().and_then(Seen::doubt) {
+        let of = |s: &Seen| s.doubt().or_else(|| s.has_none().then(|| s.no_list()));
+        if let Some(doubt) = snapshots.as_ref().and_then(of) {
             let st = if opts.repo.is_some() {
                 State::Partly
             } else {
@@ -1612,16 +1608,17 @@ pub(crate) fn read_as<'a>(
     // The md members that are there, and their places in their arrays.
     let mut in_place = vec![];
     let illumos = fam == Some(Family::Illumos);
-    let mut check_raw = |name: &str, node: String| {
+    // (Whether what a restore makes on NAME is there on NODE.)
+    let mut check_raw = |name: &str, node: String| -> bool {
         // A replace's old device, or a spare that was in use: made as
         // nothing, or as a spare (`Built::zfs_set_aside`).
         if built.zfs_set_aside.iter().any(|d| d == name) {
-            return;
+            return false;
         }
         // An md member the kernel had marked faulty, left out of the
         // create: nothing is made on it (audit cmds-1).
         if built.md_left_out.iter().any(|d| d == name) {
-            return;
+            return false;
         }
         let ty = layout
             .content(name)
@@ -1629,10 +1626,11 @@ pub(crate) fn read_as<'a>(
             .and_then(|t| t.as_str());
         if matches!(ty, Some("ufs" | "hammer2" | "befs" | "redoxfs")) {
             checked += 1;
-            if kind_at(sys, fam, &node).as_deref() != ty {
+            let is_made = kind_at(sys, fam, &node).as_deref() == ty;
+            if !is_made {
                 unsigned.push(node);
             }
-            return;
+            return is_made;
         }
         // NTFS and exFAT: the format stage leaves them empty (BackOtter
         // makes neither), so they carry no UUID after it (audit r2stacks-2).
@@ -1641,16 +1639,17 @@ pub(crate) fn read_as<'a>(
         let from = Family::of_layout(&layout.v);
         let content = layout.content(name);
         if content.is_some_and(|c| commands::passed_over(c, from, false)) {
-            return;
+            return false;
         }
         if illumos && ty == Some("zfs_member") {
             checked += 1;
-            if kind_at(sys, fam, &node).as_deref() != Some("zfs_member") {
-                unsigned.push(node);
-            } else {
+            let is_made = kind_at(sys, fam, &node).as_deref() == Some("zfs_member");
+            if is_made {
                 assembled_seen = true;
+            } else {
+                unsigned.push(node);
             }
-            return;
+            return is_made;
         }
         let Some(want) = layout
             .content(name)
@@ -1661,10 +1660,11 @@ pub(crate) fn read_as<'a>(
                     .or_else(|| u.as_u64().map(|n| n.to_string()))
             })
         else {
-            return;
+            return false;
         };
         checked += 1;
-        if uuid_at(sys, fam, &node) != Some(want.to_ascii_lowercase()) {
+        let is_made = uuid_at(sys, fam, &node) == Some(want.to_ascii_lowercase());
+        if !is_made {
             // A container load makes nothing on, as the plan's note says
             // (`Built::left_blank`): not missing, but said.
             if super::leftvg::on_device(layout, name).is_some() {
@@ -1688,20 +1688,25 @@ pub(crate) fn read_as<'a>(
                 in_place.extend(place().map(|n| (name.to_string(), n)));
             }
         }
+        is_made
     };
+    // The targets that have something of what a restore makes.
+    let mut made_on = vec![];
     for (src, tgt) in &mapping.pairs {
         let Some(d) = layout.disk(src) else { continue };
+        let mut is_any = false;
         if d.table.is_none() && !d.content.is_null() {
             let node = if illumos {
                 format!("/dev/dsk/{tgt}")
             } else {
                 format!("/dev/{tgt}")
             };
-            check_raw(&d.name, node);
+            is_any |= check_raw(&d.name, node);
         }
         for p in &d.parts {
-            check_raw(&p.name, commands::part_node(layout, d, tgt, p.number));
+            is_any |= check_raw(&p.name, commands::part_node(layout, d, tgt, p.number));
         }
+        made_on.extend(is_any.then_some((d, tgt)));
     }
     // An array that can do without a member: so does the open stage.  Said all
     // the same, as nothing else tells that the array lacks it.
@@ -1782,29 +1787,28 @@ pub(crate) fn read_as<'a>(
         .into_iter()
         .filter(|s| unfinished_here(*s, layout, &mapping, sys))
         .collect();
-    let not_done = |x: &(Stage, State, String)| x.0 == Stage::Snapshots && x.1 != State::Done;
-    let booted_alone = snapshots.as_ref().is_some_and(Seen::may_be_to_come)
-        && out.iter().any(not_done)
-        && boot_done_here(layout, &mapping, sys)
-        && !anew::left(&mapping, &system, sys).booted
-        && !copy_marked(&restore_started_marker(), layout, &mapping, sys);
-    let left_unfinished = booted_alone
-        || snapshots.as_ref().is_some_and(|s| s.is_due)
-        || restore_left_unfinished(layout, &mapping, &system, &out, opts, sys);
-    let erased = |(src, tgt): &(String, String)| {
-        let disks = layout.disk(src).zip(system.disk(tgt));
-        disks.filter(|(_, t)| target::is_erased(opts, t, sys))
-    };
-    let erases = mapping.pairs.iter().any(|pair| erased(pair).is_some());
-    let is_old = |(d, t): (&super::layout::Disk, &target::TargetDisk)| {
-        !target::load_wrote(layout, d, t, sys) && target::resumable(layout, d, t).is_err()
-    };
-    let may_be_old = sys.privileged
-        && !booted_alone
-        && snapshots
-            .as_ref()
-            .is_some_and(|s| !s.is_due && s.is_only_closed())
-        && mapping.pairs.iter().filter_map(erased).any(is_old);
+    let is_this_ones = copy_marked(&restore_started_marker(), layout, &mapping, sys);
+    let by_hand = anew::left(&mapping, &system, sys).booted;
+    let target = |tgt: &str| system.disk(tgt).filter(|t| target::is_erased(opts, t, sys));
+    let may_be_source = !made_on.is_empty()
+        && made_on.iter().all(|(d, tgt)| {
+            target(tgt.as_str()).is_some_and(|t| {
+                !target::other_disk(d, &t.b) && !target::load_wrote(layout, d, t, sys)
+            })
+        });
+    let found = Found::of(&Facts {
+        seen: snapshots.as_ref(),
+        is_root: sys.privileged,
+        is_any_made: !made_on.is_empty(),
+        is_earlier: is_earlier(layout, &mapping, &system, sys),
+        has_booted,
+        has_booted_alone: has_booted && !by_hand && !is_this_ones,
+        has_files: tree_up.then_some(restored),
+        may_be_source,
+    });
+    let left_unfinished =
+        found.is_complete() || restore_left_unfinished(layout, &mapping, &system, &out, opts, sys);
+    let erases = mapping.pairs.iter().any(|(_, tgt)| target(tgt).is_some());
     Reading {
         rows: out,
         problems,
@@ -1818,9 +1822,8 @@ pub(crate) fn read_as<'a>(
         openable,
         unfinished,
         left_unfinished,
-        booted_alone,
+        found,
         erases,
-        may_be_old,
         unrecorded,
         missing,
         snapshots,
@@ -1895,21 +1898,27 @@ fn snapshots_done(
         && other_snapshot(mapping, system, opts, sys).is_none()
 }
 
-/// Whether what is on R's targets may be an earlier session's restore: this one's
+/// Whether what is on MAPPING's targets may be an earlier session's restore: this one's
 /// hasn't begun on them, nor made them all.
-fn is_earlier(r: &Reading<'_>, sys: &Sys) -> bool {
+fn is_earlier(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    system: &target::System,
+    sys: &Sys,
+) -> bool {
     let is_made = |(src, tgt): &(String, String)| {
-        let disks = r.layout.disk(src).zip(r.system.disk(tgt));
-        disks.is_none_or(|(d, t)| target::load_wrote(&r.layout, d, t, sys))
+        let disks = layout.disk(src).zip(system.disk(tgt));
+        disks.is_none_or(|(d, t)| target::load_wrote(layout, d, t, sys))
     };
-    !copy_marked(&restore_started_marker(), &r.layout, &r.mapping, sys)
-        && (!r.mapping.pairs.iter().all(is_made) || sys.exists(&opened_marker()))
+    !copy_marked(&restore_started_marker(), layout, mapping, sys)
+        && (!mapping.pairs.iter().all(is_made) || sys.exists(&opened_marker()))
 }
 
 /// Why `--through` may not go on over what is on R's targets: that system may be
 /// complete, and in use since (`Seen::doubt`).
 pub(crate) fn in_doubt(r: &Reading<'_>, sys: &Sys) -> Option<String> {
-    let seen = r.snapshots.as_ref().filter(|_| is_earlier(r, sys))?;
+    let seen =
+        { r.snapshots.as_ref() }.filter(|_| is_earlier(&r.layout, &r.mapping, &r.system, sys))?;
     seen.doubt()
 }
 
@@ -1975,8 +1984,6 @@ struct Marks {
     booted: bool,
     /// Its copy of the snapshot asked for is complete.
     complete: bool,
-    /// The live system is complete, and snapshots are still to be made (`Seen::is_due`).
-    is_due: bool,
     /// Its boot stage ran to the end on a copy made by hand.
     by_hand: bool,
     /// Nothing but close is left to run.
@@ -1984,8 +1991,7 @@ struct Marks {
 }
 
 fn marks_of(r: &Reading<'_>, opts: &Options, sys: &Sys) -> Marks {
-    let seen = r.snapshots.as_ref();
-    let (is_done, is_due) = seen.map_or((false, false), |s| (s.is_done, s.is_due));
+    let is_done = r.snapshots.as_ref().is_some_and(|s| s.is_done);
     let boot_mark = boot_done_here(&r.layout, &r.mapping, sys);
     let booted = boot_mark || is_done;
     let complete = restore_complete(&r.layout, &r.mapping, &r.system, opts, sys);
@@ -1997,9 +2003,9 @@ fn marks_of(r: &Reading<'_>, opts: &Options, sys: &Sys) -> Marks {
         boot_mark,
         booted,
         complete,
-        is_due,
         by_hand,
-        finished: ((complete && booted || by_hand) && !is_due || is_done) && !wiped,
+        finished: ((complete && booted || by_hand) && r.found != Found::Complete || is_done)
+            && !wiped,
     }
 }
 
@@ -2014,7 +2020,7 @@ fn marks_of(r: &Reading<'_>, opts: &Options, sys: &Sys) -> Marks {
 ///   done; but to mount or to make that again leads nowhere.  Text mode said so
 ///   until 2027-01-01.
 /// - A system that is complete, or may be, while its snapshots are still to
-///   come (`is_kept`): never partition, assemble or format, which would erase
+///   come (`Found::is_kept`): never partition, assemble or format, which would erase
 ///   it.  What is there is opened, or mounted; where something isn't there,
 ///   close is named, and `kept_text` says how to go on (user, 2027-01-02).
 /// - What assemble made is there, closed: open comes before mount, which
@@ -2036,7 +2042,7 @@ fn next_of(r: &Reading<'_>, marks: &Marks, opts: &Options, sys: &Sys) -> Option<
         let is_left = |x: &(Stage, State, String)| !matches!(x.1, State::Done | State::Nothing);
         r.rows.iter().any(|x| x.0 == s && is_left(x))
     };
-    if erases(stage) && is_kept(r, sys) {
+    if erases(stage) && r.found.is_kept() {
         // (Not root, nothing of it can be seen.)
         if !sys.privileged {
             return None;
@@ -2079,23 +2085,6 @@ fn erases(s: Stage) -> bool {
     matches!(s, Stage::Partition | Stage::Assemble | Stage::Format)
 }
 
-/// Whether the system on R's targets is complete, or was made bootable in this session,
-/// while its snapshots are still to come; or may be: load can't tell (`in_doubt`), and
-/// something there speaks for it.  Not the source machine's own disk as it was, which
-/// --erase is given for and no stage but partition takes (`Reading::may_be_old`).
-fn is_kept(r: &Reading<'_>, sys: &Sys) -> bool {
-    { r.snapshots.as_ref() }.is_some_and(|s| {
-        let may_be = || in_doubt(r, sys).is_some() && s.may_be_there(r.assembled_seen);
-        s.is_due || is_booted_alone(r) || !s.is_done && !r.may_be_old && may_be()
-    })
-}
-
-/// `Reading::booted_alone`, and the lists can be seen.
-fn is_booted_alone(r: &Reading<'_>) -> bool {
-    let seen = r.snapshots.as_ref();
-    r.booted_alone && seen.is_some_and(|s| s.is_listed() && s.unseen.is_none())
-}
-
 /// What a restore makes that isn't on R's targets, by the rows; None: it is all there,
 /// though it may be closed.
 fn lacks(r: &Reading<'_>) -> Option<String> {
@@ -2116,28 +2105,26 @@ fn lacks(r: &Reading<'_>) -> Option<String> {
     Some(format!("{}: {}", of.name(), why(of)))
 }
 
-/// What to do about a system that is complete, or may be (`is_kept`), where something
+/// What to do about a system that is complete, or may be (`Found::is_kept`), where something
 /// that a restore makes isn't there: no stage that erases it, and why.
 pub(crate) fn kept_text(r: &Reading<'_>, sys: &Sys) -> Option<String> {
-    if !sys.privileged || !is_kept(r, sys) {
+    if !sys.privileged || !r.found.is_kept() {
         return None;
     }
     let lacks = lacks(r)?;
-    let (what, then) = if r.snapshots.as_ref()?.is_due {
-        (
-            "The system was complete, and not all its btrfs snapshots are made yet, but",
-            "--only snapshots with --repo, then --only close",
-        )
-    } else if is_booted_alone(r) {
-        (
-            "The boot stage ran on the system there, and not all its btrfs snapshots are made yet, but",
-            "--only snapshots with --repo, then --only close",
-        )
+    let what = match r.found {
+        Found::Complete => {
+            "The system was complete, and not all its btrfs snapshots are made yet, but"
+        }
+        Found::Booted => {
+            "The boot stage ran on the system there, and not all its btrfs snapshots are made yet, but"
+        }
+        _ => "A system that may be complete is there, but",
+    };
+    let then = if r.found.is_complete() {
+        "--only snapshots with --repo, then --only close"
     } else {
-        (
-            "A system that may be complete is there, but",
-            "then ask status again",
-        )
+        "then ask status again"
     };
     Some(format!(
         "{what} not all that a restore makes is there now ({lacks}).  Don't run partition, assemble or format, nor --through, which may run them: they would erase that system.  Make or repair what is missing by hand.  Then: --only open (where the disks are encrypted, or hold LVM, RAID or a pool), --only mount, {then}.  Only if nothing there is needed, start again: --only partition with --erase, then --through close"
@@ -2162,25 +2149,29 @@ pub(crate) fn to_come(r: &Reading<'_>, is_told: bool, sys: &Sys) -> Option<Strin
 }
 
 /// What status says, in both modes, before it names NEXT: that the system there may be
-/// complete, and in use since.  Always before restore and boot; before another stage
-/// only where something there speaks for such a system (user, 2027-01-02).
-fn doubt_shown(r: &Reading<'_>, marks: &Marks, next: Option<Stage>, sys: &Sys) -> Option<String> {
-    let goes_over = matches!(next, Some(Stage::Restore | Stage::Boot));
-    let erases = next == Some(Stage::Partition) && r.may_be_old;
-    let does = if erases {
-        "the partition stage erases it"
-    } else {
-        "a restore or a boot stage over it undoes what was changed there since"
+/// complete, and in use since (user, 2027-01-02).
+fn doubt_shown(r: &Reading<'_>, marks: &Marks, next: Option<Stage>) -> Option<String> {
+    const GOES_OVER: &str = "a restore or a boot stage over it undoes what was changed there since";
+    let (why, does) = match &r.found {
+        _ if marks.finished => return None,
+        Found::MayBe(why) => (why, GOES_OVER),
+        Found::MayBeSource(why) if next == Some(Stage::Partition) => {
+            (why, "the partition stage erases it")
+        }
+        Found::MayBeSource(why) => (why, GOES_OVER),
+        // (No snapshot is to come: the other stages are named as ever.)
+        Found::MayBeEnded(why) if matches!(next, None | Some(Stage::Restore | Stage::Boot)) => {
+            (why, GOES_OVER)
+        }
+        _ => return None,
     };
-    in_doubt(r, sys)
-        .filter(|_| !marks.finished && (goes_over || erases || is_kept(r, sys)))
-        .map(|d| format!("{d}.  If it is complete, {does}"))
+    Some(format!("{why}.  If it is complete, {does}"))
 }
 
 /// Whether no NEXT is named as status, not run as root, can't see the system that R's
-/// targets may hold (`is_kept`).
+/// targets may hold.
 fn is_blind(r: &Reading<'_>, next: Option<Stage>, sys: &Sys) -> bool {
-    next.is_none() && !sys.privileged && is_kept(r, sys)
+    next.is_none() && !sys.privileged && r.found.is_kept()
 }
 
 /// DOUBT (`doubt_shown`), and what to do about it, for text mode.
@@ -2194,6 +2185,17 @@ fn doubt_text(r: &Reading<'_>, doubt: &str, next: Option<Stage>, sys: &Sys) -> S
     } else {
         "then --through close"
     };
+    let (ended, over) = match (&r.found, next) {
+        (Found::MayBeEnded(_), None) => (
+            "  If the restore had ended, nothing is left to do.",
+            "go on with a copy that was cut short, or to restore over it all the same",
+        ),
+        (Found::MayBeEnded(_), _) => (
+            "  If the restore had ended, only --only close is left; if all files are back and only the boot stage is missing, run --only boot before it.",
+            "go on with a copy that was cut short, or to restore over it all the same",
+        ),
+        _ => ("", "restore over it all the same"),
+    };
     let to_do = match next {
         _ if !sys.privileged => ".  Run status as root".to_string(),
         // (`kept_text` comes next.)
@@ -2206,10 +2208,10 @@ fn doubt_text(r: &Reading<'_>, doubt: &str, next: Option<Stage>, sys: &Sys) -> S
             ".  Run --only open first, then ask status again".to_string()
         }
         Some(Stage::Restore | Stage::Boot) => {
-            format!(".  Look at it in the tree first.  To restore over it all the same: --only restore with --repo, {then}")
+            format!(".  Look at it in the tree first.{ended}  To {over}: --only restore with --repo, {then}")
         }
         _ => {
-            format!(".  To look at it: --only mount.  To restore over it all the same: --only mount, --only restore with --repo, {then}")
+            format!(".{ended}  To look at it: --only mount.  To {over}: --only mount, --only restore with --repo, {then}")
         }
     };
     format!("Careful: {doubt}{to_do}")
@@ -2351,7 +2353,7 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
         && !copy_marked(&restore_done_marker(), layout, &r.mapping, sys)
         && !boot_done_here(layout, &r.mapping, sys)
         && !snapshots_done(layout, &r.mapping, &r.system, opts, sys);
-    let doubt = doubt_shown(&r, &marks, next, sys);
+    let doubt = doubt_shown(&r, &marks, next);
     // (With DOUBT, no line sends anyone to a copy but its own.)
     if unsure && doubt.is_none() {
         out += "# This system has no record of the copy: it restarted since, or the files were restored by hand.  Whether they all came back can't be seen from here.  If a power cut or a crash stopped the restore, go on with --only open, --only mount, then --through close with --repo, which copies what is missing; or start again: --only partition with --erase, then --through close\n";
@@ -2607,7 +2609,6 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         boot_mark,
         booted,
         complete,
-        is_due,
         by_hand,
         finished,
     } = marks_now;
@@ -2637,10 +2638,12 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     let earlier_restore = pairs.iter().any(|(d, t)| {
         !recorded.contains(&t.b.name.as_str()) && target::resumable(layout, d, t).is_ok()
     });
-    let doubt = doubt_shown(&r, &marks_now, next, sys).filter(|_| ok);
+    let doubt = doubt_shown(&r, &marks_now, next).filter(|_| ok);
     let all_done = ok
         && next.is_none()
         && !(earlier_restore && !booted)
+        // (A list there says that snapshots are to come, whoever's disk it is on.)
+        && !seen.is_some_and(Seen::may_be_to_come)
         && doubt.is_none()
         && !is_blind(&r, next, sys);
     let there = copied_snapshot(&r.mapping, &r.system, sys);
@@ -2700,7 +2703,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         opts,
         &r,
         sys,
-        !opening && !booted && !is_due && !keys_done && (started || assembled),
+        !opening && !booted && !r.found.is_complete() && !keys_done && (started || assembled),
     );
     if opening {
         why.extend(lost_key_problems(layout, opts, &r.built, sys).into_iter().map(|p| p.text));
@@ -2729,13 +2732,18 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     }
     if !ok {
         why.insert(0, "the disks can't all be matched to the layout".into());
+    } else if is_blind(&r, next, sys) {
+        why.insert(
+            0,
+            "status isn't run as root, so what the disks hold can't be seen".into(),
+        );
     }
     // Whether the system is complete, and maybe in use since, only the lists on the
     // disks tell after a restart: Go on opens those first, and is asked for again.
-    let is_unseen = seen.is_some_and(|s| s.unseen.is_some())
+    let is_unseen = matches!(r.found, Found::MayBe(_) | Found::MayBeSource(_))
+        && seen.is_some_and(|s| s.unseen.is_some())
         && ok
         && refused.is_empty()
-        && is_earlier(&r, sys)
         && !finished;
     let is_other = seen.is_some_and(|s| s.other.is_some());
     why.extend(seen.filter(|_| is_other || is_unseen && !opening).and_then(Seen::doubt));
@@ -2782,8 +2790,8 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     }
     // (The boot stage ran on files with no record: `next_of` has restore behind it, also
     // where they can't be seen, as the tree is closed.)
-    let copied = complete || r.unrecorded && booted || r.booted_alone;
-    let is_live = is_due || r.booted_alone;
+    let is_live = r.found.is_complete();
+    let copied = complete || r.unrecorded && booted || r.found == Found::Booted;
     // (As `resume_stages_opening` has it.)
     let mut copies =
         opening && !copied && !matches!(row(Stage::Restore), Some(State::Done | State::Nothing));
@@ -2818,7 +2826,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
             );
         }
         why.extend(remake.into_iter().chain(kept).map(|p| p.text));
-        copies |= would.copies && !r.booted_alone;
+        copies |= would.copies && r.found != Found::Booted;
     }
     if copies {
         let not = anew::copy_problems(opts, &r.system, sys, &r.mapping, &r.built);

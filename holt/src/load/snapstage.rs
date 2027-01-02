@@ -54,11 +54,9 @@ pub(crate) struct Seen {
     pub unseen: Option<String>,
     /// The backup that a list there is of, where that is another one.
     pub other: Option<String>,
-    /// Something is there whose list can't be read, or status isn't run as root.
-    is_unread: bool,
     /// What a btrfs of them is in isn't open.
     is_closed: bool,
-    /// Something is there whose list couldn't be read, and it isn't that.
+    /// A list couldn't be read for another reason than that.
     is_odd: bool,
     /// Why it isn't known whether it is another one.
     unsure: Option<String>,
@@ -96,24 +94,21 @@ impl Seen {
                 false => "not root, so this can't be seen".into(),
             };
             let node = nodes.next().ok_or_else(closed);
-            let is_node = node.is_ok();
-            if !is_node && had_none && sys.privileged {
+            if node.is_err() && had_none && sys.privileged {
                 continue;
             }
-            if !is_node {
-                let mut nodes = built
-                    .filesystems
-                    .iter()
-                    .filter(|x| x.2.as_deref() == Some(fs));
-                out.is_unread |= !sys.privileged;
-                out.is_closed |= nodes.any(|x| !sys.exists(&crate::other::node_path(sys, &x.0)));
-            }
+            let mut its = built
+                .filesystems
+                .iter()
+                .filter(|x| x.2.as_deref() == Some(fs));
+            let is_closed =
+                node.is_err() && its.any(|x| !sys.exists(&crate::other::node_path(sys, &x.0)));
             let list = match node.and_then(|(node, ..)| list_on(node, sys)) {
                 Ok(Some(list)) => list,
                 Ok(None) => continue,
                 Err(why) => {
-                    out.is_unread |= is_node;
-                    out.is_odd |= is_node;
+                    out.is_closed |= is_closed;
+                    out.is_odd |= !is_closed;
                     out.unseen = Some(why);
                     continue;
                 }
@@ -172,13 +167,6 @@ impl Seen {
         self.is_closed && !self.is_listed && !self.is_odd
     }
 
-    /// Whether something there speaks for a system, where `doubt` says that one may be
-    /// there: on a disk that is blank, or only partitioned, nothing does.  `IS_MADE`: what
-    /// assemble makes is there.
-    pub fn may_be_there(&self, is_made: bool) -> bool {
-        self.other.is_some() || self.may_be_used || self.is_unread || self.is_closed && is_made
-    }
-
     /// Why a restore or a boot stage could go over a system that is complete, and in use
     /// since.
     pub fn doubt(&self) -> Option<String> {
@@ -192,6 +180,12 @@ impl Seen {
         Some(format!(
             "whether the system there is complete, and in use since, can't be seen: {why}"
         ))
+    }
+
+    /// The same where all was looked into and there is no list: load deletes them once all
+    /// snapshots are made.
+    pub fn no_list(&self) -> String {
+        "whether the system there is complete, and in use since, can't be seen: no list of snapshots still to be made is there, as after a restore that ended, or before a copy began".into()
     }
 
     /// What to say while the system is complete and not all its snapshots are made.

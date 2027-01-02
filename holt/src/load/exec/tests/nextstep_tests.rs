@@ -298,8 +298,11 @@ fn a_first_restore_hears_nothing_of_it() {
         gone(&made, node);
     }
     made.has("/dev/vdb3", None);
+    // (Format comes after the container: without it there is no file system yet.)
     let mut luks = in_luks("next-first-luks");
-    gone(&luks, "/dev/vdb3");
+    for node in ["/dev/vdb1", "/dev/vdb2", "/dev/vdb3"] {
+        gone(&luks, node);
+    }
     close(&mut luks);
     for (r, want) in [
         (&blank, "partition"),
@@ -724,6 +727,87 @@ fn nothing_that_erases_what_boot_ran_on() {
     assert_eq!(stage(&r, &REPO), "format");
 }
 
+/// RULE 1 there with two btrfs's, where the one that is gone is one of them: the list on
+/// the other, or none at all, is no reason to make anything anew.
+#[test]
+fn a_btrfs_gone_after_boot_ran_alone() {
+    let mut r = Restore::new("next-alone-two", loop_tests::both());
+    mkfs_leaves(&r.t, &r.lay, &Cmd::new(&["mkfs.btrfs", "/dev/vdb2"]));
+    r.lay = known(loop_tests::both());
+    r.restart();
+    files(&r);
+    r.t.file(&status::boot_started_marker(), mark_of(&r))
+        .file(&status::boot_marker(), "");
+    let mut runner = FakeRunner::default();
+    for dev in ["/dev/vdb3", "/dev/vdb2"] {
+        let text = list("1a2b3c4d", false, &[]);
+        runner = runner.with(&format!("unshare -m sh -c {PRINT_LIST} sh {dev}"), &text);
+    }
+    r.s = Sys::new(r.t.root(), Box::new(runner), true);
+    for node in ["/dev/vdb2", "/dev/vdb3"] {
+        gone(&r, node);
+        for more in [&REPO[..], &[]] {
+            let (said, text, v) = next(&r, more);
+            assert_eq!(said, "close", "{node}: {text}");
+            assert!(text.contains(KEPT) && text.contains(node), "{text}");
+            assert!(goes_on(&v).is_empty(), "{}", v.compact());
+        }
+    }
+}
+
+/// Two disks that are known not to be the source's, and --erase for one of them or both:
+/// the system in the closed container is no old one, so it isn't sent to partition, also
+/// where the other disk has lost its table.
+#[test]
+fn erase_on_disks_that_are_not_the_sources() {
+    let machine = sweep_tests::two_disks_closed([false, false]);
+    for erase in [
+        &["--erase", "/dev/vdc"][..],
+        &["--erase", "/dev/vdb", "--erase", "/dev/vdc"],
+    ] {
+        let (said, text, v) = next(
+            &machine,
+            &[&["--map", "vdb=vdc"], &REPO[..], &KEY, erase].concat(),
+        );
+        assert_eq!(said, "close", "{text}");
+        assert!(text.contains(KEPT), "{text}");
+        assert!(goes_on(&v).is_empty(), "{}", v.compact());
+    }
+}
+
+/// A first restore onto a blank disk, which has no partitions' nodes either, or onto one
+/// that has only its partitions: no warning, whatever --erase names.
+#[test]
+fn a_first_restore_with_erase_hears_nothing_of_it() {
+    for (is_luks, name) in [(false, "next-blank"), (true, "next-blank-luks")] {
+        let mut r = if is_luks {
+            in_luks(name)
+        } else {
+            Restore::new(name, chain())
+        };
+        r.restart();
+        for node in ["/dev/vdb1", "/dev/vdb2", "/dev/vdb3"] {
+            gone(&r, node);
+        }
+        r.has("/dev/vdb3", None);
+        for is_blank in [false, true] {
+            if is_blank {
+                r.t.file("/dev/vdb", vec![0u8; 512]);
+                for node in ["/dev/vdb1", "/dev/vdb2", "/dev/vdb3"] {
+                    std::fs::remove_file(r.t.p(node)).unwrap();
+                }
+            }
+            for more in [&REPO[..], &[]] {
+                let (said, text, _) = next(&r, &[more, &["--erase", "/dev/vdb"]].concat());
+                assert!(
+                    said == "partition" && !text.contains(CAREFUL) && !text.contains(KEPT),
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
 /// A finished restore in a LUKS container, whose lists are deleted, and a boot loader
 /// that is repaired after a restart: open, mount, boot and close, and every stage is done.
 #[test]
@@ -1114,3 +1198,6 @@ fn one_fails_beside_a_group_left_out() {
     assert_eq!(code, EXIT_OK, "{err}");
     is_whole(&r, &[&REPO[..], &LEAVE].concat());
 }
+
+#[path = "sweep_tests.rs"]
+mod sweep_tests;

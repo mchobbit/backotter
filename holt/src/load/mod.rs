@@ -35,6 +35,7 @@ pub mod espdir;
 pub mod exec;
 pub mod fatset;
 pub mod fit;
+mod found;
 pub mod gentoo_bls;
 pub mod gnomeos;
 pub mod grubmeta;

@@ -1138,14 +1138,27 @@ names resolve): `status::rows`, structured.
     close fails until it is there, and erases nothing.  Text mode says before
     `next:` what is missing and how to go on, and `resume.why` has the same
     text.  The same holds after a reboot where load can't tell whether the
-    system is complete, but something there speaks for one: a list that can't
-    be read, or that is another backup's, or a closed container with its
-    header.  One exception: `--erase` is given for a target that may be the
-    source machine's own disk, all that could tell of a restore is closed, and
-    the open stage wouldn't take that disk.  A first restore onto that disk
+    system is complete, and anything that a restore makes is on a target (a file
+    system or a container with the layout's identifier): a list can't be
+    read, or is another backup's, or its btrfs is closed or gone.
+    One exception: `--erase` names every target that has something of a
+    restore on it, each of them may be the source machine's own disk, and
+    what could tell is only closed.  A first restore onto that disk
     looks the same, so `next` is `partition` there, and `doubt` says first that
-    it erases the system if that is complete.  Not run as root, status can't see any of it: `next` is then null,
+    it erases the system if that is complete.  On a disk that is blank, or has
+    only its partitions, nothing of this is said, whatever `--erase` names.
+    Not run as root, status can't see any of it: `next` is then null,
     and `all_done` false, where the rows would give one of those three.
+    One place decides all this, from facts named there: load/found.rs
+    (`Found`).  A test goes through the states that a restore can be left in,
+    builds each from its facts, and checks what both modes say
+    (load/exec/tests/sweep_tests.rs).
+    **What load can't know:** after a reboot with the disk's table and its
+    partitions gone, nothing of a restore can be seen, so the disk passes for
+    a blank one, and `next` is `partition`.  And a list that doesn't say that
+    the system is complete counts as a copy cut short, also where the boot
+    stage had ended but the stage `snapshots` hadn't begun (live-first.md,
+    3.3).
   - **The boot stage ran on files that no mark tells of, and a list is there**
     that doesn't say that the system is complete: `snapshots`, and, once the
     tree is closed, `mount` or `open` (2027-01-02).  If something that the
@@ -1226,14 +1239,19 @@ names resolve): `status::rows`, structured.
   tree is mounted, else `mount`, or `open` where what assemble made is closed.
 - `doubt` (2027-01-02; left out where there is none): the system on the disks
   may be complete, and in use since, and load can't tell: why, in a sentence.
-  Only where the plan has the stage `snapshots`: a list on a btrfs can't be read,
-  two lists differ, or one is of another backup, and this session's restore
-  hasn't begun there.  It is always there when `next` is `restore` or `boot` in
-  such a case, with and without `--repo`.  Text mode prints it as "Careful: ..."
+  Only where the plan has the stage `snapshots`, and this session's restore
+  hasn't begun there.  Either a list on a btrfs can't be read, two lists
+  differ, or one is of another backup; or there is no list, which is so after
+  a restore that ended as well as before a copy began.  Without a list there is
+  a `doubt` only before `restore` and `boot`, or where the tree is closed and
+  `next` is null; not where the tree is mounted without the system's files.
+  There is always one when `next` is `restore` or `boot` in such a case, with
+  and without `--repo`.  Text mode prints it as "Careful: ..."
   before `next:`, with what to do, and then no other line of it says to copy
   over that system without this warning.  With a `doubt`, `all_done` is false,
   and text mode doesn't say that every stage is done.  Nothing is said of a disk that is
-  blank or has only its partitions.
+  blank or has only its partitions.  Not run as root, status can't see whether
+  it is, so there it says so and to run it as root.
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.

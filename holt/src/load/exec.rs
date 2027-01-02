@@ -6026,7 +6026,7 @@ mod tests {
     }
 
     /// `img` with UUID's 16 bytes at AT.
-    fn with_uuid(mut img: Vec<u8>, at: usize, uuid: &str) -> Vec<u8> {
+    pub(super) fn with_uuid(mut img: Vec<u8>, at: usize, uuid: &str) -> Vec<u8> {
         let hex: String = uuid.chars().filter(|c| *c != '-').collect();
         for i in 0..16 {
             img[at + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();

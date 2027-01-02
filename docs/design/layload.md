@@ -208,7 +208,8 @@ or `format` then, also where something that the restore made is gone: it is
 `close`, and status says what is missing and how to go on without erasing the
 system (2027-01-02).  Nor does it then say to run `--through` with the `--erase`
 that it was given: after a restart that would begin with `partition`.  Where load can't tell whether the system there is complete,
-and perhaps in use, status says so before it names `restore` or `boot`.  Text mode
+and perhaps in use, status says so before it names `restore` or `boot`.  One place
+decides whether the system is complete, or may be: load/found.rs.  Text mode
 and `--json` name the same stage (2027-01-01; holt-json.md, `next`).  With the copy complete (`restore.done`), Go on's stages from there
 are mount, boot, close, not the copy again (audit review P-1).  Both marks
 name the snapshot too, by the ID that `latest` was as the copy began: a

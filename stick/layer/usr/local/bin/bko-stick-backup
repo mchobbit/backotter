@@ -173,6 +173,10 @@ ESP_COPIES='' SNAPOPTS=()
 BE_COPIES='' BE_UNREADABLE=no
 FAR=no                              # whether this rustic-bko can say how far it is (far_run)
 STICK_SEQ=                          # the kernel's number of the stick (stick_gone)
+# ask_flush's: whether the stick has a command to write out its own memory
+# (yes, no; kernel: it isn't asked by one, or wasn't yet).  MARK_LOST: the
+# backup was marked as checked, and the stick didn't confirm that.
+FLUSHES=kernel MARK_LOST=no
 STORING=no                          # whether the store may hold something of this run's
 # A switched-off deepin 25 (deepin_root), and what it mounts over its own root
 # (source_view's JSON; empty for every other system): resolve_in_src.
@@ -1489,6 +1493,7 @@ why_fail() {
         say "the stick /dev/$STICK is gone; what stopped this: $REASON"
         REASON="the stick isn't there any more.  Leave it in until the result"
         [[ $WROTE == no ]] || REASON+="; the next run repairs what this one left on it"
+        mark_lost
     elif [[ $STORING == yes && $SNAP_CHECKED == no && $REASON != "stopped by "* ]] && stick_full; then
         say "the stick is full; what stopped this: $REASON"
         REASON="the stick is full.  Use a larger stick, or leave a folder out: type this in the stick's Shell (menu item 1): bko-stick-backup --exclude FOLDER"
@@ -1512,7 +1517,9 @@ result_lines() {
                 tell "Nothing was written to this PC's disks."
             else
                 tell "RESULT: FAIL.  Don't rely on this backup: $w."
-                [[ -z $SNAP_ID ]] ||
+                [[ $MARK_LOST == no ]] ||
+                    say "its snapshot $SNAP_ID passed its check and was marked as checked, but the stick didn't confirm that it has the mark"
+                [[ -z $SNAP_ID || $MARK_LOST == yes ]] ||
                     say "its snapshot $SNAP_ID stays in the repository, tagged bko-unchecked (its files may still be good; a restore doesn't choose it for you)"
                 [[ $STORING == no ]] ||
                     tell "What it stored so far stays on the stick.  The next backup of this PC uses what it can of it, and so may need less room and time."
@@ -1527,6 +1534,7 @@ result_lines() {
             tell "WARNING: backed up from a DEGRADED array or pool ($tg): its missing or failed disk needs replacing."
         done
     fi
+    ! waits_for_stick || tell "This stick can't confirm that it has everything.  This run waited 10 seconds for it at the end."
     if [[ $ON_STICK == yes ]]; then
         tell "Logs: backotter/machines/${MDIR##*/}/logs/$STAMP on the stick's $NAME partition."
     else
@@ -1537,16 +1545,61 @@ result_lines() {
 # unconfirmed WHY: no PASS or PARTIAL after all: what this run wrote last may
 # not be on the stick, its mark as checked among it.
 unconfirmed() {
-    [[ $RESULT == PASS || $RESULT == PARTIAL ]] || return 0
-    RESULT=FAIL SNAP_CHECKED=no REASON="$1.  Put it back in, start the PC from it, and back up again"
+    if [[ $RESULT == FAIL && $SNAP_CHECKED == yes ]]; then
+        # Another failure first: "the backup itself is good" isn't known either.
+        REASON="${REASON%.}.  And then $1"
+    elif [[ $RESULT == PASS || $RESULT == PARTIAL ]]; then
+        REASON=$1
+    else
+        return 0
+    fi
+    RESULT=FAIL REASON+=".  Put it back in, start the PC from it, and back up again"
+    mark_lost
     ! stick_gone || ON_STICK=no
     LOG=$WORK/run.log
     last=$(result_lines)
     LOG=/dev/null
 }
 
+# mark_lost: whether this run's backup is marked as checked on the stick isn't known.
+mark_lost() {
+    [[ $SNAP_CHECKED == no ]] || MARK_LOST=yes
+    SNAP_CHECKED=no
+}
+
+# ask_flush: FLUSHES.  A stick that gives an error instead isn't asked at the
+# end either, so that no good backup is called a FAIL for it.
+ask_flush() {
+    local why rc
+    why=$("$STOREPY" flush "/dev/$STICK" ask 2>&1)
+    rc=$?
+    case $rc in
+        0) FLUSHES=yes ;;
+        4) FLUSHES=kernel ;;
+        *) FLUSHES=no ;;
+    esac
+    say "the stick is told to write out its own memory (SYNCHRONIZE CACHE): exit $rc${why:+, $why}"
+}
+
+# waits_for_stick: whether a good backup is on a stick that can't say that it has it.
+waits_for_stick() { [[ $FLUSHES == no && ($RESULT == PASS || $RESULT == PARTIAL || $SNAP_CHECKED == yes) ]]; }
+
+# confirm_stick: that the stick has all that was written to it, as far as it can say.
+confirm_stick() {
+    local why all=sync
+    [[ -n $STICK && $WROTE == yes ]] || return 0
+    [[ $FLUSHES != yes ]] || all=all
+    why=$("$STOREPY" flush "/dev/$STICK" "$all" 2>&1) || stick_gone ||
+        unconfirmed "the stick didn't say that it has all that was written to it${why:+ ($why)}"
+    if ! stick_gone && waits_for_stick; then
+        echo "This stick can't confirm that it has everything: waiting 10 seconds for it." | to_screen
+        sleep 10
+    fi
+    ! stick_gone || unconfirmed "the stick was taken out before it said that it has all that was written to it"
+}
+
 finish() {
-    local rc=$? last
+    local rc=$? last why
     trap - EXIT TERM HUP
     trap '' INT QUIT TSTP     # a second Ctrl-C doesn't leave the disks open
     [[ $rc -eq 0 ]] || RESULT=FAIL
@@ -1630,8 +1683,8 @@ finish() {
     LOG=/dev/null
     if [[ $OWN_MNT == yes ]]; then
         if findmnt -rn "$BK" >/dev/null; then
-            btrfs filesystem sync "$BK" >/dev/null 2>&1 ||
-                unconfirmed "the stick didn't take all that was written to it"
+            why=$(btrfs filesystem sync "$BK" 2>&1 | tail -n 1; exit "${PIPESTATUS[0]}") ||
+                unconfirmed "the stick didn't take all that was written to it${why:+ (${why##*: })}"
             if ! umount "$BK" 2>"$WORK/umount.err"; then
                 cat "$WORK/umount.err" >>"$WORK/run.log"
                 [[ $RESULT == FAIL ]] || { RESULT=FAIL REASON="the stick's partition $PARTNO can't be unmounted"; last=$(result_lines); }
@@ -1641,9 +1694,7 @@ finish() {
         findmnt -rn "$CFG" >/dev/null && umount "$CFG"
     fi
     sync
-    [[ -z $STICK ]] || blockdev --flushbufs "/dev/$STICK" 2>/dev/null ||
-        unconfirmed "the stick didn't say that it has all that was written to it"
-    ! stick_gone || unconfirmed "the stick was taken out before it said that it has all that was written to it"
+    confirm_stick
     [[ $PW_OURS == yes && -n $PW ]] && rm -f "$PW"
     rm -f -- "$WORK/readback/password"
     printf '%s\n' "$last" | to_screen
@@ -2296,6 +2347,7 @@ drop_typed
 read -r -p "Type YES to start: " answer || answer=
 say "answer: $answer"
 [[ $answer == YES ]] || die "YES wasn't typed"
+ask_flush
 [[ ${#EXCL[@]} -eq 0 ]] || say "LEAVING OUT: $(excl_text); their contents will NOT be in the backup"
 
 # ---- 5. The stick, first run only -----------------------------------------------------

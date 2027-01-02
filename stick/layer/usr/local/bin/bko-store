@@ -78,6 +78,12 @@ Commands (each reads and writes only what it names; none writes a disk but
       rustic-bko doesn't write to its own log then, are added to ERRLOG, a
       line each: its form without --json-progress, but with the cause alone.  TOTAL: how many bytes there are,
       where rustic-bko can't tell.  Ctrl-C ends CMD, and this only then.
+  flush DISK ask|sync|all
+      ask: gives the disk the SCSI command to write out its own memory
+      (SYNCHRONIZE CACHE); one that hasn't it is no longer given it by the
+      kernel either.  sync: what this PC's memory has for the disk is written.
+      all: both.  Exit 0: done; 3: the disk hasn't that command (ask); 4: it
+      can't be given one (an SD card: the kernel does it); 5: it failed
   write-speed DIR
       the bytes a second that DIR's filesystem takes: 64 MiB of random bytes,
       each MiB on the disk before the next (less when it is nearly full), in
@@ -133,6 +139,7 @@ Commands (each reads and writes only what it names; none writes a disk but
 """
 
 import calendar
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -931,6 +938,78 @@ def progress(errlog, total, src, log=None, screen=None, clock=time.monotonic, en
     return 0
 
 
+class SgIoHdr(ctypes.Structure):
+    """<scsi/sg.h>'s sg_io_hdr."""
+    _fields_ = [("interface_id", ctypes.c_int), ("dxfer_direction", ctypes.c_int), ("cmd_len", ctypes.c_ubyte),
+                ("mx_sb_len", ctypes.c_ubyte), ("iovec_count", ctypes.c_ushort), ("dxfer_len", ctypes.c_uint),
+                ("dxferp", ctypes.c_void_p), ("cmdp", ctypes.c_void_p), ("sbp", ctypes.c_void_p),
+                ("timeout", ctypes.c_uint), ("flags", ctypes.c_uint), ("pack_id", ctypes.c_int),
+                ("usr_ptr", ctypes.c_void_p), ("status", ctypes.c_ubyte), ("masked_status", ctypes.c_ubyte),
+                ("msg_status", ctypes.c_ubyte), ("sb_len_wr", ctypes.c_ubyte), ("host_status", ctypes.c_ushort),
+                ("driver_status", ctypes.c_ushort), ("resid", ctypes.c_int), ("duration", ctypes.c_uint),
+                ("info", ctypes.c_uint)]
+
+
+SG_IO, SG_DXFER_NONE, SYNCHRONIZE_CACHE = 0x2285, -1, 0x35
+
+
+def sync_cache(fd):
+    """One SYNCHRONIZE CACHE(10) for the whole of the disk FD: (its SCSI status,
+    the host's, the sense key or None).  OSError: FD takes no SCSI commands."""
+    cdb, sense = ctypes.create_string_buffer(bytes([SYNCHRONIZE_CACHE]) + bytes(9), 10), ctypes.create_string_buffer(64)
+    h = SgIoHdr(interface_id=ord("S"), dxfer_direction=SG_DXFER_NONE, cmd_len=10, mx_sb_len=64,
+                cmdp=ctypes.addressof(cdb), sbp=ctypes.addressof(sense), timeout=120000)
+    fcntl.ioctl(fd, SG_IO, h)
+    sb = sense.raw[:h.sb_len_wr]
+    key = None
+    if len(sb) > 2 and sb[0] & 0x7f in (0x70, 0x71):
+        key = sb[2] & 15
+    elif len(sb) > 1 and sb[0] & 0x7f in (0x72, 0x73):
+        key = sb[1] & 15
+    return h.status, h.host_status, key
+
+
+def flush_disk(fd, wait=time.sleep):
+    """(flush's exit status, why) of the disk's own memory."""
+    for left in (4, 3, 2, 1, 0):
+        try:
+            status, host, key = sync_cache(fd)
+        except OSError as e:
+            if e.errno in (errno.ENOTTY, errno.EINVAL, errno.EOPNOTSUPP):
+                return 4, "it takes no SCSI commands"
+            return 5, e.strerror
+        if not host and (status == 0 or key in (0, 1)):     # (1: recovered)
+            return 0, ""
+        if not host and key == 5:
+            return 3, "it has no such command"
+        # Busy, not ready, or something happened to it (a reset) that it says once.
+        if host or not (status == 8 or key in (2, 6)) or not left:
+            return 5, "the disk answers with an error (status %d, host %d, sense %s)" % (status, host, key)
+        wait(1)
+
+
+def flush(dev, what, sysfs="/sys"):
+    fd = os.open(dev, os.O_RDONLY)
+    try:
+        if what != "ask":
+            os.fsync(fd)
+        rc, why = (0, "") if what == "sync" else flush_disk(fd)
+    finally:
+        os.close(fd)
+    if rc == 3 and what == "ask":
+        # A disk that says it has a memory of its own, and hasn't the command:
+        # every flush of a filesystem on it would be an I/O error.
+        try:
+            with open("%s/class/block/%s/queue/write_cache" % (sysfs, os.path.basename(dev)), "r+") as f:
+                if f.read().strip() == "write back":
+                    f.seek(0)
+                    f.write("write through")
+                    why += "; the kernel gives it none any more"
+        except OSError as e:
+            why += "; the kernel can't be told (%s)" % e.strerror
+    return rc, why
+
+
 def write_speed(where, blocks=64, clock=time.monotonic):
     """Bytes a second."""
     path, block, n = os.path.join(where, ".bko-speed-test"), os.urandom(1 << 20), 0
@@ -1520,6 +1599,14 @@ def main(argv):
         progress(rest[0], None if rest[1] == "-" else int(rest[1]), run_lines(rest[2:], ended),
                  ended=ended, saves="backup" in rest[2:])
         return ended[0]
+    elif cmd == "flush" and len(rest) == 2 and rest[1] in ("ask", "sync", "all"):
+        try:
+            rc, why = flush(*rest)
+        except OSError as e:
+            rc, why = 5, e.strerror
+        if why:
+            print(why)
+        return rc
     elif cmd == "write-speed" and len(rest) == 1:
         try:
             print(write_speed(rest[0]))

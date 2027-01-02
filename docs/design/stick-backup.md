@@ -230,7 +230,11 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
 - **`RESULT: FAIL.`** is kept for a run that wrote to the stick, and says
   whether something of it may be used again.  If it fails after the
   read-back passed and the backup was marked checked, it says "but the backup
-  itself is good", and what failed.
+  itself is good", and what failed.  It says that only when the stick has
+  confirmed what was written to it, the mark included (below).  If the stick
+  gives an error by then, it says "Don't rely on this backup", with both
+  reasons.  If the stick is gone when the first failure comes, it says that,
+  and the log has the first failure.
 - **A command that fails** is named with its exit status and its own reason
   (rustic-bko's message and its cause, else its last line); the log has the
   command whole.
@@ -247,6 +251,19 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
 - **The stick has to be there to the end.** If it was pulled out, put back or
   not, before it said that it has everything, or if btrfs or the stick reports
   an error then, the run is a FAIL and exits 1, whatever the check had found.
+  The error's own words are on the screen.
+- **How the stick is asked.**  After YES and at the end the stick gets the SCSI
+  command to write out its own memory (SYNCHRONIZE CACHE; `bko-store flush`).
+  Linux itself sends that only to a disk that says it has such a memory, and
+  many sticks say nothing.  A stick that answers after YES that it has no such
+  command (ILLEGAL REQUEST), or with an error, isn't asked at the end.  There
+  the run waits 10 seconds by itself, and the result, still PASS, has the line
+  "This stick can't confirm that it has everything.  This run waited 10 seconds
+  for it at the end."  Errors of its writes still make it a FAIL.  If such a
+  stick says it has a memory, Linux would fail each flush of a filesystem on it
+  with an I/O error, so `bko-store flush` also turns those off
+  (`queue/write_cache`), until the stick is unplugged.  An SD card in a card
+  slot takes no SCSI commands: the kernel flushes it.
 - After a run the whole log is also in RAM, in
   `/run/backotter/stick-backup/<stamp>/run.log`.
 

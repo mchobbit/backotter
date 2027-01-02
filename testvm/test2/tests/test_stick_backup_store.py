@@ -917,6 +917,47 @@ esac
         self.assertFalse((base / "sdb2").exists())
         self.assertTrue((base / "sdc4").exists())
 
+    def test_flush(self):
+        import errno
+        from unittest import mock
+        M, d = store, self.t / "disk"
+        d.write_bytes(b"x")
+        wc = self.t / "sys" / "class" / "block" / "disk" / "queue" / "write_cache"
+        wc.parent.mkdir(parents=True)
+
+        def go(*answers, what="ask", cache="write back\n"):
+            wc.write_text(cache)
+            a = list(answers)
+
+            def one(fd):
+                x = a.pop(0)
+                if isinstance(x, OSError):
+                    raise x
+                return x
+            with mock.patch.object(M, "sync_cache", one), mock.patch.object(M.time, "sleep"), \
+                    mock.patch.object(M.flush_disk, "__defaults__", (lambda s: None,)):
+                rc = M.flush(str(d), what, str(self.t / "sys"))[0]
+            return rc, wc.read_text().strip(), len(a)
+        self.assertEqual(go((0, 0, None)), (0, "write back", 0))
+        self.assertEqual(go((2, 0, 1)), (0, "write back", 0), "recovered")
+        # It hasn't the command: the kernel stops sending it, on the first question alone.
+        self.assertEqual(go((2, 0, 5))[0::2], (3, 0))
+        self.assertTrue(go((2, 0, 5))[1].startswith("write through"))
+        self.assertEqual(go((2, 0, 5), what="all"), (3, "write back", 0))
+        self.assertEqual(go((2, 0, 5), cache="write through\n"), (3, "write through", 0))
+        # No SCSI disk; one that is busy, or was reset, and then answers; errors.
+        self.assertEqual(go(OSError(errno.ENOTTY, "x"))[0], 4)
+        self.assertEqual(go((8, 0, None), (2, 0, 6), (2, 0, 2), (0, 0, None))[0::2], (0, 0))
+        self.assertEqual(go(*[(2, 0, 6)] * 6)[0::2], (5, 1))
+        for bad in (2, 0, 3), (2, 0, 4), (0, 7, None), (2, 1, 5), OSError(errno.ENODEV, "gone"):
+            self.assertEqual(go(bad)[0], 5, bad)
+        self.assertEqual(go(what="sync"), (0, "write back", 0), "only what this PC's memory has")
+        with mock.patch.object(M.os, "fsync", side_effect=OSError(errno.EIO, "I/O")):
+            r = subprocess.run([sys.executable, str(STOREPY), "flush", str(self.t / "none"), "all"], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout), (5, "No such file or directory\n"))
+            with self.assertRaises(OSError):
+                go((0, 0, None), what="all")
+
 
 class Scripts(unittest.TestCase):
     """What the scripts say of the layout, read off their text."""

@@ -10,7 +10,8 @@ bs1-manifest --compare OLD NEW [--reformatted] [--lvm LAYOUT AFTER] [--fitted]
                                      (--reformatted: after bs1-restore --reformat;
                                      --lvm: the source's and the restored system's
                                      bko-holt dumps, for the volume groups whose
-                                     LVM backup may be written anew: lvm_groups;
+                                     LVM backup may be written anew (lvm_groups)
+                                     and a Debian's xfs_scrub_all (scrub_ran);
                                      --fitted: load fitted the layout to a disk of
                                      another size, bs1-restore --fit-largest)
 bs1-manifest --strict BASELINE RESTORED --layout LAYOUT [--without PATH WHY]...
@@ -1503,6 +1504,75 @@ def cachyos_ok(label, rel, rated):
     LIST-backup new or changed."""
     return (label == "changed" and rel in rated
             or label in ("added", "changed") and rel.endswith("-backup") and rel.removesuffix("-backup") in rated)
+
+
+# xfs_scrub_all (Debian 13's xfsprogs).  Its weekly xfs_scrub_all.timer is
+# Persistent, so the restored system's first boot runs a turn missed since
+# the backup: xfs_scrub_all.service, a Python script, as root.  An install
+# whose Python has no bytecode yet (its __pycache__ directories empty) then
+# gets a .pyc for each module the script imports.  Seen on lib-debian13
+# (debian-13-20261116-151543): g3, 2026-12-17, 62 files, which bs1-d7 alone
+# accepted; x13, 2027-01-02, after a strict comparison with no differences
+# (its log shows the last 40 of the same 62).  Expected in verify too (user,
+# 2027-01-02), for this job alone: the source's dump says Debian (its --lvm
+# LAYOUT: a comparison without the dumps, such as bs1-d7's round trip, gets
+# no exception), the baseline has the script, its units and the timer
+# enabled, and the timer's stamp, which systemd touches whenever the timer
+# fires, is newer than the baseline's.  Then a new file of SCRUB_PYC is
+# expected, a regular one, root's, 0644, when its .py (a file or a symlink:
+# sitecustomize.py) is in the baseline and has come back the same.
+# SCRUB_MODULES is what the script of xfsprogs 6.13.0-2+deb13u1 makes Python
+# 3.13.5 load from source, the 62 exactly.  Any other module's .pyc, a new
+# __pycache__ directory (the baseline has all of them), a .pyc changed or
+# gone stay unexpected.
+SCRUB_TIMER = "xfs_scrub_all.timer"
+SCRUB_NEEDS = ("usr/sbin/xfs_scrub_all", "usr/lib/systemd/system/xfs_scrub_all.service", f"usr/lib/systemd/system/{SCRUB_TIMER}")
+SCRUB_TIMER_LINK = f"etc/systemd/system/timers.target.wants/{SCRUB_TIMER}"
+SCRUB_STAMP = f"var/lib/systemd/timers/stamp-{SCRUB_TIMER}"
+SCRUB_MODULES = {
+    "usr/lib/python3.13": "__future__ _colorize _compression _weakrefset argparse bz2 contextlib copyreg datetime enum fnmatch functools "
+                          "gettext glob keyword linecache locale lzma operator reprlib selectors shutil signal sitecustomize string "
+                          "subprocess textwrap threading traceback types warnings weakref",
+    "usr/lib/python3.13/collections": "__init__",
+    "usr/lib/python3.13/encodings": "__init__ aliases utf_8",
+    "usr/lib/python3.13/json": "__init__ decoder encoder scanner",
+    "usr/lib/python3.13/logging": "__init__",
+    "usr/lib/python3.13/pathlib": "__init__ _abc _local",
+    "usr/lib/python3.13/re": "__init__ _casefix _compiler _constants _parser",
+    "usr/lib/python3.13/xml": "__init__",
+    "usr/lib/python3.13/xml/parsers": "__init__ expat",
+    "usr/lib/python3/dist-packages/dbus": "__init__ _compat _dbus _expat_introspect_parser bus connection exceptions lowlevel proxies types",
+}
+# {the .pyc: its .py}
+SCRUB_PYC = {f"{d}/__pycache__/{m}.cpython-313.pyc": f"{d}/{m}.py" for d, names in SCRUB_MODULES.items() for m in names.split()}
+
+
+def dump_os(path):
+    """The os-release ID in a bko-holt dump (PATH), or None."""
+    try:
+        with open(path) as f:
+            return (json.load(f).get("os") or {}).get("id")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def scrub_ran(old, new, os_id):
+    """Whether the rows say a Debian's (OS_ID, the source's dump's)
+    xfs_scrub_all.timer fired since the backup."""
+    link, a, b = old.get(SCRUB_TIMER_LINK), old.get(SCRUB_STAMP), new.get(SCRUB_STAMP)
+    return (os_id == "debian" and all(p in old and stat.S_ISREG(int(old[p][0], 8)) for p in SCRUB_NEEDS)
+            and link is not None and stat.S_ISLNK(int(link[0], 8)) and os.path.basename(link[5]) == SCRUB_TIMER
+            and a is not None and b is not None and all(stat.S_ISREG(int(r[0], 8)) for r in (a, b)) and int(b[4]) > int(a[4]))
+
+
+def scrub_ok(label, rel, old, new):
+    """Whether REL's difference is xfs_scrub_all's, once scrub_ran says it
+    ran: a new .pyc of a module it imports, whose .py came back the same."""
+    src = SCRUB_PYC.get(rel) if label == "added" else None
+    if src is None or src not in old or src not in new or new[rel][:3] != ["0o100644", "0", "0"]:
+        return False
+    a, b, mode = old[src], new[src], int(old[src][0], 8)
+    return (stat.S_ISREG(mode) or stat.S_ISLNK(mode)) and a[:6] == b[:6] and (len(a) < 7 or len(b) < 7 or a[6] == b[6])
 
 
 # udisks2's automount directory.  udisksd mounts a filesystem for a user at
@@ -4612,6 +4682,11 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
     if rated:
         print(f"CachyOS: cachyos-rate-mirrors wrote {' '.join(rated)} anew since the backup, and kept each one's baseline file, "
               "the same in every field, as its -backup: expected")
+    scrub = bool(lvm) and scrub_ran(old, new, dump_os(lvm[0]))
+    if scrub:
+        n = sum(1 for p in added if not kept(p, held) and scrub_ok("added", p, old, new))
+        print(f"xfs_scrub_all: its timer fired since the backup ({SCRUB_STAMP} is newer), so new bytecode files of the modules it imports "
+              f"are expected, their .py the baseline's: {n}")
     users = read_passwd(new_path)
     media = {p: m for p in added if not kept(p, held) and (m := udisks_media(p, new, users))}
     for p, (name, uid) in sorted(media.items()):
@@ -4691,6 +4766,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
                        and not lvm_ok(p, label, old, new, lvm_free)
                        and not (alc and alc_ok(label, p, old, new))
                        and not cachyos_ok(label, p, rated)
+                       and not (scrub and scrub_ok(label, p, old, new))
                        and not (label == "added" and p in media)
                        and (label, p) not in points
                        and not (label == "missing" and greeter and p == PARROT_GREETER)

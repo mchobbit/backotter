@@ -4418,6 +4418,12 @@ On Linux Lite (a baseline with `etc/llver`; `LINUXLITE_REMADE`, user,
 at every boot, and the hicolor `256x256/apps/ubuntu-logo-icon.png` link,
 which `etc/cron.hourly/logo` removes and links again; a new mtime only, the
 same bytes or target, mode and owner.
+On Debian (the source's dump says `debian`), a new Python bytecode file
+(`.pyc`) is expected when `xfs_scrub_all.timer` has fired since the backup
+(user, 2027-01-02; `scrub_ran`, `scrub_ok`).  Only the 62 files that
+`xfs_scrub_all` makes Python 3.13 write count (`SCRUB_MODULES`), each root's,
+0644, and only if its `.py` is the baseline's.  Any other new `.pyc`, a new
+`__pycache__` directory, and a file changed or gone still fail `verify`.
 On openKylin, its overlay uppers are matched as `/etc` and `/var/lib`, and
 its own boot writes have their lists (`OPENKYLIN_*`; "openKylin 3.0 SP1"
 above).

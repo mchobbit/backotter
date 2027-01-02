@@ -17,35 +17,56 @@
 # the kernel, and another wait.  It turns on HDMI, DVI and VGA ports only:
 # never DisplayPort (the design says why) nor a built-in panel.
 #
-# A port that was turned on reports "connected" whatever is plugged in.  So
-# this keeps a list of its ports, and when another port gets a display it puts
-# them back to "detect", the kernel's own detection.  Once a display has been
-# found and stayed it does nothing more until the next boot.  It changes only /sys and
-# its own files in /run, never a disk.  bko.no-force-screen on the kernel's
-# command line turns it off, and so does a serial console there.
-# It always ends with 0: nothing may fail or wait because of it.  POSIX sh.
+# A port that was turned on reports "connected" whatever is plugged in, and the
+# kernel tells nobody when a monitor is plugged in there.  So only ports that
+# really send a picture stay on: a card with more ports than it can drive at
+# once leaves some dark, and those go back to "detect", the kernel's own
+# detection.  So do the others once one of them has a monitor that gives its
+# data (edid), and all without one once another port gets a display.  Once a
+# display has been found and stayed it does nothing more until the next boot.
+# It changes only /sys and its own files in /run, never a disk.
+# bko.no-force-screen on the kernel's command line turns it off, and so does a
+# serial console there.  It always ends with 0: nothing may fail or wait
+# because of it.  POSIX sh.
 #
 # Usage: force-screen             what the unit runs
-#        force-screen --release   by hand: its ports back to "detect", and
+#        force-screen --release   by hand: all its ports back to "detect", and
 #                                 nothing more until the next boot
-# BKO_SCREEN_DRM, _CMDLINE and _RUN are for tests: the places to read and write.
+# The BKO_SCREEN_ variables are for tests: the places to read and write.
 
 drm=${BKO_SCREEN_DRM:-/sys/class/drm}
-cmdline=${BKO_SCREEN_CMDLINE:-/proc/cmdline}
+pci=${BKO_SCREEN_PCI:-/sys/bus/pci/devices}
+proc=${BKO_SCREEN_PROC:-/proc}
+splash=${BKO_SCREEN_SPLASH:-/run/plymouth/pid}
 run=${BKO_SCREEN_RUN:-/run/backotter-screen}
-forced=$run/forced      # the ports turned on here, one name a line
+unit=backotter-force-screen.service
+forced=$run/forced      # the ports that are turned on, one name a line
+tried=$run/tried        # every port ever turned on: no second try
+checked=$run/checked    # the ports of "forced" do send a picture
 done=$run/done          # a display was found, or --release: nothing more to do
 
 WAIT=3                  # seconds without a change before the new look
-WAIT_AGAIN=2            # and after it
+WAIT_DP=5               # more, on a PC with DisplayPort
+WAIT_AGAIN=2            # after the new look
 WAIT_DRIVERS=30         # at most, for udev to load the other drivers
+WAIT_CARD=170           # at most, more, while a graphics card has no driver yet
+WAIT_PICTURE=300        # at most, for the splash to end and a picture to come
 
 status_of() { cat "$drm/$1/status" 2>/dev/null; }
 
 # set_port PORT WORD: the kernel may refuse, or the port be gone: no fault.
 set_port() { { echo "$2" >"$drm/$1/status"; } 2>/dev/null; }
 
-is_forced() { grep -qxF -- "$1" "$forced" 2>/dev/null; }
+listed() { grep -qxF -- "$1" "$2" 2>/dev/null; }
+
+# has_edid PORT: its monitor gave its data.  (Its size in /sys is always 0.)
+has_edid() { [ "$(head -c 8 "$drm/$1/edid" 2>/dev/null | wc -c)" -gt 0 ]; }
+
+lit() { read -r e 2>/dev/null <"$drm/$1/enabled" && [ "$e" = enabled ]; }
+
+# again: this, anew.  Where a change of its own ports may have restarted it
+# already (that TERM is ignored, below), it must end and not wait.
+again() { systemctl --no-block restart "$unit" >/dev/null 2>&1; exit 0; }
 
 # joined "a b c": "a, b and c"
 joined() {
@@ -58,75 +79,140 @@ joined() {
     echo "$j"
 }
 
-# look: the ports as they are now, but for those turned on here:
+# look [new]: the ports as they are now, but for those turned on here:
 #   found    a port with a display
-#   picture  yes when the firmware's picture is still up (simpledrm, efidrm,
-#            vesadrm: one port of type Unknown, always connected)
+#   picture  yes when there is a picture all the same: the firmware's
+#            (simpledrm, efidrm, vesadrm: one port of type Unknown, always
+#            connected); and, after the kernel's new look (new), a port in the
+#            state "unknown", which the kernel lights when none is connected
 #   off      the ports that may be turned on
 #   probe    the ports the kernel can look at again: off, and DisplayPort
+#   dp       yes when there is a DisplayPort
 look() {
-    found='' picture=no off='' probe=''
+    found='' picture=no off='' probe='' dp=no
     for dir in "$drm"/card[0-9]*-*; do
         [ -e "$dir/status" ] || continue
         port=${dir##*/}
-        is_forced "$port" && continue
+        listed "$port" "$forced" && continue
         type=${port#card*-}
         # Not a display: it writes the picture to memory.
         case $type in Writeback-*) continue ;; esac
-        if [ "$(status_of "$port")" = connected ]; then
-            case $type in
-                Unknown-*) picture=yes ;;
-                *) found=$port ;;
-            esac
-            continue
-        fi
+        case $type/$(status_of "$port") in
+            Unknown-*/connected) picture=yes; continue ;;
+            */connected) found=$port; continue ;;
+            */unknown) [ "${1:-}" != new ] || picture=yes ;;
+        esac
         case $type in
-            HDMI-[AB]-* | DVI-[IDA]-* | VGA-*) off="$off $port" probe="$probe $port" ;;
-            DP-*) probe="$probe $port" ;;
+            HDMI-[AB]-* | DVI-[IDA]-* | VGA-*)
+                listed "$port" "$tried" || off="$off $port" probe="$probe $port" ;;
+            DP-*) probe="$probe $port" dp=yes ;;
         esac
     done
 }
 
-release() {
-    [ -s "$forced" ] || return 0
+# keep PORTS: only these, of its own, stay on; back: the others, now "detect".
+keep() {
+    back=
     while read -r port; do
-        set_port "$port" detect
+        case " $1 " in
+            *" $port "*) ;;
+            *) set_port "$port" detect; back="$back $port" ;;
+        esac
     done <"$forced"
-    rm -f "$forced"
+    for port in $1; do echo "$port"; done >"$forced.new"
+    mv -f "$forced.new" "$forced"
 }
 
-# settled: looks, and ends the run when there is nothing to do.  A display
-# counts once it is still there after a wait: a port may say "connected" for a
-# moment only, and "done" holds until the next boot.
+# edids: its own ports with a monitor that gave its data, and without.
+edids() {
+    with_edid='' without_edid=''
+    [ -s "$forced" ] || return 0
+    while read -r port; do
+        if has_edid "$port"; then with_edid="$with_edid $port"; else without_edid="$without_edid $port"; fi
+    done <"$forced"
+}
+
+# settled [new]: looks, and ends the run when there is a display.  It counts
+# once it is still there after a wait: a port may say "connected" for a moment
+# only, and "done" holds until the next boot.  A port of its own with a
+# monitor's data stays on: detection doesn't find that monitor.
 settled() {
     [ ! -e "$done" ] || exit 0
-    look
-    if [ -n "$found" ]; then
-        sleep "$WAIT"
-        look
+    look "$@"
+    [ -n "$found" ] || return 0
+    sleep "$WAIT"
+    look "$@"
+    [ -n "$found" ] || return 0
+    trap '' TERM    # as below
+    : >"$done"
+    if [ -s "$forced" ]; then
+        edids
+        keep "$with_edid"
+        [ -z "$back" ] || echo "A display was found at $found: $(joined "$back") back to normal detection."
     fi
-    if [ -n "$found" ]; then
-        trap '' TERM    # as below
-        : >"$done"
-        if [ -s "$forced" ]; then
-            ports=$(joined "$(cat "$forced")")
-            release
-            echo "A display was found at $found: $ports back to normal detection."
-        fi
-        exit 0
+    exit 0
+}
+
+splash_up() {
+    read -r pid 2>/dev/null <"$splash" && read -r comm 2>/dev/null <"$proc/$pid/comm" && [ "$comm" = plymouthd ]
+}
+
+# check: which of its ports send a picture, once that is the same for 3 s and
+# the splash, which has the display until it ends, is gone.
+check() {
+    n=0 same=0 last=
+    while [ "$n" -lt "$WAIT_PICTURE" ]; do
+        on=
+        while read -r port; do
+            ! lit "$port" || on="$on $port"
+        done <"$forced"
+        if [ -n "$on" ] && [ "$on" = "$last" ] && ! splash_up; then same=$((same + 1)); else same=0; fi
+        [ "$same" -lt 3 ] || break
+        last=$on n=$((n + 1))
+        sleep 1
+    done
+    trap '' TERM
+    keep "$on"
+    : >"$checked"
+    if [ -z "$on" ]; then
+        echo "No display was found, and the picture could not be turned on at $(joined "$back")."
+    else
+        [ -z "$back" ] || back=" Not at $(joined "$back"), which the card can't drive as well: back to normal detection."
+        echo "No display was found: the picture was turned on at $(joined "$on") (bko.no-force-screen on the kernel's command line stops this).$back"
     fi
-    [ "$picture" = no ] && [ -n "$probe" ] || exit 0
+    again
+}
+
+# card_waits: a graphics card on the PCI bus that has no driver's ports yet.
+card_waits() {
+    for dir in "$pci"/*; do
+        read -r class 2>/dev/null <"$dir/class" || continue
+        case $class in 0x03*) ;; *) continue ;; esac
+        set -- "$dir"/drm/card*
+        [ -e "$1" ] || return 0
+    done
+    return 1
+}
+
+# drivers_loaded: udev is done with the drivers.  If it isn't, a graphics card
+# without one may still get it, and the monitor may be there: the first card
+# with a picture would keep the console.  Then wait on, and in the end don't.
+drivers_loaded() {
+    udevadm settle --timeout="$WAIT_DRIVERS" >/dev/null 2>&1 && return 0
+    card_waits || return 0
+    udevadm settle --timeout="$WAIT_CARD" >/dev/null 2>&1 && return 0
+    ! card_waits
 }
 
 if [ "${1:-}" = --release ]; then
     trap '' TERM
     mkdir -p "$run" && : >"$done"
-    release
+    [ ! -s "$forced" ] || keep ''
     exit 0
 fi
 
 set -f      # the words as they are, never globbed
-for w in $(cat "$cmdline" 2>/dev/null); do
+for w in $(cat "$proc/cmdline" 2>/dev/null); do
     case $w in
         bko.no-force-screen) exit 0 ;;
         console=tty | console=tty[0-9]*) ;;
@@ -138,13 +224,32 @@ set +f
 mkdir -p "$run" || exit 0
 
 settled
-[ -n "$off" ] || [ ! -s "$forced" ] || exit 0       # its own ports' change
+if [ -s "$forced" ]; then
+    edids
+    if [ -n "$with_edid" ] && [ -n "$without_edid" ]; then
+        trap '' TERM
+        keep "$with_edid"
+        echo "A monitor gave its data at $(joined "$with_edid"): $(joined "$back") back to normal detection."
+        again
+    fi
+    [ -e "$checked" ] || check
+    [ -n "$off" ] || exit 0         # its own ports' change
+fi
+[ "$picture" = no ] || exit 0
+# Also when there is no port yet: a card's event comes before its ports.
 sleep "$WAIT"
-udevadm settle --timeout="$WAIT_DRIVERS" >/dev/null 2>&1
+settled
+[ "$picture" = no ] && [ -n "$probe" ] || exit 0
+[ "$dp" = no ] || sleep "$WAIT_DP"
+drivers_loaded || {
+    echo "No display was found, but a graphics card still has no driver: the picture is not turned on."
+    exit 0
+}
 settled
 for port in $probe; do set_port "$port" detect; done
 sleep "$WAIT_AGAIN"
-settled
+settled new
+[ "$picture" = no ] || exit 0
 if [ -z "$off" ]; then
     [ -s "$forced" ] ||
         echo "No display was found, and only DisplayPort could have one: the picture is not turned on there."
@@ -154,6 +259,8 @@ fi
 # Each port that changes makes an event, and so a restart of this, perhaps
 # before the next port's turn: the TERM of it waits until all are done.
 trap '' TERM
+rm -f "$checked"
+for port in $off; do echo "$port"; done >>"$tried"
 for port in $off; do echo "$port"; done >>"$forced"
 for port in $off; do
     case ${port#card*-} in
@@ -163,13 +270,14 @@ for port in $off; do
     esac
 done
 on=
-for port in $off; do
-    if [ "$(status_of "$port")" = connected ]; then
-        on="$on $port"
-    else
-        set_port "$port" detect
-    fi
-done
-[ -z "$on" ] ||
-    echo "No display was found: the picture was turned on at $(joined "$on") (bko.no-force-screen on the kernel's command line stops this)."
-exit 0
+while read -r port; do
+    [ "$(status_of "$port")" != connected ] || on="$on $port"
+done <"$forced"
+if [ -z "$on" ]; then
+    keep ''
+    echo "No display was found, and the picture could not be turned on at $(joined "$back")."
+    exit 0
+fi
+keep "$on"
+# The rest in a new run, which looks where a picture comes (check).
+again

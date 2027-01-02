@@ -841,7 +841,8 @@ low-RAM splash boot measures it.
 
 ## No display found: the picture is turned on
 
-Built 2027-01-02 on branch `feat/rescue-force-screen`; in no image yet.
+Built 2027-01-02 on branch `feat/rescue-force-screen`, changed the same day
+after a review; in no image yet.
 
 **The fault.** GRUB and the splash show on the firmware's picture
 (simpledrm). Then the PC's own graphics driver loads, takes the screen over
@@ -861,14 +862,26 @@ What it will do:
   (`62-backotter-force-screen.rules` starts `backotter-force-screen.service`).
   So a driver that loads late is seen too.
 - When no port of any card has a display, it waits 3 s, lets udev finish
-  loading drivers (30 s at most), makes the kernel look again at every
-  external port (`detect`), and waits 2 s. Each change starts the wait anew.
-- If there is still no display, it turns on **every** HDMI, DVI and VGA port
-  of every card, and writes one line to the journal: "No display was found:
-  the picture was turned on at ...".
+  loading drivers ("Another graphics card", below), makes the kernel look
+  again at every external port (`detect`), and waits 2 s. On a PC with a
+  DisplayPort it waits 5 s more. Each change starts the wait anew.
+- If there is still no display, it turns on every HDMI, DVI and VGA port of
+  every card.
+- Then it looks which of them really send a picture (`enabled`), once that has
+  been the same for 3 s and the splash, which has the display until it ends,
+  is gone. Ports without a picture go back to `detect`, the kernel's normal
+  detection ("More ports than pictures", below). One line in the journal names
+  the ports with a picture: "No display was found: the picture was turned on
+  at ...". If no port has one within 300 s, all go back, and the line says so.
 - It keeps a list of its ports (`/run/backotter-screen/forced`). When a port
   that is not on the list gets a display and keeps it for 3 s, it puts its own
-  ports back to `detect`, the kernel's normal detection, and logs one line.
+  ports back to `detect` and logs one line. A port of its own whose monitor
+  gave its data (EDID) stays on: detection doesn't find that monitor, so it
+  could go dark.
+- When it runs and finds that a monitor gave its data at one of its ports, it
+  puts its other ports back to `detect`. It can't notice that at the moment
+  it happens (see "A monitor plugged in or switched on later").
+- It turns each port on once per boot at most.
 - Once a display was found and stayed, it does nothing more until the next
   boot: detection works on that PC. Unplugging that monitor later turns
   nothing on.
@@ -879,6 +892,10 @@ What it won't do:
   virtual machine's screen included. While the firmware's picture is still up
   (simpledrm, efidrm or vesadrm: a port of type `Unknown`), it does nothing
   either. So safe graphics (`nomodeset`) is unchanged.
+- It changes nothing when a port's state is `unknown` after the new look. The
+  kernel lights such a port when none is `connected`, and turning on another
+  one would take that picture away. Before the new look `unknown` can also mean
+  that nobody has looked yet, so there it doesn't count.
 - It never turns on DisplayPort (below), built-in panels (eDP, LVDS, DSI), TV
   outputs, Writeback, Virtual or other ports.
 - It does nothing with a serial console on the kernel's command line (any
@@ -886,9 +903,14 @@ What it won't do:
   such PCs often have no monitor.
 - It does nothing with `bko.no-force-screen` on the kernel's command line (in
   GRUB: `e`, then add the word to the `linux` line).
-- It never delays the boot, the consoles or ssh, and never counts as a failed
-  unit. Nothing is ordered after the unit. It is no `oneshot`, since its wait
-  would then be a job, and tty1's getty (`Type=idle`) waits up to 5 s for jobs.
+- It never delays the boot, the consoles or ssh: nothing is ordered after the
+  unit. It is no `oneshot`, since its wait would then be a job, and tty1's
+  getty (`Type=idle`) waits up to 5 s for jobs.
+- An error in it doesn't show as a failed unit, with one exception. If the
+  graphics driver hangs while the script writes to its port, systemd can't
+  stop the script. At the next event, or at shutdown, it gives up after its
+  stop time (`TimeoutStopSec=20`, then again after the kill). The unit then
+  counts as failed, and a shutdown takes that much longer.
 - It writes nothing to a disk, and nothing in a restore's output changes: only
   `/sys` and `/run/backotter-screen`, both gone at the next boot.
 
@@ -912,18 +934,57 @@ On a PC with DisplayPort only, it logs that and does nothing.
 Documentation/fb/modedb.rst). All others get `on`. A VGA monitor on a DVI-I
 adapter is therefore not helped.
 
-**A monitor plugged in or switched on later.** A port that is turned on
-reports `connected` whatever is plugged in, and the kernel's regular check
-skips it (`output_poll_execute`).
+**More ports than pictures.** A graphics chip can send only so many pictures
+at once (its pipes, or CRTCs): often two or three. If more ports are on, the
+kernel leaves one dark, and at equal terms that is the first one. If that were
+the port with the monitor, or the one where somebody plugs it in, it would
+stay dark, and the kernel would no longer look there. So the dark ones go
+back to normal detection. The number of pipes isn't asked for beforehand: only
+debugfs has it without a program of our own, and a port may also be limited to
+some of the pipes. `enabled` gives the result itself.
 
-- On a port that was turned on, a monitor shows the picture at once, at
-  1024x768. i915 and amdgpu still react to the plug itself and may then change
-  to the monitor's own size (from the source, not tried).
-- On any other port, DisplayPort included, detection works as ever, and the
-  ports that were turned on go back to it.
+**A monitor plugged in or switched on later.** A port that is turned on
+reports `connected` whatever is plugged in. From Linux 7.3's source, the kernel
+then tells nobody when a monitor is first plugged in there:
+
+- its regular check skips the port (`output_poll_execute`);
+- i915 reads the monitor's data again when the hardware reports the plug, so
+  `edid` in `/sys` is right from then on, but it sends no event, since the state
+  is `connected` before and after (`intel_hotplug_detect_connector`);
+- amdgpu sends its event only for ports that are not turned on
+  (`handle_hpd_irq_helper`).
+
+The script doesn't ask again and again instead: each time the kernel would
+have to read from every port, and the gain is small, since every port left on
+already sends a picture. So:
+
+- On a port that was left on, a monitor shows the picture at once, at 1024x768,
+  and it stays at that.
+- On any other port, DisplayPort included, detection works, and the monitor
+  gets the picture, but the text console keeps at most the size it had, usually
+  1024x768, until the next boot ("Known limits").
 - By hand: `/usr/lib/backotter/force-screen --release` puts all its ports back
   to `detect`, and it then does nothing until the next boot. `echo detect`
-  into one port's `status` does it for that port, and that is left alone.
+  into one port's `status` does it for that port.
+
+**The 5 s more with DisplayPort.** A DisplayPort monitor may drop off for some
+seconds when the driver sets up its link again. If it comes back after the
+picture was turned on elsewhere, its console stays small until the next boot.
+On a PC like g3 but with a DisplayPort, the screen is dark 5 s longer. That is
+the smaller harm. No wait is long enough for a monitor that is switched off.
+
+**Another graphics card.** The first card with a picture keeps the text
+console. If the picture were turned on at the processor's own graphics while
+the driver of a second card, with the monitor, is still loading, the console
+would stay on the wrong card. So the script waits until udev is done:
+
+- up to 30 s;
+- if udev is still busy, and a graphics card on the PCI bus has no driver's
+  ports yet, up to 170 s more (udev ends a stuck job after 180 s);
+- if that isn't enough and the card still has none, it does **not** turn the
+  picture on, and logs that. The card's driver, if it comes, starts it anew.
+
+If udev is busy with something else, a failing disk for instance, 30 s is all.
 
 **A PC with no monitor at all** gets its ports turned on as well: nothing can
 tell it from g3. That costs a picture of 1024x768 in memory and a little
@@ -932,8 +993,15 @@ power.
 **Known limits.**
 
 - amdgpu, from its source, sends a virtual signal when it can read no data
-  from the monitor at all (`create_fake_sink`). Such a PC probably stays dark.
-  Safe graphics is the way out there.
+  from the monitor at all (`create_fake_sink`). Such a PC probably stays dark,
+  and the journal's line may still say that the picture was turned on. Safe
+  graphics is the way out there.
+- A monitor found after the picture was turned on, on a port with normal
+  detection, keeps a text console of at most the first picture's size, usually
+  1024x768, until the next boot. The kernel makes that picture once and only
+  fits later monitors to it (`drm_fb_helper_hotplug_event`). On a larger
+  monitor the console can be used, but it isn't sharp or doesn't fill the
+  screen.
 - A port wrongly reported as connected (some PCs have a built-in panel's port
   with no panel) counts as a display, so nothing is turned on.
 - A graphics card that appears after the picture was turned on, such as a USB
@@ -942,16 +1010,27 @@ power.
 
 **Tried on g3, 2027-01-02**, in the running rescue system, with the files in
 `/run`. After `detect` both ports said `disconnected`, no modes. By the rule
-and the unit both were `connected`, `enabled`, 1024x768 after 5.3 s. The other
-port taken for a real display, and `--release`, gave `detect` back. Not tried:
-a whole boot with it, so not the splash either; other drivers than i915;
-other PCs.
+and the unit both were `connected`, `enabled`, 1024x768 after 5.3 s. One port
+taken for a real display, and `--release`, gave `detect` back. Not tried: a
+whole boot with it, so not the splash either; a card with more ports than
+pipes (g3 has two ports and three pipes); a monitor that gives its data; other
+drivers than i915; other PCs.
 
 **Tests.** `testvm/test2/tests/test_force_screen.py` runs the script on a fake
-`/sys/class/drm` for each promise above, and checks the unit and the rule.
-checks.sh's `force-screen` checks in QEMU that an image has it and that it
-turned nothing on. QEMU's cards always have a display, so QEMU can't show it
-acting.
+`/sys/class/drm` for each promise above, checks the unit, and works the rule
+out for each kind of event.
+
+checks.sh's `force-screen` checks that an image has the script, the unit and
+the rule, and that no port was turned on. That second part proves little:
+
+- Most image tests boot with a serial console, where the script leaves at
+  once. The check's line says so.
+- On the boots with a splash it does look, and must have found QEMU's display.
+- QEMU's cards always have a display, so QEMU can't show it acting.
+
+On an image from before this (i20261231, say) the check says "skipped" and
+passes. It knows one by having none of the three files. An image with only
+some of them fails.
 
 ## Hand-off to the GUI (later, not built here)
 

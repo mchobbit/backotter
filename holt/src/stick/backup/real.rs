@@ -281,6 +281,8 @@ fn said(ran: Option<(i32, String)>) -> Said {
     }
 }
 
+/// (Never taken for an answer of it.)
+const NO_STICK: &str = "no stick was looked at";
 const WAS_RESET: &str = "it was reset";
 
 /// How often a stick is asked, a second apart.
@@ -449,7 +451,7 @@ impl Real {
     /// that says it lost data, and passes on only the next, good answer.)
     fn sync_cache(&self, secs: u64) -> Said {
         let Some(d) = &self.disk else {
-            return Said::Done;
+            return Said::Error(NO_STICK.into());
         };
         let t = secs.to_string();
         let a = ["cmd", d, "-v", "-t", &t, "-c", "35 0 0 0 0 0 0 0 0 0"];
@@ -458,7 +460,9 @@ impl Real {
     }
 
     fn flush_other(&self) -> Said {
-        (self.disk.as_ref()).map_or(Said::Done, |d| flush(&format!("/dev/{d}s4")))
+        (self.disk.as_ref()).map_or(Said::Error(NO_STICK.into()), |d| {
+            flush(&format!("/dev/{d}s4"))
+        })
     }
 
     fn unclear(&mut self, why: &str) {
@@ -795,6 +799,7 @@ impl Pc for Real {
             new_free: (!p.has_backups()).then(|| p.new_free()),
             image: p.image_id().to_string(),
         };
+        self.disk = Some(p.disk_name().to_string());
         self.plan = Some(p);
         Ok(s)
     }
@@ -818,7 +823,6 @@ impl Pc for Real {
 
     fn carry_out(&mut self) -> R<()> {
         let p = self.plan.take().ok_or("no stick")?;
-        self.disk = Some(p.disk_name().to_string());
         let mut said = Vec::new();
         let r = p.carry_out(&self.sys, &mut |l| {
             println!("{l}");

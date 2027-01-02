@@ -748,6 +748,9 @@ def case_letgo(b: Bench) -> None:
         f.write_text(conf)
         policy = ",werror=stop" if name == "pulled" else ""
         with b.vm(s, [pc], stick_opts=f",file=blkdebug:{f}:{s}{policy}") as v:
+            # (QEMU passes a flush on only after a write: the one after the YES too.)
+            # (A raw one, the same bytes: a file system may have it flushed by the kernel, which takes the error.)
+            v.ok("dd if=/dev/da0s3 of=/tmp/s3 bs=4096 count=1 2>/dev/null && dd if=/tmp/s3 of=/dev/da0s3 bs=4096 conv=notrunc 2>/dev/null")
             t = Talk(v)
             for _ in range(2):
                 t.answer(ASK, PW)

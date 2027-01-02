@@ -1001,32 +1001,33 @@ CHANGES = r"""awk '
     END { print n + 0 }'"""
 
 
-def restore(vm: VM, res: Results, case: str, home_check: str | None = None) -> None:
-    """Restores the blank internal disk from partition 4 as bko-realworld-1a does."""
+def restore(vm: VM, res: Results, case: str, home_check: str | None = None, snapshot: str = "latest") -> None:
+    """Restores the blank internal disk from partition 4 as bko-realworld-1a does.  SNAPSHOT: the one to
+    restore (stick-update-check.py: an older one, by its ID)."""
     script = r"""
 set -u
 mkdir -p /mnt/q4 && mount -o ro LABEL=BKOBACKUP /mnt/q4 || exit 9
 M=$(ls -d /mnt/q4/backotter/machines/*/ | head -n 1); M=${M%/}
 # As README.txt has it (backup-store.md): the layout from the snapshot's own system.json.
 mkdir -p -m 700 /run/q4l
-bko-holt snapshot-layout /run/q4l/layout.json --repo "$M/repo" --password-file /run/sbk-pw --snapshot latest \
+bko-holt snapshot-layout /run/q4l/layout.json --repo "$M/repo" --password-file /run/sbk-pw --snapshot SNAPSHOT \
     --archiver /usr/local/bin/rustic-bko >/run/q4-snaplayout.txt 2>&1; echo "snaplayout=$?"; tail -n 5 /run/q4-snaplayout.txt
 L=(bko-holt load /run/q4l/layout.json --map nvme0n1=/dev/nvme0n1 --erase /dev/nvme0n1 --repo "$M/repo"
-   --password-file /run/sbk-pw --snapshot latest --archiver /usr/local/bin/rustic-bko)
+   --password-file /run/sbk-pw --snapshot SNAPSHOT --archiver /usr/local/bin/rustic-bko)
 # As README.txt has it: --only-disk when this bko-holt's load takes it.
 h=$(bko-holt load --help 2>&1)
 if grep -qE '^ +--only-disk[ =]' <<<"$h"; then L+=(--only-disk nvme0n1); echo "only-disk=yes"; else echo "only-disk=no"; fi
 export RUSTIC_STRICT_EXIT=true
 "${L[@]}" >/run/q4-plan.txt 2>&1; echo "plan=$?"; tail -n 30 /run/q4-plan.txt
 "${L[@]}" --through restore --commit >/run/q4-restore.txt 2>&1; echo "restore=$?"; tail -n 30 /run/q4-restore.txt
-rustic-bko -r "$M/repo" --password-file /run/sbk-pw --no-cache --no-progress diff latest:/ /mnt/bko-target >/run/q4-diff.txt 2>&1
+rustic-bko -r "$M/repo" --password-file /run/sbk-pw --no-cache --no-progress diff SNAPSHOT:/ /mnt/bko-target >/run/q4-diff.txt 2>&1
 echo "diff=$?"; tail -n 12 /run/q4-diff.txt
 echo "changes=$(CHANGES /run/q4-diff.txt)"
 HOMECHECK
 "${L[@]}" --through close --commit >/run/q4-close.txt 2>&1; echo "close=$?"; tail -n 20 /run/q4-close.txt
 "${L[@]}" --only status 2>&1 | tail -n 5
 umount /mnt/q4
-""".replace("HOMECHECK", home_check or "").replace("CHANGES", CHANGES)
+""".replace("HOMECHECK", home_check or "").replace("CHANGES", CHANGES).replace("SNAPSHOT", snapshot)
     r = vm.root(script, 3600)
     out = r.stdout + r.stderr
     with open(f"{vm.a.work}/{case}.out", "a") as f:

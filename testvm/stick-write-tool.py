@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""stick-write-tool.py: virtual USB sticks and typing, for testvm/stick-write-check.sh.
+"""stick-write-tool.py: virtual USB sticks and typing, for testvm/stick-write-check.sh
+and testvm/stick-update-check.py.
 
   plug SOCK NAME FILE [--serial S] [--speed N] [--block N] [--read-only] [--fixed]
                               FILE as a USB stick in the running guest.  --speed: N bytes a second,
@@ -15,9 +16,12 @@
                               for partition 3), else `other`
   tail STICK IMAGE            exit 0: no byte but zero in STICK's last MiB, after IMAGE's end
 
-A STEP: say:TEXT (waits until COMMAND prints TEXT), type:TEXT (\\n, \\3), wrote:NAME:N and
-read:NAME:N (waits until the guest has written or read N bytes on stick NAME since the start),
-sleep:SECONDS, run:COMMAND (on this host, by sh), end: (COMMAND is left to itself and killed; status 0).
+A STEP: say:TEXT (waits until COMMAND prints TEXT), type:TEXT (\\n, \\3), secret:TEXT (the same, and LOG
+doesn't get TEXT), wrote:NAME:N and read:NAME:N (waits until the guest has written or read N bytes on stick
+NAME since the start), next-wrote:NAME:N, next-read:NAME:N and next-writes:NAME:N (the same since this step
+began; the last counts writes, not bytes), limit:NAME:KEY=N,... (from now on, QEMU's limits for the stick:
+bps-total, iops-write, iops-read; 0: none), sleep:SECONDS, run:COMMAND (on this host, by sh), end: (COMMAND is
+left to itself and killed; status 0).
 
 SOCK: QEMU's -qmp unix:SOCK,server=on,wait=off, with -device qemu-xhci,id=usb.  A stick is always a
 plain file: anything else is refused, so no disk of this host can be given to a guest by mistake.
@@ -83,11 +87,17 @@ def unplug(q, name):
     q.cmd("object-del", id=name + "-speed")
 
 
+def limit(q, name, words):
+    """Stick NAME's limits from now on, as `limit:` has them.  Those not named stay."""
+    limits = {k: int(n) for k, _, n in (w.partition("=") for w in words.split(","))}
+    q.cmd("qom-set", path=f"/objects/{name}-speed", property="limits", value=limits)
+
+
 def moved(q, name):
-    """The bytes that the guest has written and read on stick NAME; None when it isn't plugged in."""
+    """The bytes that the guest has written and read on stick NAME, and its writes; None when it isn't plugged in."""
     for d in q.cmd("query-blockstats"):
         if d.get("node-name") == name or f"/{name}-dev" in d.get("qdev", ""):
-            return {"wrote": d["stats"]["wr_bytes"], "read": d["stats"]["rd_bytes"]}
+            return {"wrote": d["stats"]["wr_bytes"], "read": d["stats"]["rd_bytes"], "writes": d["stats"]["wr_operations"]}
     return None
 
 
@@ -152,7 +162,7 @@ def typed(sock, log, seconds, steps, command):
         what, _, rest = step.partition(":")
         if what == "say":
             until(lambda: out.has(rest), step)
-        elif what == "type":
+        elif what in ("type", "secret"):
             try:
                 p.stdin.write(rest.replace("\\n", "\n").replace("\\3", "\x03").encode())
             except BrokenPipeError:
@@ -164,6 +174,18 @@ def typed(sock, log, seconds, steps, command):
                 now = ask(sock, lambda q: moved(q, name))
                 return now is not None and now[what] - base[name][what] >= int(n)
             until(enough, step)
+        elif what in ("next-wrote", "next-read", "next-writes"):
+            name, n = rest.split(":")
+            key = what.removeprefix("next-")
+            was = ask(sock, lambda q: moved(q, name))
+
+            def more():
+                now = ask(sock, lambda q: moved(q, name))
+                return now is not None and now[key] - was[key] >= int(n)
+            until(more, step)
+        elif what == "limit":
+            name, _, words = rest.partition(":")
+            ask(sock, lambda q: limit(q, name, words))
         elif what == "sleep":
             time.sleep(float(rest))
         elif what == "run":
@@ -180,7 +202,7 @@ def typed(sock, log, seconds, steps, command):
             p.kill()
             sys.exit(f"stick-write-tool: no such step: {step}")
         if what != "say":
-            note(step if what != "run" else "done")
+            note({"run": "done", "secret": "typed a secret"}.get(what, step))
     while p.poll() is None:
         if time.monotonic() > end:
             p.kill()

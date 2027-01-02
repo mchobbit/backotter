@@ -236,4 +236,22 @@ Also chosen:
   With `BKO_BACKUP_TEST_RUSTIC=/path/rustic-bko` it also opens a real repository that can't be written.
   With `BKO_BACKUP_TEST_IMAGE=/path/IMAGE.img`, `iso.rs`'s test reads a real rescue image.
 - `backup/tests/stick_update_root.rs`: real loop devices, mounts and a real btrfs. It needs root.
-- The QEMU tests above aren't written yet.
+
+**To test** in QEMU: `testvm/stick-update-check.py` plugs virtual sticks into a guest, which are plain
+files, and runs the command there. It never touches a USB device of the host. `build OUT` makes the
+programs from the checkout. `run RUN GUEST OUT OLD_IMG NEW_IMG [CASE...]` takes two real images made by
+`make-img.sh --test`. It starts OLD_IMG, makes a real backup with this checkout's `bko-stick-backup`
+(so that partition 4 starts at 5 GiB), and gives each case a copy of that stick. What a stick holds
+is read from its file on the host, by Python and mtools, and not by `bko-backup`. `list GUEST` prints
+the cases:
+
+| Cases | What they prove |
+|---|---|
+| `update`, `old-layout` | every byte of partitions 1 to 3 and of both tables, every setting, and all of partition 4, compared |
+| `refuse-...`, `no-serial` | each refusal, with the sum of the whole stick the same before and after |
+| `cut-HOW-WHEN` | pulled out, Ctrl-C, `kill -9` and a power cut, at nine moments; partition 4 and the tables looked at after the cut; then the same command again |
+| `other-pc` | a cut, then finished on a PC without the saved copy |
+| `after` | the updated stick starts by BIOS and by UEFI and takes another backup; the older backup is restored, compared and started |
+| `root` | `stick_update_root.rs`, as root in the guest |
+
+debian13 runs all of them. alpine325 (no udev) and kubuntu2604 (a desktop's udisks) run a few.

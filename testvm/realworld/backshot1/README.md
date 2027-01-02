@@ -2403,6 +2403,11 @@ too, unlocked by the drive (run `deepin-25-20261214-140342`).
   idle, on the mains or on battery, at the backup and at the verify.  Should a
   later version's files not be understood, compare.txt says so ("not worked
   out"), and then a mode the baseline has no file of fails.
+- **The file manager's index of file names**
+  (`~/.local/share/deepin/dde-file-manager/filename-index`) replaces its file
+  `segments_N` by one with a higher number each time it is written.  The
+  comparison lets `segments_N` be gone only with such a later one there.  Any
+  other file gone from the index fails.
 - **Hard links** are counted between regular files only, in `deepin.txt` as
   in the manifest.  The repositories link symlinks into the checkouts too,
   and rustic-bko restores those as separate symlinks, an accepted limit
@@ -4584,12 +4589,16 @@ out by a rule too: `ADDED` in `bs1-layout` has each one since 2026-11-16 with
 its day (`keyboard` and `time`: 2026-12-07).  A field that the source's
 `bko-holt` could have written, or that only the source has, stays a difference.
 **A change of `holt/src` that adds a field to the dump adds it to `ADDED`.**
-Two rules are for values that a `bko-holt` from before 2026-12-25 had otherwise
-(Nitrux on x13, 2027-01-01).  `key_file_cost`: it didn't record which LUKS2 key
+Three rules are for values that a `bko-holt` from before 2026-12-25 had otherwise
+(Nitrux and deepin on x13, 2027-01-01).  `key_file_cost`: it didn't record which LUKS2 key
 slot crypttab's key file opens, so load gives that slot the cost of the one that
 asks for the least memory; only just that cost is allowed.  `initramfs_conf_d`:
 it read `MODULES` and `COMPRESS` from `initramfs.conf` alone, not from `conf.d`;
-the file comparison checks those files themselves.
+the file comparison checks those files themselves.  `initramfs_keymap`: it
+didn't read the packages' `conf-hooks.d`, whose `KEYMAP=y` overrules
+`initramfs.conf`'s `n`, so `keyboard.boot_prompt` gives another reason (`why`),
+and may no longer say that it is US for want of a map (`us_fallback`); another
+layout at the prompt stays a difference.
 A FreeBSD UFS's settings (`tunefs`), which older dumps have as `{}`, have a
 rule of their own, `ufs_settings`: ACLs that are on after the restore are said
 in its line, as `NOTE`.

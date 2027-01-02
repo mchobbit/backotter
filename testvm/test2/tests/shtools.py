@@ -135,6 +135,33 @@ echo 254
     seq.chmod(0o755)
 
 
+def attended_cycle(test, backshot1):
+    """TEST fails unless backshot1's `cycle` refuses a run whose baseline is attended
+    (a passphrase typed at each boot: GRUB opening /boot from LUKS) before its first
+    round, when no Pi can type it, and goes on when one can.  The script's own lines
+    (BACKSHOT1: its path), run: cycle's case on the baseline, and typist_ready with no
+    TYPIST in the conf.  Every reason a Pi can't type, and a whole cycle: test_bs1_typist.py."""
+    import re
+    text = Path(backshot1).read_text()
+    cycle = text.split("\ncycle)\n", 1)[1].split("\n    ;;\n", 1)[0]
+    cases = re.findall(r"""^    case \$\(awk '\$1 == "unlock" .*?^    esac\n""", cycle, re.M | re.S)
+    test.assertEqual(len(cases), 1, "cycle's case on baseline/unlock.txt")
+    test.assertLess(cycle.index(cases[0]), cycle.index("for step in to-stick "), "the refusal comes before the first round")
+
+    def go(typist_ready):
+        return subprocess.run(
+            ["bash", "-c", "set -euo pipefail\ndie() { echo \"$*\" >&2; exit 1; }\n"
+             "run=RUN info='unlock attended' conf=/x/plain.conf TYPIST='' STATE=/nonexistent\nunset BS1_TYPE_KEY BS1_TYPE_LATE\n"
+             + typist_ready + cases[0] + 'echo "goes on: $BS1_TYPE_KEY"\n'],
+            capture_output=True, text=True, timeout=60)
+
+    r = go(bash_function(text, "typist_ready"))
+    test.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+    test.assertRegex(r.stderr, r"^RUN is attended .*\(plain\.conf has no TYPIST\): restore it by hand")
+    r = go("typist_ready() { :; }\n")
+    test.assertEqual((r.returncode, r.stdout, r.stderr), (0, "goes on: drive\n", ""))
+
+
 # Secure Boot's variable, in efivarfs: EFI_GLOBAL_VARIABLE's GUID (a wrong one,
 # SB_BAD_GUID, was in mageia-, gentoo- and pclinuxos-bootstrap.sh: the check never
 # saw the variable), four bytes of attributes (NV|BS|RT: 6 or 7), then the value.

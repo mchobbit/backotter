@@ -29,6 +29,9 @@ import textwrap
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
 if os.geteuid() == 0:
     # A run past the root check erases a disk.
     raise unittest.SkipTest("openmandriva-bootstrap.sh's tests don't run as root")
@@ -1126,7 +1129,7 @@ class RehearsalBs1(unittest.TestCase):
         # install: dracut with its systemd module makes it a family S
         # candidate, crypttab's key file makes the volume own, and GRUB
         # opening /boot from LUKS makes it attended (lk_grub_luks); the
-        # cycle refuses an attended run.
+        # cycle refuses an attended run that no Pi can type for.
         luks = (BS1 / "bs1-luks").read_text()
         self.assertIn("elif lk_dracut_systemd; then family=S", luks)
         self.assertIn('"/boot/initrd-$k.img"', function("lk_current_image", luks))
@@ -1134,7 +1137,7 @@ class RehearsalBs1(unittest.TestCase):
         common = (BS1 / "bs1-common").read_text()
         self.assertIn("GRUB asks for the passphrase of", common)
         self.assertIn('GRUB_DIRS="/boot/grub /boot/grub2"', common)
-        self.assertRegex((BS1 / "backshot1").read_text(), r"attended\) die .*restore it by hand")
+        shtools.attended_cycle(self, BS1 / "backshot1")
 
     def test_vm_typed_wraps_qemu_in_console_boot(self):
         with tempfile.TemporaryDirectory() as t:

@@ -217,7 +217,8 @@ one Linux numbers first is a race, and the log says.  Q17 and Q18 run only
 when their image is given; without it a default run says SKIP for them.
 
 "Nothing written" is checked twice: in the guest, by sha256 of the stick's
-first 2 MiB, BACKOTTER, its last 2 MiB and the 1 GiB after the image (and of
+first 2 MiB, BACKOTTER, its last 2 MiB, the 1 GiB after the image and the 128 MiB
+from 5 GiB on, where partition 4 goes (and of
 every internal disk in Q5 and Q35-Q38); on the host, by the overlays holding no data
 of their own after the boot.  Nothing outside WORK_DIR is written.  Exits 0 if
 every case asked for passed.
@@ -344,7 +345,8 @@ FAIL_SCREEN = r"Enter: menu   r: reboot   p: power off "
 STICK_DEV = "s=/dev/$(lsblk -no PKNAME $(findmnt -nro SOURCE /cdrom) | head -n 1)"
 FINGERPRINT = (STICK_DEV + "; n=$(blockdev --getsz $s); { dd if=$s bs=512 count=4096 status=none; "
                "dd if=${s}3 bs=1M status=none; dd if=$s bs=512 skip=$((n - 4096)) status=none; "
-               "dd if=$s bs=1M skip=1200 count=1024 status=none; } | sha256sum; "
+               "dd if=$s bs=1M skip=1200 count=1024 status=none; "
+               "dd if=$s bs=1M skip=5120 count=128 status=none 2>/dev/null; } | sha256sum; "
                "sfdisk -d $s 2>/dev/null | sha256sum")
 
 
@@ -765,6 +767,11 @@ class VM:
             self.root("install -m 644 /tmp/bko-stick-lib /usr/local/bin/ && "
                       "install -m 755 /tmp/bko-stick-backup /tmp/bko-stick-restore /tmp/bko-stick-stacks /tmp/bko-store "
                       "/usr/local/bin/", check=True)
+            want = subprocess.run(["sha256sum", files[1]], capture_output=True, text=True, check=True).stdout.split()[0]
+            got = self.root("sha256sum /usr/local/bin/bko-stick-backup", check=True).stdout.split()[0]
+            if got != want:
+                raise RuntimeError(f"{self.name}: the stick's bko-stick-backup is {got}, not this checkout's {want}")
+            log(f"   {self.name}: the stick's /usr/local/bin/bko-stick-backup is this checkout's, sha256 {got}")
         if self.a.holt:
             subprocess.run(["timeout", "120", "scp", *SSH_OPTS, "-i", self.a.key, "-P", str(self.port), self.a.holt,
                             "backotter@127.0.0.1:/tmp/bko-holt"], check=True, capture_output=True)
@@ -1571,6 +1578,13 @@ def q11(a: argparse.Namespace, res: Results, guest: str) -> None:
         vm.stop()
 
 
+def cleared_first(res: Results, case: str, out: str) -> None:
+    """--wipe-old-backups clears the old file system before the partition table is written
+    (docs/design/stick-backup.md: a power cut is safe at each point), OUT what the run printed."""
+    z, g = out.find("zeroed 4096 bytes at byte "), out.find("==== adding partition 4 to the stick")
+    res.check(case, 0 <= z < g and out.rfind("zeroed ") < g, "the old backups are cleared before the partition table is written")
+
+
 def q12(a: argparse.Namespace, res: Results, guest: str) -> None:
     """A stick with an old BKOBACKUP, the image written over it again: refused,
     nothing written, the old backups named; --wipe-old-backups passes."""
@@ -1607,6 +1621,7 @@ def q12(a: argparse.Namespace, res: Results, guest: str) -> None:
         vm.wait_ssh()
         vm.inject()
         out = first_run(vm, res, "Q12", "--wipe-old-backups", "--wipe-old-backups")
+        cleared_first(res, "Q12", out)
         res.check("Q12", "formatted OVER the OLD BACKUPS" in out, "the confirm screen names the wipe")
     finally:
         vm.stop()
@@ -1615,7 +1630,9 @@ def q12(a: argparse.Namespace, res: Results, guest: str) -> None:
 def q20(a: argparse.Namespace, res: Results, guest: str) -> None:
     """A used stick with an image written over it again that reaches over the old
     partition 4's first superblock, 64 KiB in (this image, then zeros up to there,
-    as one of 5 GiB and a little more would): only its mirror (64 MiB in) is left.  Refused,
+    as one of 5 GiB and a little more would): only its mirror (64 MiB in) is left.  This
+    image's own table ends long before that, so to the tool something else took the
+    superblock, and it says "can perhaps be read" (stick-backup.md's table).  Refused,
     naming the mirror; the copy-off command the refusal prints copies the
     repository onto another disk, where it checks clean; nothing written to the
     stick; --wipe-old-backups passes."""
@@ -1637,8 +1654,9 @@ def q20(a: argparse.Namespace, res: Results, guest: str) -> None:
     p4 = max((end + (1 << 20) - 1) >> 20 << 20, P4_START)
     sb_end = p4 + (64 << 10) + 4096
     subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -q -s {raw} 0 {size}", used], check=True, capture_output=True)
-    if size < sb_end:
-        subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -q -z {size} {sb_end - size}", used], check=True, capture_output=True)
+    for at in range(size, sb_end, 1 << 30):     # qemu-io takes less than 2 GiB a write
+        subprocess.run(["qemu-io", "-f", "qcow2", "-c", f"write -q -z {at} {min(1 << 30, sb_end - at)}", used],
+                       check=True, capture_output=True)
     log(f"   the image ({size} bytes) written over the used stick; partition 4 was at {p4}, its first superblock ends at "
         f"{sb_end}: " + (f"zeros from {size} to there" if size < sb_end else "the image's tail covers it"))
     stick = overlay(f"{w}/q20-stick.qcow2", used)
@@ -1653,9 +1671,9 @@ def q20(a: argparse.Namespace, res: Results, guest: str) -> None:
                   f"the rewritten stick's GPT has 3 partitions, and blkid finds nothing where partition 4 was ({r.stdout.split()})")
         before = vm.root(FINGERPRINT).stdout
         rc, out = vm.tool("Q20", "--password-file /run/sbk-pw")
-        res.check("Q20", rc == 1 and "OLD BACKUPS ARE STILL ON THE STICK" in out and "superblock's mirror" in out
+        res.check("Q20", rc == 1 and "OLD BACKUPS ARE STILL ON THE STICK" in out and "can perhaps be read through the superblock's mirror" in out
                   and "--wipe-old-backups" in out and f"at byte {p4}," in out,
-                  f"refused, naming the old backups at byte {p4} and the superblock's mirror, exit {rc}")
+                  f"refused, naming the old backups at byte {p4}, perhaps readable through the superblock's mirror, exit {rc}")
         res.check("Q20", "Nothing was written" in out, "says nothing was written")
         m = re.search(r"To copy its files off first \(this writes nothing to the stick\): (.+?) DIR, with DIR", out)
         res.check("Q20", m is not None, "the refusal gives a copy-off command")
@@ -1681,6 +1699,7 @@ def q20(a: argparse.Namespace, res: Results, guest: str) -> None:
         vm.wait_ssh()
         vm.inject()
         out = first_run(vm, res, "Q20", "--wipe-old-backups", "--wipe-old-backups")
+        cleared_first(res, "Q20", out)
         res.check("Q20", "formatted OVER the OLD BACKUPS" in out, "the confirm screen names the wipe")
     finally:
         vm.stop()
@@ -2055,7 +2074,8 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
 def q23(a: argparse.Namespace, res: Results, guest: str) -> None:
     """An 8 GiB stick from the backup entry (3 GiB after the image's 5: a partition 4, but
     less than any estimate): the room refusal, at a terminal (where
-    bko-stick-backup offers its folder menu: Stop), then the menu; nothing written."""
+    bko-stick-backup offers its folder menu: Stop), then the menu; the same from the menu's
+    item 5 with this checkout's script (at boot it is the image's own); nothing written."""
     w = a.work
     internal = overlay(f"{w}/q23-internal.qcow2", guest)
     eight = overlay(f"{w}/q23-eight.qcow2", f"{w}/small-base.qcow2")
@@ -2078,7 +2098,30 @@ def q23(a: argparse.Namespace, res: Results, guest: str) -> None:
                   "the reason, \"nothing was written\", then \"Enter: menu   r: reboot   p: power off\"")
         vm.type("\n")
         i, _ = vm.expect(MENU, r"New password: ", timeout=60)
-        res.check("Q23", i == 0, "Enter shows the menu")
+        if not res.check("Q23", i == 0, "Enter shows the menu"):
+            return
+        # The run at boot was the image's own bko-stick-backup: this checkout's, from the menu.
+        if not res.check("Q23", vm.wait_ssh(), "the stick answers over SSH"):
+            return
+        vm.inject()
+        mark = vm.seen
+        vm.type("5\n")
+        i, _ = vm.expect(r"the stick hasn't room", MENU, FAIL_SCREEN, timeout=900)
+        if not res.check("Q23", i == 0, "item 5 (this checkout's script) finds the stick hasn't room"):
+            save_out(a, "Q23", "the serial console, item 5", vm.since(mark))
+            return
+        type_password(vm, twice=True)
+        _, m = vm.expect(r"  (\d+)\. Stop\r?\n", timeout=600)
+        vm.expect(r"Choose 1-\d+: ", timeout=60)
+        vm.type(m.group(1).decode() + "\n")
+        i, _ = vm.expect(FAIL_SCREEN, PASS_SCREEN, MENU, timeout=600)
+        out = vm.since(mark)
+        save_out(a, "Q23", "the serial console, item 5 to the result screen", out)
+        res.check("Q23", "backups start 5 GiB into the stick: the space before that is kept for the rescue system" in out,
+                  "item 5: says that backups start 5 GiB into the stick")
+        res.check("Q23", i == 0 and "RESULT: FAIL: stopped; nothing was changed" in out
+                  and "Nothing was written: the stick and the internal disks are as they were." in out,
+                  "item 5: the reason, \"nothing was written\", then the result screen")
     finally:
         vm.stop()
     res.check("Q23", own_data(stick) == 0, f"stick overlay holds no writes ({own_data(stick)} bytes)")
@@ -2871,13 +2914,18 @@ def q15(a: argparse.Namespace, res: Results, guest: str) -> None:
     w = a.work
     internal = overlay(f"{w}/q15-internal.qcow2", guest)
     stick = overlay(f"{w}/q15-stick.qcow2", f"{w}/q10-base.qcow2")
-    vm = VM(a, "Q15-size", [usb("stick", f"{w}/q15-stick.qcow2"), nvme(internal)])
+    # A stick of its own to measure on: one under 5 GiB is refused before the estimate.
+    wide = overlay(f"{w}/q15-size.qcow2", f"{w}/q10-base.qcow2")
+    qimg("resize", "-q", wide, "64G")
+    vm = VM(a, "Q15-size", [usb("stick", wide), nvme(internal)])
     try:
         vm.wait_ssh()
         vm.inject()
         rc, out = vm.tool("Q15", "--dry-run --password-file /run/sbk-pw")
         m = re.search(r"the system uses \((\d+) MiB\)|estimate: what the system uses \((\d+) MiB", out)
-        used = int(next(g for g in m.groups() if g)) << 20 if m else 6 << 30
+        if not res.check("Q15", rc == 0 and m is not None, f"--dry-run says what the system uses, exit {rc}"):
+            return
+        used = int(next(g for g in m.groups() if g)) << 20
     finally:
         vm.stop()
     size = (P4_START + used + used // 10 + (4 << 30) + (512 << 20)) >> 20 << 20

@@ -3269,7 +3269,12 @@ fn run_core(
             }
         }
         if s == Stage::Boot {
-            if let Err(e) = std::fs::write(sys.p(&status::boot_marker()), "") {
+            // (Once what it is in is closed, nobody can see that there is no list.)
+            let has_none =
+                !p.built.late.is_empty() && { status::read(layout, opts, sys).snapshots }
+                    .is_some_and(|s| s.has_none());
+            let text = if has_none { status::NO_LIST } else { "" };
+            if let Err(e) = std::fs::write(sys.p(&status::boot_marker()), text) {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 let text = format!("{}: {e}", status::boot_marker());
                 ev.fail(
@@ -3561,7 +3566,10 @@ fn run_core(
         let is_booted = is_told
             || lacks_at == Some(Stage::Snapshots)
             || sys.exists(&status::boot_marker());
-        let text = missing_text(&m, is_booted, has_stage.then_some(is_told));
+        let mut text = missing_text(&m, is_booted, has_stage.then_some(is_told));
+        if !opts.erase.is_empty() && text.contains(MAKE_LATER) {
+            text += LATER_NO_ERASE;
+        }
         log_line(&mut log, &format!("WARNING: {text}"));
         for l in text.lines() {
             err += &format!("bko-holt load: WARNING: {l}\n");
@@ -4633,6 +4641,9 @@ fn missing_text(m: &Missing, is_booted: bool, later: Option<bool>) -> String {
 
 /// What to do about snapshots that are missing where they have a stage of their own.
 const MAKE_LATER: &str = "\nThe system can be started without them, and they are still in the backup.  To make them, now or later: in this rescue system, --only open (where the disks are encrypted, or hold LVM, RAID or a pool; a container that the restored system opens by a key file of its own needs that file then, by --key-file), then this load again with --through close.  It makes only those that are missing, and leaves the system itself as it is then.  If you have started that system, shut it down before (don't hibernate it).  A snapshot that the system mounts may be there unfinished or empty.  Change nothing in it: what you change in an unfinished one is lost when it is made, and an empty one that has files then isn't made.";
+
+/// With --erase, as no record then says that load wrote the table.
+const LATER_NO_ERASE: &str = "\nAfter a restart, leave --erase out of this load: with it, the load would begin anew and erase this system.";
 
 /// The same where a restart would make load forget that the system is complete.
 const MAKE_NOW: &str = "\nThe system can be started without them, and they are still in the backup.  But make them BEFORE you restart this rescue system: the disks don't say that the system is complete, so after a restart load would restore it again, over what was changed in it, or refuse.  To make them: --only open (where the disks are encrypted, or hold LVM, RAID or a pool; a container that the restored system opens by a key file of its own needs that file then, by --key-file), then this load again with --through close.";

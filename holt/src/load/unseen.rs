@@ -157,8 +157,7 @@ pub(crate) struct Refusal<'a> {
 /// Load refuses a layout by this, and the dump warns by it: whatever is added
 /// here, both say.
 pub(crate) fn refusals(layout: &Layout, bytes: impl Fn(&str) -> Option<u64>) -> Vec<Refusal<'_>> {
-    let all = layout.arr(&["storage", "lvm", "volume_groups"]).iter();
-    let all: Vec<&Value> = all.filter(|g| !layout.in_raw_volumes(g)).collect();
+    let all: Vec<&Value> = layout.own_vgs().collect();
     let mut out: Vec<Refusal<'_>> = Vec::new();
     for vg in &all {
         let Some(name) = vg.get_str("name") else {
@@ -216,6 +215,40 @@ impl Refusal<'_> {
                 "on the source, make the physical volume fit (pvresize) or {on} bigger"
             ),
         }
+    }
+
+    /// Where its physical volume is bigger than the device, the targets that give it the
+    /// room, as the end of a sentence: nobody needs the source for that.  None where no
+    /// flag makes that device bigger.
+    fn room(&self, layout: &Layout) -> Option<String> {
+        let Wont::PastTheEnd { on, end, has } = &self.why else {
+            return None;
+        };
+        let (end, size) = (*end, human(*end));
+        if layout.disks.iter().any(|d| d.name == *on) {
+            return Some(format!(
+                "; or restore to a disk of at least {size} ({end} bytes) in place of {on}"
+            ));
+        }
+        // (A LUKS container takes all of its partition.)
+        let device = layout.device(on)?;
+        let is_luks = device.str_at(&["dm", "target"]) == Some("crypt");
+        let part = match layout.slaves(on).as_slice() {
+            [part] if is_luks => part.clone(),
+            _ => on.clone(),
+        };
+        let is_there = |p: &super::layout::Part| p.name == part;
+        let disk = layout.disks.iter().find(|d| d.parts.iter().any(is_there))?;
+        // (A table's entries begin at whole MiBs, so a little more than it takes.)
+        let bytes = layout.device(&disk.name)?.get_u64("size_bytes")?;
+        let bigger = bytes.checked_add(end - has)?.checked_add(16 << 20)?;
+        let fitted = super::fit::verdict(&layout.v, &disk.name, "a bigger disk", bigger);
+        let grown = fitted.grow.filter(|g| g.possible)?.to_bytes?;
+        let grows = grown.checked_sub(fitted.old_bytes?)? >= end - has;
+        let disk = &disk.name;
+        (grows && fitted.partition == Some(part)).then(|| {
+            format!("; or restore to a bigger disk, and give load --fit {disk}=fill, so that {on} gets at least {size} ({end} bytes)")
+        })
     }
 
     /// Its `why` in --json (holt-json.md, "Plan problems", `unsupported`).
@@ -315,9 +348,10 @@ impl Builder<'_> {
         let layout = self.layout;
         for r in refusals(layout, |on| self.most_bytes(on)) {
             let text = format!(
-                "{}: the restore would stop there with the disks wiped; {}, then dump and back up again{}",
+                "{}: the restore would stop there with the disks wiped; {}, then dump and back up again{}{}",
                 r.says(),
                 r.todo(),
+                r.room(layout).unwrap_or_default(),
                 r.ways(layout).0
             );
             self.refused_groups.insert(r.name.to_string());

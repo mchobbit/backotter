@@ -1126,7 +1126,8 @@ names resolve): `status::rows`, structured.
     the boot stage on a copy made by hand), **and no btrfs snapshot is still
     to be made**, or the stage `snapshots` made them all (`snapshots.done`):
     `close`, whatever it left open or didn't find.  Not if the disk's table is
-    gone since: then `partition`.  If close's row says "not made", text mode
+    gone since: then `partition`.  That the table is there but has no record
+    (status with `--erase`, after a restart) changes nothing (2027-01-02).  If close's row says "not made", text mode
     adds that close will fail again until that is there, and how to go on.
   - **The system is complete, and its other snapshots are still to be made**
     (by this session's marks, or by the lists on the btrfs's after a reboot):
@@ -1139,11 +1140,18 @@ names resolve): `status::rows`, structured.
     text.  The same holds after a reboot where load can't tell whether the
     system is complete, but something there speaks for one: a list that can't
     be read, or that is another backup's, or a closed container with its
-    header.  Not run as root, status can't see any of it: `next` is then null,
+    header.  One exception: `--erase` is given for a target that may be the
+    source machine's own disk, all that could tell of a restore is closed, and
+    the open stage wouldn't take that disk.  A first restore onto that disk
+    looks the same, so `next` is `partition` there, and `doubt` says first that
+    it erases the system if that is complete.  Not run as root, status can't see any of it: `next` is then null,
     and `all_done` false, where the rows would give one of those three.
   - **The boot stage ran on files that no mark tells of, and a list is there**
     that doesn't say that the system is complete: `snapshots`, and, once the
-    tree is closed, `mount` or `open` (2027-01-02).
+    tree is closed, `mount` or `open` (2027-01-02).  If something that the
+    restore made is gone there, `close`, as above.  Where the boot stage saw
+    that there is no list, as in a repair of the boot loader, it notes that in
+    `boot.done`; so closed, every stage is done, in a LUKS container too.
   - **What assemble made is there, closed** (`Reading::openable`), and the
     rows give mount: `open`, as mount would fail on a closed container
     (audit review P-2).  `next` under `--json` was mount until 2027-01-01.
@@ -1161,7 +1169,8 @@ names resolve): `status::rows`, structured.
     `snapshots` and Go on is refused, it runs no `next` but one of the three
     that make the disks anew, and that only as Review confirmed it.  No script reads the document's
     `next`.  The stick's and the test scripts look in the text only for "next:
-    nothing" and, with btrfs snapshots missing, "next: mount"; neither changed.
+    nothing; every stage is done" and, with btrfs snapshots missing, "next:
+    mount"; neither changed.
 
   A null `next` with `all_done` false comes after a
   reboot (open question 41, built 2026-12-09): close's row then reads done
@@ -1222,7 +1231,8 @@ names resolve): `status::rows`, structured.
   hasn't begun there.  It is always there when `next` is `restore` or `boot` in
   such a case, with and without `--repo`.  Text mode prints it as "Careful: ..."
   before `next:`, with what to do, and then no other line of it says to copy
-  over that system without this warning.  Nothing is said of a disk that is
+  over that system without this warning.  With a `doubt`, `all_done` is false,
+  and text mode doesn't say that every stage is done.  Nothing is said of a disk that is
   blank or has only its partitions.
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
@@ -1313,7 +1323,8 @@ names resolve): `status::rows`, structured.
   else than the list on another btrfs, there is no Go on, and `why` says so.
   When it opens, `boot` is in `stages` wherever `restore` is, as restore takes
   the boot stage's mark away; and neither is where the boot stage ran on files
-  that no mark tells of, as `next` is `snapshots` or `close` then (2027-01-02).
+  that no mark tells of and its snapshots are still to come, be the tree mounted
+  or closed (2027-01-02).
 - `open`: what of the layout is open now (containers, imported pools,
   mounts under the target), for Resume and for "Shell" on Failure.
   `containers`: `{source, node}` objects, each device assemble makes

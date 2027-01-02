@@ -518,6 +518,18 @@ fn an_old_member_of_a_running_array_is_noted_and_listed() {
     );
 }
 
+/// Two members in one place, as one of them was being replaced, fill one place.
+#[test]
+fn an_arrays_places_are_counted_once() {
+    let mut v = with_old_member();
+    set(&mut v, "storage.md_arrays.0.md.members.3.slot", "1");
+    let plan = built_on(&v, &FIVE, &[]);
+    assert_has!(
+        plan.notes,
+        "; the array comes back with 3 of its 4 devices, as it was; "
+    );
+}
+
 /// One that the array has, in a place, as a spare or as faulty, is none.
 #[test]
 fn a_member_that_the_array_has_is_no_old_one() {

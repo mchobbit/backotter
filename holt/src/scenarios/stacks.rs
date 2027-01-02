@@ -574,7 +574,7 @@ fn a_group_that_load_refuses_is_warned_of_at_the_dump() {
             assert!(text.contains("give load --leave-out-vg "), "{text}");
             assert!(marked.is_none(), "{inactive}");
             assert!(
-                inactive.contains("bko-holt load refuses this layout for volume group vg0 itself, whatever --accept-empty gives: another warning says why, and what to do"),
+                inactive.contains("LVM won't make or activate volume group vg0 itself again, whatever --accept-empty gives: another warning says why, and what to do"),
                 "{inactive}"
             );
         } else {

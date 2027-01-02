@@ -402,6 +402,28 @@ fn in_doubt_it_says_so_first() {
     }
 }
 
+/// With --erase too; and then no line sends anyone to --through, which could begin with the
+/// partition stage.
+#[test]
+fn in_doubt_with_erase() {
+    let mut r = Restore::new("next-doubt-erase", chain());
+    r.lay = known(chain());
+    r.restart();
+    r.has("/dev/vdb3", None);
+    files(&r);
+    let more = [&REPO[..], &["--erase", "/dev/vdb"]].concat();
+    for (mounts, want) in [("", "mount"), (MOUNTS, "restore")] {
+        r.t.file(MOUNTINFO, mounts);
+        let (said, text, _) = next(&r, &more);
+        assert_eq!(said, want, "{text}");
+        assert!(
+            text.contains("--only restore with --repo, --only boot, --only snapshots with --repo, then --only close")
+                && !text.contains("--through"),
+            "{text}"
+        );
+    }
+}
+
 /// The same with LUKS: closed, open comes first, and is said even where status names no
 /// stage.
 #[test]
@@ -658,15 +680,201 @@ fn boot_on_files_with_no_record() {
         assert_eq!(said, "snapshots", "{text}");
         assert_eq!(goes_on(&v), "open snapshots close", "{}", v.compact());
         r.t.file(MOUNTINFO, "");
-        let (said, text, _) = next(&r, more);
+        let (said, text, v) = next(&r, more);
         assert_eq!(said, "mount", "{text}");
+        assert_eq!(goes_on(&v), "open mount snapshots close", "{}", v.compact());
     }
+    // The same where the open stage took the disks, and so recorded them.
+    std::fs::remove_file(r.t.p(&status::boot_marker())).unwrap();
+    assert_eq!(r.load(&["--only", "open"]).0, EXIT_OK);
+    r.t.file(&status::boot_marker(), "");
+    let (said, text, v) = next(&r, &REPO);
+    assert_eq!(said, "mount", "{text}");
+    assert_eq!(goes_on(&v), "mount snapshots close", "{}", v.compact());
     // No list, so no snapshot is missing: close, then nothing.
     r.has("/dev/vdb3", Some(""));
     r.t.file(MOUNTINFO, MOUNTS);
     assert_eq!(stage(&r, &REPO), "close");
     r.t.file(MOUNTINFO, "");
     assert_eq!(stage(&r, &REPO), "-");
+}
+
+/// RULE 1 there too: something that the restore made is gone.
+#[test]
+fn nothing_that_erases_what_boot_ran_on() {
+    let mut r = Restore::new("next-alone-gone", chain());
+    r.lay = known(chain());
+    r.restart();
+    r.has("/dev/vdb3", Some(&list("1a2b3c4d", false, &["@s/1"])));
+    files(&r);
+    r.t.file(&status::boot_started_marker(), mark_of(&r))
+        .file(&status::boot_marker(), "");
+    gone(&r, "/dev/vdb2");
+    for mounts in ["", MOUNTS] {
+        r.t.file(MOUNTINFO, mounts);
+        for more in [&REPO[..], &[]] {
+            let (said, text, v) = next(&r, more);
+            assert_eq!(said, "close", "{text}");
+            assert!(text.contains(KEPT) && text.contains("/dev/vdb2"), "{text}");
+            assert!(goes_on(&v).is_empty(), "{}", v.compact());
+        }
+    }
+    // Not where this session's own copy was cut off before: nothing there is complete.
+    r.t.file(&status::restore_started_marker(), mark_of(&r));
+    assert_eq!(stage(&r, &REPO), "format");
+}
+
+/// A finished restore in a LUKS container, whose lists are deleted, and a boot loader
+/// that is repaired after a restart: open, mount, boot and close, and every stage is done.
+#[test]
+fn a_loader_repair_in_luks_ends() {
+    let mut r = in_luks("next-repair-luks");
+    r.restart();
+    let run = |r: &Restore, stage: &str| {
+        let (code, _, err) = r.load(&[&["--only", stage], &KEY[..]].concat());
+        assert_eq!(code, EXIT_OK, "{stage}: {err}");
+    };
+    run(&r, "open");
+    open(&mut r, Some(""));
+    std::fs::remove_file(r.b.path(&format!("{TOP}/{}", state::NAME))).unwrap();
+    r.t.file(MOUNTINFO, MOUNTS);
+    files(&r);
+    run(&r, "boot");
+    assert_eq!(stage(&r, &REPO), "close");
+    close(&mut r);
+    for more in [&REPO[..], &[]] {
+        is_whole(&r, more);
+        assert!(!next(&r, more).1.contains(CAREFUL));
+    }
+    // Boot ran on a list that is there: closed, it is still to be done.
+    open(&mut r, Some(&list("1a2b3c4d", false, &["@s/1"])));
+    r.t.file(MOUNTINFO, MOUNTS);
+    run(&r, "boot");
+    close(&mut r);
+    assert_eq!(stage(&r, &REPO), "open");
+}
+
+/// Status with --erase, as a command line is run again after a restart: to do what it says
+/// with the same --erase erases nothing.
+#[test]
+fn what_it_says_with_erase_erases_nothing() {
+    const ERASE: [&str; 2] = ["--erase", "/dev/vdb"];
+    let mut r = Restore::new("next-erase-come", chain());
+    r.lay = known(chain());
+    r.restart();
+    r.has("/dev/vdb3", Some(&list("1a2b3c4d", true, &["@s/1"])));
+    files(&r);
+    let (_, text, _) = next(&r, &[&REPO[..], &ERASE].concat());
+    assert!(
+        text.contains("To make them: --only mount (unless the tree is mounted), --only snapshots with --repo, then --only close."),
+        "{text}"
+    );
+    assert!(!text.contains("this load with --repo"), "{text}");
+    // One of them fails: what that run says to do doesn't erase the system either.
+    assert_eq!(r.load(&["--only", "mount"]).0, EXIT_OK);
+    r.b.write("bad", "1a2b3c4d:/mnt/top/@s/2\n");
+    let no_erase = "leave --erase out of this load";
+    for (more, says) in [(&ERASE[..], true), (&[], false)] {
+        let (code, _, err) = r.load(&[&["--only", "snapshots"], more].concat());
+        assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+        assert_eq!(err.contains(no_erase), says, "{err}");
+    }
+    r.b.write("bad", "");
+    for stage in ["mount", "snapshots", "close"] {
+        let (code, evs, err) = r.load(&[&["--only", stage], &ERASE[..]].concat());
+        assert!(!r.ran("wipefs") && !r.ran("mkfs"), "{stage}");
+        assert_eq!((code, ran(&evs)), (EXIT_OK, vec![stage]), "{err}");
+    }
+    // Without it, as before.
+    let (_, text, _) = next(&r, &REPO);
+    assert!(!text.contains("unless the tree is mounted"), "{text}");
+}
+
+/// No snapshots stage, or all made: with --erase and no record of the table, close is
+/// still all that is left, as the table is there; and then nothing is.
+#[test]
+fn erase_after_a_finished_restore_names_close() {
+    for v in [
+        crate::json::parse(&crate::load::layout::sample::bios_mbr()).unwrap(),
+        chain(),
+    ] {
+        let mut r = Restore::new("next-erase-done", chain());
+        r.lay = known(v);
+        r.restart();
+        marks(&r);
+        if stage(&r, &REPO) != "-" {
+            r.t.file(&status::snapshots_done_marker(), mark_of(&r));
+        }
+        r.has("/dev/vdb3", Some(""));
+        let more = [&REPO[..], &["--erase", "/dev/vdb"]].concat();
+        r.t.file(MOUNTINFO, MOUNTS);
+        let (said, text, v) = next(&r, &more);
+        assert_eq!(said, "close", "{text}");
+        assert!(!goes_on(&v).contains("partition"), "{}", v.compact());
+        r.t.file(MOUNTINFO, "");
+        is_whole(&r, &more);
+        // (Something gone is still missed.)
+        let swap = std::fs::read(r.t.p("/dev/vdb2")).unwrap();
+        gone(&r, "/dev/vdb2");
+        assert_eq!(stage(&r, &more), "close");
+        r.t.file("/dev/vdb2", swap);
+        // Without its table, all is to be made.
+        r.t.file("/dev/vdb", vec![0u8; 512]);
+        assert_eq!(stage(&r, &more), "partition");
+    }
+}
+
+/// The source machine's own disk, as far as can be told, with its container closed, and
+/// --erase for it: the open stage doesn't take it, so partition is next.  Status says
+/// before it what that erases if load restored it before.
+#[test]
+fn erase_on_what_may_be_the_sources_own_disk() {
+    let mut r = in_luks("next-own-luks");
+    r.lay = Layout::from_json(encrypted()).unwrap();
+    r.restart();
+    close(&mut r);
+    let erase = [&REPO[..], &KEY, &["--erase", "/dev/vdb"]].concat();
+    let (said, text, v) = next(&r, &erase);
+    assert_eq!(said, "partition", "{text}");
+    let says = text.lines().rev().nth(1).unwrap();
+    assert!(
+        says.starts_with(CAREFUL)
+            && says.contains("the partition stage erases it")
+            && says.contains("leave --erase out, run --only open"),
+        "{text}"
+    );
+    assert!(v.get_str("doubt").unwrap().contains("erases it"));
+    // That way on works, and then the list tells.
+    assert_eq!(r.load(&[&["--only", "open"], &KEY[..]].concat()).0, EXIT_OK);
+    r.has("/dev/mapper/cryptroot", Some(&list("1a2b3c4d", true, &[])));
+    for more in [&erase[..], &REPO] {
+        let (said, text, _) = next(&r, more);
+        assert!(said == "mount" && !text.contains(CAREFUL), "{text}");
+    }
+    // A disk that is known to be another, and holds a restore: open, as it is taken.
+    let mut r = in_luks("next-other-luks");
+    r.restart();
+    close(&mut r);
+    assert_eq!(stage(&r, &erase), "open");
+}
+
+/// Boot ran on the restore of another backup, whose snapshots aren't made: not every
+/// stage is done, and nothing says so.
+#[test]
+fn another_backups_restore_isnt_done() {
+    let mut r = Restore::new("next-other-done", chain());
+    r.lay = known(chain());
+    r.restart();
+    r.has("/dev/vdb3", Some(&list("99999999", false, &[])));
+    r.t.file(&status::boot_started_marker(), mark_of(&r))
+        .file(&status::boot_marker(), "");
+    let (said, text, v) = next(&r, &REPO);
+    assert!(said == "-" && text.contains(CAREFUL), "{text}");
+    assert!(
+        text.ends_with("next: nothing that can be seen from here\n"),
+        "{text}"
+    );
+    assert_eq!(v.get_bool("all_done"), Some(false));
 }
 
 /// Killed in each stage, with and without a restart after it.

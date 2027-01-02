@@ -10,8 +10,8 @@
 //!
 //! What the group held that the system looks for when it starts is not taken
 //! out of the restored files: the boot stage gives those lines of /etc/fstab
-//! and /etc/crypttab `nofail` (`bko-holt rewrite --leave-out-vg`).  For a disk
-//! given to `--leave-out-disk` load only says that the user is to do that.
+//! and /etc/crypttab `nofail` (`bko-holt rewrite LAYOUT TARGET --nofail`).  For a
+//! disk given to `--leave-out-disk` load only says that the user is to do that.
 //! Here it would mean a system that stops at its first start.
 //!
 //! What is left out is in the new layout's `storage.lvm.left_out`, an object
@@ -243,8 +243,7 @@ impl<'a> Groups<'a> {
     fn names_volume(&self, spec: &str) -> bool {
         let is = |g: &Value, lv: &str| is_node_of(g, lv, spec);
         let out = |g: &&Value| self.groups.iter().any(|x| std::ptr::eq(*x, *g));
-        let all = self.layout.arr(&["storage", "lvm", "volume_groups"]).iter();
-        let mut kept = all.filter(|g| !out(g));
+        let mut kept = self.layout.own_vgs().filter(|g| !out(g));
         self.volumes().any(|(g, lv)| is(g, lv))
             && !kept.any(|g| super::unseen::volumes_with_node(g).any(|lv| is(g, lv)))
     }
@@ -472,7 +471,7 @@ impl Groups<'_> {
             ids.iter().any(|id| v.contains(id.as_str()))
         };
         let out = |g: &&Value| self.groups.iter().any(|x| std::ptr::eq(*x, *g));
-        let all = self.layout.arr(&["storage", "lvm", "volume_groups"]).iter();
+        let all = self.layout.own_vgs();
         let kept: Vec<&str> = all
             .filter(|g| !out(g))
             .filter_map(|g| g.get_str("name"))
@@ -755,11 +754,17 @@ impl Groups<'_> {
 }
 
 impl Layout {
+    /// Its volume groups but for those in raw volumes (a virtual machine's own), which
+    /// come back with the volumes' images: no option and no refusal is about one.
+    pub(crate) fn own_vgs(&self) -> impl Iterator<Item = &Value> {
+        let all = self.arr(&["storage", "lvm", "volume_groups"]).iter();
+        all.filter(|g| !self.in_raw_volumes(g))
+    }
+
     /// The layout without the volume groups NAMES (`--leave-out-vg`), each by
     /// its name or its UUID: only one that LVM can't make or activate again
     /// (`wont_make`), and that the system can do without.
     pub(crate) fn leave_out_vgs(&self, names: &[String]) -> LeftOut {
-        let all = self.arr(&["storage", "lvm", "volume_groups"]);
         let mut problems = Vec::new();
         let mut chosen: Vec<(&String, &Value)> = Vec::new();
         for n in names {
@@ -771,7 +776,7 @@ impl Layout {
         }
         let is_out = |g: &Value| chosen.iter().any(|(_, x)| std::ptr::eq(*x, g));
         let same_name = |g: &Value| {
-            let others = all.iter().filter(|x| !is_out(x));
+            let others = self.own_vgs().filter(|x| !is_out(x));
             let same = others.filter(|x| x.get_str("name") == g.get_str("name"));
             1 + same.count()
         };
@@ -820,18 +825,22 @@ impl Layout {
 
     /// The volume group called N, or whose UUID it is; or why there is none.
     fn named_vg(&self, n: &str) -> Result<&Value, String> {
-        let all = self.arr(&["storage", "lvm", "volume_groups"]);
-        if let Some(g) = all.iter().find(|g| g.get_str("id") == Some(n)) {
+        if let Some(g) = self.own_vgs().find(|g| g.get_str("id") == Some(n)) {
             return Ok(g);
         }
-        let same: Vec<&Value> = all
-            .iter()
-            .filter(|g| g.get_str("name") == Some(n))
-            .collect();
+        let is_it = |g: &&Value| [g.get_str("name"), g.get_str("id")].contains(&Some(n));
+        let same: Vec<&Value> = self.own_vgs().filter(is_it).collect();
         match same.as_slice() {
             [g] => Ok(g),
+            [] if self
+                .arr(&["storage", "lvm", "volume_groups"])
+                .iter()
+                .any(|g| is_it(&g)) =>
+            {
+                Err("that group is inside a raw volume (a virtual machine's own, say), and comes back with the volume's image: there is nothing to leave out".to_string())
+            }
             [] => {
-                let names = all.iter().filter_map(|g| g.get_str("name"));
+                let names = self.own_vgs().filter_map(|g| g.get_str("name"));
                 let names = once(names.map(str::to_string));
                 let has = if names.is_empty() {
                     "none".to_string()

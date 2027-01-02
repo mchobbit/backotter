@@ -814,7 +814,7 @@ pub(crate) fn warn_inactive(
             .unwrap_or_default();
         if refused.contains(vg) {
             sys.warn(format!(
-                "LVM: not active, so their content wasn't read and isn't in the backup: {}; {why}bko-holt load refuses this layout for volume group {vg} itself, whatever --accept-empty gives: another warning says why, and what to do",
+                "LVM: not active, so their content wasn't read and isn't in the backup: {}; {why}LVM won't make or activate volume group {vg} itself again, whatever --accept-empty gives: another warning says why, and what to do",
                 names.join(", ")
             ));
             continue;

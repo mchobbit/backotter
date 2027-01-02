@@ -332,7 +332,7 @@ fn lists_that_differ() {
             runner = runner.with(&print, &list("1a2b3c4d", booted, &[]));
         }
         let s = Sys::new(r.t.root(), Box::new(runner), true);
-        let seen = snapstage::Seen::of(&built, &|_| true, (false, false), &o, &s).unwrap();
+        let seen = snapstage::Seen::of(&built, &|_| true, (false, false, false), &o, &s).unwrap();
         assert_eq!((seen.is_booted, seen.unseen.is_some()), (one && two, one != two));
         let doubt = seen.doubt().unwrap_or_default();
         assert_eq!(doubt.contains("some don't"), one != two, "{doubt}");

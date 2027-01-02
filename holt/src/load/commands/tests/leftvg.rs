@@ -443,6 +443,66 @@ fn a_group_is_named_by_its_name_or_uuid() {
     );
 }
 
+/// A virtual machine's own group NAME, exported, on debvg/boot, which is a raw volume.
+fn with_guest(v: &mut Value, name: &str) {
+    let boot = "storage.dm_devices.1";
+    let image = json(r#"{"image": "/i/boot"}"#);
+    set(v, &format!("{boot}.raw_volume"), image);
+    let mut guest = at_mut(v, DEBVG).clone();
+    set(&mut guest, "name", name);
+    set(&mut guest, "id", GUEST_ID);
+    set(&mut guest, "status", vec!["EXPORTED", "READ", "WRITE"]);
+    set(&mut guest, "physical_volumes.0.device", "dm-1");
+    let groups = at_mut(v, "storage.lvm.volume_groups");
+    groups.as_array_mut().unwrap().push(guest);
+}
+
+const GUEST_ID: &str = "bkoLVM-0000-0000-0000-0000-0000-000033";
+
+/// The name that the refusal gives is one that the option takes, though a virtual
+/// machine's group in a raw volume has the same.
+#[test]
+fn a_guests_group_of_the_same_name_changes_nothing() {
+    let mut v = too_big();
+    with_guest(&mut v, "debvg");
+    // (fstab's line by its name alone: it is the left-out group's all the same.)
+    set(&mut v, "storage.fstab.3.resolves_to", Value::Null);
+    let offered = refusal_fields(&v);
+    let vgs = offered.at(&["leave_out_vg", "0", "vgs"]).unwrap();
+    assert_eq!(vgs.compact(), r#"["debvg"]"#);
+    let (left, plan) = without(&v);
+    assert_eq!(leftvg::of(&left.layout).len(), 1);
+    assert_has!(boot_text(&plan), "--nofail fstab /dev/debvg/swap none");
+
+    // Nor is a healthy group of the host left out for it.
+    let mut v = data(true);
+    with_guest(&mut v, "debvg");
+    for name in ["debvg", DEBVG_ID] {
+        let (left, _) = plan_of(&v, &["--leave-out-vg", name]);
+        assert_has!(texts(&left), "load can make that group again");
+        assert_empty!(leftvg::of(&left.layout));
+    }
+}
+
+/// A virtual machine's group comes back with the raw volume: it can't be left out.
+#[test]
+fn a_guests_group_is_not_left_out() {
+    let mut v = data(true);
+    with_guest(&mut v, "guestvg");
+    for name in ["guestvg", GUEST_ID] {
+        let (left, _) = plan_of(&v, &["--leave-out-vg", name]);
+        assert_eq!(
+            texts(&left),
+            [format!(
+                "--leave-out-vg {name}: that group is inside a raw volume (a virtual machine's own, say), and comes back with the volume's image: there is nothing to leave out"
+            )]
+        );
+        assert_empty!(leftvg::of(&left.layout));
+    }
+    let (left, _) = plan_of(&v, &["--leave-out-vg", "other"]);
+    assert_has!(texts(&left), "(it has debvg)");
+}
+
 /// Only the one given is left out, and the other made.
 #[test]
 fn of_two_groups_of_one_name_one_is_left_out() {

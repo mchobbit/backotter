@@ -58,6 +58,8 @@ pub(crate) struct Seen {
     is_unread: bool,
     /// What a btrfs of them is in isn't open.
     is_closed: bool,
+    /// Something is there whose list couldn't be read, and it isn't that.
+    is_odd: bool,
     /// Why it isn't known whether it is another one.
     unsure: Option<String>,
 }
@@ -65,11 +67,12 @@ pub(crate) struct Seen {
 impl Seen {
     /// None: BUILT's plan has no such stage.  `IS_THERE`: whether a node has the file
     /// system that load makes on it.  `IS_DONE`: this session made all snapshots;
-    /// `IS_LIVE`: its restore and boot stages ended.
+    /// `IS_LIVE`: its restore and boot stages ended; `HAD_NONE`: as its boot stage
+    /// ended, it saw that there is no list (`has_none`), and there is none since.
     pub fn of(
         built: &Built,
         is_there: &dyn Fn(&str) -> bool,
-        (is_done, is_live): (bool, bool),
+        (is_done, is_live, had_none): (bool, bool, bool),
         opts: &Options,
         sys: &Sys,
     ) -> Option<Self> {
@@ -94,6 +97,9 @@ impl Seen {
             };
             let node = nodes.next().ok_or_else(closed);
             let is_node = node.is_ok();
+            if !is_node && had_none && sys.privileged {
+                continue;
+            }
             if !is_node {
                 let mut nodes = built
                     .filesystems
@@ -107,6 +113,7 @@ impl Seen {
                 Ok(None) => continue,
                 Err(why) => {
                     out.is_unread |= is_node;
+                    out.is_odd |= is_node;
                     out.unseen = Some(why);
                     continue;
                 }
@@ -150,6 +157,21 @@ impl Seen {
         !self.is_done && self.other.is_none() && (self.is_listed || self.unseen.is_some())
     }
 
+    /// Whether a list is there, of the backup asked for as far as can be told.
+    pub fn is_listed(&self) -> bool {
+        self.is_listed && self.other.is_none()
+    }
+
+    /// Whether all was looked into, and there is no list: no snapshot is to come.
+    pub fn has_none(&self) -> bool {
+        !self.is_listed && self.unseen.is_none()
+    }
+
+    /// Whether nothing there tells of a restore, and only as what it is in is closed.
+    pub fn is_only_closed(&self) -> bool {
+        self.is_closed && !self.is_listed && !self.is_odd
+    }
+
     /// Whether something there speaks for a system, where `doubt` says that one may be
     /// there: on a disk that is blank, or only partitioned, nothing does.  `IS_MADE`: what
     /// assemble makes is there.
@@ -173,9 +195,8 @@ impl Seen {
     }
 
     /// What to say while the system is complete and not all its snapshots are made.
-    /// OPENS: what they are in is closed.  `IS_TOLD`: the lists say that it is complete.
-    pub fn to_come(&self, opens: bool, is_told: bool) -> Option<String> {
-        let open = if opens { "--only open, then " } else { "" };
+    /// HOW: the stages that make them.  `IS_TOLD`: the lists say that it is complete.
+    pub fn to_come(&self, how: &str, is_told: bool) -> Option<String> {
         // (Before the stage begins no list says that the system is complete.)
         let until = if is_told {
             ""
@@ -183,7 +204,7 @@ impl Seen {
             "  Do that before you restart this rescue system: after a restart load may not know that the system is complete, and restore it again."
         };
         self.is_due.then(|| {
-            format!("The system is complete and can start, but not all its btrfs snapshots are made yet.  To make them: {open}this load with --repo and --through close.  Until then quotas may be off, and a read-only subvolume that one of them belongs in may be writable.{until}")
+            format!("The system is complete and can start, but not all its btrfs snapshots are made yet.  To make them: {how}.  Until then quotas may be off, and a read-only subvolume that one of them belongs in may be writable.{until}")
         })
     }
 

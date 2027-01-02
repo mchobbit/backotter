@@ -206,7 +206,8 @@ snapshots are still to be made by the stage `snapshots`, it is that stage, or
 what comes before it: `mount` or `open`.  It is never `partition`, `assemble`
 or `format` then, also where something that the restore made is gone: it is
 `close`, and status says what is missing and how to go on without erasing the
-system (2027-01-02).  Where load can't tell whether the system there is complete,
+system (2027-01-02).  Nor does it then say to run `--through` with the `--erase`
+that it was given: after a restart that would begin with `partition`.  Where load can't tell whether the system there is complete,
 and perhaps in use, status says so before it names `restore` or `boot`.  Text mode
 and `--json` name the same stage (2027-01-01; holt-json.md, `next`).  With the copy complete (`restore.done`), Go on's stages from there
 are mount, boot, close, not the copy again (audit review P-1).  Both marks
@@ -246,7 +247,7 @@ others:
 | `restore.started`, `restore.done` | as `restore` begins, and ends: the snapshot | as `partition` begins; the first also as `format` ends, the second as `assemble`, `format` or `restore` begins | whether the session's last copy is whole; `next` |
 | `snapshots.done` | as `snapshots` ends, where none is missing but those that the backup hasn't got: the layout and the targets | as `partition`, `assemble`, `format`, `restore` or `boot` begins | `close` deletes the lists on the btrfs's; the rows, `next` |
 | `snapshots.failed` | as `restore`, `snapshots` or `close` ends, where btrfs snapshots are missing: the layout and the targets, and a line of JSON with the names | as `partition` or `restore` begins, as `format` ends, and as `snapshots` ends with none missing | the rows, `next` and the exit status (btrfs-snapshots.md, "When a snapshot fails") |
-| `boot.started`, `boot.done` | as `boot` begins, and ends: the session's last one, whose the first says | as `restore` begins (under `--json`, `partition` too) or `format` ends; the second also as `boot` begins | `boot`'s row; `next` |
+| `boot.started`, `boot.done` | as `boot` begins, and ends: the session's last one, whose the first says | as `restore` begins (under `--json`, `partition` too) or `format` ends; the second also as `boot` begins | `boot`'s row; `next`.  `boot.done` also says if the stage saw that no btrfs has a list of snapshots still to be made, which nobody can see once the disks are closed |
 | `keys.done` | once `boot`'s key steps have run | as `partition`, `assemble` or `restore` begins | they aren't run again |
 | `kept.for` | as `boot` begins, and once `restore`'s copy has ended (before any btrfs snapshot is made); as `partition` or `format` begins on the same disks: that it did | once `partition` or `format` has ended well on the same disks | whose the files are that `boot` puts back (below) |
 | `opened` | as `open` ends | as `partition` begins | `next` |
@@ -588,7 +589,10 @@ live on.
     `pvcreate --restorefile` fails.  (If only the target is too small, the
     refusal is about that.)
   Each refusal says what to do on the source before a new dump: `vgimport`,
-  `vgrename`, or `pvresize`.  It names `--leave-out-disk` too where load
+  `vgrename`, or `pvresize`.  For a PV bigger than its device it also names a
+  target that gives it the room, where there is one, as that needs no source: a
+  bigger disk, with `--fit SRC=fill` if the PV is on the disk's largest
+  partition, or in LUKS on it (2027-01-02).  It names `--leave-out-disk` too where load
   takes that.  If the source is gone, `--leave-out-vg` restores everything
   but the group, and the rescue stick's menus offer it; the refusal gives the words to type, or says why the system
   can't do without the group ("Command line" below).
@@ -1621,6 +1625,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
     stage of their own).
   - **Two groups of one name:** give the UUID.  Only that one is left out, and
     the other is made.
+  - **A virtual machine's own group,** inside a raw volume, comes back with the
+    volume's image.  It can't be left out, and doesn't count as another group of
+    that name (2027-01-02).
   - **An only copy:** a target that this run wipes may hold the group right
     now.  If the backup has nothing of one of its volumes, that is refused
     until `--accept-empty` names the group's device (`only_copy`,

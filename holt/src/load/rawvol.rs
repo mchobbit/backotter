@@ -20,7 +20,7 @@ use super::{RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
 use crate::qubes::InactiveLv;
 use crate::sys::Sys;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
@@ -1421,9 +1421,11 @@ impl Builder<'_> {
         }
         let md = array.get("md").unwrap_or(&Value::Null);
         let all = md.get_u64("raid_disks").unwrap_or(0);
+        // (Two members can have one place: one that is being replaced, and the new one.)
         let slots = md.arr_at(&["members"]).iter();
         let slots = slots.filter_map(|m| m.get_str("slot")?.parse::<u64>().ok());
-        let there = slots.filter(|slot| *slot < all).count() as u64;
+        let slots: BTreeSet<u64> = slots.filter(|slot| *slot < all).collect();
+        let there = slots.len() as u64;
         let degraded = if there < all {
             format!("; the array comes back with {there} of its {all} devices, as it was")
         } else {

@@ -464,17 +464,25 @@ impl Pc for Lab {
         self.gone |= self.pulled_after == Some("close_stick");
         self.call("close_stick")
     }
-    fn flush(&mut self) -> R<bool> {
-        assert!(self.off);
-        // ("flush": each one; the first is the one before the read-back.)
-        let which = if self.mounted { "flush1" } else { "flush2" };
+    fn flush(&mut self) -> Said {
+        // ("flush": each one.  0: after the YES; 1: before the read-back; 2: at
+        // the end.)
+        let last = |d: &&String| ["close_stick", "flush2"].contains(&d.as_str());
+        let which = match self.did.iter().rev().find(last) {
+            _ if self.mounted => "flush1",
+            Some(d) if d == "close_stick" => "flush2",
+            _ => "flush0",
+        };
+        assert!(self.off || which == "flush0");
         let r = self.call("flush");
         let r = r.and(self.call(which));
         self.gone |= [Some("flush"), Some(which)].contains(&self.pulled_after)
             || r.as_ref().is_err_and(|e| e.contains("not configured"));
         match r {
-            Err(e) if e == "can't" => Ok(false),
-            r => r.map(|()| true),
+            Ok(()) => Said::Done,
+            Err(e) if e == "can't" => Said::NoCommand,
+            Err(e) if e.starts_with("it was reset") => Said::Passing(e),
+            Err(e) => Said::Error(e),
         }
     }
     fn stick_gone(&self) -> bool {
@@ -1008,11 +1016,13 @@ fn w12_a_folder_is_left_out_by_name_and_named_everywhere() {
             .iter()
             .any(|d| d.contains("what is in /data ("))
     );
-    assert_eq!(l.tags(), ["excluded:/data"]);
+    assert_eq!(l.tags(), ["excluded:/data", "chosen:/data"]);
     let glob = format!("--glob !{}/data/*", l.tree_at());
     assert!(l.args().contains(&glob), "{}", l.args());
     assert!(l.machine("README.txt").unwrap().contains("  /data ("));
-    assert!(l.machine("backups.txt").unwrap().contains("excluded:/data"));
+    // (The second tag is for bko-rescue only.)
+    let txt = l.machine("backups.txt").unwrap();
+    assert!(txt.contains("excluded:/data") && !txt.contains("chosen:"));
     assert!(l.machine("excluded.txt").unwrap().contains("\t/data"));
     let end = l.at("say RESULT: PARTIAL").unwrap();
     assert!(l.did[end..].iter().any(|d| d.contains("/data")));
@@ -1342,7 +1352,7 @@ fn w12_a_folder_inside_another_counts_once() {
         let mut l = Lab::new("w12nest");
         let args = ["--exclude", args[0], "--exclude", args[1]];
         assert_eq!(l.go(&args), End::Partial);
-        assert_eq!(l.tags(), ["excluded:/usr/home"]);
+        assert_eq!(l.tags(), ["excluded:/usr/home", "chosen:/usr/home"]);
         let j = crate::json::parse(&l.json).unwrap();
         let left = 10 * GIB - j.u64_at(&["backup", "used_bytes"]).unwrap();
         assert!((300_000..500_000).contains(&left), "{left}");
@@ -1573,7 +1583,7 @@ fn w13_when_it_may_not_fit_you_choose() {
     l.answers = [Some("1".into()), Some("YES".into())].into();
     assert_eq!(l.go(&[]), End::Partial, "{:#?}", l.did);
     assert!(l.said("It may not fit") && l.said("1. Leave out what is in /data ("));
-    assert_eq!(l.tags(), ["excluded:/data"]);
+    assert_eq!(l.tags(), ["excluded:/data", "chosen:/data"]);
     let mut l = tight("w13b");
     l.answers = [Some("2".into()), Some("YES".into())].into();
     assert_eq!(l.go(&[]), End::Pass);
@@ -1652,7 +1662,7 @@ fn w3_a_pulled_stick_is_named() {
     l.gone = true;
     l.failed("the stick isn't there any more");
     assert!(l.said("Device not configured"));
-    assert_eq!(l.at("flush"), None);
+    assert_eq!(l.at("flush2"), None);
 }
 
 // ---- the restore, and a pool with a missing disk ------------------------------------
@@ -2232,18 +2242,32 @@ fn w3_the_stick_writes_out_its_own_memory() {
 #[test]
 fn w3_only_what_the_stick_confirmed_is_checked_and_marked() {
     let why = "the stick didn't say that it has all that was written to it (medium error)";
-    for (verb, twice) in [("flush1", false), ("flush", true)] {
+    let reset = "the stick didn't say that it has all that was written to it (it was reset)";
+    // (No clear answer after the YES doesn't stop it, but each time does.)
+    for (verb, said, why) in [
+        ("flush1", "medium error", why),
+        ("flush1", "it was reset", reset),
+        ("flush", "it was reset", reset),
+    ] {
         let mut l = Lab::new("w3early");
-        l.fails.push((verb, "medium error".into()));
+        l.fails.push((verb, said.into()));
         assert_eq!(l.go(&[]).code(), 1);
         let want = format!(
             "say RESULT: FAIL.  Don't rely on this backup: {why}.  Try again, and use another stick if it happens again."
         );
-        assert!(l.did.contains(&want), "{twice}: {:#?}", l.did);
+        assert!(l.did.contains(&want), "{:#?}", l.did);
         assert!(l.at("rustic check").is_none() && l.at("put_on").is_some());
         assert!(l.tags().contains(&"bko-unchecked".to_string()));
         assert!(l.restorable().is_none() && !l.said("Put it back in"));
     }
+    // An error of its own after the YES: nothing is written.
+    let mut l = Lab::new("w3early0");
+    l.fails.push(("flush0", "medium error".into()));
+    l.refused(&[], "the stick reports an error of its own (medium error).  Try again, and use another stick if it happens again");
+    assert!(l.at("carry_out").is_none());
+    let mut l = Lab::new("w3early00");
+    l.fails.push(("flush0", "it was reset".into()));
+    assert_eq!(l.go(&[]), End::Pass);
     let mut l = Lab::new("w3early2");
     l.pulled_after = Some("flush1");
     l.fails.push(("flush1", "no answer".into()));

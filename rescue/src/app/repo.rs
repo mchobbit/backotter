@@ -650,6 +650,9 @@ mod tests {
             assert_eq!((of(&[tag]).gaps(), of(&[tag]).mark()), (vec![], None), "{tag}");
         }
         // Files missing outweigh the array.
+        // (`chosen:` beside it, since 2027-01.)
+        let s = of(&["excluded:/home", "chosen:/home"]);
+        assert_eq!((s.gaps(), s.mark(), s.unchecked()), (vec![Gap::LeftOut("/home".into())], Some("incomplete"), false));
         assert_eq!(of(&["degraded:md0", "partial:1"]).mark(), Some("incomplete"));
         assert_eq!(of(&["degraded:md0", "degraded:tank"]).mark(), Some("degraded"));
         // A repository's text: no control character reaches a screen.

@@ -1,6 +1,6 @@
 //! `Pc` on `FreeBSD`'s rescue stick.
 
-use super::{End, LOG, Opts, Pc, R, Ran, Show, Stick, archive, room, run, screen};
+use super::{End, LOG, Opts, Pc, R, Ran, Said, Show, Stick, archive, room, run, screen};
 use crate::json::Value;
 use crate::other::Family;
 use crate::source::host::{Host, RealHost};
@@ -228,45 +228,47 @@ fn gone(f: &std::fs::File) -> bool {
     read.is_err_and(|e| e.raw_os_error() == Some(ENXIO))
 }
 
-/// What a SCSI disk (a USB stick is one) says to one SYNCHRONIZE CACHE.
-#[derive(Debug, PartialEq)]
-enum Said {
-    /// It has written out its own memory.
-    Done,
-    /// It has no such command, or none of this form: for sure.
-    NoCommand,
-    /// An error of its own.  It may have lost data, and may say so only once:
-    /// it isn't asked again.
-    Error(String),
-    /// What may pass: it was reset, is busy or not ready, or gave up this
-    /// command.  Or no answer.
-    Passing(String),
-}
-
+/// What a SCSI disk (a USB stick is one) says to one SYNCHRONIZE CACHE, from
 /// `camcontrol cmd -v`'s exit status and words: "SCSI sense: [Deferred error:
 /// ]MEDIUM ERROR asc:c,0 (Write error)".
 fn said(ran: Option<(i32, String)>) -> Said {
-    let (code, text) = match ran {
+    let text = match ran {
         Some((0, _)) => return Said::Done,
-        Some(r) => r,
+        Some((_, text)) => text,
         None => return Said::Passing("no answer".into()),
     };
-    let sense = text.lines().find_map(|l| l.split_once("SCSI sense: "));
-    let Some((_, sense)) = sense else {
-        let status = text.lines().find_map(|l| l.split_once(" status: "));
-        let why = status.map_or_else(|| format!("no answer, {code}"), |(_, s)| s.trim().into());
-        return Said::Passing(why.to_lowercase());
+    let after = |what: &str| {
+        text.lines()
+            .rev()
+            .find_map(|l| Some(l.split_once(what)?.1.trim()))
+    };
+    let Some(sense) = after("SCSI sense: ") else {
+        // (The bus, or the stick is busy.)
+        let why = after("SCSI status: ").or_else(|| after("CAM status: "));
+        return Said::Passing(why.map_or("no answer".into(), |s| format!("an error ({s})")));
     };
     // (Of an earlier command: what that one wrote is lost.)
     let now = sense.strip_prefix("Deferred error: ");
     let deferred = now.is_some();
-    let (key, rest) = now
-        .unwrap_or(sense)
-        .split_once(" asc:")
-        .unwrap_or((sense, ""));
+    let sense = now.unwrap_or(sense);
+    let (key, rest) = sense.split_once(" asc:").unwrap_or((sense, ""));
     let asc = rest.split(',').next().unwrap_or_default();
-    let why = sense.trim().replacen(key, &key.to_lowercase(), 1);
-    let why = why.replacen("Deferred error", "an earlier command", 1);
+    let what = match key {
+        "NOT READY" => "not ready",
+        "MEDIUM ERROR" => "medium error",
+        "HARDWARE ERROR" => "hardware error",
+        "UNIT ATTENTION" => "it was reset",
+        "ABORTED COMMAND" => "aborted",
+        _ => "an error",
+    };
+    let detail = sense.replacen(" (", ": ", 1);
+    let detail = detail.strip_suffix(')').unwrap_or(&detail);
+    let of = if deferred {
+        ", of an earlier command"
+    } else {
+        ""
+    };
+    let why = format!("{what} ({detail}{of})");
     match key {
         "RECOVERED ERROR" => Said::Done,
         "ILLEGAL REQUEST" if !deferred && ["20", "24"].contains(&asc) => Said::NoCommand,
@@ -282,30 +284,28 @@ fn flush_scsi(
     mut ask: impl FnMut() -> Said,
     gone: impl Fn() -> bool,
     log: &mut dyn FnMut(&str),
-) -> R<bool> {
+) -> Said {
     let mut last = String::new();
     for _ in 0..5 {
         match ask() {
-            Said::Done => return Ok(true),
-            Said::NoCommand => return Ok(false),
-            Said::Error(e) => return Err(e),
             Said::Passing(e) => last = e,
+            sure => return sure,
         }
-        log(&format!("the stick is asked again: {last}"));
+        log(&format!("the stick gives no clear answer: {last}"));
         if gone() {
             break;
         }
         std::thread::sleep(Duration::from_millis(if cfg!(test) { 1 } else { 1000 }));
     }
-    Err(last)
+    Said::Passing(last)
 }
 
 /// The slice DEV of a disk that isn't a SCSI one, told by the kernel to write
-/// out what it has in its own memory: true when it has, false when it can't be
-/// told so.  It is opened for writing, as the kernel wants for this, and
+/// out what it has in its own memory.  Which error may pass isn't told by the
+/// kernel, so none is taken to.  It is opened for writing, as the kernel wants for this, and
 /// nothing is written to it.
 #[cfg(target_os = "freebsd")]
-fn flush(dev: &str) -> std::io::Result<bool> {
+fn flush(dev: &str) -> Said {
     use std::os::fd::AsRawFd;
     /// sys/disk.h: `_IO('d', 135)`.
     const DIOCGFLUSH: std::ffi::c_ulong = 0x2000_6487;
@@ -313,21 +313,25 @@ fn flush(dev: &str) -> std::io::Result<bool> {
     unsafe extern "C" {
         fn ioctl(fd: i32, what: std::ffi::c_ulong, ...) -> i32;
     }
-    let f = std::fs::OpenOptions::new().write(true).open(dev)?;
+    let f = match std::fs::OpenOptions::new().write(true).open(dev) {
+        Ok(f) => f,
+        // (Partition 4 may not be there before the first write.)
+        Err(e) => return Said::Passing(e.to_string()),
+    };
     // SAFETY: DIOCGFLUSH takes no argument; F is open.
     if unsafe { ioctl(f.as_raw_fd(), DIOCGFLUSH) } == 0 {
-        return Ok(true);
+        return Said::Done;
     }
     let e = std::io::Error::last_os_error();
     match e.raw_os_error() {
-        Some(EOPNOTSUPP) => Ok(false),
-        _ => Err(e),
+        Some(EOPNOTSUPP) => Said::NoCommand,
+        _ => Said::Error(e.to_string()),
     }
 }
 
 #[cfg(not(target_os = "freebsd"))]
-fn flush(_: &str) -> std::io::Result<bool> {
-    Ok(false)
+fn flush(_: &str) -> Said {
+    Said::NoCommand
 }
 
 /// This program, its libraries too, kept in memory: once the stick it runs
@@ -752,9 +756,9 @@ impl Pc for Real {
         }
     }
 
-    fn flush(&mut self) -> R<bool> {
+    fn flush(&mut self) -> Said {
         let Some(d) = self.disk.clone() else {
-            return Ok(true);
+            return Said::Done;
         };
         // (The kernel's own flush asks a stick again that says it lost data,
         // and then passes on the next, good answer.  camcontrol asks once.)
@@ -771,14 +775,14 @@ impl Pc for Real {
             lines.iter().for_each(|l| self.log(l));
             done
         } else {
-            flush(&format!("/dev/{d}s4")).map_err(|e| e.to_string())
+            flush(&format!("/dev/{d}s4"))
         };
         match &done {
-            Ok(true) => self.log("the stick has written out its own memory"),
-            Ok(false) => self.log("the stick can't be told to write out its own memory"),
+            Said::Done => self.log("the stick has written out its own memory"),
+            Said::NoCommand => self.log("the stick can't be told to write out its own memory"),
             // (One that was just pulled out: the kernel takes a moment until
             // it says so.)
-            Err(_) => {
+            Said::Error(_) | Said::Passing(_) => {
                 for _ in 0..15 {
                     if self.stick_gone() {
                         break;
@@ -1157,11 +1161,13 @@ mod flush_tests {
         }
         assert_eq!(
             sense(MEDIUM),
-            Said::Error("medium error asc:c,0 (Write error)".into())
+            Said::Error("medium error (MEDIUM ERROR asc:c,0: Write error)".into())
         );
         assert_eq!(
             sense(&format!("Deferred error: {MEDIUM}")),
-            Said::Error("an earlier command: medium error asc:c,0 (Write error)".into())
+            Said::Error(
+                "medium error (MEDIUM ERROR asc:c,0: Write error, of an earlier command)".into()
+            )
         );
         for s in [
             RESET,
@@ -1174,12 +1180,12 @@ mod flush_tests {
         let busy = "(pass2:umass-sim0:0:0:0): CAM status: Command timeout\n";
         assert_eq!(
             said(Some((1, busy.into()))),
-            Said::Passing("command timeout".into())
+            Said::Passing("an error (Command timeout)".into())
         );
     }
 
     /// What ANSWERS come to (the last one again and again), and how often it asked.
-    fn flushed(answers: &[&str], gone: bool) -> (R<bool>, usize) {
+    fn flushed(answers: &[&str], gone: bool) -> (Said, usize) {
         let mut n = 0;
         let ask = || {
             n += 1;
@@ -1194,16 +1200,18 @@ mod flush_tests {
 
     #[test]
     fn a_good_answer_never_wipes_out_an_error() {
-        assert_eq!(flushed(&[""], false), (Ok(true), 1));
-        let (r, n) = flushed(&[MEDIUM, ""], false);
-        assert!(r.is_err() && n == 1);
-        let (r, n) = flushed(&[RESET, MEDIUM, ""], false);
-        assert!(r.unwrap_err().starts_with("medium error") && n == 2);
+        assert_eq!(flushed(&[""], false), (Said::Done, 1));
+        for (answers, asked) in [(&[MEDIUM, ""][..], 1), (&[RESET, MEDIUM, ""], 2)] {
+            let (r, n) = flushed(answers, false);
+            assert!(matches!(r, Said::Error(e) if e.starts_with("medium error (")));
+            assert_eq!(n, asked);
+        }
         // What passes is asked again, five times in all.
-        assert_eq!(flushed(&[RESET, RESET, ""], false), (Ok(true), 3));
-        let (r, n) = flushed(&[RESET], false);
-        assert!(r.unwrap_err().starts_with("unit attention") && n == 5);
-        let (r, n) = flushed(&[RESET, ""], true);
-        assert!(r.is_err() && n == 1);
+        assert_eq!(flushed(&[RESET, RESET, ""], false), (Said::Done, 3));
+        for (answers, gone, asked) in [(&[RESET][..], false, 5), (&[RESET, ""], true, 1)] {
+            let (r, n) = flushed(answers, gone);
+            assert!(matches!(r, Said::Passing(e) if e.starts_with("it was reset (")));
+            assert_eq!(n, asked);
+        }
     }
 }

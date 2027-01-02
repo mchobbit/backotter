@@ -190,6 +190,19 @@ impl Ran {
     }
 }
 
+/// What the stick says when it is told to write out its own memory.
+#[derive(Debug, PartialEq)]
+enum Said {
+    Done,
+    /// It has no such command, or none of this form: for sure.
+    NoCommand,
+    /// An error of its own.  It may have lost data, and may say so only once.
+    Error(String),
+    /// What may pass: it was reset, is busy or not ready, or gave up this
+    /// command.  Or no answer.
+    Passing(String),
+}
+
 /// How far a rustic-bko command is, on the screen or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Show<'a> {
@@ -279,12 +292,10 @@ trait Pc {
     fn put_on(&mut self) -> Result<(), String>;
     fn free(&mut self) -> Option<Free>;
     fn close_stick(&mut self) -> Result<(), String>;
-    /// While it is unmounted: what the stick has still in its own memory,
-    /// written.  False: the stick says for sure that it has no command for
-    /// it, which is no fault of the backup.  Any other answer is an error, and
-    /// so is one that a later good answer follows: a stick that lost data may
-    /// say so only once.
-    fn flush(&mut self) -> Result<bool, String>;
+    /// What the stick has still in its own memory, written.  An error of its
+    /// own is the answer whatever it says next, as it may say only once that
+    /// it lost data; what may pass, only after five tries.
+    fn flush(&mut self) -> Said;
     /// Whether the stick was pulled out; put back since `take_off` or not.
     fn stick_gone(&self) -> bool;
     /// Where partition 4 is mounted.
@@ -1241,6 +1252,18 @@ impl Run<'_> {
     // ---- after the YES ---------------------------------------------------------
 
     fn back_up(&mut self) -> R<End> {
+        // (One that gives no clear answer yet is asked again before the
+        // read-back and at the end: that is a FAIL then.)
+        match self.pc.flush() {
+            Said::Error(e) => {
+                return Err(format!(
+                    "the stick reports an error of its own ({e}).  {}",
+                    self.advice()
+                ));
+            }
+            said => self.mute = said == Said::NoCommand,
+        }
+        self.go_on()?;
         self.wrote = true;
         self.pc.carry_out()?;
         self.go_on()?;
@@ -1485,7 +1508,7 @@ impl Run<'_> {
     fn tags(&self) -> Vec<String> {
         let f = &self.f;
         let mut t = vec![snaps::UNCHECKED.to_string()];
-        t.extend(f.exclude.iter().map(Excluded::tag));
+        t.extend(f.exclude.iter().flat_map(|e| [e.tag(), e.chosen()]));
         t.extend(f.gaps.iter().filter(|g| g.partial).map(Gap::tag));
         t.extend(f.degraded.iter().map(|(tag, _)| tag.clone()));
         if !f.refused.is_empty() {
@@ -1640,9 +1663,9 @@ impl Run<'_> {
         self.pc.take_off()?;
         // Only what the stick has confirmed is read back, and marked after it.
         let flushed = self.pc.flush();
-        if flushed == Ok(false) {
+        self.mute = flushed == Said::NoCommand;
+        if self.mute {
             // (Time to write it: the check then reads less from its memory.)
-            self.mute = true;
             self.pc.wait(WAIT_S);
         }
         // (For the log too, where it failed.)
@@ -1650,7 +1673,9 @@ impl Run<'_> {
         if on.is_err() {
             self.logs = None;
         }
-        flushed.map_err(|e| format!("{NOT_SAID} ({e}).  {}", self.advice()))?;
+        if let Said::Error(e) | Said::Passing(e) = flushed {
+            return Err(format!("{NOT_SAID} ({e}).  {}", self.advice()));
+        }
         on?;
         self.go_on()?;
         let a = words("--json-progress --progress-interval 5s check --read-data");
@@ -1853,9 +1878,9 @@ impl Run<'_> {
         let good = matches!(end, End::Pass | End::Partial);
         let was = self.mute;
         let flushed = self.pc.flush();
-        self.mute = flushed == Ok(false);
+        self.mute = flushed == Said::NoCommand;
         let mut error = String::new();
-        if let Err(e) = &flushed {
+        if let Said::Error(e) | Said::Passing(e) = &flushed {
             self.pc.log(&format!("the stick's own memory: {e}"));
             error = format!(" ({e})");
         }
@@ -1866,7 +1891,7 @@ impl Run<'_> {
         let why = if self.pc.stick_gone() {
             error.clear();
             "the stick was taken out before it said that it has all that was written to it"
-        } else if flushed.is_err() {
+        } else if !error.is_empty() {
             NOT_SAID
         } else {
             if self.mute && (good || self.marked) {

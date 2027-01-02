@@ -725,17 +725,23 @@ AGAIN = "Try again, and use another stick if it happens again"
 
 
 def case_letgo(b: Bench) -> None:
-    """The stick is told to write out its own memory, before the read-back and at the end.  It gives an error each time;
-    it says once that it lost data, the first time or the second; it is pulled out at the second (QEMU stops the PC at
-    the error, until the stick is out)."""
-    second = '[set-state]\nevent = "flush_to_disk"\nstate = "1"\nnew_state = "2"\n[inject-error]\nstate = "2"\n'
-    rule = 'event = "flush_to_disk"\nerrno = "%d"\nonce = "%s"\n'
+    """The stick is told to write out its own memory: after the YES, before the read-back and at the end.  It gives up the
+    command each time; it says once that it lost data, the first, second or third time; it is pulled out at the third
+    (QEMU stops the PC at the error, until the stick is out)."""
+    rule = '[inject-error]\nevent = "flush_to_disk"\nerrno = "%d"\nonce = "%s"\n'
+
+    def at(n: int) -> str:
+        """The next rule is for the Nth flush."""
+        step = '[set-state]\nevent = "flush_to_disk"\nstate = "%d"\nnew_state = "%d"\n'
+        return "".join(step % (i, i + 1) for i in range(1, n))
+    lost = "(medium error (MEDIUM ERROR asc:"
     # (QEMU's answers on a USB stick: EIO is ABORTED COMMAND, ENODATA is MEDIUM ERROR.)
     for name, conf, why in (
-            ("error", "[inject-error]\n" + rule % (5, "off"), NOT_SAID + " (aborted command asc:0,6"),
-            ("medium1", "[inject-error]\n" + rule % (61, "on"), NOT_SAID + " (medium error asc:"),
-            ("medium2", second + rule % (61, "on"), NOT_SAID + " (medium error asc:"),
-            ("pulled", second + rule % (5, "off"), TAKEN)):
+            ("medium1", rule % (61, "on"), f"STOPPED: the stick reports an error of its own {lost}"),
+            ("error", rule % (5, "off"), f"{NOT_SAID} (aborted (ABORTED COMMAND asc:0,6: "),
+            ("medium2", at(2) + rule % (61, "on") + 'state = "2"\n', f"{NOT_SAID} {lost}"),
+            ("medium3", at(3) + rule % (61, "on") + 'state = "3"\n', f"{NOT_SAID} {lost}"),
+            ("pulled", at(3) + rule % (5, "off") + 'state = "3"\n', TAKEN)):
         pc, s = b.planted("freebsd15-ufs", f"letgo-{name}"), b.stick(f"letgo-{name}")
         f = b.work / f"letgo-{name}.blkdebug"
         f.write_text(conf)
@@ -762,11 +768,14 @@ def case_letgo(b: Bench) -> None:
             said += out
             print(name, rc, tail(out, 1200), flush=True)
             check(rc == 1, f"{name}: exit status {rc}")
-            check(f"RESULT: FAIL.  Don't rely on this backup: {why}" in out, name)
+            if name == "medium1":
+                check(why in out and "Nothing was written: the stick and this PC's disks are as they were." in out, name)
+            else:
+                check(f"RESULT: FAIL.  Don't rely on this backup: {why}" in out, name)
             check(("Put it back in, start the PC from it, and back up again." in out) == (name == "pulled"), name)
             check((AGAIN in out) == (name != "pulled"), name)
             check("PASS" not in out and "turn this PC off" not in out and "WARNING" not in out, name)
-            check(("Reading back what a restore needs" in said) == (name in ("medium2", "pulled")), f"{name}: the read-back")
+            check(("Reading back what a restore needs" in said) == (name in ("medium3", "pulled")), f"{name}: the read-back")
             unwritten(v)
             v.cut()
         with b.vm(s, [pc]) as v:    # Put back, and started again.
@@ -790,7 +799,7 @@ def case_mute(b: Bench) -> None:
         print(rc, tail(out, 1500), flush=True)
         log = v.run("grep 'own memory' /var/run/bko-holt/stick-backup.log")[1]
         check(rc == 0 and "RESULT: PASS" in out, f"{rc}")
-        check(log.count("can't be told to write out its own memory") == 2, log)
+        check(log.count("can't be told to write out its own memory") == 3, log)
         at = [out.index(x) for x in ("it has everything: waiting 10 seconds for it.", "RESULT: PASS", "This run waited 10 seconds for it at the end.")]
         check(at == sorted(at) and "WARNING" not in out, f"{at}")
         closed(v)

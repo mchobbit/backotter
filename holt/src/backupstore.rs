@@ -305,6 +305,12 @@ impl Excluded {
     pub fn tag(&self) -> String {
         format!("excluded:{}", snaps::tag_name(&self.path))
     }
+
+    /// The tag beside it that says that the person chose this: bko-rescue
+    /// says "You left this out" only by it.
+    pub fn chosen(&self) -> String {
+        format!("chosen:{}", snaps::tag_name(&self.path))
+    }
 }
 
 /// What the machine's README.txt says of it and of its last backup.
@@ -1081,7 +1087,8 @@ mod tests {
         let list =
             |n, tags: &[&str], first| snaps::parse(&listed(&[(n, when, tags, first)])).unwrap();
         let before = list(1, &[snaps::UNCHECKED], None);
-        let after = list(2, &["excluded:/home", "excluded:tank/vm"], Some(1));
+        let tags = ["excluded:/home", "chosen:/home", "excluded:tank/vm"];
+        let after = list(2, &tags, Some(1));
         let home = [Excluded::new("/home", 6 << 30).unwrap()];
         let readme = Readme {
             hostname: Some("beastie"),
@@ -1194,6 +1201,7 @@ mod tests {
     fn folders_left_out_and_their_tags() {
         let e = Excluded::new("/mnt/My Data", 3).unwrap();
         assert_eq!(e.tag(), "excluded:/mnt/My\\040Data");
+        assert_eq!(e.chosen(), "chosen:/mnt/My\\040Data");
         for bad in ["home", "", "/a\nb", "/a\tb"] {
             assert!(Excluded::new(bad, 0).is_err(), "{bad:?}");
         }

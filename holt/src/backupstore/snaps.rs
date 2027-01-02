@@ -425,7 +425,7 @@ pub(super) mod tests {
             (
                 1,
                 "2026-12-20T01:02:03Z",
-                &["excluded:/home", "other"],
+                &["excluded:/home", "chosen:/home", "other"],
                 None,
             ),
             (2, "2026-12-21T01:02:03Z", &[UNCHECKED, "partial:3"], None),
@@ -464,6 +464,7 @@ pub(super) mod tests {
         }
         for t in [
             "excluded:/home",
+            "chosen:/home",
             "left-empty:da0p3",
             "bko-unchecked",
             "mine",

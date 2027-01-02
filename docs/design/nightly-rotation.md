@@ -1,6 +1,8 @@
 # A nightly rotation for the intensive tests
 
-**DRAFT, 2027-01-01. Nothing of the rotation is built, scheduled or started.**
+**DECIDED 2027-01-01, being built on `feat/nightotter`. Nothing is scheduled or
+started. Section 9 holds the user's decisions and the changed plan. Where it
+differs from sections 1 to 8, section 9 stands.**
 
 **Who does what (user, 2027-01-01).** The stuck-job fault (decision 2, build
 step 1) is fixed from the Mac. The user plans to ask the Claude on Bigfoot to
@@ -403,3 +405,137 @@ change.
 8. **Try a USB keyboard device on one laptop?** Recommended: yes, but after the
    rotation works. Until then those rows need you.
 9. **Keep a full run before each release?** Recommended: yes.
+
+## 9. The user's decisions, and the plan as built
+
+All decided by the user on 2027-01-01.
+
+### Answers to section 8
+
+1. One seventh of the guests each night, shared out by measured minutes.
+2. The stuck-job fix is done from the Mac (`3e9e7d2d8`).
+3. Order: tested longest ago first. Guests whose failure has been fixed since,
+   or whose own files changed, move up. Never "oldest PASS first". A general
+   bko-holt change does not count as "changed".
+4. Bigfoot drives it with a systemd user timer, without Claude: start at 22:00
+   local time, nothing new after 03:30, a stop of its own t2 runs at 04:30.
+   (As built, a SIGINT: a TERM ends a GuestTest2 or SticTest2 run at once and
+   leaves its `drive.py` going.  `testvm/test2/BATCH.md`, "A stop time".)
+5. The night tests the version on the hosts, if it is part of `main`, and never
+   runs `sync-hosts.sh`. The report says how many commits behind it is.
+6. The name is NightOtter.
+7. and 8. The laptop rows and the USB keyboard are not part of this.
+9. A full run before a release stays, started only when the user asks.
+
+### What changed afterwards: updates, binaries and images
+
+The user wants the guests, the bko* programs and the rescue images kept up to
+date. Doing all of it every day was rejected, for these reasons:
+
+- A full update round is estimated at 5.5 hours for 98 guests.
+- 58 versions published on 2026-12-14 took 143 GiB. At that rate 98 guests need
+  about 240 GiB. Chopin had about 224 GiB above its 200 GiB floor.
+- If the programs change each night, no version is ever tested on every guest.
+- A rescue image is someone's last resort, so it carries tested programs only.
+
+So the plan is:
+
+| When | What | Driven by |
+|---|---|---|
+| Every night | Update that night's guests, boot them, publish them, then test them | NightOtter, no Claude |
+| Every morning | The report also says whether the programs and images are behind `main` | NightOtter, no Claude |
+| Every Sunday | Sync the hosts, build one set of programs, test it, then build and test the images from it | A procedure of its own: `docs/nightotter-weekly.md` |
+| Every Monday | Report new restic, rustic and rustic_core releases, with advice | `fork-release-report` |
+
+Nothing goes public without the user's approval.
+
+### The order of a night
+
+Commands, setup and the times: `testvm/nightotter/README.md`.
+
+1. Check the hosts' version. Take the farm claim. Check for an unfinished run of
+   another session, and fetch the results of an unfinished night of its own. If
+   that fails, the night is blocked, and later nights leave that run alone, so that
+   t2's 12-hour rule can set it aside.
+2. **Publish** what an earlier night merged and booted too late to publish, for at
+   most 30 minutes, by the rules of step 5.
+3. **Update** the night's guests (`GuestTest2 update GUEST...`, `--allow-update`), but
+   only those that can be published afterwards (see "Open").
+   The round refuses while another Test2 run is unfinished, so it runs alone.
+   It needs a `--try` PASS within 7 days. A guest without one is first tried.
+   If that gives no PASS, the guest is not updated but is still tested.
+   (A round that names its guests doesn't check the 7 days itself: NightOtter
+   asks the plan of the round without names, which does.)
+4. **Boot check** (`GuestTest2 GUEST...`) of the merged guests: a merged guest
+   has not booted yet. On Chopin only: the other hosts don't have the merged
+   version yet.
+5. **Publish** the ones that pass, by name, on Chopin, and relink the caches.
+   The other hosts take guests from the published store, so without this they
+   would test the old version. Never `--changed`: it would also publish guests
+   that are on hold. Never a guest on hold, or one the store has not had before.
+   When the store has no room (exit 4), publishing stops and the report says so.
+   Exit 0 is no proof: the store's list must say that the new version is the latest.
+   Publishing ends at 02:15 and relinking at 02:45, so the tests keep their time.
+6. **Test** the night's guests (SticTest2, HoltTest2, and GuestTest2 of those
+   that weren't booted in step 4).
+7. Copy the published versions from Chopin to Bigfoot. This is limited to 00:30 to
+   07:30.
+8. Release the claim, write the report, send the message.
+
+If the time runs out, the tests come before the updates: an update that could
+not end by 01:00 is not started.
+
+Holds are the union of two files: `holds.json` of the hosts' version, and the one
+of `origin/main`. Without both, the night is skipped.
+
+### Corrected after the review of 2027-01-01
+
+An independent review found faults before the first night. What changed in the
+behaviour:
+
+- NightOtter refreshes and releases only the claim that its own take got
+  (`farm-claim --if-started --if-purpose`). Bigfoot's sessions share one label.
+- A night whose tests t2 refused is not "done". The refused part is tried once more,
+  without the hosts that the refusal names.
+- "Merged, but not published" comes from the ledger and the store's list, in every
+  report until it is resolved.
+- GateTest2, ImgTest2 and the +rescue tests have a week each. Only NightOtter's own
+  runs count, because other sessions run them nearly every day.
+- A night stopped by hand is final. Only a restart or a crash lets it go on.
+
+A second check found seven more points. What changed:
+
+- One bad host no longer stops a whole step: t2 batch's refusal names it, and the step
+  runs without it. Updates that were refused make the night not "done" too, and so do a
+  batch that hasn't ended and tests for which there was no time.
+- The outcome and the debt of a report are saved together. A report that is still owed
+  comes with the next start.
+- A batch of NightOtter's that outlives its night keeps the claim, and the next start
+  waits for it. Runs by hand are systemd units too, so this should be rare.
+- Extras that are refused or lost count as a turn after two nights.
+
+### Corrected while building
+
+- **Old guest versions are removed already.** This section said that nothing is
+  removed until the user approves a rule. But since 2026-12-01 vm-store has one
+  (`testvm/store/README.md`): Chopin and the other hosts keep a guest's latest
+  version only, once Bigfoot has it. So a week's updates add much less than 240 GiB
+  there, if the copy to Bigfoot succeeds each night. Bigfoot itself keeps every
+  version, so that is where the space goes.
+
+### Open
+
+- **Guests whose latest version didn't come from an update.** 17 guests on 2027-01-02
+  that t2 would otherwise update (their latest version begins with `i`). An update of such a guest is published, but
+  the store keeps the old version as the latest, so no other host would get it. They are
+  tested, but not updated, until the user decides on `--set-latest`.
+- **Publishing a guest whose boot check only waits for log lines** (TO-CLASS). Off until
+  the user decides: `PUBLISH_TO_CLASS` in `testvm/nightotter/nolib/night.py`. In the
+  ledger, the first test after a merge was a PASS for 58 merges and TO-CLASS for 56. So
+  with the setting off, about half of the merged guests would stay unpublished.
+- **Merged, but not published.** When the boot check of a merged guest fails, or the
+  store is full, Chopin has another version of that guest than the store and the other
+  hosts. Nothing undoes that merge. Each report names the guest until it is resolved.
+- **The +rescue tests** need a `rescue-bin` built from the commit that is tested. So
+  they can run only after the Sunday procedure has built one from the commit it
+  synced, and until the next sync.

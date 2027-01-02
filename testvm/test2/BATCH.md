@@ -15,7 +15,8 @@ testvm/test2/batch-keeper.sh BATCH            # resumes it in a loop until it en
 ```
 
 Before anything starts the batch refuses, every unmet item listed (exit 2), what
-`docs/design/batch.md` §4.4 and §6.1 list: a dirty or non-main checkout, a held
+`docs/design/batch.md` §4.4 and §6.1 list: a checkout with uncommitted files, or
+one that is neither on `main` nor at a commit of `origin/main` (below), a held
 lock or unfinished run, a host that fails `t2`'s preflight, a refused entry.  One
 of those: an entry that may build bko-holt linux (`t2 HoltTest2` without
 `--holt-bin` and with a cell that isn't `+img`, `t2 BkoTest2`/`SweepTest2`) whose hosts (`hosts=`, else the batch's)
@@ -28,6 +29,44 @@ refusals, and the scheduler never places such an entry on a set without one.
 Check `t2 batch status` before starting heavy work by hand: a running batch
 holds whole pools on its hosts (its beacon names them), and a session's own
 `t2` run always wins its family lock.
+
+**The checkout.**  A batch runs from `main`, or from any clean checkout whose
+commit is part of `origin/main` as this repository last fetched it: detached, or
+on another branch.  A commit that `origin/main` lacks is refused, and so is any
+uncommitted file.  `--dirty-ok` skips both checks, as before.
+
+### A stop time
+
+```
+t2 batch FILE --stop-starts 03:30 --stop-at 04:30
+t2 batch resume BATCH [--stop-starts HH:MM|now] [--stop-at HH:MM]
+```
+
+Both are local clock times, and each works without the other.
+
+- **After `--stop-starts` nothing new starts.**  No entry starts.  A `t2` run that
+  is going gets the time as `T2_STOP_STARTS_AT`, and its own stop rules then start
+  no more tests, builds or reruns.  Its running jobs end as usual, it writes its
+  report, and it exits 1, because the report names a stop (also when nothing was
+  left to start).  Tests it left out are `NOT-RUN`.  When the last entry has ended,
+  the batch ends too: entries that never started are `SKIPPED`.
+- **At `--stop-at` the batch stops its own `t2` runs**, as a TERM or Ctrl-C to the
+  batch does: one SIGINT to each.  (Not SIGTERM: a GuestTest2 or SticTest2 run
+  would end at once, and leave its `drive.py` going.)  The jobs already on the
+  hosts finish and write their results.  The batch exits 130, and
+  `t2 batch resume` picks it up.
+- **Which night.**  `--stop-at` is the next such time, `--stop-starts` the last one
+  before it.  So times past midnight work, and so do the nights when summer time
+  begins or ends.  A new batch whose start time has passed is refused.
+- **One exact moment** is `@EPOCH` (seconds), for a program that calls `t2 batch`: on
+  the night when summer time ends, 02:30 comes twice.  A later resume doesn't
+  repeat it.
+- **A resume** the same night keeps the times.  After `--stop-at`, the same clock
+  times hold again for the next night, so the rest can run.  A HoltTest2 run that
+  was stopped keeps its stop: its resume only collects the results.
+  `--stop-starts now` only collects: nothing starts, and the batch ends.
+- `ht1`, `stic1` and `bs2` entries are refused with a stop time: their queues on
+  the hosts would go on starting jobs.
 
 The saved suites are in `batches/`: `carpetbeater`, `bkotest2all`,
 `bkotest1all`, `holttest1all`, `backshot2alpine`, `smoke`.  Each opens with a

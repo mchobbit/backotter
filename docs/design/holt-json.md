@@ -1907,8 +1907,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
 - `unmounted`: what isn't backed up (D8): `subvolume` (btrfs subvolumes
   outside the mounted trees: snapshots, other roots), `dataset`
   (each that nothing mounted: canmount off or noauto, mountpoint `none`,
-  or `legacy` with no fstab line; `holds_files` true, false, or null when
-  it couldn't be looked into; `partial`, since 2027-01, true but for false
+  or `legacy` with no fstab line; `holds_files` true, false (folders alone
+  are no files), or null when it couldn't be looked into; `partial`, since 2027-01, true but for false
   there; `size_bytes`; with `boot_environment`, that one's name, one of a
   boot environment whose own files are saved, which is listed only where
   `partial`),

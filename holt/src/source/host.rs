@@ -93,6 +93,12 @@ pub trait Host {
     fn empty(&self, path: &str) -> Option<bool> {
         Some(self.list(path).is_empty())
     }
+    /// Whether directory PATH, the top of a file system, has anything but
+    /// directories in it, at any depth of that file system; None when that
+    /// can't be told, as one of them can't be read.
+    fn has_files(&self, path: &str) -> Option<bool> {
+        self.empty(path).map(|empty| !empty)
+    }
     /// A directory of our own (mode 0700), with its parents.
     ///
     /// # Errors
@@ -299,6 +305,40 @@ impl Host for RealHost {
             None => Some(true),
             Some(e) => e.ok().map(|_| false),
         }
+    }
+
+    fn has_files(&self, path: &str) -> Option<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let device = |dir: &Path| std::fs::symlink_metadata(dir).ok().map(|m| m.dev());
+        let top = Path::new(path);
+        let (here, mut known) = (device(top)?, true);
+        let mut dirs = vec![top.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            let Ok(all) = std::fs::read_dir(&dir) else {
+                known = false;
+                continue;
+            };
+            for entry in all {
+                let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|kind| (e, kind)))
+                else {
+                    known = false;
+                    continue;
+                };
+                // (ZFS's own view of its snapshots, which opening one mounts.)
+                if kind.is_dir() && dir == top && entry.file_name() == ".zfs" {
+                    continue;
+                }
+                if !kind.is_dir() {
+                    return Some(true);
+                }
+                if device(&entry.path()) == Some(here) {
+                    dirs.push(entry.path());
+                } else {
+                    known = false;
+                }
+            }
+        }
+        known.then_some(false)
     }
 
     fn mkdir(&self, path: &str) -> Result<(), String> {

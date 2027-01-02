@@ -641,6 +641,15 @@ impl Host for Fake {
         (!self.unlisted(path)).then(|| self.list(path).is_empty())
     }
 
+    /// (A name of `content` that ends in a slash is an empty directory.)
+    fn has_files(&self, path: &str) -> Option<bool> {
+        if self.unlisted(path) {
+            return None;
+        }
+        let (files, rel) = self.in_mount(path)?;
+        Some(files.keys().any(|k| k.starts_with(&rel) && !k.ends_with('/')))
+    }
+
     fn mkdir(&self, path: &str) -> Result<(), String> {
         self.dirs.borrow_mut().insert(path.to_string());
         Ok(())
@@ -2980,10 +2989,14 @@ fn a_dataset_that_nothing_mounts_is_a_lack_if_it_may_hold_files() {
         ("won't mount", "rpool/x off available none -", false, Some(format!(" 7: {WHY} (canmount=off, mountpoint=none): it can't be looked into, and isn't saved"))),
         ("a container", "rpool/x off available /x -", false, None),
         ("empty", "rpool/x on available legacy -", false, None),
+        ("empty directories", "rpool/x off available /x -", false, None),
     ] {
         let mut f = zbm_fake(&["rpool/ROOT/void noauto available / on", set]);
         if files {
             f = f.content("rpool/x", &[("data", "")]);
+        }
+        if what == "empty directories" {
+            f = f.content("rpool/x", &[("data/", ""), ("srv/vm/", "")]);
         }
         if what == "won't mount" {
             f = f.words(&["mount", "rpool/x"], Out::fail(32, "I/O error"));
@@ -4295,6 +4308,62 @@ fn a_text_file_with_a_byte_that_isnt_utf8_is_read() {
     } else {
         eprintln!("SKIP: mknod of a whiteout needs CAP_MKNOD");
     }
+}
+
+/// What a dataset holds: directories alone, at any depth, are no files;
+/// anything else is, and what can't be read isn't known.
+#[test]
+fn directories_alone_are_no_files() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = crate::testutil::TempDir::new("has-files");
+    let t = dir.path();
+    let h = super::host::RealHost {
+        log_path: t.join("log").to_str().unwrap().to_string(),
+    };
+    let top = |name: &str| {
+        let top = t.join(name);
+        std::fs::create_dir_all(top.join("data/a/b")).unwrap();
+        std::fs::create_dir_all(top.join("srv")).unwrap();
+        top
+    };
+    let has = |p: &std::path::Path| h.has_files(p.to_str().unwrap());
+    std::fs::create_dir_all(t.join("empty")).unwrap();
+    assert_eq!(has(&t.join("empty")), Some(false));
+    assert_eq!(has(&top("dirs")), Some(false));
+    assert_eq!(has(&t.join("none")), None);
+    let p = top("deep");
+    std::fs::write(p.join("data/a/b/f"), "").unwrap();
+    assert_eq!(has(&p), Some(true));
+    let p = top("link");
+    symlink("/nowhere", p.join("data/a/l")).unwrap();
+    assert_eq!(has(&p), Some(true));
+    let p = top("link-to-dir");
+    symlink("../srv", p.join("data/l")).unwrap();
+    assert_eq!(has(&p), Some(true));
+    // (No device node without CAP_MKNOD: a FIFO is as little a file.)
+    let p = top("fifo");
+    let made = std::process::Command::new("mkfifo").arg(p.join("data/p")).status();
+    assert!(made.unwrap().success());
+    assert_eq!(has(&p), Some(true));
+    // ZFS's own directory at the top is no content; one further down is.
+    let p = top("snapdir");
+    std::fs::create_dir_all(p.join(".zfs/snapshot/s")).unwrap();
+    std::fs::write(p.join(".zfs/snapshot/s/f"), "").unwrap();
+    assert_eq!(has(&p), Some(false));
+    std::fs::create_dir(p.join("data/.zfs")).unwrap();
+    std::fs::write(p.join("data/.zfs/f"), "").unwrap();
+    assert_eq!(has(&p), Some(true));
+    let p = top("closed");
+    std::fs::set_permissions(p.join("data/a"), PermissionsExt::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(p.join("data/a")).is_err() {
+        assert_eq!(has(&p), None);
+        // (A file beside it: that much is known.)
+        std::fs::write(p.join("srv/f"), "").unwrap();
+        assert_eq!(has(&p), Some(true));
+    } else {
+        eprintln!("SKIP: root reads a directory of mode 0000");
+    }
+    std::fs::set_permissions(p.join("data/a"), PermissionsExt::from_mode(0o700)).unwrap();
 }
 
 /// An fstab, crypttab or mdadm.conf that is there but can't be read stops

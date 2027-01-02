@@ -809,9 +809,11 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   That is one with `canmount=off` or `noauto`, with `mountpoint=none`, or with
   `mountpoint=legacy` and no line in fstab (Docker or a script may mount it).
   The stick looks into each, read-only.  One without files is no fault: most
-  ZFS PCs have a few that only hold others (`rpool/ROOT`).  One with files is a
-  lack, and so is one that can't be looked into, as its key isn't loaded or it
-  won't mount.  It is named and tagged as a boot environment is, and a restore
+  ZFS PCs have a few that only hold others (`rpool/ROOT`).  Empty folders are no
+  files: one stays behind where another dataset was mounted.  A symbolic link or
+  a device counts as a file.  One with files is a lack, and so is one that can't
+  be looked into: its key isn't loaded, it won't mount, or a folder in it can't
+  be read.  It is named and tagged as a boot environment is, and a restore
   makes it again, empty.
 - **A disk or partition of a ZFS pool that isn't opened** is a lack: its ZFS
   label can't be read, or `zpool import` doesn't list its pool.  It is tagged

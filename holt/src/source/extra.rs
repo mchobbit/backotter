@@ -864,7 +864,8 @@ impl Opener<'_> {
     }
 
     /// Whether SET holds files, looked into read-only at the probe directory;
-    /// None when that can't be told.
+    /// None when that can't be told.  Directories alone are none: one is left
+    /// where a dataset in it was mounted.
     fn holds_files(&mut self, set: &ZfsSet) -> R<Option<bool>> {
         if set.locked {
             return Ok(None);
@@ -877,8 +878,8 @@ impl Opener<'_> {
             "ro,zfsutil"
         };
         let argv = ["mount", "-t", "zfs", "-o", opts, &set.name, &probe];
-        let empty = self.probe(&argv, &probe, |s| s.h.empty(&probe))?;
-        Ok(empty.flatten().map(|empty| !empty))
+        let files = self.probe(&argv, &probe, |s| s.h.has_files(&probe))?;
+        Ok(files.flatten())
     }
 
     /// The bytes that each of the pools' filesystems refers to, as far as ZFS

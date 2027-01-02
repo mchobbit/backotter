@@ -27,6 +27,9 @@ Cases (MODE: bios or uefi):
   wait:MODE      the release image's settings: BackOtter's boot screen starts
                  nothing by itself in 60 s, then Enter starts the rescue; and
                  without it, FreeBSD's menu still starts the rescue by itself
+  countdown:MODE the release image's settings on a stick that BackShot1's
+                 to-stick has set (bs1-to-stick's own code, on the stick's
+                 file): FreeBSD reads it as meant, and it starts by itself
   screen:MODE    the same as menu with the release image's loader.conf, on the screen
                  (WORK/screen-MODE-*.ppm): the serial
                  console says that the backup runs on ttyv0
@@ -42,6 +45,7 @@ cmp-run.sh --reserve 4 3 (a full case: 7 3)."""
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import random
@@ -346,6 +350,42 @@ def case_wait(b: Bench, mode: str) -> None:
     with b.vm(b.stick(f"wait-{mode}", b.release), [pc], mode) as v:   # FreeBSD's menu, and no key.
         t = Seen(v).to(BT.RESCUE_FIRST, 300)
         check("backing this PC up" not in t, "FreeBSD's menu started a backup")
+        unwritten(v)
+        v.cut()
+
+
+def case_countdown(b: Bench, mode: str) -> None:
+    """(No guest has python3, so bs1-to-stick's code runs here, on the stick's file; FreeBSD reads the partition before and
+    after it, and shows that it may be written to while nothing of it is mounted.)"""
+    st = b.stick(f"countdown-{mode}", b.make_whole(True))
+    text = (ROOT / "testvm/realworld/backshot1/bs1-to-stick").read_text()
+    patch = re.search(r"^patch_in_place\(\) \{\n.*?^\}$", text, re.M | re.S)[0]
+    change = re.search(r"^ +(sed 's/\^bko_menu_delay=\"NO.*?) \"\$kt/old\"", text, re.M)[1]
+    old, new = b.work / "loader.conf.old", b.work / "loader.conf.new"
+
+    def look() -> bytes:
+        with Vm(b.stick(f"countdown-{mode}-other"), b.work / f"countdown-{mode}-look.log") as v:
+            v.shell()
+            # (Only now: this stick has the same names.)
+            v.qmp("blockdev-add", **{"node-name": "bs1", "driver": "raw", "file": {"driver": "file", "filename": str(st)}})
+            v.qmp("device_add", driver="usb-storage", bus="usb.0", drive="bs1", id="bs1stick", removable=True, serial="BKOSTICK1")
+            v.ok("for i in 1 2 3 4 5 6 7 8 9 10; do [ -e /dev/da1s2a ] && break; sleep 1; done; [ -e /dev/da1s2a ]")
+            v.ok("dd if=/dev/da1s2a of=/tmp/b bs=4k count=1 && dd if=/tmp/b of=/dev/da1s2a bs=4k count=1 conv=notrunc")
+            print(v.ok("fsck_ffs -n /dev/da1s2a | tail -3"), flush=True)
+            t = v.ok("mkdir -p /tmp/g && mount -t ufs -o ro /dev/da1s2a /tmp/g && b64encode -r x </tmp/g/boot/loader.conf && umount /tmp/g")
+            v.poweroff()
+        return base64.b64decode(t)
+    old.write_bytes(look())
+    subprocess.run(["bash", "-c", f"set -e\n{patch}\n{change} {old} >{new}\npatch_in_place {st} {old} {new}"], check=True)
+    now = look()
+    check(now == new.read_bytes() and b'\nbko_menu_delay="10"\n' in now, f"loader.conf: {now[-300:]!r}")
+    check(len(now) == old.stat().st_size and sum(x != y for x, y in zip(old.read_bytes(), now)) == 2, "more than two bytes differ")
+    pc = b.pc("freebsd15-ufs", f"countdown-{mode}")
+    with b.vm(st, [pc], mode) as v:     # And no key.
+        t0 = time.monotonic()
+        t = Seen(v).to(BT.RESCUE_FIRST, 300)
+        print(f"started by itself: the rescue after {time.monotonic() - t0:.0f} s", flush=True)
+        check("backing this PC up" not in t, "it started a backup")
         unwritten(v)
         v.cut()
 

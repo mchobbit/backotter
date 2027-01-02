@@ -130,6 +130,12 @@ UEFI, GPT. This is kpmcore's `doAutopartition` with pearOS's
   --efi-directory=/boot/efi --bootloader-id=pearOS_NiceC0re --force`. It
   copies `EFI/pearOS_NiceC0re/grubx64.efi` to `EFI/boot/bootx64.efi`, then
   runs `grub-mkconfig -o /boot/grub/grub.cfg`.
+- **An earlier pearOS's firmware entry (x13, 2027-01-01):** the image's
+  GRUB 2.16 makes no entry when the firmware has one with the same loader
+  path, even if that entry names an erased partition ("GRUB already
+  registered with EFI"). A second install on the same PC would then have no
+  entry of its own. So the script deletes earlier pearOS entries just before
+  `grub-install`. The installer doesn't.
 
 ## How the script replays the installer
 

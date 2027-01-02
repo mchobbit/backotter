@@ -177,15 +177,31 @@ user_unit() {
     done
     return 1
 }
+# as_user UID DIR WORD...: systemctl --user WORD... as UID, whose runtime dir
+# is DIR.  By runuser, or setpriv where there is none: GNOME OS's util-linux
+# has no runuser (x13, 2027-01-01).
+as_user() {
+    uid=$1 dir=$2
+    shift 2
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$(id -nu "$uid")" -- env XDG_RUNTIME_DIR="$dir" systemctl --user "$@"
+    else
+        gid=$(id -g "$uid") || return 1
+        setpriv --reuid="$uid" --regid="$gid" --clear-groups -- env XDG_RUNTIME_DIR="$dir" systemctl --user "$@"
+    fi
+}
 # each_user WORD...: systemctl --user WORD... for each user whose systemd
 # runs.  A greeter's user has no name on some systems, and no such unit.
+# What a failed one said goes to stderr.
 each_user() {
     rcu=0
     for s in "$R"/run/user/*/systemd/private; do
         [ -e "$s" ] || continue
-        dir=${s%/systemd/private}
-        name=$(id -nu "${dir##*/}" 2>/dev/null) || continue
-        runuser -u "$name" -- env XDG_RUNTIME_DIR="$dir" systemctl --user "$@" </dev/null >/dev/null 2>&1 || rcu=1
+        d=${s%/systemd/private}
+        id -nu "${d##*/}" >/dev/null 2>&1 || continue
+        said=$(as_user "${d##*/}" "$d" "$@" </dev/null 2>&1) && continue
+        echo "bs1-hold: user ${d##*/}: systemctl --user $*: ${said:-failed, and said nothing}" >&2
+        rcu=1
     done
     return $rcu
 }

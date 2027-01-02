@@ -23,10 +23,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     # A run past the root check erases a disk.
@@ -1223,7 +1227,7 @@ class RehearsalBs1(unittest.TestCase):
         luks = (BS1 / "bs1-luks").read_text()
         self.assertIn("lk_grub_luks", luks)
         self.assertIn("GRUB asks for the passphrase of", (BS1 / "bs1-common").read_text())
-        self.assertRegex((BS1 / "backshot1").read_text(), r"attended\) die .*restore it by hand")
+        shtools.attended_cycle(self, BS1 / "backshot1")
 
     def test_vm_typed_wraps_qemu_in_console_boot(self):
         with tempfile.TemporaryDirectory() as t:

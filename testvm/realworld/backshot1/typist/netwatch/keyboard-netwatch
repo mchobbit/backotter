@@ -1,0 +1,137 @@
+#!/bin/bash
+# keyboard-netwatch: get a keyboard Pi back on the network by itself.
+#
+#   keyboard-netwatch          one pass (keyboard-netwatch.timer runs it every minute)
+#   keyboard-netwatch status   what the last pass found
+#
+# The network is up if the default gateway answers a ping or an ARP request (so
+# a gateway that ignores pings is fine), or if Bigfoot answers a ping.  With no
+# answer from either, counted from the first pass that got none:
+#   after 3 minutes    restart WiFi, once for each outage
+#   after 10 minutes   restart the Pi, but never while a key job is there
+# The times are in seconds since the Pi started, and what it remembers is in
+# /run.  So each start of the Pi counts from zero, and two restarts by this
+# script are always more than 10 minutes apart.
+#
+# A key job: usbkbd is at work or waits for its turn or its text, a command on
+# this Pi still has a "usbkbd type", "key" or "check" to run, or keys were
+# pressed in the last 3 minutes (BackShot1 types again every 2).
+set -u
+S=${NETWATCH_STATE:-/run/keyboard-netwatch}
+LOCK=${NETWATCH_LOCK:-/run/usbkbd.lock}     # the one usbkbd types under
+UPTIME=${NETWATCH_UPTIME:-/proc/uptime}
+BIGFOOT=bigfoot.local
+WIFI_AFTER=180 REBOOT_AFTER=600 KEYS_QUIET=180
+
+# The <N> is the journal's priority; the unit drops what is below notice.
+say() { echo "<5>$*" >&2; }
+warn() { echo "<4>$*" >&2; }
+
+# known NAME: what an earlier pass wrote down, or nothing.
+known() { cat "$S/$1" 2>/dev/null; }
+
+# find_bigfoot: write down Bigfoot's address, if its name is found.
+find_bigfoot() {
+    local b
+    b=$(timeout 5 getent ahostsv4 "$BIGFOOT" 2>/dev/null | awk '{ print $1; exit }')
+    [[ -z $b ]] || echo "$b" >"$S/bigfoot"
+}
+
+# answer: does anything answer?  FROM says what.
+answer() {
+    local gw dev b
+    read -r gw dev < <(ip -4 route show default 2>/dev/null |
+        awk '{ for (i = 1; i < NF; i++) { if ($i == "via") g = $(i + 1); if ($i == "dev") d = $(i + 1) } }
+             g && d { print g, d; exit }')
+    # No route, as when WiFi is down: the gateway that it had.
+    if [[ -n ${dev:-} ]]; then echo "$gw $dev" >"$S/gateway"
+    else read -r gw dev < <(known gateway); fi
+    if [[ -n ${dev:-} ]]; then
+        FROM="the gateway $gw (ping)"
+        ping -q -c 3 -W 2 "$gw" >/dev/null 2>&1 && return 0
+        FROM="the gateway $gw (ARP)"
+        arping -q -f -w 3 -I "$dev" "$gw" >/dev/null 2>&1 && return 0
+    fi
+    find_bigfoot
+    b=$(known bigfoot)
+    FROM="Bigfoot, $b (ping)"
+    [[ -n $b ]] && ping -q -c 3 -W 2 "$b" >/dev/null 2>&1 && return 0
+    FROM=
+    return 1
+}
+
+# key_job: is there one?  WHY says which.  If not, this script holds usbkbd's
+# lock from here to its end, so that no key is pressed during the restart.
+key_job() {
+    local t age rc
+    if t=$(stat -c %Y "$LOCK" 2>/dev/null); then
+        age=$(($(date +%s) - t))
+        WHY="keys were pressed in the last $((KEYS_QUIET / 60)) minutes"
+        ((age > -KEYS_QUIET && age < KEYS_QUIET)) && return 0
+    else
+        touch -d @0 "$LOCK"     # made here, so it's no sign of a pressed key
+    fi
+    WHY="usbkbd is at work"
+    exec 9>>"$LOCK" && flock -n 9 || return 0
+    WHY="a usbkbd command waits"
+    pgrep -f 'usbkbd +(type|key|check)' >/dev/null
+    rc=$?
+    ((rc == 1)) || return 0     # 1: none.  An error counts as a key job.
+    return 1
+}
+
+case "${1:-}" in
+status)
+    known last || { echo "no pass yet since the Pi started"; exit 1; }
+    exit ;;
+'') ;;
+*) echo "usage: keyboard-netwatch [status]" >&2; exit 2 ;;
+esac
+
+mkdir -p "$S" || exit 1
+read -r now _ <"$UPTIME" || exit 1
+now=${now%.*}
+at=$(date '+%F %T')
+
+if answer; then
+    if [[ -e $S/since ]]; then
+        say "the network is back: answer from $FROM, after $((now - $(known since))) s"
+    elif [[ ! -e $S/last ]]; then
+        say "watching the network: answer from $FROM"
+    fi
+    rm -f "$S/since" "$S/wifi-restarted"
+    # While names work: they may not when the address is needed.
+    [[ -e $S/bigfoot ]] || find_bigfoot
+    echo "$at up: answer from $FROM" >"$S/last"
+    exit 0
+fi
+
+since=$(known since)
+if [[ ! $since =~ ^[0-9]+$ ]] || ((since > now)); then
+    since=$now
+    echo "$since" >"$S/since"
+fi
+down=$((now - since))
+echo "$at DOWN for $down s: no answer from the gateway or Bigfoot" >"$S/last"
+warn "no answer from the gateway or Bigfoot for $down s"
+
+if ((down >= REBOOT_AFTER)); then
+    if key_job; then
+        warn "the Pi is due for a restart, but not now: $WHY"
+        exit 0
+    fi
+    warn "restarting the Pi"
+    journalctl --sync
+    if systemctl reboot; then sleep 60     # holds the lock until the end
+    else warn "the restart failed; trying again in a minute"; fi
+elif ((down >= WIFI_AFTER)) && [[ ! -e $S/wifi-restarted ]]; then
+    : >"$S/wifi-restarted"
+    warn "restarting WiFi"
+    # Both, so that NetworkManager forgets its failed tries too.  "nmcli radio
+    # wifi off" would be remembered over a restart if "on" never came.
+    timeout 60 systemctl restart wpa_supplicant.service NetworkManager.service ||
+        warn "restarting WiFi failed"
+    # In case the power goes before the journal is next written.
+    journalctl --sync
+fi
+exit 0

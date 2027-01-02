@@ -99,7 +99,7 @@ Its limits:
 
 | what you see | what to do |
 |---|---|
-| The Pi's name isn't found | Try again in a minute: it may still be starting.  Then restart `avahi-daemon` on the Pi, if you can reach it by address. |
+| The Pi's name isn't found | Try again in a minute: it may still be starting.  With the watchdog (below), give it 15 minutes.  Then restart `avahi-daemon` on the Pi, if you can reach it by address. |
 | SSH refuses the Pi's key | This controller doesn't know that Pi, or its key changed (a100's and g3's names were swapped on 2027-01-01).  Check with the user, then log in once by hand. |
 | SSH asks for a password | This controller's SSH key isn't on the Pi: the user adds it. |
 | `not attached` | The PC is off, or the cable isn't in the Pi's port marked USB, or the cable only carries power.  Try another cable, then another port. |
@@ -107,6 +107,66 @@ Its limits:
 | `configured`, but nothing happens | `usbkbd check`.  If that passes, the keys arrive, and what is on the screen doesn't use them. |
 
 Please keep the table at the top up to date when you find a change.
+
+## When a Pi drops off the network
+
+Since 2027-01-02 (user) a Pi puts itself right.  Three things are on it:
+
+| what | how |
+|---|---|
+| **WiFi power saving is off** | so the WiFi chip doesn't sleep |
+| **The logs are kept** over a restart | at most 64 MB on the SD card; before, each restart lost them |
+| **A network watchdog** runs every minute | see below |
+
+| the Pi | has them |
+|---|---|
+| x13keyboard | yes, 2027-01-02 |
+| g3keyboard | yes, 2027-01-02 |
+| a100keyboard | not yet: after the BackShot1All run that uses it |
+
+The network counts as up if the router answers, or if Bigfoot does.  The
+router may answer a ping or an ARP request (the question "who has this
+address?"), so one that ignores pings is fine.  If neither answers:
+
+- **After 3 minutes** the Pi restarts its WiFi, once.
+- **After 10 minutes** the Pi restarts itself.
+
+So a restart of Bigfoot alone changes nothing.  One answer sets the count back
+to zero, and so does a restart.  If the router and Bigfoot both stay off, each
+Pi restarts about every 11 minutes until one is back.
+
+**It never restarts the Pi while there are keys to press:** while `usbkbd`
+types or waits, while a command on the Pi still has a `usbkbd type`, `key` or
+`check` in it, and for 3 minutes after the last key.  It then looks again each
+minute.  Its limits:
+
+- It sees only what is on the Pi.  It can't know that a controller plans to type.
+- A `usbkbd type` whose SSH connection died before its text came still counts.
+  It can hold the restart back for about 2 hours, until the Pi drops that
+  connection.
+- A restart takes the keyboard away from the PC for 30 to 40 s.
+
+To look at it:
+
+    ssh root@x13keyboard.local keyboard-netwatch status
+    ssh root@x13keyboard.local journalctl -t keyboard-netwatch
+    ssh root@x13keyboard.local journalctl --list-boots
+
+The log has a line when the watch starts, for each minute without an answer, for
+each thing it does, and when the network is back.  Nothing else, to spare the card.
+
+To stop it until the Pi's next start, or for good:
+
+    ssh root@x13keyboard.local systemctl stop keyboard-netwatch.timer
+    ssh root@x13keyboard.local systemctl disable --now keyboard-netwatch.timer
+
+To install it, or a newer version of it, from the controller (no restart, no
+break in the network, no key pressed):
+
+    testvm/realworld/backshot1/typist/netwatch/install root@x13keyboard.local
+
+Its tests: `testvm/test2/tests/test_keyboard_netwatch.py`.  They use stand-in
+commands; nobody has yet cut a real Pi's network to watch it work.
 
 ## How it is made
 

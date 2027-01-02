@@ -1,0 +1,49 @@
+#!/bin/bash
+# install HOST...: put the network watchdog, WiFi without power saving and a
+# journal that is kept on each keyboard Pi, e.g.  ./install root@x13keyboard.local
+# No restart, no break in the network, no key pressed.  Safe to run again.
+set -eu
+FILES="keyboard-netwatch keyboard-netwatch.service keyboard-netwatch.timer
+90-wifi-powersave-off.conf 90-keep-logs.conf install"
+cd "$(dirname "$0")"
+
+if [[ ${1:-} != --here ]]; then
+    (($#)) || { echo "usage: install root@PI..." >&2; exit 2; }
+    bad=0
+    for h; do
+        echo "== $h"
+        # shellcheck disable=SC2086
+        COPYFILE_DISABLE=1 tar -cf - $FILES |
+            ssh -o BatchMode=yes -o ConnectTimeout=10 "$h" \
+                'd=$(mktemp -d) && tar -xf - -C "$d" && bash "$d/install" --here; rc=$?; rm -rf "$d"; exit $rc' ||
+            { echo "install: $h: FAILED" >&2; bad=1; }
+    done
+    exit $bad
+fi
+
+# From here on: on the Pi, as root.
+for c in arping awk flock getent iw nmcli pgrep ping timeout; do
+    command -v $c >/dev/null || { echo "install: this Pi has no $c" >&2; exit 1; }
+done
+[[ -x /usr/local/bin/usbkbd ]] || { echo "install: no usbkbd here: is this a keyboard Pi?" >&2; exit 1; }
+install -m 755 keyboard-netwatch /usr/local/sbin/
+install -m 644 keyboard-netwatch.service keyboard-netwatch.timer /etc/systemd/system/
+install -m 644 90-wifi-powersave-off.conf /etc/NetworkManager/conf.d/
+install -D -m 644 90-keep-logs.conf /etc/systemd/journald.conf.d/90-keep-logs.conf
+
+# NetworkManager sets it at each new connection; iw sets it for this one.
+nmcli general reload conf
+iw dev wlan0 set power_save off
+
+systemctl restart systemd-journald
+journalctl --flush
+
+systemctl daemon-reload
+systemctl enable keyboard-netwatch.timer
+systemctl restart keyboard-netwatch.timer
+systemctl start keyboard-netwatch.service
+
+iw dev wlan0 get power_save
+journalctl --header | grep -m1 '^File path'
+echo "timer: $(systemctl is-active keyboard-netwatch.timer)"
+echo "last pass: $(keyboard-netwatch status)"

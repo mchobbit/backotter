@@ -1,0 +1,9 @@
+[Unit]
+Description=Check that this keyboard Pi is on the network
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/keyboard-netwatch
+TimeoutStartSec=150
+# Not two lines in the log every minute for each start and end.
+LogLevelMax=notice

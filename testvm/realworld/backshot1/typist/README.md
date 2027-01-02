@@ -30,6 +30,9 @@ To set one up, as root on the Pi:
 4. Plug the Pi's USB data port into the PC.  The PC powers it; it takes about
    30 to 40 s to start.
 5. `usbkbd status` prints `configured` when the PC has taken the keyboard.
+6. From the controller, `netwatch/install root@NAME.local` adds the network
+   watchdog, turns WiFi power saving off and keeps the logs.  What they do:
+   `docs/usb-keyboards.md`, "When a Pi drops off the network".
 
 The Pi's USB serial number is its host name, as `hostname` prints it.  The
 testbed's conf has the same name in `TYPIST_SERIAL`, and tells the Pis apart by

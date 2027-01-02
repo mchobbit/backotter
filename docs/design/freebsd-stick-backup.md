@@ -1037,6 +1037,7 @@ an image with the boot screen's own row (all but `full:freebsd15:uefi` and
 | `row:bios`, `row:uefi` | The stick as users have it: `U` on BackOtter's boot screen starts the backup, once per boot, on the first console, up to its password question; nothing written | PASS |
 | `item5:bios`, `item5:uefi` | The same stick, as the test copy has it: the countdown's end starts the rescue and no backup; Tab, `s`, `menu` and item 5 on a new stick start the backup, up to its password question; nothing written | PASS |
 | `wait:bios`, `wait:uefi` | The release image's settings: BackOtter's boot screen starts nothing in 60 s, and Enter starts the rescue; FreeBSD's menu in its place starts the rescue by itself | PASS |
+| `countdown:uefi` | BackShot1's stick: `bs1-to-stick`'s own code sets the 10 s on a stick with the release image's settings (on its file: no guest has python3); FreeBSD's UFS reads two other bytes and is clean; that stick then starts by itself | see below |
 | `screen:bios`, `screen:uefi` | The same as `menu` with the release image's settings, on the screen | PASS, screenshots looked at |
 | `full:freebsd15-ufs:bios` | A backup from the loader's entry and one from item 5, both listed by bko-rescue; the newest restored through its own screens to a blank disk, which boots; 0 writes to the PC's disk by the backups | PASS |
 | `full:freebsd15:uefi` | The same with ZFS | PASS |
@@ -1119,10 +1120,12 @@ each is the choice that protects the data best.
   person has chosen to try anyway.
 - **D18.** If bko-holt is killed, its rustic-bko ends with it.
 - **D19.** When the PC's disks can't be closed after a good backup, that is a
-  warning.  When the stick can't be unmounted, it is a FAIL.  When the stick
-  gives an error when it is told to write out its own memory, after it was
-  unmounted cleanly, the log has the error, and the screen says in one line, not
-  as a warning, to leave it in for 10 more seconds.
+  warning.  When the stick can't be unmounted, it is a FAIL.  So it is when
+  the stick is pulled out after that, put back or not, before it has said that
+  it has written out its own memory, or when it gives an error then: what was
+  written last may not be on it.  The Linux stick does the same.  A stick that
+  has no such command is no FAIL: the screen says in one line, not as a
+  warning, to leave it in for 10 more seconds.
 - **D20.** The stick's speed is measured with a 64 MiB file, right after the
   `YES`; the first write to partition 4 but for making it.
 - **D21.** Left out, and still a PASS: `/.bko-holt` (a restore makes its own),
@@ -1291,6 +1294,7 @@ disks, and that nothing of the PC is left open.
 | `two` | a UFS PC and a ZFS PC on one stick; an external disk | two stores; the disk is listed and unchanged |
 | `stops` | INT, KILL, TERM and HUP, 8 times at 4 points | the next run is good each time; all 9 finished backups whole |
 | `pull` | the stick pulled out while files are saved | FAIL, and why, is on the screen; both PCs' finished backups whole; the next run is good |
+| `letgo` | once the result is known and the stick unmounted: it gives an error when it is told to write out its own memory; and it is pulled out at that moment | FAIL, and why, exit status 1, nothing about turning the PC off; the next run is good |
 
 | System (`full`) | Stick starts by | Restored disk boots by |
 |---|---|---|

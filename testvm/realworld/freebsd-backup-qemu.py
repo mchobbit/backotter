@@ -15,7 +15,7 @@ as much as the store holds, and a pack damaged on the stick is found by it);
 pages (a terminal of 20 rows: folded lines, pages, and keys typed ahead);
 full:GUEST:MODE (two backups, one with a folder left out, then a
 restore onto a blank disk, booted, its files compared; MODE bios or uefi);
-dry, wrong, small, unread, gone, pull, stops, two, partial, degraded, fullstick.
+dry, wrong, small, unread, gone, pull, letgo, stops, two, partial, degraded, fullstick.
 In each the PC's disks have 0 writes, by QEMU's count.  Exit 1 when a case
 fails.  Run on a KVM host under cmp-run.sh --reserve 4 3 (fullstick: 11 3)."""
 
@@ -535,7 +535,7 @@ def case_pages(b: Bench) -> None:
             check(re.search(shows, on := v.ok("stty -a -f /dev/tty")) is not None, f"no echo after {len(keys)} Ctrl-C: {on}")
         v.ok("stty -f /dev/tty -echo; bko-holt store release --all; true")
         t = Talk(v, size="rows 20 columns 80", first="stty echo;")
-        early = t.wait("Looking at the stick\n")
+        early = t.wait("Looking at the stick")
         v.con.send("\nu\nu\n" + "early\n" * 3)       # While the disks are opened: no password.
         early += t.wait(ASK)
         check("New password" in early and "early" not in early and "\nu\n" not in early, f"what was typed early shows or counts: {early}")
@@ -717,6 +717,47 @@ def case_pull(b: Bench) -> None:
             check("no errors were found" in out, tail(out))
             print(d.rsplit("/", 1)[1], out.count('"original"'), "snapshots; restic: no errors", flush=True)
         v.poweroff()
+
+
+def case_letgo(b: Bench) -> None:
+    """The result is known and the stick unmounted: it gives an error when it is told to write out its own memory; and it
+    is pulled out at that moment (QEMU stops the PC at the error, until the stick is out)."""
+    conf = b.work / "letgo.blkdebug"
+    conf.write_text('[inject-error]\nevent = "flush_to_disk"\nerrno = "5"\nonce = "off"\n')
+    for name, why in (("error", "the stick didn't say that it has all that was written to it"),
+                      ("pulled", "the stick was taken out before it said that it has all that was written to it")):
+        pc, s = b.planted("freebsd15-ufs", f"letgo-{name}"), b.stick(f"letgo-{name}")
+        policy = ",werror=stop" if name == "pulled" else ""
+        with b.vm(s, [pc], stick_opts=f",file=blkdebug:{conf}:{s}{policy}") as v:
+            t = Talk(v)
+            for _ in range(2):
+                t.answer(ASK, PW)
+            t.answer(YES, "YES")
+            if name == "pulled":
+                said = t.wait("Reading back what a restore needs", 900)
+                for _ in range(600):
+                    if v.qmp("query-status")["status"] == "io-error":
+                        break
+                    time.sleep(0.2)
+                else:
+                    raise AssertionError(f"no flush: {tail(v.con.buf.decode(errors='replace'))}")
+                check("RESULT" not in said + v.con.buf.decode(errors="replace"), "the result was said too early")
+                v.qmp("device_del", id="thestick")
+                time.sleep(1)
+                v.qmp("cont")
+            rc, out = t.end(900)
+            print(name, rc, tail(out, 1200), flush=True)
+            check(rc == 1, f"{name}: exit status {rc}")
+            check(f"RESULT: FAIL.  Don't rely on this backup: {why}.  Put it back in, start the PC from it, and back up again." in out, name)
+            check("PASS" not in out and "turn this PC off" not in out and "WARNING" not in out, name)
+            unwritten(v)
+            v.cut()
+        with b.vm(s, [pc]) as v:    # Put back, and started again.
+            rc, out = backup(v)
+            check(rc == 0, f"after {name}: {rc}: {tail(out)}")
+            closed(v)
+            restic_reads(v)
+            v.poweroff()
 
 
 def case_stops(b: Bench) -> None:

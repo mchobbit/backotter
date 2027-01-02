@@ -277,10 +277,10 @@ trait Pc {
     fn reopen(&mut self) -> Result<(), String>;
     fn free(&mut self) -> Option<Free>;
     fn close_stick(&mut self) -> Result<(), String>;
-    /// After it: what the stick has still in its own memory, written.  An
-    /// error is no fault of the backup: some sticks can't do it.
-    fn flush(&mut self) -> Result<(), String>;
-    /// Whether the stick was pulled out.
+    /// After it: what the stick has still in its own memory, written.  False:
+    /// it is no fault of the backup that the stick can't be told to.
+    fn flush(&mut self) -> Result<bool, String>;
+    /// Whether the stick was pulled out; put back since `close_stick` or not.
     fn stick_gone(&self) -> bool;
     /// Where partition 4 is mounted.
     fn top(&self) -> PathBuf;
@@ -1797,15 +1797,7 @@ impl Run<'_> {
         // (Until it is closed, some of it may be in memory only.)
         self.marked &= closed.is_ok();
         match (closed, end) {
-            (Ok(()), end) => {
-                // (One that was pulled out is told of already.)
-                if !self.pc.stick_gone() {
-                    if let Err(e) = self.pc.flush() {
-                        self.unconfirmed(&e);
-                    }
-                }
-                end
-            }
+            (Ok(()), end) => self.let_go(end),
             // (A command to type stays a line of its own.)
             (Err(e), End::Fail(w)) if w.contains('\n') => End::Fail(format!("{w}\nAlso: {e}")),
             (Err(e), End::Fail(w)) => End::Fail(format!("{w}.  Also: {e}")),
@@ -1815,15 +1807,41 @@ impl Run<'_> {
         }
     }
 
-    /// The stick is unmounted, and gave the error E when it was told to write
-    /// out its own memory.
-    fn unconfirmed(&mut self, e: &str) {
-        self.pc.log(&format!("the stick's own memory: {e}"));
-        if self.pc.stick_gone() {
-            self.warnings.push("the stick was taken out before it said that it has written everything out of its own memory.  Put it back, and run this again".into());
-        } else {
-            self.notes.push("This stick doesn't say when it has written everything out of its own memory.  Leave it in for 10 more seconds.".into());
+    /// The stick is unmounted, and is told to write out its own memory.  No
+    /// PASS or PARTIAL after all when it isn't there any more, or doesn't say
+    /// that it did: what this run wrote last may not be on it, the mark as
+    /// checked among it.
+    fn let_go(&mut self, end: End) -> End {
+        // (One that was pulled out is told of already.)
+        if self.pc.stick_gone() && matches!(end, End::Fail(_)) {
+            return end;
         }
+        let flushed = self.pc.flush();
+        if let Err(e) = &flushed {
+            self.pc.log(&format!("the stick's own memory: {e}"));
+        }
+        let why = if self.pc.stick_gone() {
+            "the stick was taken out before it said that it has all that was written to it"
+        } else if flushed.is_err() {
+            "the stick didn't say that it has all that was written to it"
+        } else {
+            if flushed == Ok(false) {
+                self.notes.push("This stick can't say when it has written everything out of its own memory.  Leave it in for 10 more seconds.".into());
+            }
+            return end;
+        };
+        if matches!(end, End::Fail(_)) {
+            return end;
+        }
+        self.marked = false;
+        let end = End::Fail(format!(
+            "{why}.  Put it back in, start the PC from it, and back up again"
+        ));
+        // (The log has the other result until here.)
+        for l in self.result_lines(&end) {
+            self.pc.log(&l);
+        }
+        end
     }
 
     fn result_lines(&self, end: &End) -> Vec<String> {

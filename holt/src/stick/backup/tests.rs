@@ -54,6 +54,8 @@ struct Lab {
     typed_in: Vec<(&'static str, &'static str)>,
     /// What is typed doesn't show.
     quiet: bool,
+    /// The stick is pulled out once this is done.
+    pulled_after: Option<&'static str>,
     /// What may be refused or fail, by the call's name.
     fails: Vec<(&'static str, String)>,
     /// The stop signal comes in this call.
@@ -137,6 +139,7 @@ impl Lab {
             ahead: VecDeque::new(),
             typed_in: Vec::new(),
             quiet: false,
+            pulled_after: None,
             fails: Vec::new(),
             stop_in: None,
             late: false,
@@ -444,13 +447,18 @@ impl Pc for Lab {
     }
     fn close_stick(&mut self) -> R<()> {
         self.mounted = false;
+        self.gone |= self.pulled_after == Some("close_stick");
         self.call("close_stick")
     }
-    fn flush(&mut self) -> R<()> {
+    fn flush(&mut self) -> R<bool> {
         assert!(!self.mounted);
         let r = self.call("flush");
-        self.gone |= r.as_ref().is_err_and(|e| e.contains("not configured"));
-        r
+        self.gone |= self.pulled_after == Some("flush")
+            || r.as_ref().is_err_and(|e| e.contains("not configured"));
+        match r {
+            Err(e) if e == "can't" => Ok(false),
+            r => r.map(|()| true),
+        }
     }
     fn stick_gone(&self) -> bool {
         self.gone
@@ -2107,8 +2115,7 @@ fn w3_the_stick_writes_out_its_own_memory() {
     assert!(off < flush && flush < l.at("say You can turn this PC off now").unwrap());
     let mut l = Lab::new("w3flush2");
     // A stick that can't: no warning, and one plain line.
-    l.fails
-        .push(("flush", "Input/output error (os error 5)".into()));
+    l.fails.push(("flush", "can't".into()));
     assert_eq!(l.go(&[]), End::Pass);
     assert!(!l.said("WARNING") && !l.said("os error"));
     let n = l
@@ -2118,13 +2125,6 @@ fn w3_the_stick_writes_out_its_own_memory() {
         .count();
     assert_eq!(n, 1, "{:#?}", l.did);
     assert!(l.said("Leave it in for 10 more seconds."));
-    assert!(l.log.contains("Input/output error"));
-    // Taken out just then: a warning.
-    let mut l = Lab::new("w3flush4");
-    l.fails
-        .push(("flush", "Device not configured (os error 6)".into()));
-    assert_eq!(l.go(&[]), End::Pass);
-    assert!(l.said("WARNING: the stick was taken out before"));
     // A stick that couldn't be unmounted is still a FAIL.
     let mut l = Lab::new("w3flush3");
     l.fails.push(("close_stick", "Device busy".into()));
@@ -2519,4 +2519,41 @@ fn w1_once_more_fits_with_many_disks_and_long_names() {
     l.answers = (0..9).map(|_| Some(String::new())).collect();
     l.go(&[]);
     assert!(l.at("ask -- Enter: go on --").is_some(), "{:#?}", l.did);
+}
+
+/// The result is known, and the stick is pulled out, or gives an error when it
+/// is told to write out its own memory: words, exit status and log agree.
+#[test]
+fn w3_no_pass_for_a_stick_that_isnt_there_at_the_end() {
+    let out = "the stick was taken out before it said that it has all that was written to it";
+    let error = "the stick didn't say that it has all that was written to it";
+    for (pulled, fails, why) in [
+        (Some("close_stick"), None, out),
+        (Some("flush"), None, out),
+        (None, Some("Device not configured (os error 6)"), out),
+        (None, Some("Input/output error (os error 5)"), error),
+    ] {
+        for args in [&[][..], &["--exclude", "/data"]] {
+            let mut l = Lab::new("w3end");
+            l.pulled_after = pulled;
+            l.fails.extend(fails.map(|e| ("flush", e.to_string())));
+            let end = l.go(args);
+            assert_eq!(end.code(), 1, "{end:?}");
+            let want = format!(
+                "say RESULT: FAIL.  Don't rely on this backup: {why}.  Put it back in, start the PC from it, and back up again."
+            );
+            assert!(l.did.contains(&want), "{:#?}", l.did);
+            for no in [
+                "RESULT: PASS",
+                "RESULT: PARTIAL",
+                "turn this PC off",
+                "is good",
+                "WARNING",
+            ] {
+                assert!(!l.said(no), "{no}: {:#?}", l.did);
+            }
+            assert!(l.log.contains("RESULT: FAIL."));
+            assert!(fails.is_none_or(|e| l.log.contains(e)));
+        }
+    }
 }

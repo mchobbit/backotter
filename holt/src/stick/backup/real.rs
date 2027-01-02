@@ -45,6 +45,8 @@ struct Real {
     whole: Vec<String>,
     /// What is typed doesn't show.
     quiet: Option<Quiet>,
+    /// The stick's disk, open for reading since before it was let go.
+    held: Option<std::fs::File>,
 }
 
 pub(super) fn main(o: &Opts) -> u8 {
@@ -217,6 +219,15 @@ fn is_console(name: &str) -> bool {
         .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Whether the disk that F was opened on is gone, though another one may have
+/// its name by now, or the same one that was put back.
+fn gone(f: &std::fs::File) -> bool {
+    use std::os::unix::fs::FileExt;
+    const ENXIO: i32 = 6;
+    let read = f.read_at(&mut [0; 4096], 0);
+    read.is_err_and(|e| e.raw_os_error() == Some(ENXIO))
+}
+
 /// The slice DEV told to write out what it has in its own memory: true when
 /// it has, false when it can't be told so.  (UFS doesn't, nor does da(4)
 /// while the system still runs from the same stick.)  It is opened for
@@ -226,6 +237,7 @@ fn flush(dev: &str) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
     /// sys/disk.h: `_IO('d', 135)`.
     const DIOCGFLUSH: std::ffi::c_ulong = 0x2000_6487;
+    const EINVAL: i32 = 22;
     const EOPNOTSUPP: i32 = 45;
     unsafe extern "C" {
         fn ioctl(fd: i32, what: std::ffi::c_ulong, ...) -> i32;
@@ -237,7 +249,8 @@ fn flush(dev: &str) -> std::io::Result<bool> {
     }
     let e = std::io::Error::last_os_error();
     match e.raw_os_error() {
-        Some(EOPNOTSUPP) => Ok(false),
+        // (EINVAL: the stick says that it has no such command.)
+        Some(EOPNOTSUPP | EINVAL) => Ok(false),
         _ => Err(e),
     }
 }
@@ -325,6 +338,7 @@ impl Real {
             told: None,
             whole: Vec::new(),
             quiet: None,
+            held: None,
         }
     }
 
@@ -643,26 +657,29 @@ impl Pc for Real {
     }
 
     fn close_stick(&mut self) -> R<()> {
+        if let Some(d) = &self.disk {
+            self.held = std::fs::File::open(format!("/dev/{d}")).ok();
+        }
         match self.store.take() {
             Some(s) => s.close(&self.sys).map_err(|e| e.why),
             None => Ok(()),
         }
     }
 
-    fn flush(&mut self) -> R<()> {
-        let Some(d) = &self.disk else { return Ok(()) };
+    fn flush(&mut self) -> R<bool> {
+        let Some(d) = &self.disk else { return Ok(true) };
         let done = flush(&format!("/dev/{d}s4"));
         match &done {
             Ok(true) => self.log("the stick has written out its own memory"),
             Ok(false) => self.log("the stick can't be told to write out its own memory"),
             Err(_) => {}
         }
-        done.map(|_| ()).map_err(|e| e.to_string())
+        done.map_err(|e| e.to_string())
     }
 
     fn stick_gone(&self) -> bool {
         let dev = self.disk.as_ref().map(|d| format!("/dev/{d}"));
-        dev.is_some_and(|d| !self.sys.exists(&d))
+        dev.is_some_and(|d| !self.sys.exists(&d)) || self.held.as_ref().is_some_and(gone)
     }
 
     fn top(&self) -> PathBuf {

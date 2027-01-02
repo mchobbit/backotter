@@ -226,7 +226,7 @@ fn names_the_array_by_what_stays_the_same() {
     for (i, want) in [
         (
             1,
-            "/dev/t1 is missing from the md array md127 (host:data, UUID 30313233:34353637:38393a3b:3c3d3e3f): s1 was a member of it when the dump was made, but /dev/t1 doesn't show as one now. md127 (raid5) can run without it, with 2 of its 3 devices, but if one more of its disks fails, all that is on it is lost. To put it back, run mdadm \"$(readlink -f /dev/disk/by-id/md-uuid-30313233:34353637:38393a3b:3c3d3e3f)\" --add DEVICE on the restored system, with the name that /dev/t1 has there for DEVICE; that overwrites what is on it",
+            "/dev/t1 is missing from the md array md127 (host:data, UUID 30313233:34353637:38393a3b:3c3d3e3f): s1 was a member of it when the dump was made, but /dev/t1 doesn't show as one now. md127 (raid5) can run without it, with 2 of its 3 devices, but if one more of its disks fails, all that is on it is lost. A spare of it is still there, and takes an empty place by itself as soon as the array runs on the restored system. To put it back, run mdadm \"$(readlink -f /dev/disk/by-id/md-uuid-30313233:34353637:38393a3b:3c3d3e3f)\" --add DEVICE on the restored system, with the name that /dev/t1 has there for DEVICE; that overwrites what is on it",
         ),
         (
             3,
@@ -317,4 +317,35 @@ fn a_lost_journal_goes_back_before_the_others() {
     }
     // It is there, or the array has none: nothing is said of it.
     assert!(!said(&[1, 3], &[]).iter().any(|x| x.contains("journal")));
+}
+
+/// A spare that is there takes the place by itself.
+#[test]
+fn a_spare_that_is_there_takes_the_place() {
+    const ONE: &str = " A spare of it is still there, and takes an empty place by itself as soon as the array runs on the restored system. To put it back, ";
+    const TWO: &str = " 2 spares of it are still there, and take the empty places by themselves as soon as the array runs on the restored system. To put it back, ";
+    let slots = ["0", "1", "2", "3", "none", "none", "journal"];
+    let a = array("raid6", 4, None, &slots);
+    // The text of the first at GONE.
+    let said = |gone: &[usize], moved: &[(usize, usize)]| {
+        let said = missing(&a, gone, moved).unwrap().remove(0);
+        said.1.unwrap()
+    };
+    assert!(said(&[1], &[]).contains(TWO));
+    assert!(said(&[1, 4], &[]).contains(ONE));
+    // One is in a place already, and the other isn't.
+    assert!(said(&[1, 2], &[(4, 2)]).contains(ONE));
+    // None is there, or the array has lost no place.  The journal is no spare.
+    for (gone, moved) in [
+        (&[1, 4, 5][..], &[][..]),
+        (&[4], &[]),
+        (&[1, 2], &[(4, 1), (5, 2)]),
+    ] {
+        let text = said(gone, moved);
+        assert!(!text.contains("still there"), "{text}");
+    }
+    // The array can't be written to without its journal, so md doesn't use a spare either.
+    let text = said(&[1, 4, 6], &[]);
+    let want = "takes an empty place by itself once the array has a journal again. To put it back, first give";
+    assert!(text.contains(want), "{text}");
 }

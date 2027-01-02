@@ -1414,6 +1414,9 @@ them too, last.
   RAID 5 without a member and its spare failed).  A mirror without both of its
   members fails, also if its spare is there, unless the spare's own superblock
   says that md has put it in a place since and rebuilt it there.
+- **A spare that is still there** takes the empty place by itself, as md rebuilds
+  onto it once the array runs and can be written to.  The text of a missing member
+  says so, before how to put that member back.
 - **A missing spare** is named as one.  So is a missing write journal, and close
   ends 0 there as before, but the array may not start by itself without it, or
   only read-only; its text has the commands that give it a journal again.

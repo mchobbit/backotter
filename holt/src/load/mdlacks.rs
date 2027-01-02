@@ -129,12 +129,22 @@ pub(crate) fn runs_without(
     let had: Places = members.iter().filter_map(|m| place(m)).collect();
     let there = || members.iter().filter(|m| node_of_gone(m).is_none());
     let own: Places = there().filter_map(|m| place(m)).collect();
-    // A spare that md has put in an empty place since.
-    let spares = there().filter(|m| place(m).is_none()).filter_map(|m| {
-        let (_, now) = in_place.iter().find(|(d, _)| *d == device(m))?;
-        Some(*now as u64).filter(|n| raid_disks.is_some_and(|all| *n < all))
-    });
-    let left: Places = own.iter().copied().chain(spares).collect();
+    let is_journal = |m: &Value| {
+        let state = m.get_str("state").unwrap_or_default();
+        place(m).is_none()
+            && (slot(m) == "journal" || state.split(',').any(|x| x.trim() == "journal"))
+    };
+    // Each spare that is there, with the place that md has put it in since, if any.
+    let spares = there().filter(|m| place(m).is_none() && !is_journal(m));
+    let spares: Vec<Option<u64>> = (spares)
+        .map(|m| {
+            let (_, now) = in_place.iter().find(|(d, _)| *d == device(m))?;
+            Some(*now as u64).filter(|n| raid_disks.is_some_and(|all| *n < all))
+        })
+        .collect();
+    let left: Places = { own.iter().copied() }
+        .chain(spares.iter().flatten().copied())
+        .collect();
     let all = raid_disks.unwrap_or(had.len() as u64);
     let needs = Needs {
         level,
@@ -152,14 +162,10 @@ pub(crate) fn runs_without(
         return None;
     }
 
-    let is_journal = |m: &Value| {
-        let state = m.get_str("state").unwrap_or_default();
-        place(m).is_none()
-            && (slot(m) == "journal" || state.split(',').any(|x| x.trim() == "journal"))
-    };
     let journal = gone.iter().find(|(m, _)| is_journal(m));
     let array = Array {
         journal_gone: journal.map(|(_, node)| *node),
+        spares: spares.iter().filter(|now| now.is_none()).count(),
         ..Array::of(a)
     };
     let missing = gone.iter().enumerate().map(|(i, (m, node))| {
@@ -202,6 +208,8 @@ struct Array<'a> {
     uuid: Option<String>,
     /// The node that had its write journal, where that is missing too.
     journal_gone: Option<&'a str>,
+    /// How many of its spares are there, and in no place yet.
+    spares: usize,
 }
 
 impl<'a> Array<'a> {
@@ -212,6 +220,7 @@ impl<'a> Array<'a> {
             full_name: a.str_at(&["md", "name"]),
             uuid: a.str_at(&["md", "uuid"]).and_then(mdadm_uuid),
             journal_gone: None,
+            spares: 0,
         }
     }
 
@@ -259,8 +268,22 @@ impl<'a> Array<'a> {
         } else {
             String::new()
         };
+        // (md does so once the array runs and can be written to.)
+        let when = match self.journal_gone {
+            Some(_) => "once the array has a journal again",
+            None => "as soon as the array runs on the restored system",
+        };
+        let by_spare = match self.spares {
+            0 => String::new(),
+            1 => {
+                format!("A spare of it is still there, and takes an empty place by itself {when}. ")
+            }
+            n => format!(
+                "{n} spares of it are still there, and take the empty places by themselves {when}. "
+            ),
+        };
         format!(
-            "{} ({}) can run without it, with {} of its {} devices{as_dumped}, {}. To put it back, {}",
+            "{} ({}) can run without it, with {} of its {} devices{as_dumped}, {}. {by_spare}To put it back, {}",
             self.name,
             self.level,
             left.len(),

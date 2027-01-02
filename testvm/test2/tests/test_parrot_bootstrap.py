@@ -689,6 +689,26 @@ class Unmounting(unittest.TestCase):
         self.assertIn("is left open after 0 s: Device x is still in use.", out)
         self.assertTrue(out.endswith("FAILED\n"), out)
 
+    def test_which_namespaces_have_a_copy(self):
+        """copied_mounts on a made-up /proc: a mount at or below $W, each
+        namespace once, never this one; a process that ends meanwhile is
+        passed over."""
+        proc, w = self.t / "proc", self.t / "w"
+        (proc / "self/ns").mkdir(parents=True)
+        (proc / "self/ns/mnt").symlink_to("mnt:[1]")
+        for pid, ns, where in ((10, 1, w), (11, 2, "/"), (12, 3, w), (13, 3, w), (14, 4, f"{w}/in"), (15, 5, f"{w}2"),
+                               (16, 6, f"/mnt{w}"), (17, None, w), (18, 7, None), (19, 8, f"{w}/in")):
+            (proc / f"{pid}/ns").mkdir(parents=True)
+            if ns:
+                (proc / f"{pid}/ns/mnt").symlink_to(f"mnt:[{ns}]")
+            if where:
+                # $W as a mount's source or root is no mount at $W.
+                (proc / f"{pid}/mountinfo").write_text(f"20 1 0:5 / / rw - ext4 /dev/vda1 rw\n"
+                                                       f"21 20 0:6 {w} {where} rw - tmpfs {w} rw\n")
+        (proc / "18/mountinfo").symlink_to("gone")      # listed, but not there when it's read
+        r = subprocess.run([BASH, "-c", self.script("copied_mounts", proc)], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "mnt:[3] 12\nmnt:[4] 14\nmnt:[8] 19\n", ""))
+
     def test_a_copy_in_another_namespace_goes(self):
         """Real namespaces, in a user namespace: umount -R here leaves the
         copy of a process that has its own; unmount_elsewhere takes it."""
@@ -698,7 +718,7 @@ class Unmounting(unittest.TestCase):
         body = """
 mount -t tmpfs bko-test "$W"; mount --make-private "$W"
 mkdir "$W/in"; mount -t tmpfs bko-in "$W/in"
-unshare -m --propagation private sleep 60 & pid=$!
+unshare -m --propagation private sleep 300 & pid=$!
 trap 'kill $pid' EXIT
 for _ in $(seq 100); do [[ $(readlink /proc/$pid/ns/mnt) == "$(readlink /proc/self/ns/mnt)" || $(cat /proc/$pid/comm) != sleep ]] || break; sleep 0.1; done
 umount -R "$W"
@@ -709,7 +729,7 @@ echo "there $(copies $pid), found $(copied_mounts | wc -l)"
 kill -0 $pid && echo "the process lives"
 """
         r = subprocess.run(["unshare", "-Urm", "--propagation", "private", BASH, "-c", self.script(body)],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         self.assertEqual(lines[0], "here 0, there 2, found 1")
@@ -1133,11 +1153,13 @@ class Guest(unittest.TestCase):
                                    "HOME": str(self.t), **(env or {})})
 
     def qemu_argv(self, guest, what="rescue"):
-        """vm()'s QEMU command line, the rehearsal's head run for real with GUEST."""
+        """vm()'s QEMU command line, the rehearsal's head run for real with GUEST.
+        Port 0: vm() binds the port for a moment to see that it's free, and
+        a fixed one may be another run's of this test."""
         exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{self.log}\n")
         (self.t / "setup.sh").write_text("true\n")
         env = {"PARROT_GUEST": guest, "PARROT_GUEST_SETUP": str(self.t / "setup.sh")} if guest else {}
-        r = self.bash(f"""W={self.t} OVMF=/o PORT=2991 INTERNAL=/i.qcow2 HERE={self.t}
+        r = self.bash(f"""W={self.t} OVMF=/o PORT=0 INTERNAL=/i.qcow2 HERE={self.t}
 {self.HEAD.search(QTEXT).group(0)}BIG=mybig512
 {function('vm', QTEXT)}vm rescue {what}
 wait
@@ -1232,7 +1254,10 @@ echo "$HOST $TDEV $SIZE $ESPP $ROOTP"
         grub = self.t / "grub"
         grub.write_text(f"GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT='{cmd}'\nGRUB_DISTRIBUTOR='Parrot'\nGRUB_ENABLE_CRYPTODISK=y\n")
         cfg = self.t / "grub.cfg"
-        for f in ("chpasswd", "rm", "systemctl", "id", "hostname"):
+        # chpasswd reads its input, as the real one does: else the printf that
+        # feeds it can die of SIGPIPE, and pipefail makes that the script's status.
+        exe(self.bin / "chpasswd", "#!/bin/sh\nexec cat >/dev/null\n")
+        for f in ("rm", "systemctl", "id", "hostname"):
             exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
         exe(self.bin / "update-grub", f"#!/bin/sh\nsed -n \"s/^GRUB_CMDLINE_LINUX_DEFAULT='\\(.*\\)'$/  linux \\/vmlinuz \\1/p\" {grub} >{cfg}\n")
         if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:

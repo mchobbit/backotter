@@ -536,19 +536,20 @@ in_chroot_procs() {
 }
 # copied_mounts: "NS PID" of each other mount namespace with something
 # mounted at or below $W.  By path, not by device number: mountinfo gives
-# btrfs an anonymous one, never the mapping's.
+# btrfs an anonymous one, never the mapping's.  grep first, once for all the
+# processes: an awk for each took 14 s with 600 processes on a busy machine.
 copied_mounts() {
     local f p ns me seen
     me=$(readlink "$PROC/self/ns/mnt") || return 0
     seen=" $me "
-    for f in "$PROC"/[0-9]*/mountinfo; do
+    while read -r f; do
         awk -v w="$W" '$5 == w || index($5, w "/") == 1 { f = 1 } END { exit !f }' "$f" 2>/dev/null || continue
         p=${f#"$PROC"/}; p=${p%/mountinfo}
         ns=$(readlink "$PROC/$p/ns/mnt" 2>/dev/null) || continue
         case $seen in *" $ns "*) continue ;; esac
         seen+="$ns "
         echo "$ns $p"
-    done
+    done < <(grep -lsF -- " $W" "$PROC"/[0-9]*/mountinfo)
 }
 # unmount_elsewhere: a service that systemd started in a mount namespace of
 # its own (PrivateTmp=, ProtectSystem= and the like) while this script ran

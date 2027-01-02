@@ -4570,7 +4570,9 @@ aren't in the backup; a disk with another kernel name; the
 other testbed's names; the firmware's own `UEFI OS` entry, and on FreeBSD the
 stick's; the source's own boot entry that the A100's firmware had parked
 (hidden, behind a `VenHw(99e275e7-...)` path) while other systems had the disk,
-if the same entry is there in use too; what a systemd-boot left in the firmware (`LoaderSystemToken`,
+if the same entry is there in use too; the one-shot `BKO restored` entry that
+`bs1-restore` makes for the first boot where no entry names a restored ESP;
+what a systemd-boot left in the firmware (`LoaderSystemToken`,
 `LoaderConfigTimeout`); a source that ran an older kernel or loader than the
 one it had installed; a ZFS vdev's other name; a swap with a random key;
 VitruvianOS's own GRUB menu, which load makes Debian's (approved for that system:

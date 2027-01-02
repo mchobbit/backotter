@@ -373,6 +373,44 @@ class Loaders(Compare):
         self.parked(src)
         self.differs(src, dst, "boot.efi.entries")
 
+    def oneshot(self, d, **other):
+        """The entry bs1-restore makes where none names a restored ESP; OTHER: what it has otherwise."""
+        self.entry(d, "BKO restored", "\\EFI\\boot\\bootx64.efi")
+        d["boot"]["efi"]["boot_order"].remove("0007")
+        new = d["boot"]["efi"]["entries"][-1]
+        new.update({"active": True, "hidden": False, "in_boot_order": None, "optional_data_bytes": 0, **other})
+
+    def test_backshot1s_own_entry_for_the_first_boot(self):
+        rule = "BackShot1's own entry for the first boot: BKO restored, \\EFI\\boot\\bootx64.efi"
+        src, dst = pair("solus49")
+        self.oneshot(dst)
+        self.same(src, dst, rule)
+        # The X13's Alpine: the source had no entry for its disk at all.
+        for d in (src, dst):
+            d["boot"]["efi"]["entries"] = [e for e in d["boot"]["efi"]["entries"]
+                                           if not e.get("partition") or e["description"] == "BKO restored"]
+        self.same(src, dst, rule)
+        # The name is the one bs1-restore gives.
+        self.assertIn('bs1-efi" oneshot "BKO restored"', (BS1 / "bs1-restore").read_text())
+
+    def test_a_first_boot_entry_that_is_a_difference(self):
+        for other in ({"description": "BKO rescue"}, {"file": "\\EFI\\alpine\\grubx64.efi"}, {"file": None}, {"active": False},
+                      {"hidden": True}, {"in_boot_order": 0}, {"optional_data_bytes": 4}):
+            with self.subTest(**other):
+                src, dst = pair("solus49")
+                self.oneshot(dst, **other)
+                self.differs(src, dst, "boot.efi.entries")
+        # Only the source has it.
+        src, dst = pair("solus49")
+        self.oneshot(src)
+        self.differs(src, dst, "boot.efi.entries")
+        # The source's own entry didn't come back: the one-shot doesn't hide that.
+        src, dst = pair("solus49")
+        self.oneshot(dst)
+        dst["boot"]["efi"]["entries"] = [e for e in dst["boot"]["efi"]["entries"]
+                                         if not e.get("partition") or e["description"] == "BKO restored"]
+        self.differs(src, dst, "boot.efi.entries")
+
     STICK = (" Boot0007* UEFI: SanDisk, Partition 3 HD(3,GPT,0c0c0c0c-0000-4000-8000-0000000000aa,0x800,0x1000)/File(\\EFI\\BOOT\\BOOTX64.EFI)\n"
              "                    da0p3:/EFI/BOOT/BOOTX64.EFI (null)\n")
     OWN = (" Boot0008* FreeBSD HD(1,GPT,{},0x28,0x82000)/File(\\efi\\freebsd\\loader.efi)\n"

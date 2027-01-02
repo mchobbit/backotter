@@ -313,6 +313,24 @@ def parked_entry(both):
     return [f"{e.get('description')}, {e.get('file')}" for e in gone]
 
 
+def oneshot_entry(both):
+    """"BKO restored", which bs1-restore itself makes, as BootNext for the first
+    boot, where no entry names a restored ESP (alpine-3.24.4-20261116: the X13
+    started the source by its own entry "NVMe0").  Only on the restored system,
+    and only as bs1-efi's oneshot makes it: for the removable path, in use, with
+    no data, left out of BootOrder.  An entry of the source's that didn't come
+    back is a difference as ever."""
+    efi = [rows(d, "boot", "efi", "entries") for d in both]
+    if any(e.get("description") == "BKO restored" for e in efi[0]):
+        return []
+    made = [e for e in efi[1] if e.get("description") == "BKO restored" and e.get("active") and not e.get("hidden")
+            and e.get("in_boot_order") is None and e.get("optional_data_bytes") == 0
+            and re.fullmatch(r"(?i)\\efi\\boot\\boot[a-z0-9]+\.efi", str(e.get("file") or ""))]
+    if made:
+        both[1]["boot"]["efi"]["entries"] = [e for e in efi[1] if e not in made]
+    return [f"{e['description']}, {e['file']}" for e in made]
+
+
 def bsd_entries(both):
     """FreeBSD's dump keeps efibootmgr -v's text, with other disks' entries (the
     stick's): those whose HD() path is no partition of the disk.  (Linux's
@@ -803,6 +821,7 @@ RULES = (
     (unread_variables, "the UEFI variables"),
     (firmware_entry, "the firmware's own entry \"UEFI OS\""),
     (parked_entry, "an entry of the source's that the firmware had parked, beside the same one in use"),
+    (oneshot_entry, "BackShot1's own entry for the first boot"),
     (bsd_entries, "other disks' boot entries"),
     (loader_copy, "the copy of the loader the firmware started"),
     (loader_version, "the loader's version"),

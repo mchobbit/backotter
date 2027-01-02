@@ -1625,8 +1625,7 @@ key_old() {
     say "$2: its LUKS2 header is kept, so the restored volume keeps its UUID, keyslots and passphrases.  Type the passphrase it had when the backup was made: it is checked against the kept header, and stays in RAM."
     key_note
     for try in 1 2 3; do
-        IFS= read -r -s -p "Passphrase $1 had: " pp || die "no passphrase was given for $1; nothing was changed"
-        echo >&2
+        ask_hidden "Passphrase $1 had: " pp || die "no passphrase was given for $1; nothing was changed"
         [[ -n $pp ]] || die "no passphrase was given for $1; nothing was changed"
         new_keyfile
         printf '%s' "$pp" >"$KEYFILE" || die "can't write $KEYFILE"
@@ -1679,8 +1678,7 @@ key_new() {
     for try in 1 2 3; do
         prompt="Passphrase for $1: "
         [[ ${#TYPED[@]} -eq 0 ]] || prompt="Passphrase for $1 (Enter: the one typed last): "
-        IFS= read -r -s -p "$prompt" pp || die "no passphrase was given for $1; nothing was changed"
-        echo >&2
+        ask_hidden "$prompt" pp || die "no passphrase was given for $1; nothing was changed"
         if [[ -z $pp && ${#TYPED[@]} -gt 0 ]]; then
             f=${TYPED[$((${#TYPED[@]} - 1))]}
             n=$(key_bytes "$f")
@@ -1699,8 +1697,7 @@ key_new() {
             say "$1's passphrase must be $4 to $5 characters (try $try of 3)"
             continue
         fi
-        IFS= read -r -s -p "The same again: " p2 || die "no passphrase was given for $1; nothing was changed"
-        echo >&2
+        ask_hidden "The same again: " p2 || die "no passphrase was given for $1; nothing was changed"
         if [[ $pp != "$p2" ]]; then
             unset pp p2
             say "the two passphrases for $1 aren't the same (try $try of 3)"

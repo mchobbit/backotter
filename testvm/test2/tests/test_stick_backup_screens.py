@@ -610,6 +610,18 @@ whole "${EXCL[@]}"; confirm_screen | to_screen""").replace("what is in ", ""))
             self.assertIn("GOT [ on e] [two]\n", out)
             self.assertNotIn("between", out)
             self.assertRegex(out, r"(?<!-)\becho\b")
+        # bko-stick-restore's passphrases: a kept header's, and a volume's made anew, twice.
+        text = (SCRIPT.parent / "bko-stick-restore").read_text()
+        own = "".join(function(text, n) for n in ("key_old", "key_new", "key_note", "key_bytes", "new_keyfile"))
+        for ask, keys in (("key_old root root $WORK/h", [("had: ", " on e\n")]),
+                          ("key_new root root luks 1 99", [("for root: ", " on e\nbetween\n"), ("same again: ", " on e\n")])):
+            out = self.tty(f'{own}TYPED=() PPF=() NK=0 NOTED=no; echo h >$WORK/h; say() {{ :; }}; cryptsetup() {{ :; }}; key_test() {{ [[ $(<"$1") == " on e" ]]; }}\n'
+                           f'sleep 0.5; {ask}; echo "GOT [$(<"$KEYFILE")]"; stty -a', typed="\nearly\n hal", keys=keys)
+            self.assertIn("GOT [ on e]\n", out)
+            self.assertNotIn("between", out)
+            self.assertEqual(out.count(" on e"), 1, out)
+            self.assertRegex(out, r"(?<!-)\becho\b")
+        self.assertNotRegex(text, r"\bread( -r)? -s")
         # Piped: as it comes.
         self.assertIn("GOT [x ] [y]", self.go('read_password "A: " a; read_password "B: " b; echo "GOT [$a] [$b]"', stdin="x \ny\n").stdout)
 

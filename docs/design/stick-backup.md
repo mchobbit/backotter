@@ -199,7 +199,8 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
   before the YES and before each numbered or y/Enter question.  Before a
   password or passphrase the echo goes off first, so that one typed early
   neither counts nor shows from then on; it comes back on after the answer,
-  and after Ctrl-C.  The same between tries, and for the backup's password in
+  and after Ctrl-C.  The same between tries, and for the questions for
+  the backup's password and the encrypted volumes' passphrases in
   bko-stick-restore.  Answers that come through a pipe count as before.
 - **How long it takes.** Before the backup it writes 64 MiB to partition 4,
   each MiB flushed (`bko-store write-speed`), and says the speed, how much

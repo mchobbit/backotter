@@ -2706,7 +2706,7 @@ esac
     def test_passphrases_never_logged(self):
         for name in ("key_old", "key_new"):
             f = function(self.t, name)
-            self.assertIn("read -r -s -p", f)
+            self.assertIn("ask_hidden ", f)
             self.assertIn("printf '%s' \"$pp\" >\"$KEYFILE\"", f)
             self.assertNotRegex(f, r"say [^\n]*\$pp")
             self.assertNotRegex(f, r"echo [^\n]*\$pp")

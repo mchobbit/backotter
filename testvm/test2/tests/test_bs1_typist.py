@@ -213,6 +213,116 @@ class Types(Case):
                 self.assertEqual(self.pi(), [])
 
 
+class Backup(Case):
+    """TYPIST_BACKUP: twice each after the passphrase it was told to type, when no system came up."""
+    OLD, OTHER = "the older one", "a third one"
+
+    def setUp(self):
+        super().setUp()
+        (self.t / "keys/disk-passphrase").write_text(self.OLD)
+        (self.t / "keys/z-disk-passphrase").write_text(self.OTHER)
+        self.typed_conf = self.with_backup("disk-passphrase " + KEY)
+        self.system(SERIAL)
+
+    def with_backup(self, names):
+        return self.conf(TYPIST=PI, TYPIST_SERIAL=SERIAL, TYPIST_BACKUP=names)
+
+    def sent(self):
+        names = {SECRET: "P", self.OLD: "B", self.OTHER: "C"}
+        return " ".join(names[x["stdin"]] for x in self.pi())
+
+    def none_shown(self):
+        for s in (SECRET, self.OLD, self.OTHER):
+            self.assertNotIn(s, self.out)
+            for c in self.pi():
+                self.assertNotIn(json.dumps(s)[1:-1], json.dumps([c["argv"], list(c["env"].values())]))
+
+    def test_two_each(self):
+        r, _ = self.run_it("restart")
+        self.assertEqual(r.returncode, 1)
+        b = " (backup: disk-passphrase)"
+        self.assertEqual(self.typist_lines(r), ["TYPIST=typed 1", "TYPIST=typed 2", "TYPIST=typed 3" + b, "TYPIST=typed 4" + b, "TYPIST=typed 5",
+                                                "TYPIST=typed 6", "TYPIST=typed 7" + b, "TYPIST=gave-up after 7 tries; the last: typed, and no system came up"])
+        self.assertEqual(self.sent(), "P P B B P P B")
+        self.assertEqual([x["at"] for x in self.pi()], [90 + 120 * n for n in range(7)])
+        self.assertIn("didn't answer within 1500 seconds", r.stderr)     # time for all of them
+        self.none_shown()
+
+    def test_it_opens(self):
+        self.up_after(3)
+        r, _ = self.run_it("restart")
+        self.assertEqual((r.returncode, self.typist_lines(r)[-1]), (0, "TYPIST=typed 3 (backup: disk-passphrase)"), self.out)
+
+    def test_the_other_way_round(self):
+        """Told the older one, the usual one is the backup."""
+        r, _ = self.run_it("restart", key="disk-passphrase", TYPIST_TRIES="4")
+        self.assertEqual(self.sent(), "B B P P")
+        self.assertEqual(self.typist_lines(r)[2], f"TYPIST=typed 3 (backup: {KEY})")
+
+    def test_same_bytes_once(self):
+        for n in ("copy", "copy2"):
+            (self.t / "keys" / n).write_text(self.OTHER)
+        (self.t / "keys/p-copy").write_text(SECRET)
+        self.run_it("restart", conf=self.with_backup("p-copy copy copy2 disk-passphrase z-disk-passphrase"))
+        self.assertEqual(self.sent(), "P P C C B B P P C")
+
+    def test_a_failed_try_isnt_one_of_the_two(self):
+        (self.t / "pi-rc").write_text("255\n0\n1\n0\n")
+        self.run_it("restart", TYPIST_TRIES="6")
+        self.assertEqual(self.sent(), "P P P P B B")
+
+    def test_from_the_environment(self):
+        for env, want, conf in (("no", "P P P P P", None), ("z-disk-passphrase", "P P C C P P C", None),
+                                ("disk-passphrase", "P P B B P P B", self.conf("none.conf", TYPIST=PI, TYPIST_SERIAL=SERIAL))):
+            with self.subTest(env=env):
+                shutil.rmtree(self.t / "m/a100.local", ignore_errors=True)
+                (self.t / "pi.jsonl").unlink(missing_ok=True)
+                self.system(SERIAL)
+                self.run_it("restart", conf=conf, BS1_TYPE_BACKUP=env)
+                self.assertEqual(self.sent(), want, self.out)
+
+    def test_the_confs_alone(self):
+        """TYPIST_BACKUP in the environment is nobody's word."""
+        self.run_it("restart", conf=self.conf("none.conf", TYPIST=PI, TYPIST_SERIAL=SERIAL), TYPIST_BACKUP="disk-passphrase")
+        self.assertEqual(self.sent(), "P P P P P")
+
+    def test_left_out(self):
+        (self.t / "keys/empty").write_text("")
+        (self.t / "keys/newline").write_text("two\n")
+        r, _ = self.run_it("restart", conf=self.with_backup("gone empty newline disk-passphrase"))
+        self.assertEqual(self.sent(), "P P B B P P B")
+        for why in ("no passphrase in %s/keys/gone", "no passphrase in %s/keys/empty", "%s/keys/newline has a byte that isn't printable"):
+            self.assertIn("a backup passphrase left out: " + why % self.t, r.stderr)
+
+    def test_no_key_for_the_drive(self):
+        """No file matches the drive's key: the backups, all of them named."""
+        (self.drive / "keys/disk-passphrase").write_text("not here")
+        r, _ = self.run_it("restart", key="drive")
+        self.assertEqual(self.sent(), "B B P P B B P")
+        self.assertEqual([x for x in self.typist_lines(r) if "typed " in x and "(backup: " not in x and "gave-up" not in x], [])
+        self.assertIn("matches the key on a100's drive, or that key couldn't be read: the Pi types the backups alone", r.stderr)
+
+    def test_a_named_file_that_cant_be_typed(self):
+        r, _ = self.run_it("restart", key="gone", BS1_WAIT_HOST="300")
+        self.refused(r, "no passphrase in")
+
+    def test_told_no(self):
+        r, _ = self.run_it("restart", key="no", BS1_WAIT_HOST="900")
+        self.assertEqual((self.typist_lines(r), self.pi()), ([], []))
+
+    def test_never_into_a_system_that_is_up(self):
+        (self.t / "pingable").write_text("a100.local\n")
+        self.run_it("restart")
+        self.assertEqual(self.pi(), [])
+
+    def test_bad_names(self):
+        for env, conf in (({"BS1_TYPE_BACKUP": "../id_ed25519"}, None), ({}, self.conf("bad.conf", TYPIST=PI, TYPIST_SERIAL=SERIAL, TYPIST_BACKUP="a/b"))):
+            with self.subTest(env=env):
+                r, log = self.run_it("restart", conf=conf, **env)
+                self.assertEqual((r.returncode, log), (1, []), self.out)
+                self.assertIn("TYP", r.stderr)
+
+
 class DriveCase(Case):
 
     def setUp(self):
@@ -547,7 +657,8 @@ class Refuses(Case):
             kv = dict(ln.split("=", 1) for ln in f.read_text().splitlines() if ln.startswith("TYPIST"))
             if kv:
                 pis[f.stem] = kv
-        self.assertEqual(pis, {n: {"TYPIST": f"root@{n}keyboard.local", "TYPIST_SERIAL": f"{n}keyboard"}
+        self.assertEqual(pis, {n: {"TYPIST": f"root@{n}keyboard.local", "TYPIST_SERIAL": f"{n}keyboard",
+                                   "TYPIST_BACKUP": f'"disk-passphrase {n}-disk-passphrase"'}
                                for n in ("a100", "g3", "x13")})
         for k in ("TYPIST", "TYPIST_SERIAL"):
             self.assertEqual(len({kv[k] for kv in pis.values()}), 3, k)
@@ -562,6 +673,8 @@ d = os.environ["BS1FAKE"]
 key = os.environ.get("BS1_TYPE_KEY")
 with open(os.path.join(d, "keys.jsonl"), "a") as f:
     f.write(json.dumps([sys.argv[3], key]) + "\n")
+with open(os.path.join(d, "late"), "a") as f:
+    f.write(f"{sys.argv[3]} {os.environ.get('BS1_TYPE_LATE')}\n")
 if key:
     print(open(os.path.join(d, "typist")).read(), end="", flush=True)
 os.execv(os.path.join(d, "backshot1"), [os.path.join(d, "backshot1")] + sys.argv[1:])
@@ -641,12 +754,20 @@ class Driver(ALL.Base):
         steps = [c["step"] for c in self.calls("x13")]
         self.assertLess(steps.index("wait-host"), steps.index("cycle"))     # A by steps, B (no such baseline) by cycle
         self.assertTrue([l for l in self.jlines() if l[2] == "A.cycle" and "x13keyboard typing if it asks" in l[4]])
+        # Its run says that someone typed: early, as cycle has it.  B's says no such thing: late.
+        late = (self.fake / "late").read_text().splitlines()
+        self.assertIn("wait-host no", late)
+        self.assertIn("cycle yes", late)
 
     def test_typed(self):
         got = self.typed("backshot1: x\nTYPIST=failed 1 no connection\nTYPIST=typed 2\n")
         self.assertEqual([(l[2], l[3], l[4]) for l in got],
                          [(f"{h}.wait-host", "TYPED", "by x13keyboard, try 2") for h in "AB"])
         self.assertEqual(self.passed(), [("wait-host", "drive")] * 2)
+
+    def test_typed_a_backup(self):
+        got = self.typed("TYPIST=typed 1\nTYPIST=typed 3 (backup: disk-passphrase)\n")
+        self.assertEqual([l[4] for l in got][:2], ["by x13keyboard, try 1", "by x13keyboard, try 3 (backup: disk-passphrase)"])
 
     def test_gave_up(self):
         got = self.typed("TYPIST=typed 1\nTYPIST=gave-up after 1 tries; the last: typed\n", **{"import": "none"})

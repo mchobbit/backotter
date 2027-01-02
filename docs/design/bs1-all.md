@@ -1003,19 +1003,23 @@ The loop:
      is a USB keyboard; README.md, "The Pi that types"), `wait-host` and
      `restart` of a typed boot also get `BS1_TYPE_KEY=drive`: backshot1 finds
      the file in `~/.ssh/backshot1` that matches the drive's
-     `keys/disk-passphrase`, and gives up at once if none does. That holds for
+     `keys/disk-passphrase`; if none does, it types the conf's backups
+     (`TYPIST_BACKUP`) alone, and gives up at once if there are none. That holds for
      a library row with import `copy` too: a restored volume gets the key that
      is on the drive, which is mybig512's for a `mybig512-label` or `mybig512-xfs` row and the
      drive's own for any other. The driver
      reads the step's log for backshot1's `TYPIST=` lines: `typed N` becomes
-     `TYPED`, and `gave-up WHY` becomes `NEED-PASSPHRASE` at once; the 90 s
+     `TYPED` (with the file's name for a backup), and `gave-up WHY` becomes `NEED-PASSPHRASE` at once; the 90 s
      don't count there. `wait-install` stays a person's: nothing shows when the
      installer ends, and the keys might go into it.
    - **A boot that should open by itself** (`wait-host`, `restart` or `cycle` of
      any other row) gets `BS1_TYPE_KEY=no` if the row's `unlock` is `none`. On an
      encrypted one, a lane with a Pi adds `BS1_TYPE_KEY=drive BS1_TYPE_LATE=yes`:
      should it ask, the Pi types from 4 min after the restart (2027-01-01: Void,
-     PikaOS and Devuan stood at their prompt until wait-host gave up). The
+     PikaOS and Devuan stood at their prompt until wait-host gave up). Where the
+     half runs by its steps because its run's `unlock.txt` says attended, it gets
+     `BS1_TYPE_LATE=no`, so the Pi types as early as at a typed boot (PikaOS's B
+     waited 4 min at its prompt, 2027-01-02). The
      journal's `TYPED` then ends in "at a boot that should have needed no one",
      and the row's last line names those steps. `NEED-PASSPHRASE` comes only if
      all the Pi's tries failed. `verify` judges the unlock as strictly as before,

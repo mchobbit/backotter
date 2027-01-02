@@ -805,6 +805,31 @@ def unread_quotas(both):
     return [f"{QUOTAS.fullmatch(w)[1]} (NOTE: what the source had there isn't known)" for w in said]
 
 
+NO_DEFAULT = re.compile(r"btrfs (\S+): `btrfs subvolume get-default (.+)` isn't installed: its default subvolume isn't recorded")
+
+
+def unread_default(both):
+    """Since 2026-12-22 the dump has a warning of its own where it couldn't read a
+    btrfs's default subvolume; before, a system without btrfs's tools had only the
+    one that its subvolumes aren't listed (kali-2026.3-20261121-132446, whose btrfs
+    is /srv).  Only where both dumps have that one, in the same words, and neither
+    has the subvolumes or the default; and only for want of the program."""
+    src, dst = both
+    old, now = ([str(w) for w in d.get("warnings") or []] for d in both)
+    if str(src.get("generated") or "9999")[:10] >= "2026-12-22" or any("`btrfs subvolume get-default " in w for w in old):
+        return []
+    unread = [{x.get("uuid") for x in rows(d, "storage", "btrfs")
+               if all(k in x and x[k] is None for k in ("subvolumes", "default_subvolume"))} for d in both]
+    said = {}
+    for w in now:
+        m = NO_DEFAULT.fullmatch(w)
+        unlisted = m and f"btrfs {m[1]}: `btrfs subvolume list {m[2]}` failed or btrfs isn't installed: its subvolumes aren't listed"
+        if m and m[1] in unread[0] & unread[1] and unlisted in old and unlisted in now:
+            said[w] = f"{m[1]} at {m[2]}"
+    dst["warnings"] = [w for w in dst.get("warnings") or [] if str(w) not in said]
+    return [f"{x} (NOTE: what the source had there isn't known)" for x in said.values()]
+
+
 # The backup's manifest (phase 1's, of the tree it backed up), beside LAYOUT: main's.
 MANIFEST = None
 
@@ -843,6 +868,7 @@ RULES = (
     (unlock_mark, "BackShot1's own mark of how ZFSBootMenu unlocked"),
     (unbacked_bes, "a boot environment that the backup has no files of"),
     (unread_quotas, "the dump's warning of quotas it couldn't read, which the source's older bko-holt didn't give"),
+    (unread_default, "the dump's warning of a btrfs's default subvolume it couldn't read, which the source's older bko-holt didn't give"),
 )
 
 

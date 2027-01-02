@@ -4610,7 +4610,9 @@ VitruvianOS's own GRUB menu, which load makes Debian's (approved for that system
 docs/design/vitruvian.md); BackShot1's own `bs1.zbm=` mark on the command line; a
 boot environment that the backup's manifest has no files of, which `verify` then
 counts as not checked; the dump's warning of ZFS quotas it couldn't read, where
-the source's dump is from before 2026-12-29.  A
+the source's dump is from before 2026-12-29; its warning that it couldn't read a
+btrfs's default subvolume, where neither system has the `btrfs` program and the
+source's dump is from before 2026-12-22.  A
 rule has its condition, and the same field in any other state is a difference.
 A new one is a fault until its cause is known; then it gets a rule, with a test
 of what it allows and one of what it doesn't (`test_bs1_layout.py`).  The

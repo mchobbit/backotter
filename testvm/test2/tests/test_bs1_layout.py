@@ -1042,6 +1042,49 @@ class ZfsBootMenu(Compare):
         self.differs(*self.warned(", ".join(off), day="2026-12-29"), "warnings.")   # the source's would have said it
 
 
+class NoBtrfsProgram(Compare):
+    """kali-2026.3-20261121-132446 (a100, 2027-01-02): a btrfs at /srv, and no
+    btrfs program.  The dump says since 2026-12-22 that the default subvolume
+    couldn't be read either."""
+
+    RULE = "the dump's warning of a btrfs's default subvolume it couldn't read"
+
+    def warned(self, day="2026-11-21", why="isn't installed"):
+        """Both dumps without what the program tells, and the warnings in holt's own words."""
+        code = (REPO / "holt/src/report/btrfs.rs").read_text()
+        unlisted = one(r'"(btrfs \{uuid\}: `btrfs subvolume list \{at\}` .*? listed)"', code, "the list's warning")
+        default = one(r'sys\.warn\(format!\("(btrfs \{uuid\}: `btrfs subvolume get-default \{at\}` \{why\}: .*?)"\)\)', code, "the default's warning")
+        src, dst = pair("solus49")
+        src["generated"] = f"{day}T13:24:47Z"
+        uuid, at = "26b86508-bef4-489d-b848-fff5adf48f0f", "/srv"
+        unlisted, default = (x.replace("{uuid}", uuid).replace("{at}", at).replace("{why}", why) for x in (unlisted, default))
+        for d in (src, dst):
+            d["storage"]["btrfs"] = [{"uuid": uuid, "mounted": True, "subvolumes": None, "default_subvolume": None}]
+            d["warnings"] = [*d["warnings"], unlisted]
+        dst["warnings"].insert(-1, default)     # (holt says it first)
+        return src, dst
+
+    def test_the_older_dump_did_not_say_it(self):
+        out = self.same(*self.warned(), self.RULE)
+        self.assertIn("26b86508-bef4-489d-b848-fff5adf48f0f at /srv (NOTE: ", out)
+
+    def test_what_stays_a_difference(self):
+        self.differs(*self.warned(day="2026-12-22"), "warnings.")       # the source's would have said it
+        self.differs(*self.warned(why="failed"), "warnings.")           # the program is there
+        src, dst = self.warned()
+        src["warnings"].pop()                                           # the source's subvolumes were listed
+        self.differs(src, dst, "warnings.")
+        src, dst = self.warned()
+        src["storage"]["btrfs"][0]["default_subvolume"] = {"id": 5}     # its default is known
+        self.differs(src, dst, "warnings.", "storage.btrfs.")
+        src, dst = self.warned()
+        dst["warnings"][-2] = dst["warnings"][-2].replace("/srv", "/home")     # at another place
+        self.differs(src, dst, "warnings.")
+        src, dst = self.warned()
+        dst["warnings"].append("something else")
+        self.differs(src, dst, "warnings.")
+
+
 class Rest(Compare):
     """What load makes again, the dump's own words, and the options."""
 

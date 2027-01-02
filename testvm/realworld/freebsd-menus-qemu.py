@@ -234,7 +234,9 @@ def dialog(v: Vm, new: bool, pw: str = PW) -> str:
     time.sleep(0.5)
     v.con.send("YES\n")
     said += page
-    return said + s.to(PASSED + b"|" + OTHER, 1800)
+    rest = s.to(PASSED + b"|" + OTHER, 1800)
+    check(rest.lstrip().startswith("YES"), f"the YES doesn't show as it is typed: {rest[:200]!r}")
+    return said + rest
 
 
 def unwritten(v: Vm, disk: str = "x0") -> None:
@@ -542,7 +544,9 @@ def case_full(b: Bench, guest: str, mode: str) -> None:
     with b.vm(st, [pc], mode) as v:
         loader(v, "u")
         Seen(v).to(BACKUP, 240)
+        v.con.send("early\n")           # Typed before bko-stick-backup runs, or while it opens the disks.
         t = dialog(v, new=True)
+        check("early" not in t, f"what is typed early shows: {t[:1500]}")
         print(t[-2500:], flush=True)
         check("RESULT: PASS" in t, "the loader's backup")
         unwritten(v)

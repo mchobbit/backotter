@@ -54,6 +54,7 @@ def tar(files, mode="w:gz"):
                 continue
             text, m.mode = x if isinstance(x, tuple) else (x, 0o644)
             m.size = len(text.encode())
+            m.uid, m.gid = os.getuid(), os.getgid()     # bsdtar, not as root, drops setuid from another owner's file
             t.addfile(m, io.BytesIO(text.encode()))
     return out.getvalue()
 

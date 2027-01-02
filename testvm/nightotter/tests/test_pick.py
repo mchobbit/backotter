@@ -421,7 +421,7 @@ class Told(unittest.TestCase):
 
     def test_a_plan_that_fails(self):
         with self.assertRaisesRegex(Refused, "plan failed"):
-            data.t2_plan(["HoltTest2All"], ["chopin"], t2="/bin/false")
+            data.t2_plan(["HoltTest2All"], ["chopin"], t2="false")
 
 
 class Real(unittest.TestCase):

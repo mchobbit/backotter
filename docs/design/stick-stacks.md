@@ -86,10 +86,9 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   lines (an fstab mount over a dataset's parent would hide it; audit
   open-4); one the fstab filesystem has no directory for is hidden on
   the installed system too, so it is mounted before that line, with a
-  note.  A dataset with mountpoint `legacy` (no fstab line) or `none`
-  is looked into read-only: one holding files is named in `unmounted`
-  (nothing says where the installed system has it), an empty one noted
-  (audit open-3).  Volumes (a VM's disk, a swap) aren't opened, but
+  note.  Every other dataset is looked into read-only and named in
+  `unmounted` (audit open-3); since 2027-01-02 the backup is PARTIAL for
+  one that isn't known to be empty (stick-backup.md).  Volumes (a VM's disk, a swap) aren't opened, but
   Ubuntu's keystore: each is named in `unmounted` with its size, the backup
   is PARTIAL for it unless it is for swap (stick-backup.md), and an
   fstab line on one stops the run.  The root dataset is the pool's `bootfs`,
@@ -228,8 +227,10 @@ exceptions):
   the user's decision of 2026-12-16 (F6): `source open` mounts each
   read-only on the stick, the dump describes it, the backup holds its
   files and load recreates and fills it, as for the ESP copies (see
-  "F6" under "Still owed").  ABRoot's other root and D8's subvolumes
-  keep their treatment (listed, not backed up); swap stays skipped.
+  "F6" under "Still owed").  One that isn't, and ABRoot's other root,
+  make the backup PARTIAL since 2027-01-02 (the user; stick-backup.md).
+  D8's subvolumes keep their treatment (listed, not backed up); swap stays
+  skipped.
   Any other filesystem
   nothing mounts still stops the run (`uncovered`), or is listed with
   `--allow-uncovered`.
@@ -423,8 +424,9 @@ on the hosts; full commands in each script's header):
   /run/keystore mounts included.
 - Coverage exceptions, decided 2026-12-08 (D9): ubuntu26-raid's three
   unmounted ESP copies and ABRoot's `init` are mounted and backed up;
-  ABRoot's future root and ZFS noauto boot environments (void-zbm-enc's
-  `void-6.18`) are named in run.log like D8.
+  ABRoot's other root and ZFS noauto boot environments (void-zbm-enc's
+  `void-6.18`) are named in run.log like D8 (the latter are backed up since
+  2026-12-16, D9; what isn't makes the backup PARTIAL since 2027-01-02).
 - Since 2026-12-22 the backup also holds the layout's own `backup_sources`
   against what is open (bko-store `gaps`): one that isn't, and that the opener
   didn't name, is on the confirm screen and in the result (stick-backup.md,
@@ -523,7 +525,8 @@ Where it departs from the plan:
   opened and has partitions: its files are backed up, but load makes no
   partitions in an array, so it doesn't restore that layout.
 - Inactive boot environments (canmount noauto, mountpoint /) are listed in
-  `unmounted`, so the caller can say they aren't backed up.  So is a ZFS
+  `unmounted`, so the caller can say they aren't backed up (since 2027-01-02
+  only what isn't backed up of them, `partial`, stick-backup.md).  So is a ZFS
   member of a pool that `zpool import` doesn't list (kind `filesystem`,
   fstype `zfs_member`).
 
@@ -620,7 +623,8 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   other boot environments' children are left unmounted and listed.
 - fstab `noauto` lines whose device is away are listed like nofail ones.
 - Coverage exception decided here (reversible): ABRoot's other root is
-  listed in `unmounted`, like another boot environment, not refused.
+  listed in `unmounted`, like another boot environment, not refused (and
+  `partial` like one since 2027-01-02).
 
 ## S2 results (2026-12-08)
 

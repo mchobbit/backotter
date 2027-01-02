@@ -40,14 +40,15 @@
 //!
 //! Every mount is read-only, as fstab's (vfat `ro`, S1).  `ABRoot`'s other
 //! root, D8's subvolumes and swap keep their treatment (`coverage` lists
-//! them), and so does a boot environment that can't be read (its key not
-//! loaded) or mounted; anything else nothing mounts still stops the run.
+//! them); what isn't saved of a boot environment is listed as `partial`
+//! (`unsaved_datasets`); anything else nothing mounts still stops the run.
 
-use super::{MOUNTABLE, Opener, R, Refusal, Root, RootAt, Step, refuse_dev};
+use super::{MOUNTABLE, Opener, R, Refusal, Root, RootAt, Step, ZfsSet, refuse_dev};
 use crate::json::{Obj, Value};
 use crate::source::parse::{self, Dev};
 use crate::sys::{TreeBe, TreeEsp};
 use crate::zfs_be::{self, BootEnv};
+use std::collections::BTreeMap;
 
 /// Our tmpfs for the mounts on the stick (`ESP_COPIES`, `BE_COPIES`):
 /// small, it holds directories only; 0700, as a directory of our own.
@@ -219,6 +220,7 @@ impl Opener<'_> {
         // autorewritten
         self.abroot_init(root)?;
         self.inactive_bes()?;
+        self.unsaved_datasets(root)?;
         // DECISION(unmounted-boot-filesystems): an ESP that the system never mounts but starts from
         // is backed up. Alternative: leave it out, and say so. User, 2026-12-08.
         let mut esps = self.unmounted_esps();
@@ -690,8 +692,8 @@ impl Opener<'_> {
     /// paths below `crate::zfs_be::BE_DIR`, the directory the backup has them
     /// in.  Where it can't have that (`no_place_in_run`), none is; nor one that
     /// can't be read (its key not loaded) or mounted, nor a dataset of one
-    /// whose mount point isn't a directory in it.  Those stay in
-    /// `unmounted`, as before.
+    /// whose mount point isn't a directory in it: `be_left` has why, and
+    /// `unsaved_datasets` lists them.
     fn inactive_bes(&mut self) -> R<()> {
         // autorewritten
         if self.pools.is_empty() {
@@ -700,10 +702,7 @@ impl Opener<'_> {
         let tools = match self.zfs_tools() {
             Ok(tools) => tools,
             Err(e) => {
-                self.note(format!(
-                    "the pools' boot environments can't be listed ({}): an inactive one isn't backed up",
-                    e.text
-                ));
+                self.unlisted("boot_environment", &e.text);
                 return Ok(());
             }
         };
@@ -711,16 +710,24 @@ impl Opener<'_> {
         // up and restored too, as full copies. Alternative: only the booted one, as
         // --no-inactive-bes does at the restore. User, 2026-12-16.
         let mut bes = zfs_be::list(&tools);
+        for ds in std::mem::take(&mut self.other_bes) {
+            // (Of those at `/`, `list` passes over only what the property hides.)
+            if !bes.iter().any(|be| be.holds(&ds)) {
+                let why = format!("{}=off hides it from the boot menu", zfs_be::ZBM_ACTIVE);
+                self.be_left(&ds, why);
+            }
+            self.other_bes.push(ds);
+        }
         bes.retain(BootEnv::inactive);
+        self.other_bes
+            .extend(bes.iter().map(|be| be.dataset.clone()));
         if bes.is_empty() {
             return Ok(());
         }
         if let Some(why) = self.no_place_in_run(zfs_be::BE_DIR, "the backup's") {
-            let names: Vec<&str> = bes.iter().map(|be| be.dataset.as_str()).collect();
-            self.note(format!(
-                "{}: no inactive boot environment can be backed up with the tree ({why})",
-                names.join(", ")
-            ));
+            for be in &bes {
+                self.be_left(&be.dataset, why.clone());
+            }
             return Ok(());
         }
         let dir = self.copies_dir(BE_COPIES)?;
@@ -730,12 +737,187 @@ impl Opener<'_> {
         for be in &bes {
             made.extend(self.mount_be(be, &dir)?);
         }
-        self.unmounted.retain(|u| {
-            u.get_str("kind") != Some("dataset")
-                || !made.iter().any(|m| u.get_str("name") == Some(&m.dataset))
-        });
         self.state.tree_bes = made;
         self.save()
+    }
+
+    /// DS, a boot environment's dataset, isn't mounted for the backup: WHY.
+    fn be_left(&mut self, ds: &str, why: String) {
+        self.h.log(&format!("ZFS {ds}: not backed up: {why}"));
+        self.bes_left.push((ds.to_string(), why));
+    }
+
+    /// The datasets that nothing mounted, so that the backup hasn't their
+    /// files: each listed in `unmounted`, as `partial` unless it is known to
+    /// hold none (the user, 2027-01-02).  Those of another boot environment go
+    /// with it, but where its own files are saved, or it has none.
+    fn unsaved_datasets(&mut self, root: &Root) -> R<()> {
+        if self.pools.is_empty() {
+            return Ok(());
+        }
+        let root_ds = match &root.at {
+            RootAt::Zfs { dataset, .. } => dataset.as_str(),
+            _ => "",
+        };
+        let sets = self.zfs_sets.clone();
+        let bes = self.other_be_roots(root_ds, &sets);
+        let sizes = self.referenced();
+        let mut others = Vec::new();
+        for be in &bes {
+            let mut lacking = Vec::new();
+            for set in &sets {
+                if be_of(&set.name, &bes, root_ds) == Some(be) && !self.saved(&set.name) {
+                    let files = self.holds_files(set)?;
+                    if files != Some(false) {
+                        lacking.push((set, files));
+                    }
+                }
+            }
+            if !lacking.iter().any(|(set, _)| set.name == *be) {
+                others.extend(
+                    lacking
+                        .into_iter()
+                        .map(|(set, files)| (set, files, Some(be))),
+                );
+                continue;
+            }
+            let names: Vec<&str> = lacking.iter().map(|(set, _)| set.name.as_str()).collect();
+            let size: Option<u64> = names.iter().map(|ds| sizes.get(*ds)).sum();
+            let why = format!("its files aren't saved ({})", self.why_left(lacking[0].0));
+            let datasets: Vec<Value> = names.into_iter().map(Value::from).collect();
+            self.unmounted.push(
+                Obj::new()
+                    .set("kind", "boot_environment")
+                    .set("name", be.as_str())
+                    .set("datasets", datasets)
+                    .set_some("size_bytes", size)
+                    .set("why", why)
+                    .set("partial", true)
+                    .build(),
+            );
+        }
+        for set in &sets {
+            if set.name != root_ds
+                && be_of(&set.name, &bes, root_ds).is_none()
+                && !self.saved(&set.name)
+            {
+                others.push((set, self.holds_files(set)?, None));
+            }
+        }
+        for (set, files, be) in others {
+            let says = match files {
+                Some(true) => "its files aren't saved",
+                Some(false) => "it holds no files",
+                None if set.locked => "its key isn't loaded, so it can't be looked into, and isn't saved",
+                None => "it can't be looked into, and isn't saved",
+            };
+            let how = self.why_left(set);
+            let why = if be.is_some() {
+                format!("{says} ({how})")
+            } else if set.canmount == "on" && set.mountpoint == "legacy" {
+                format!("nothing here says where this PC mounts it ({how}): {says}")
+            } else {
+                format!("this PC doesn't mount it at its start ({how}): {says}")
+            };
+            self.unmounted.push(
+                Obj::new()
+                    .set("kind", "dataset")
+                    .set("name", set.name.as_str())
+                    .set_some("boot_environment", be.map(String::as_str))
+                    .set_some("size_bytes", sizes.get(&set.name).copied())
+                    .set("holds_files", files)
+                    .set("why", why)
+                    .set("partial", files != Some(false))
+                    .build(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The boot environments of SETS beside the root, `ROOT_DS`: those that
+    /// are known, and each dataset beside the root's in its ROOT that isn't
+    /// mounted in the tree.  Sorted, and none inside another.
+    fn other_be_roots(&self, root_ds: &str, sets: &[ZfsSet]) -> Vec<String> {
+        let container = root_ds
+            .rsplit_once('/')
+            .map(|(container, _)| container)
+            .filter(|container| container.ends_with("/ROOT"));
+        let beside = |set: &&ZfsSet| {
+            container.is_some()
+                && set.name.rsplit_once('/').map(|(above, _)| above) == container
+                && set.name != root_ds
+                && set.canmount != "off"
+                && !self.saved(&set.name)
+        };
+        let mut all = self.other_bes.clone();
+        all.extend(sets.iter().filter(beside).map(|set| set.name.clone()));
+        all.sort();
+        all.dedup();
+        let nested = |be: &String| be_of(be, &all, root_ds) != Some(be);
+        all.iter().filter(|be| !nested(be)).cloned().collect()
+    }
+
+    /// Whether the dataset DS is mounted for the backup.
+    fn saved(&self, ds: &str) -> bool {
+        self.state.tree_bes.iter().any(|m| m.dataset == ds)
+            || self.mounts.iter().any(|m| m.get_str("source") == Some(ds))
+    }
+
+    /// Whether SET holds files, looked into read-only at the probe directory;
+    /// None when that can't be told.
+    fn holds_files(&mut self, set: &ZfsSet) -> R<Option<bool>> {
+        if set.locked {
+            return Ok(None);
+        }
+        let probe = self.probe_dir();
+        self.make_dir(&probe, Some(&set.name))?;
+        let opts = if set.mountpoint == "legacy" {
+            "ro"
+        } else {
+            "ro,zfsutil"
+        };
+        let argv = ["mount", "-t", "zfs", "-o", opts, &set.name, &probe];
+        let empty = self.probe(&argv, &probe, |s| s.h.empty(&probe))?;
+        Ok(empty.flatten().map(|empty| !empty))
+    }
+
+    /// The bytes that each of the pools' filesystems refers to, as far as ZFS
+    /// says it.
+    fn referenced(&self) -> BTreeMap<String, u64> {
+        let mut argv = vec![
+            "zfs",
+            "list",
+            "-r",
+            "-H",
+            "-p",
+            "-o",
+            "name,referenced",
+            "-t",
+            "filesystem",
+        ];
+        argv.extend(self.pools.iter().map(String::as_str));
+        parse::tab_rows(&self.cmd(&argv).stdout)
+            .iter()
+            .filter_map(|r| Some((r.first()?.clone(), r.get(1)?.parse().ok()?)))
+            .collect()
+    }
+
+    /// Why SET isn't saved.
+    fn why_left(&self, set: &ZfsSet) -> String {
+        if let Some((_, why)) = self.bes_left.iter().find(|(ds, _)| *ds == set.name) {
+            return why.clone();
+        }
+        let alt = self.o.altroot.trim_end_matches('/');
+        let at = match set.mountpoint.strip_prefix(alt) {
+            Some("") => "/",
+            Some(at) if at.starts_with('/') => at,
+            _ => &set.mountpoint,
+        };
+        match (set.canmount.as_str(), at) {
+            ("on", "legacy") => "mountpoint=legacy, and no fstab line".to_string(),
+            ("on", _) => format!("mountpoint={at}"),
+            (canmount, _) => format!("canmount={canmount}, mountpoint={at}"),
+        }
     }
 
     /// The imported pools' filesystems as the dump's `storage.zfs.tools`
@@ -774,16 +956,16 @@ impl Opener<'_> {
 
     /// The boot environment BE's datasets mounted under DIR, on the stick:
     /// those that were.  None of it when its key isn't loaded or its root
-    /// can't be mounted (the others' mount points are in it).  A note for
-    /// each that is left out.
+    /// can't be mounted (the others' mount points are in it).  Why each is
+    /// left out: `be_left`.
     fn mount_be(&mut self, be: &BootEnv, dir: &str) -> R<Vec<TreeBe>> {
         // autorewritten
         let mut made = Vec::new();
         if be.locked {
-            self.note(format!(
-                "ZFS boot environment {}: its key isn't loaded, so it can't be read: not backed up",
-                be.dataset
-            ));
+            self.be_left(
+                &be.dataset,
+                "its key, or that of a dataset in it, isn't loaded".into(),
+            );
             return Ok(made);
         }
         // A descendant another one is mounted on top of (one path):
@@ -791,10 +973,10 @@ impl Opener<'_> {
         let shadowed = zfs_be::shadowed(be);
         for m in be_mounts(be, dir) {
             if let Some((_, top)) = shadowed.iter().find(|(hidden, _)| *hidden == m.dataset) {
-                self.note(format!(
-                    "ZFS {}: {top} is mounted at its place ({}) on top of it, so its files can't be reached: not backed up",
-                    m.dataset, m.path
-                ));
+                self.be_left(
+                    &m.dataset,
+                    format!("{top} is mounted at its place, on top of it"),
+                );
             } else if self.mount_be_dataset(be, &m)? {
                 made.push(m);
             } else if m.dataset == be.dataset {
@@ -806,7 +988,7 @@ impl Opener<'_> {
     }
 
     /// M, one of BE's datasets, mounted read-only on the stick and listed in
-    /// the document's `extra`; false, with a note, when it can't be.
+    /// the document's `extra`; false, with why in `be_left`, when it can't be.
     fn mount_be_dataset(&mut self, be: &BootEnv, m: &TreeBe) -> R<bool> {
         // autorewritten
         let TreeBe {
@@ -818,27 +1000,25 @@ impl Opener<'_> {
         // The state keeps only what it can read back (`tree_bes_of`),
         // its name, path and place alike.
         if !crate::source::state::tree_be_kept(dataset, path, at) {
-            self.note(format!(
-                "ZFS {dataset}: its name or mount point ({path}) has a space, comma, backslash or a byte outside printable ASCII, which the backup's state can't keep: not backed up"
-            ));
+            self.be_left(
+                dataset,
+                "its name or mount point has a space, a comma, a backslash or a byte that isn't printable ASCII, which the backup can't keep".into(),
+            );
             return Ok(false);
         }
         if *dataset == be.dataset {
             self.make_dir(at, Some(dataset))?;
         } else if !self.h.is_real_dir(at) {
-            self.note(format!(
-                "ZFS {dataset}: its mount point {path} isn't a directory in boot environment {}: not backed up",
-                be.dataset
-            ));
+            self.be_left(
+                dataset,
+                format!("its mount point isn't a directory in {}", be.dataset),
+            );
             return Ok(false);
         }
         let step = Step::Mount { target: at.clone() };
         let argv = ["mount", "-t", "zfs", "-o", options, dataset, at];
         if let Err(o) = self.act(step, &argv)? {
-            self.note(format!(
-                "ZFS {dataset} won't mount read-only at {at} ({}): not backed up",
-                o.why()
-            ));
+            self.be_left(dataset, format!("it won't mount: {}", o.why()));
             return Ok(false);
         }
         let why = "an inactive ZFS boot environment (not booted, mounted by nothing), which the boot menu can boot";
@@ -858,6 +1038,20 @@ impl Opener<'_> {
         );
         Ok(true)
     }
+}
+
+/// The boot environment of BES that the dataset DS belongs to, the outermost;
+/// the root's own, `ROOT_DS`, and what is in it belong to none outside it,
+/// and one that the root is in has only itself.
+fn be_of<'b>(ds: &str, bes: &'b [String], root_ds: &str) -> Option<&'b String> {
+    let inside = |ds: &str, be: &str| {
+        ds.strip_prefix(be)
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    };
+    bes.iter()
+        .filter(|be| inside(ds, be))
+        .filter(|be| root_ds.is_empty() || !inside(root_ds, be) || ds == **be)
+        .min_by_key(|be| be.len())
 }
 
 /// A filesystem as the dump has it, from its ROW of `zfs_tools`' columns;
@@ -1615,7 +1809,12 @@ mod tests {
             assert_eq!(op.extra_filesystems(&plain_root(None)), Ok(()));
             assert_eq!(placed(&op), want, "{files}");
             // One for each kind, copied or not.
-            assert_eq!(op.notes.len(), 2, "{files}: {:?}", op.notes);
+            assert_eq!(
+                op.notes.len() + op.bes_left.len(),
+                2,
+                "{files}: {:?}",
+                op.notes
+            );
         }
     }
 
@@ -1648,20 +1847,26 @@ mod tests {
     /// The datasets that `inactive_bes` mounts for an opener with OPTS and
     /// POOLS on HOST, and what it notes.
     fn mounted_bes(host: &Stand, opts: &Opts, pools: &str) -> (Vec<TreeBe>, Vec<String>) {
+        let op = opened_bes(host, opts, pools);
+        (op.state.tree_bes, op.notes)
+    }
+
+    /// The opener of `mounted_bes`.
+    fn opened_bes<'a>(host: &'a Stand, opts: &'a Opts, pools: &str) -> Opener<'a> {
         let mut op = Opener::new(host, opts);
         op.pools = pools.split(' ').map(str::to_string).collect();
         assert_eq!(op.inactive_bes(), Ok(()));
         for be in &op.state.tree_bes {
             assert!(host.saved.borrow().contains(&be.path), "{be:?}");
         }
-        (op.state.tree_bes, op.notes)
+        op
     }
 
     fn names(bes: &[TreeBe]) -> Vec<&str> {
         bes.iter().map(|be| be.dataset.as_str()).collect()
     }
 
-    /// Each dataset that can't be mounted is passed over with its note, and
+    /// Each dataset that can't be mounted is passed over, with why, and
     /// the rest goes on; a boot environment whose root can't be is left whole.
     #[test]
     fn datasets_that_arent_mounted() {
@@ -1698,30 +1903,26 @@ mod tests {
         )
         .fails(&format!("{mount} rpool/a/6 /run/w/be/a/usr"))
         .fails(&format!("{mount} rpool/b /run/w/be/b"));
-        let (bes, mut notes) = mounted_bes(&host, &OPTS, "rpool");
+        let op = opened_bes(&host, &OPTS, "rpool");
+        let (bes, notes, whys) = (op.state.tree_bes, op.notes, op.bes_left);
         let want = ["a", "a/2", "a/1", "a/5", "a/9", "z", "z/usr"].map(|ds| format!("rpool/{ds}"));
         assert_eq!(names(&bes), want);
         // (Only a legacy one goes without zfsutil.)
         assert_eq!(bes[5].options, "ro,zfsutil,nodev,nosuid,noexec");
         assert_eq!(bes[6].options, "ro,nodev,nosuid,noexec");
-        let all = notes.len();
-        notes.retain(|note| !note.ends_with("(F6)"));
-        assert_eq!(all - notes.len(), bes.len());
+        assert!(notes.len() == bes.len() && notes.iter().all(|note| note.ends_with("(F6)")));
         let left = [
-            ("rpool/a/7:", "state can't keep"),
-            (
-                "rpool/a/3:",
-                "isn't a directory in boot environment rpool/a:",
-            ),
-            ("rpool/a/4:", "rpool/a/5 is mounted at its place"),
-            ("rpool/a/6 ", "(exit 32: no luck)"),
-            ("rpool/b ", "(exit 32: no luck)"),
-            ("rpool/c,d:", "state can't keep"),
-            ("rpool/k:", "its key isn't loaded"),
+            ("rpool/a/7", "the backup can't keep"),
+            ("rpool/a/3", "isn't a directory in rpool/a"),
+            ("rpool/a/4", "rpool/a/5 is mounted at its place"),
+            ("rpool/a/6", "exit 32: no luck"),
+            ("rpool/b", "exit 32: no luck"),
+            ("rpool/c,d", "the backup can't keep"),
+            ("rpool/k", "isn't loaded"),
         ];
-        assert_eq!(notes.len(), left.len(), "{notes:#?}");
-        for (note, (dataset, why)) in notes.iter().zip(left) {
-            assert!(note.contains(dataset) && note.contains(why), "{note}");
+        assert_eq!(whys.len(), left.len(), "{whys:#?}");
+        for ((of, why), (dataset, has)) in whys.iter().zip(left) {
+            assert!(of == dataset && why.contains(has), "{of}: {why}");
         }
     }
 
@@ -1805,11 +2006,12 @@ mod tests {
     #[test]
     fn pools_that_cant_be_listed_dont_stop_the_run() {
         let host = Stand::new("run/", "").fails(&format!("{LIST_PLAIN} rpool"));
-        let (bes, notes) = mounted_bes(&host, &OPTS, "rpool");
-        assert!(bes.is_empty());
+        let op = opened_bes(&host, &OPTS, "rpool");
+        assert!(op.state.tree_bes.is_empty());
+        let row = op.unmounted[0].compact();
         assert!(
-            notes[0].contains("boot environments can't be listed (zfs list"),
-            "{notes:?}"
+            row.contains(r#""kind":"boot_environment","name":"rpool","unlisted":true,"why":"they can't be listed (zfs list"#),
+            "{row}"
         );
     }
 }

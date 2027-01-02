@@ -1830,10 +1830,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   filesystem above it has no directory for is hidden by it on the
   installed system (`zfs mount` made the directory below, so it was
   mounted first): it is mounted before that line here too, with a note
-  (a WARNING when it holds files, which the backup then hasn't).  A dataset with mountpoint `legacy` that no fstab
-  line mounts, or `none` (canmount on or noauto), is mounted read-only
-  at the probe directory to look into: empty, a note; holding files,
-  listed in `unmounted`; then unmounted.
+  (a WARNING when it holds files, which the backup then hasn't).  Each
+  dataset that none of this mounts is mounted read-only at the probe
+  directory to look into, unmounted again, and listed in `unmounted`.
 - `extra` (stick-stacks D9): the boot filesystems the installed system
   never mounts, mounted read-only after fstab's so the backup holds them
   (`src/source/extra.rs`).  `target` is the path the backup has each at.
@@ -1880,9 +1879,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
     (`/run/bko-holt/source/be/…`, on a small tmpfs of the opener's),
     backed up by bko-stick-backup as `/run/bko-be` and merged with the
     tree's snapshot; only with a real /run in the root and no
-    /run/bko-be of its own (else a note, and they stay in `unmounted`);
+    /run/bko-be of its own (else they are in `unmounted`);
     a BE whose key isn't loaded, or a dataset that won't mount, is left
-    out with a note, and so is one whose name, `target` or `at` isn't a
+    out, in `unmounted` with why, and so is one whose name, `target` or `at` isn't a
     path of printable-ASCII components without a comma or backslash
     (what the state can read back).  A BE's children are mounted by
     path, parents first, as load mounts them.  The state file lists them
@@ -1892,8 +1891,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
     they stay inactive BEs with their backup sources, and leaves their
     mounts out; load mounts the restored BEs at /run/bko-be for the
     restore and its boot stage removes them (N3).
-  None of these needs `--allow-uncovered`.  ABRoot's other root, a boot
-  environment `zfs_be` doesn't take, D8's subvolumes and swap are still
+  None of these needs `--allow-uncovered`.  ABRoot's other root, what
+  `zfs_be` doesn't take of a boot environment, D8's subvolumes and swap are
   in `unmounted`.
 - `opened`: what was opened, in order (`set_ro`, `md`, `luks`, `vg`,
   `pool`, `keystore`, `zfs_key`, `btrfs_scan`).  `key` is the key file's
@@ -1907,17 +1906,27 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   Open goes on; the caller warns.
 - `unmounted`: what isn't backed up (D8): `subvolume` (btrfs subvolumes
   outside the mounted trees: snapshots, other roots), `dataset`
-  (canmount off or noauto, other boot environments and their children,
-  less those `extra`'s `zfs_be` mounted; mountpoint `legacy` with no
-  fstab line or `none`, holding files, its key not loaded or not
-  mountable to look),
+  (each that nothing mounted: canmount off or noauto, mountpoint `none`,
+  or `legacy` with no fstab line; `holds_files` true, false, or null when
+  it couldn't be looked into; `partial`, since 2027-01, true but for false
+  there; `size_bytes`; with `boot_environment`, that one's name, one of a
+  boot environment whose own files are saved, which is listed only where
+  `partial`),
+  `boot_environment` (since 2027-01, `partial` true: another one whose files
+  aren't saved, as no `zfs_be` has it: a ZFS one, `name` its dataset,
+  `datasets` it and those in it whose files aren't saved, `size_bytes` what
+  they refer to together, where ZFS says it; or ABRoot's other root, `name`
+  its label, with its `device` and `fstype`; one that holds no files isn't
+  listed),
   `volume` (a ZFS volume, such as a VM's disk or a swap, with its
   `size_bytes` and, since 2027-01, `partial`: true when the backup lacks its
-  content, false for swap, stick-backup.md; not a keystore, which is opened),
+  content, false for swap, stick-backup.md; not a keystore, which is opened).
+  A `volume` or `boot_environment` with `unlisted` true: they can't be listed,
+  `name` the pools, `why` the error, `partial` true as some may be there,
   `lv` (`VG/LV` LVM skips at activation, such as a thin snapshot),
   `swap`, `missing` (a nofail or noauto fstab entry whose device isn't
   here, or any entry that mounts an image file or directory the tree hasn't),
-  `filesystem` (ABRoot's other root; one fstab has on a ZFS volume, or in
+  `filesystem` (one fstab has on a ZFS volume, or in
   a LUKS volume there, named by its spec, on a nofail or noauto line, on
   a degraded machine or with `--allow-uncovered`, with that `volume` and the
   line's `file`; with `--allow-uncovered`, a
@@ -1932,7 +1941,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   system ID, worked out from its LVM configuration, hostname and machine
   ID, or where that can't be, a nofail line doesn't count: the installed
   system mounts it.  Likewise a disk, `fstype` `gpt`, whose GPT the kernel
-  doesn't take, or `unknown`, that can't be read).
+  doesn't take, or `unknown`, that can't be read.  Likewise a `zfs_member`
+  of no pool opened here, with `partial`: false when its pool was destroyed,
+  else true).
 - `notes`: what else there is to know, a line of text each; one that
   starts with `WARNING: ` says what the backup, or a restore of it, may
   lack.  Such a one is given for a btrfs that is a seed device with no

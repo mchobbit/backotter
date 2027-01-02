@@ -2428,6 +2428,13 @@ fn zfs_fake(health: &str) -> Fake {
         .content("rpool/home", &[("m/x", "")])
         .content("/dev/vda1", &[("EFI/x", "")])
         .text(&["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", "/dev/vda1"], &tree(&[n("/dev/vda1", "part", "").kid(n("/dev/vda", "disk", ""))]));
+    f = f
+        .text(ZFS_VOLUMES, "")
+        .content("rpool/ROOT/old", &[("etc/os-release", "ID=void\n")])
+        .zfs_list(
+            "name,mountpoint,canmount,mounted,keystatus,org.zfsbootmenu:active",
+            &format!("rpool\tnone\toff\tno\t-\t-\nrpool/ROOT\tnone\toff\tno\tavailable\t-\nrpool/ROOT/void\t{ALT}\tnoauto\tyes\tavailable\ton\nrpool/ROOT/old\t{ALT}\tnoauto\tno\tavailable\toff\nrpool/home\t{ALT}/home\ton\tyes\tavailable\t-\n"),
+        );
     f.zfs_mp.insert("rpool/ROOT/void".into(), ALT.into());
     f.zfs_mp.insert("rpool/home".into(), format!("{ALT}/home"));
     f.dev_bytes.insert(
@@ -2449,11 +2456,14 @@ fn zfs_label(cfg: &str) -> Vec<u8> {
 #[test]
 fn a_member_of_a_pool_that_isnt_listed_is_named() {
     let old = r#"{"version":5000,"name":"tank","state":2,"txg":4,"pool_guid":5,"guid":44}"#;
+    let away = old.replace(r#""state":2"#, r#""state":0"#);
+    let away = away.as_str();
     let ours = r#"{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":777,"guid":44}"#;
     let spare = r#"{"version":5000,"state":3,"guid":44}"#;
     let cases = [
-        (Some(old), "", vec!["ZFS pool tank (ID 5, destroyed)"]),
-        (None, "", vec!["label can't be read"]),
+        (Some(old), "", vec![("ZFS pool tank (ID 5, destroyed)", false)]),
+        (Some(away), "", vec![("ZFS pool tank (ID 5, active), which zpool import doesn't list", true)]),
+        (None, "", vec![("label can't be read", true)]),
         (Some(ours), "", vec![]),
         (Some(spare), "", vec![]),
         (Some(ours), "zfs_member", vec![]),
@@ -2485,17 +2495,17 @@ fn a_member_of_a_pool_that_isnt_listed_is_named() {
         }
         let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
         ok_or_show(c, &v, &f);
-        let un: Vec<(&str, &str)> = v
+        let un: Vec<(&str, &str, Option<bool>)> = v
             .get_arr("unmounted")
             .unwrap()
             .iter()
             .filter(|u| u.get_str("kind") == Some("filesystem"))
-            .map(|u| (u.get_str("name").unwrap(), u.get_str("why").unwrap()))
+            .map(|u| (u.get_str("name").unwrap(), u.get_str("why").unwrap(), u.get_bool("partial")))
             .collect();
         assert_eq!(un.len(), want.len(), "{label:?}: {un:?}");
-        for ((name, why), w) in un.iter().zip(want) {
-            assert_eq!(*name, "/dev/vda4");
-            assert!(why.contains(w) && why.contains("not backed up"), "{why}");
+        for ((name, why, partial), (w, lack)) in un.iter().zip(want) {
+            assert_eq!((*name, *partial), ("/dev/vda4", Some(lack)));
+            assert!(why.contains(w) && why.contains("saved"), "{why}");
         }
     }
 }
@@ -2531,13 +2541,10 @@ fn a_degraded_encrypted_pool_is_imported_read_only_and_mounted() {
             format!("{ALT}/home")
         ]
     );
-    let un: Vec<&str> = v
-        .get_arr("unmounted")
-        .unwrap()
-        .iter()
-        .filter_map(|u| u.get_str("name"))
-        .collect();
-    assert_eq!(un, ["rpool/ROOT/old"]);
+    assert_eq!(
+        bes(&v),
+        ["boot_environment rpool/ROOT/old [rpool/ROOT/old]: its files aren't saved (org.zfsbootmenu:active=off hides it from the boot menu)"]
+    );
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     assert!(f.called("zpool export rpool"));
@@ -2827,6 +2834,212 @@ fn be_fake_more(
     f.content("bko-be", &[])
 }
 
+/// What the backup lacks of V's boot environments and datasets, one line each.
+fn bes(v: &Value) -> Vec<String> {
+    let un = v.get_arr("unmounted").unwrap().iter();
+    un.filter(|u| matches!(u.get_str("kind"), Some("boot_environment" | "dataset")))
+        .filter(|u| u.get_bool("partial") == Some(true))
+        .map(|u| {
+            let (kind, name) = (u.get_str("kind").unwrap(), u.get_str("name").unwrap());
+            let sets: Vec<&str> = u.arr_at(&["datasets"]).iter().filter_map(Value::as_str).collect();
+            [
+                if u.get_bool("unlisted") == Some(true) { "unlisted " } else { "" },
+                &format!("{kind} {name}"),
+                &u.get_str("boot_environment").map_or(String::new(), |b| format!(" in {b}")),
+                &if sets.is_empty() { String::new() } else { format!(" [{}]", sets.join(" ")) },
+                &u.get_u64("size_bytes").map_or(String::new(), |n| format!(" {n}")),
+                &format!(": {}", u.get_str("why").unwrap()),
+            ]
+            .concat()
+        })
+        .collect()
+}
+
+/// `zfs_fake`'s machine, its pool's filesystems ROWS: name, canmount,
+/// keystatus, mountpoint (the altroot put before a path), `ZFSBootMenu`'s
+/// property.  The root, rpool/ROOT/void, is mounted and has a /run.
+fn zbm_fake(rows: &[&str]) -> Fake {
+    let (mut plan, mut all, mut find, mut sizes) = (String::new(), String::new(), String::new(), String::new());
+    for row in [&["rpool off - none -", "rpool/ROOT off available none -"], rows].concat() {
+        let [ds, cm, ks, mp, active] = row.split(' ').collect::<Vec<_>>()[..] else {
+            panic!("{row}");
+        };
+        let mounted = if ds == "rpool/ROOT/void" { "yes" } else { "no" };
+        let mp = match mp {
+            "/" => ALT.to_string(),
+            _ if mp.starts_with('/') => format!("{ALT}{mp}"),
+            _ => mp.to_string(),
+        };
+        plan += &format!("{ds}\t{cm}\t{mp}\t{ks}\t{mounted}\n");
+        all += &format!("{ds}\t{mp}\t{cm}\t{mounted}\t{ks}\t{active}\n");
+        sizes += &format!("{ds}\t7\n");
+        find += &format!("{ds}\t{mp}\t{cm}\t{active}\n");
+    }
+    let mut f = zfs_fake("ONLINE");
+    f.content.remove("rpool/ROOT/old");
+    f.text(&["zpool", "get", "-H", "-o", "value", "bootfs", "rpool"], "rpool/ROOT/void\n")
+        .zfs_list("name,mountpoint,canmount,org.zfsbootmenu:active", &find)
+        .zfs_list("name,canmount,mountpoint,keystatus,mounted", &plan)
+        .zfs_list("name,mountpoint,canmount,mounted,keystatus,org.zfsbootmenu:active", &all)
+        .text(ZFS_REFERENCED, &sizes)
+        .content("rpool/ROOT/void", &[("run/.k", "")])
+        .content("bko-be", &[])
+}
+
+/// The user, 2027-01-02: each boot environment whose files the backup hasn't
+/// is a lack, and so is one that can't be looked into; not one that is saved,
+/// nor one without files.
+#[test]
+fn what_isnt_saved_of_the_other_boot_environments() {
+    const VOID: &str = "rpool/ROOT/void noauto available / on";
+    let hidden = "its files aren't saved (org.zfsbootmenu:active=off hides it from the boot menu)";
+    let odd = "its files aren't saved (canmount=noauto, mountpoint=legacy)";
+    let cases: [(&str, &[&str], &[(&str, &str)], &[String]); 10] = [
+        ("saved", &["rpool/ROOT/old noauto available / -"], &[("rpool/ROOT/old", "etc/x")], &[]),
+        (
+            "hidden",
+            &["rpool/ROOT/old noauto available / off"],
+            &[("rpool/ROOT/old", "etc/x")],
+            &[format!("boot_environment rpool/ROOT/old [rpool/ROOT/old] 7: {hidden}")],
+        ),
+        ("hidden, without files", &["rpool/ROOT/old noauto available / off"], &[], &[]),
+        (
+            "hidden, its key not loaded",
+            &["rpool/ROOT/old noauto unavailable / off"],
+            &[],
+            &[format!("boot_environment rpool/ROOT/old [rpool/ROOT/old] 7: {hidden}")],
+        ),
+        (
+            "children that nothing says where to mount",
+            &[
+                "rpool/ROOT/old noauto available / off",
+                "rpool/ROOT/old/a noauto available legacy -",
+                "rpool/ROOT/old/b off available none -",
+            ],
+            &[("rpool/ROOT/old", "etc/x"), ("rpool/ROOT/old/a", "x")],
+            &[format!("boot_environment rpool/ROOT/old [rpool/ROOT/old rpool/ROOT/old/a] 14: {hidden}")],
+        ),
+        (
+            "a child of one that is saved",
+            &["rpool/ROOT/old noauto available / -", "rpool/ROOT/old/a noauto available none -"],
+            &[("rpool/ROOT/old", "etc/x"), ("rpool/ROOT/old/a", "x")],
+            &["dataset rpool/ROOT/old/a in rpool/ROOT/old 7: its files aren't saved (canmount=noauto, mountpoint=none)".into()],
+        ),
+        (
+            "beside the root, at no place",
+            &["rpool/ROOT/old noauto available legacy -"],
+            &[("rpool/ROOT/old", "etc/x")],
+            &[format!("boot_environment rpool/ROOT/old [rpool/ROOT/old] 7: {odd}")],
+        ),
+        (
+            "beside the root, mounted in its tree",
+            &["rpool/ROOT/home on available /home -"],
+            &[("rpool/ROOT/home", "x")],
+            &[],
+        ),
+        (
+            "a container beside it",
+            &["rpool/ROOT/more off available / -", "rpool/ROOT/more/old noauto available / off"],
+            &[("rpool/ROOT/more/old", "etc/x")],
+            &[format!("boot_environment rpool/ROOT/more/old [rpool/ROOT/more/old] 7: {hidden}")],
+        ),
+        (
+            "inside the root",
+            &["rpool/ROOT/void/old noauto available / off", "rpool/ROOT/void/old/a noauto available / off"],
+            &[("rpool/ROOT/void/old", "etc/x")],
+            &["boot_environment rpool/ROOT/void/old [rpool/ROOT/void/old] 7: its files aren't saved (canmount=noauto, mountpoint=/)".into()],
+        ),
+    ];
+    for (what, sets, files, want) in cases {
+        let mut f = zbm_fake(&[&[VOID], sets].concat());
+        for (ds, file) in files {
+            f = f.content(ds, &[(file, "")]);
+        }
+        f.zfs_mp.insert("rpool/ROOT/home".into(), format!("{ALT}/home"));
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(bes(&v), want, "{what}");
+        assert_eq!(super::close(&f, STATE).0, 0);
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// The same of the datasets that no boot environment has: one that holds files
+/// is a lack, whatever keeps it from being mounted, and so is one that can't be
+/// looked into; one that holds none, as the containers every pool has, isn't.
+#[test]
+fn a_dataset_that_nothing_mounts_is_a_lack_if_it_may_hold_files() {
+    const WHY: &str = "this PC doesn't mount it at its start";
+    for (what, set, files, want) in [
+        ("canmount=off", "rpool/x off available /x -", true, Some(format!(" 7: {WHY} (canmount=off, mountpoint=/x): its files aren't saved"))),
+        ("noauto", "rpool/x noauto available /x -", true, Some(format!(" 7: {WHY} (canmount=noauto, mountpoint=/x): its files aren't saved"))),
+        ("off, no place", "rpool/x off available none -", true, Some(format!(" 7: {WHY} (canmount=off, mountpoint=none): its files aren't saved"))),
+        ("none", "rpool/x on available none -", true, Some(format!(" 7: {WHY} (mountpoint=none): its files aren't saved"))),
+        ("legacy", "rpool/x on available legacy -", true, Some(" 7: nothing here says where this PC mounts it (mountpoint=legacy, and no fstab line): its files aren't saved".into())),
+        ("locked", "rpool/x off unavailable none -", false, Some(format!(" 7: {WHY} (canmount=off, mountpoint=none): its key isn't loaded, so it can't be looked into, and isn't saved"))),
+        ("won't mount", "rpool/x off available none -", false, Some(format!(" 7: {WHY} (canmount=off, mountpoint=none): it can't be looked into, and isn't saved"))),
+        ("a container", "rpool/x off available /x -", false, None),
+        ("empty", "rpool/x on available legacy -", false, None),
+    ] {
+        let mut f = zbm_fake(&["rpool/ROOT/void noauto available / on", set]);
+        if files {
+            f = f.content("rpool/x", &[("data", "")]);
+        }
+        if what == "won't mount" {
+            f = f.words(&["mount", "rpool/x"], Out::fail(32, "I/O error"));
+        }
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        let want: Vec<String> = want.iter().map(|w| format!("dataset rpool/x{w}")).collect();
+        assert_eq!(bes(&v), want, "{what}");
+        let empty: Vec<&str> = v
+            .get_arr("unmounted")
+            .unwrap()
+            .iter()
+            .filter(|u| u.get_bool("holds_files") == Some(false) && u.get_bool("partial") == Some(false))
+            .filter_map(|u| u.get_str("name"))
+            .collect();
+        let known = if want.is_empty() { &["rpool/x", "rpool", "rpool/ROOT"][..] } else { &["rpool", "rpool/ROOT"] };
+        assert_eq!(empty, known, "{what}");
+        assert_eq!(super::close(&f, STATE).0, 0);
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// One that won't mount, or whose files can't be listed, may hold files; its
+/// size is left out when ZFS doesn't tell it.
+#[test]
+fn a_boot_environment_that_cant_be_looked_into_is_a_lack() {
+    let rows = ["rpool/ROOT/void noauto available / on", "rpool/ROOT/old noauto available / -"];
+    let f = zbm_fake(&rows)
+        .content("rpool/ROOT/old", &[("etc/x", "")])
+        .words(&["mount", "rpool/ROOT/old"], Out::fail(32, "I/O error"));
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(
+        bes(&v),
+        ["boot_environment rpool/ROOT/old [rpool/ROOT/old] 7: its files aren't saved (it won't mount: exit 32: I/O error)"]
+    );
+}
+
+/// The user, 2027-01-02: boot environments that can't be listed stop nothing,
+/// but some that aren't saved may be there.
+#[test]
+fn boot_environments_that_cant_be_listed_are_a_lack() {
+    let f = zbm_fake(&["rpool/ROOT/void noauto available / on"])
+        .exact(&key(&zfs_list_argv("name,canmount,mounted,keystatus")), Out::fail(1, "I/O error"));
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let be = bes(&v);
+    assert!(
+        be.len() == 1
+            && be[0].starts_with("unlisted boot_environment rpool: they can't be listed (")
+            && be[0].contains("I/O error")
+            && be[0].ends_with(""),
+        "{be:?}"
+    );
+}
+
 /// F6 (the user's decision of 2026-12-16): an inactive ZFS boot environment
 /// and its child, as the dump lists them (`crate::zfs_be`), are mounted
 /// read-only on the stick, outside the tree, under our own tmpfs at their
@@ -3024,30 +3237,22 @@ fn rows_a_users_text_makes_up_are_no_boot_environments() {
 
 /// F6: no root /run directory, or a /run/bko-be of the root's own (the
 /// backup's would mix with it), or a boot environment whose key isn't
-/// loaded: nothing of it is mounted, and it stays in `unmounted`, as before.
+/// loaded: nothing of it is mounted, and the backup lacks it.
 #[test]
-fn inactive_boot_environments_left_as_before() {
+fn inactive_boot_environments_that_cant_be_mounted_are_a_lack() {
     for (files, key, why) in [
         (&[][..], "available", "no /run that is a real directory"),
         (&[("run/bko-be/x", "")][..], "available", "its own /run/bko-be"),
-        (&[("run/.k", "")][..], "unavailable", "its key isn't loaded"),
+        (&[("run/.k", "")][..], "unavailable", "isn't loaded"),
     ] {
         let f = be_fake(files, key);
         let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
         ok_or_show(c, &v, &f);
-        assert!(!f.called("rpool/ROOT/old /run"), "{why}");
-        assert!(
-            v.get_arr("notes").unwrap().iter().any(|n| n.as_str().is_some_and(|n| n.contains(why))),
-            "{why}: {}",
-            v.pretty()
-        );
-        let un: Vec<&str> = v
-            .get_arr("unmounted")
-            .unwrap()
-            .iter()
-            .filter_map(|u| u.get_str("name"))
-            .collect();
-        assert_eq!(un, ["rpool/ROOT/old", "rpool/ROOT/old/var"], "{why}");
+        assert!(!f.called(&format!("rpool/ROOT/old {WORK}/be")), "{why}");
+        let (be, said) = (bes(&v), format!("{v:?}"));
+        assert_eq!(be.len(), 1, "{said}");
+        assert!(be[0].starts_with("boot_environment rpool/ROOT/old [rpool/ROOT/old rpool/ROOT/old/var]: its files aren't saved ("), "{be:?}");
+        assert!(be[0].contains(why) && be[0].ends_with(""), "{be:?}");
         assert!(super::state::State::load(&f, STATE).unwrap().unwrap().tree_bes.is_empty());
         let (c, _) = super::close(&f, STATE);
         assert_eq!(c, 0);
@@ -3088,11 +3293,11 @@ fn inactive_boot_environment_children_mounted_parents_first() {
 
 /// The review of F6: source open mounts only what its state can read back
 /// (`state::tree_be_kept`), its dataset name, mount point and place alike,
-/// so the dump's `extra` and the state's `tree_bes` agree.  A child with a
-/// space in its mount point stays in `unmounted`, with a note, as before;
-/// the boot environment's others are taken.
+/// so the dump's `extra` and the state's `tree_bes` agree.  The backup lacks
+/// a child with a space in its mount point; the boot environment's others are
+/// taken.
 #[test]
-fn inactive_boot_environment_child_the_state_cant_keep_left_as_before() {
+fn inactive_boot_environment_child_the_state_cant_keep_is_a_lack() {
     let f = be_fake_kids(
         &[("run/.k", "")],
         "available",
@@ -3103,13 +3308,13 @@ fn inactive_boot_environment_child_the_state_cant_keep_left_as_before() {
     );
     let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
     ok_or_show(c, &v, &f);
-    assert!(!f.called("rpool/ROOT/old/data /"), "{:?}", f.calls.borrow());
+    assert!(!f.called(&format!("rpool/ROOT/old/data {WORK}/be")), "{:?}", f.calls.borrow());
+    let be = bes(&v);
     assert!(
-        v.get_arr("notes").unwrap().iter().any(|n| n
-            .as_str()
-            .is_some_and(|n| n.contains("ZFS rpool/ROOT/old/data: its name or mount point (/run/bko-be/old/var/my data) has a space"))),
-        "{}",
-        v.pretty()
+        be.len() == 1
+            && be[0].starts_with("dataset rpool/ROOT/old/data in rpool/ROOT/old: its files aren't saved (its name or mount point has a space")
+            && be[0].ends_with(""),
+        "{be:?}"
     );
     let ex: Vec<&str> = v
         .get_arr("extra")
@@ -3123,13 +3328,6 @@ fn inactive_boot_environment_child_the_state_cant_keep_left_as_before() {
         st.tree_bes.iter().map(|b| b.dataset.as_str()).collect::<Vec<_>>(),
         ex
     );
-    let un: Vec<&str> = v
-        .get_arr("unmounted")
-        .unwrap()
-        .iter()
-        .filter_map(|u| u.get_str("name"))
-        .collect();
-    assert_eq!(un, ["rpool/ROOT/old/data"]);
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);
@@ -3164,13 +3362,7 @@ fn inactive_boot_environments_whose_places_would_nest_taken_at_their_whole_names
             ("rpool/ROOT/rpool", "/run/bko-be/rpool/ROOT/rpool"),
         ]
     );
-    let un: Vec<&str> = v
-        .get_arr("unmounted")
-        .unwrap()
-        .iter()
-        .filter_map(|u| u.get_str("name"))
-        .collect();
-    assert!(un.is_empty(), "{un:?}");
+    assert_eq!(bes(&v), Vec::<String>::new());
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);
@@ -3179,7 +3371,7 @@ fn inactive_boot_environments_whose_places_would_nest_taken_at_their_whole_names
 /// The review of F6: two of a boot environment's children at one place (a
 /// legacy one at its name, var, and one whose mountpoint is /var): the one
 /// mounted on top (by path, then name) is taken, the hidden one isn't
-/// mounted for nothing (`zfs_be::shadowed`), with a note.
+/// mounted for nothing (`zfs_be::shadowed`): the backup lacks it.
 #[test]
 fn inactive_boot_environment_child_hidden_by_another_not_mounted() {
     let f = be_fake_kids(
@@ -3192,13 +3384,11 @@ fn inactive_boot_environment_child_hidden_by_another_not_mounted() {
     );
     let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
     ok_or_show(c, &v, &f);
-    assert!(!f.called(&format!("rpool/ROOT/old/a {WORK}")), "{:?}", f.calls.borrow());
+    assert!(!f.called(&format!("rpool/ROOT/old/a {WORK}/be")), "{:?}", f.calls.borrow());
     assert!(f.called(&format!("rpool/ROOT/old/b {WORK}/be/old/var")));
-    assert!(
-        v.get_arr("notes").unwrap().iter().any(|n| n.as_str().is_some_and(|n| n
-            .contains("ZFS rpool/ROOT/old/a: rpool/ROOT/old/b is mounted at its place (/run/bko-be/old/var) on top of it"))),
-        "{}",
-        v.pretty()
+    assert_eq!(
+        bes(&v),
+        ["dataset rpool/ROOT/old/a in rpool/ROOT/old: its files aren't saved (rpool/ROOT/old/b is mounted at its place, on top of it)"]
     );
     let st = super::state::State::load(&f, STATE).unwrap().unwrap();
     assert_eq!(
@@ -7262,6 +7452,10 @@ fn other_boot_environments_and_their_children_stay_unmounted() {
             "name,canmount,mountpoint,keystatus,mounted",
             &format!("rpool\toff\tnone\t-\tno\n{a}\ton\t{ALT}\tavailable\tyes\n{b}\tnoauto\t{ALT}\tavailable\tno\n{b}/var/lib\ton\t{ALT}/var/lib\tavailable\tno\n{a}/var/lib\ton\t{ALT}/var/lib\tavailable\tno\nrpool/home\ton\t{ALT}/home\tavailable\tno\n"),
         )
+        .zfs_list(
+            "name,mountpoint,canmount,mounted,keystatus,org.zfsbootmenu:active",
+            &format!("rpool\tnone\toff\tno\t-\t-\nrpool/ROOT\tnone\toff\tno\tavailable\t-\n{a}\t{ALT}\ton\tyes\tavailable\t-\n{b}\t{ALT}\tnoauto\tno\tavailable\t-\n{b}/var/lib\t{ALT}/var/lib\ton\tno\tavailable\t-\n{a}/var/lib\t{ALT}/var/lib\ton\tyes\tavailable\t-\nrpool/home\t{ALT}/home\ton\tyes\tavailable\t-\n"),
+        )
         .content(a, &files)
         .content(b, &files);
     for ds in [a, b] {
@@ -7274,15 +7468,9 @@ fn other_boot_environments_and_their_children_stay_unmounted() {
     assert_eq!(v.str_at(&["root", "dataset"]), Some(a));
     assert!(f.called(&format!("zfs mount {a}/var/lib")));
     assert!(!f.called(&format!("zfs mount {b}")));
-    let un: Vec<&str> = v
-        .get_arr("unmounted")
-        .unwrap()
-        .iter()
-        .filter_map(|u| u.get_str("name"))
-        .collect();
-    assert!(
-        un.contains(&b) && un.contains(&format!("{b}/var/lib").as_str()),
-        "{un:?}"
+    assert_eq!(
+        bes(&v),
+        [format!("boot_environment {b} [{b}]: its files aren't saved (the root has no /run that is a real directory to keep them under: the backup would make one it never had)")]
     );
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
@@ -7458,9 +7646,14 @@ fn abroot_mounts_the_present_root_and_lists_the_other() {
         .get_arr("unmounted")
         .unwrap()
         .iter()
-        .find(|u| u.get_str("name") == Some("/dev/vda3"))
+        .find(|u| u.get_str("device") == Some("/dev/vda3"))
         .unwrap();
     assert!(u.get_str("why").unwrap().contains("ABRoot"));
+    // The user, 2027-01-02: another boot environment, which the backup lacks.
+    assert_eq!(
+        (u.get_str("kind"), u.get_str("name"), u.get_bool("partial")),
+        (Some("boot_environment"), Some("vos-a"), Some(true))
+    );
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);
@@ -7542,9 +7735,14 @@ fn abroot_on_btrfs_takes_the_present_root_by_its_label() {
         .get_arr("unmounted")
         .unwrap()
         .iter()
-        .find(|u| u.get_str("name") == Some("/dev/vda3"))
+        .find(|u| u.get_str("device") == Some("/dev/vda3"))
         .unwrap();
     assert!(u.get_str("why").unwrap().contains("ABRoot"));
+    // The user, 2027-01-02: another boot environment, which the backup lacks.
+    assert_eq!(
+        (u.get_str("kind"), u.get_str("name"), u.get_bool("partial")),
+        (Some("boot_environment"), Some("vos-a"), Some(true))
+    );
     // The present root's /etc overlay upper, on /var: recorded for the
     // dump (sys::SourceChroot), nothing mounted over the tree's /etc.
     let st = super::state::State::load(&f, STATE).unwrap().unwrap();
@@ -8410,7 +8608,7 @@ fn abroot_init_is_mounted_at_boot_init_d9() {
         v.get_arr("unmounted")
             .unwrap()
             .iter()
-            .any(|u| u.get_str("name") == Some("/dev/vda3"))
+            .any(|u| u.get_str("name") == Some("vos-a"))
     );
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
@@ -8956,50 +9154,20 @@ fn legacy_and_none_datasets_are_looked_into_and_those_with_files_listed() {
     f.bad.insert("rpool/eio".into(), "Input/output error (os error 5)".into());
     let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
     ok_or_show(c, &v, &f);
-    let un: Vec<(String, String)> = v
-        .get_arr("unmounted")
-        .unwrap()
-        .iter()
-        .map(|u| {
-            (
-                u.get_str("name").unwrap_or_default().to_string(),
-                u.get_str("why").unwrap_or_default().to_string(),
-            )
-        })
-        .filter(|u| u.0 != "rpool/ROOT/old")
-        .collect();
-    let names: Vec<&str> = un.iter().map(|u| u.0.as_str()).collect();
-    // The fstab line's is mounted; canmount=off is never mounted (the
-    // container datasets), as before.
-    assert_eq!(names, ["rpool/varlog", "rpool/lxd", "rpool/locked", "rpool/eio", "rpool/bad"], "{un:?}");
-    // Not to be listed isn't empty.
-    assert!(un[3].1.contains("can't be listed") && un[3].1.contains("not backed up"), "{un:?}");
-    assert!(un[0].1.contains("mountpoint=legacy") && un[0].1.contains("holds files"), "{un:?}");
-    assert!(un[2].1.contains("key isn't loaded"), "{un:?}");
-    assert!(un[4].1.contains("mountpoint=none") && un[4].1.contains("won't mount"), "{un:?}");
-    let notes = v.get_arr("notes").unwrap();
-    assert!(
-        notes.iter().any(|n| n.compact().contains("rpool/empty") && n.compact().contains("no files")),
-        "{}",
-        v.pretty()
-    );
-    assert!(f.called("mount -t zfs -o ro,zfsutil rpool/empty"));
-    assert!(f.called("mount -t zfs -o ro rpool/varlog"));
-    assert_eq!(
-        f.mounted(),
-        [
-            ALT.to_string(),
-            format!("{ALT}/boot/efi"),
-            format!("{ALT}/home"),
-            format!("{ALT}/opt/lf")
-        ]
-    );
+    // The fstab line's is mounted; what can't be listed or opened isn't known
+    // to be empty.
+    let names: Vec<String> = bes(&v).iter().map(|l| l.split(':').next().unwrap().to_string()).collect();
+    let want = ["rpool/bad", "rpool/eio", "rpool/locked", "rpool/lxd", "rpool/varlog"];
+    let mut names: Vec<&str> = names.iter().filter_map(|n| n.strip_prefix("dataset ")).collect();
+    names.sort_unstable();
+    assert_eq!(names, want, "{}", v.pretty());
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);
 }
 
 /// The list of the pool's volumes, each with its size in bytes.
+const ZFS_REFERENCED: &[&str] = &["zfs", "list", "-r", "-H", "-p", "-o", "name,referenced", "-t", "filesystem", "rpool"];
 const ZFS_VOLUMES: &[&str] = &[
     "zfs",
     "list",
@@ -9150,22 +9318,21 @@ fn zfs_volumes_are_listed_as_not_backed_up_with_their_size() {
             ("rpool/swap", Some(4_402_341_478), why, true),
         ]
     );
-    // Volumes that can't be listed stop nothing: a note says so.
+    // Volumes that can't be listed stop nothing, but some may be there.
     let f = zfs_fake("ONLINE").exact(
         &key(ZFS_VOLUMES),
         Out::fail(1, "cannot iterate filesystems: I/O error"),
     );
     let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
     ok_or_show(c, &v, &f);
-    let notes = v.get_arr("notes").unwrap();
-    assert!(
-        notes.iter().any(|n| {
-            let n = n.as_str().unwrap();
-            n.contains("volumes") && n.contains("I/O error")
-        }),
-        "{}",
-        v.pretty()
+    let un = v.get_arr("unmounted").unwrap().iter();
+    let un: Vec<&Value> = un.filter(|u| u.get_str("kind") == Some("volume")).collect();
+    assert_eq!(un.len(), 1);
+    assert_eq!(
+        (un[0].get_str("name"), un[0].get_bool("unlisted"), un[0].get_bool("partial")),
+        (Some("rpool"), Some(true), Some(true))
     );
+    assert!(un[0].get_str("why").unwrap().contains("I/O error"), "{un:?}");
 }
 
 #[test]

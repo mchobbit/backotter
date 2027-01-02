@@ -314,6 +314,13 @@ pub struct Opener<'a> {
     /// Disks whose partitions the kernel doesn't show (`check_table`): the
     /// disk, what is wrong, and what can be done.
     unshown: Vec<Hidden>,
+    /// The pools' filesystems, as `dataset_plan` listed them.
+    zfs_sets: Vec<ZfsSet>,
+    /// The boot environments beside the installed system's own that are known
+    /// so far (`dataset_plan`, `inactive_bes`).
+    other_bes: Vec<String>,
+    /// The datasets of theirs that weren't mounted for the backup, and why.
+    bes_left: Vec<(String, String)>,
     /// The root mounted at the altroot.
     mounted: Option<Root>,
     names_md: BTreeMap<String, String>,
@@ -351,6 +358,31 @@ impl crate::bytes::ByteSource for Noticing {
     }
 }
 
+/// A filesystem of the pools, as `zfs list` has it.
+#[derive(Debug, Clone)]
+pub(super) struct ZfsSet {
+    pub(super) name: String,
+    pub(super) canmount: String,
+    /// Under the altroot, as the import made it.
+    pub(super) mountpoint: String,
+    pub(super) locked: bool,
+}
+
+impl ZfsSet {
+    /// From `dataset_plan`'s ROW.
+    fn of(row: &[String]) -> Option<Self> {
+        let [name, canmount, keystatus, _, mountpoint] = row else {
+            return None;
+        };
+        Some(Self {
+            name: name.clone(),
+            canmount: canmount.clone(),
+            mountpoint: mountpoint.clone(),
+            locked: keystatus == "unavailable",
+        })
+    }
+}
+
 impl<'a> Opener<'a> {
     pub fn new(h: &'a dyn Host, o: &'a Opts) -> Self {
         Self {
@@ -376,6 +408,9 @@ impl<'a> Opener<'a> {
             btrfs: Vec::new(),
             passed: Vec::new(),
             unshown: Vec::new(),
+            zfs_sets: Vec::new(),
+            other_bes: Vec::new(),
+            bes_left: Vec::new(),
             mounted: None,
             names_md: BTreeMap::new(),
             names_luks: BTreeMap::new(),
@@ -2698,7 +2733,8 @@ impl<'a> Opener<'a> {
 
     /// Those of MEMBERS that are of none of POOLS, the pools `zpool import`
     /// lists (it passes over a destroyed one, and one imported already),
-    /// into `unmounted`: nothing on them is opened.  Not a spare or a cache
+    /// into `unmounted`: nothing on them is opened, so the backup lacks it,
+    /// but what a destroyed pool held.  Not a spare or a cache
     /// device, which holds no files of its own, nor a disk with partitions:
     /// what labels it shows are its last one's, or left from before them.
     fn zfs_unlisted(&mut self, members: &[String], pools: &[parse::ScanPool]) {
@@ -2706,18 +2742,23 @@ impl<'a> Opener<'a> {
             if self.dev(m).is_some_and(|d| !d.children.is_empty()) {
                 continue;
             }
-            let why = if let Some(l) = self.zfs_label(m) {
+            let (why, partial) = if let Some(l) = self.zfs_label(m) {
                 let is = |k: &str| l.get_str(k).unwrap_or("?").to_string();
                 let (id, state) = (is("pool_guid"), is("pool_state"));
                 if matches!(state.as_str(), "spare" | "l2cache") || pools.iter().any(|p| p.id == id) {
                     continue;
                 }
-                format!(
-                    "it is of ZFS pool {} (ID {id}, {state}), which zpool import doesn't list: not opened, not backed up",
-                    is("pool_name")
-                )
+                let of = format!("it is of the ZFS pool {} (ID {id}, {state})", is("pool_name"));
+                if state == "destroyed" {
+                    (format!("{of}, which was destroyed: nothing of it is saved"), false)
+                } else {
+                    (format!("{of}, which zpool import doesn't list: its files aren't saved"), true)
+                }
             } else {
-                "its ZFS label can't be read, so whether a pool opened here has it can't be told: if none has, it is not backed up".into()
+                (
+                    "its ZFS label can't be read, so whether a pool opened here has it can't be told: if none has, its files aren't saved".to_string(),
+                    true,
+                )
             };
             self.unmounted.push(
                 Obj::new()
@@ -2725,6 +2766,7 @@ impl<'a> Opener<'a> {
                     .set("name", m.as_str())
                     .set("fstype", "zfs_member")
                     .set("why", why)
+                    .set("partial", partial)
                     .build(),
             );
         }
@@ -4805,20 +4847,13 @@ impl<'a> Opener<'a> {
     }
 
     /// The pools' datasets to mount (dataset, its mount point under the
-    /// altroot, the path in the installed system) and those with
-    /// mountpoint `legacy` or `none` (dataset, mountpoint, key status) to
-    /// look into when nothing mounts them (`look_into_unmounted`); what
-    /// isn't backed up is listed in `unmounted` here.  Mounted by
-    /// `mount_rest`, in one list with fstab's lines.
-    #[allow(clippy::too_many_lines, clippy::type_complexity)]
-    fn dataset_plan(
-        &mut self,
-        root: &Root,
-    ) -> R<(Vec<(String, String, String)>, Vec<(String, String, String)>)> {
+    /// altroot, the path in the installed system).  Mounted by `mount_rest`,
+    /// in one list with fstab's lines; what nothing mounts is listed by
+    /// `unsaved_datasets`.
+    fn dataset_plan(&mut self, root: &Root) -> R<Vec<(String, String, String)>> {
         let mut plan = Vec::new();
-        let mut looks = Vec::new();
         if self.pools.is_empty() {
-            return Ok((plan, looks));
+            return Ok(plan);
         }
         let alt = self.o.altroot.clone();
         let root_ds = match &root.at {
@@ -4839,6 +4874,7 @@ impl<'a> Opener<'a> {
         // children (the root's var, USERDATA's home) are the installed
         // system's.
         let inside = |ds: &str, b: &str| ds == b || ds.starts_with(&format!("{b}/"));
+        self.zfs_sets = rows.iter().filter_map(|r| ZfsSet::of(r)).collect();
         let other_bes: Vec<String> = rows
             .iter()
             .filter(|r| {
@@ -4849,6 +4885,7 @@ impl<'a> Opener<'a> {
             })
             .filter_map(|r| r.first().cloned())
             .collect();
+        self.other_bes.clone_from(&other_bes);
         for r in rows {
             let [ds, cm, ks, mounted, mp] = r.as_slice() else {
                 continue;
@@ -4859,57 +4896,24 @@ impl<'a> Opener<'a> {
             let real_mp = !matches!(mp.as_str(), "none" | "legacy" | "-");
             // The nearest boot environment above DS, the root's own children
             // being the root's (a BE nested in the root wins, being nearer).
-            if let Some(be) = other_bes
+            // `unsaved_datasets` lists what isn't saved, of these and all others.
+            if other_bes
                 .iter()
                 .filter(|b| inside(ds, b))
                 .max_by_key(|b| b.len())
-                .filter(|b| root_ds.is_empty() || !inside(ds, &root_ds) || b.len() > root_ds.len())
+                .is_some_and(|b| {
+                    root_ds.is_empty() || !inside(ds, &root_ds) || b.len() > root_ds.len()
+                })
             {
-                if real_mp {
-                    let why = if be == ds {
-                        format!(
-                            "canmount={cm}, mountpoint /: another boot environment, not backed up"
-                        )
-                    } else {
-                        format!("inside another boot environment ({be}): not backed up")
-                    };
-                    self.unmounted.push(
-                        Obj::new()
-                            .set("kind", "dataset")
-                            .set("name", ds.as_str())
-                            .set("why", why)
-                            .build(),
-                    );
-                }
                 continue;
             }
-            // canmount=noauto with a legacy or none mountpoint is looked
-            // into below like canmount=on (mount(8) takes it either way).
-            if cm == "off" || (cm == "noauto" && real_mp) {
-                if real_mp {
-                    let why = if cm == "noauto" && *mp == alt {
-                        format!(
-                            "canmount={cm}, mountpoint /: another boot environment, not backed up"
-                        )
-                    } else {
-                        format!("canmount={cm}: not mounted, not backed up")
-                    };
-                    self.unmounted.push(
-                        Obj::new()
-                            .set("kind", "dataset")
-                            .set("name", ds.as_str())
-                            .set("why", why)
-                            .build(),
-                    );
-                }
-                continue;
+            if cm == "noauto" && *mp == alt {
+                // (One that the root is inside.)
+                self.other_bes.push(ds.clone());
             }
-            if !real_mp {
-                // legacy: mounted by fstab, else by whatever mounts it
-                // (a .mount unit, a script, Docker); none: by nothing.
-                if matches!(mp.as_str(), "legacy" | "none") {
-                    looks.push((ds.clone(), mp.clone(), ks.clone()));
-                }
+            // Legacy: mounted by fstab, else by whatever mounts it (a .mount
+            // unit, a script, Docker); none: by nothing.
+            if cm != "on" || !real_mp {
                 continue;
             }
             if mounted == "yes" {
@@ -4926,14 +4930,15 @@ impl<'a> Opener<'a> {
             };
             plan.push((ds.clone(), mp.clone(), rel.to_string()));
         }
-        Ok((plan, looks))
+        Ok(plan)
     }
 
     /// The pools' ZFS volumes (a VM's disk, a swap), but a keystore, which
     /// `keystores` opened: each is listed in `unmounted`, as a backup holds
     /// files and load makes a volume again empty: as `partial`, but one for
     /// swap (`for_swap`; LINES: the installed system's fstab).  Nothing here
-    /// needs them, so volumes that can't be listed stop nothing.  Their names.
+    /// needs them, so volumes that can't be listed stop nothing: that is one
+    /// row, `unlisted`, and `partial`, as some may be there.  Their names.
     fn volumes(&mut self, lines: &[crate::mounts::FstabEntry]) -> Vec<String> {
         let mut names = Vec::new();
         if self.pools.is_empty() {
@@ -4954,10 +4959,7 @@ impl<'a> Opener<'a> {
         argv.extend(pools.iter().map(String::as_str));
         let o = self.cmd(&argv);
         if !o.ok() {
-            self.note(format!(
-                "the pools' ZFS volumes can't be listed ({}): any there are aren't backed up",
-                o.why()
-            ));
+            self.unlisted("volume", &o.why());
         }
         let rows = parse::tab_rows(&o.stdout);
         let mut sizes = Vec::new();
@@ -5000,6 +5002,20 @@ impl<'a> Opener<'a> {
             );
         }
         names
+    }
+
+    /// The pools' volumes or boot environments (KIND) can't be listed, for
+    /// WHY: some may be there that the backup lacks.
+    pub(super) fn unlisted(&mut self, kind: &str, why: &str) {
+        self.unmounted.push(
+            Obj::new()
+                .set("kind", kind)
+                .set("name", self.pools.join(", "))
+                .set("unlisted", true)
+                .set("why", format!("they can't be listed ({why})"))
+                .set("partial", true)
+                .build(),
+        );
     }
 
     /// Whether the ZFS volume VOL, one of VOLUMES, is for swap, so nothing
@@ -5169,79 +5185,9 @@ impl<'a> Opener<'a> {
         self.mount_at("mount_failed", ds, mp, &["zfs", "mount", ds], "zfs", "ro")
     }
 
-    /// The datasets with mountpoint `legacy` or `none` (canmount on or
-    /// noauto) that no fstab line mounted: nothing here knows where the
-    /// installed system has them (a .mount unit, a script, Docker's or
-    /// LXD's own), so they aren't backed up.  Each is looked into
-    /// read-only at the probe directory: one holding files is listed in
-    /// `unmounted`, so the run doesn't pass over it in silence (load makes
-    /// it empty); an empty one gets a note.
-    fn look_into_unmounted(&mut self, looks: &[(String, String, String)]) -> R<()> {
-        let probe = self.probe_dir();
-        for (ds, mp, ks) in looks {
-            if self
-                .mounts
-                .iter()
-                .any(|m| m.get_str("source") == Some(ds.as_str()))
-            {
-                continue;
-            }
-            let what = if mp == "legacy" {
-                "mountpoint=legacy and no fstab line (a .mount unit or a script mounts it?)"
-            } else {
-                "mountpoint=none"
-            };
-            let unmounted = |s: &mut Self, why: String| {
-                s.unmounted.push(
-                    Obj::new()
-                        .set("kind", "dataset")
-                        .set("name", ds.as_str())
-                        .set("why", why)
-                        .build(),
-                );
-            };
-            if ks == "unavailable" {
-                unmounted(
-                    self,
-                    format!("{what}, and its key isn't loaded: not mounted, not backed up"),
-                );
-                continue;
-            }
-            self.h.mkdir(&probe).map_err(|e| Refusal {
-                code: "mount_failed",
-                text: format!("can't make {e}"),
-                dev: None,
-            })?;
-            let opts = if mp == "legacy" { "ro" } else { "ro,zfsutil" };
-            let got = self.probe(
-                &["mount", "-t", "zfs", "-o", opts, ds, &probe],
-                &probe,
-                |s| s.h.empty(&probe),
-            )?;
-            match got {
-                Some(Some(true)) => self.note(format!(
-                    "ZFS {ds} ({what}) isn't mounted and holds no files: nothing to back up"
-                )),
-                Some(Some(false)) => unmounted(
-                    self,
-                    format!("{what}: not mounted, not backed up; it holds files"),
-                ),
-                Some(None) => unmounted(
-                    self,
-                    format!("{what}: not mounted, not backed up; its files can't be listed, so whether it holds any can't be told"),
-                ),
-                None => unmounted(
-                    self,
-                    format!("{what}: won't mount to look into, not mounted, not backed up"),
-                ),
-            }
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_lines)]
     fn mount_rest(&mut self, root: &Root) -> R<()> {
-        let (datasets, looks) = self.dataset_plan(root)?;
+        let datasets = self.dataset_plan(root)?;
         let alt = self.o.altroot.clone();
         self.etc_upper(root)?;
         let fstab_rel = self.fstab_path(root);
@@ -5470,7 +5416,7 @@ impl<'a> Opener<'a> {
             )?);
         }
         self.no_devices(&no_devices);
-        self.look_into_unmounted(&looks)
+        Ok(())
     }
 
     /// After fstab's line at FILE was mounted from SRC (its type and the
@@ -5749,23 +5695,25 @@ impl<'a> Opener<'a> {
             if d.fstype.is_empty() || CONTAINERS.contains(&d.fstype.as_str()) {
                 continue;
             }
-            // ABRoot's other root: the next update's, written over then;
-            // listed like another boot environment (stick-stacks.md's
-            // coverage exceptions).
+            // ABRoot's other root: the system before the last update, which
+            // the boot menu can start, until the next update is written over
+            // it.  Another boot environment, then (the user, 2027-01-02), and
+            // it has files: `find_root` took it for a root too.
             if let Some(present) = &abroot {
                 if matches!(d.label.as_str(), "vos-a" | "vos-b") && d.label != *present {
                     self.unmounted.push(
                         Obj::new()
-                            .set("kind", "filesystem")
-                            .set("name", d.name.as_str())
+                            .set("kind", "boot_environment")
+                            .set("name", d.label.as_str())
+                            .set("device", d.name.as_str())
                             .set("fstype", d.fstype.as_str())
                             .set(
                                 "why",
                                 format!(
-                                    "ABRoot's other root ({}; the present one is {present}): not backed up",
-                                    d.label
+                                    "ABRoot's other root (the present one is {present}): its files aren't saved"
                                 ),
                             )
+                            .set("partial", true)
                             .build(),
                     );
                     continue;

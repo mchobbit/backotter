@@ -267,6 +267,17 @@ impl Both {
             _ => false,
         }
     }
+
+    /// Whether the two are good, and differ in another way than an update that
+    /// was stopped leaves them: one has partition 4 alone, and is the other but
+    /// for partitions 1 to 3.
+    pub fn is_odd(&self) -> bool {
+        let closed = |t: &Table| t.with(&[Entry::NONE, Entry::NONE, Entry::NONE, t.part(BACKUPS)]);
+        match (&self.start, &self.end) {
+            (Ok(a), Ok(b)) => a != b && closed(a) != *b && closed(b) != *a,
+            _ => false,
+        }
+    }
 }
 
 /// The two copies on the stick SRC, each one only when it is where this program
@@ -511,6 +522,31 @@ mod tests {
         let (at, b) = other.at_end(SECTORS);
         d[usize::try_from(at).unwrap()..].copy_from_slice(&b);
         assert!(both(&MemSource(d)).at_odds());
+    }
+
+    #[test]
+    fn two_good_copies_that_differ() {
+        let full = table(9, SECTORS, &four());
+        let none = Entry::NONE;
+        let closed = full.with(&[none, none, none, full.part(4)]);
+        let mut other = closed.clone();
+        other.guid = [8; 16];
+        let less = full.with(&[full.part(1), none, none, full.part(4)]);
+        let is_odd = |a: &Table, b: &Table| {
+            let both = Both {
+                start: Ok(a.clone()),
+                end: Ok(b.clone()),
+            };
+            assert!(!both.at_odds());
+            both.is_odd()
+        };
+        // What an update that was stopped leaves, and nothing else.
+        for (a, b) in [(&full, &full), (&full, &closed), (&closed, &full)] {
+            assert!(!is_odd(a, b));
+        }
+        for (a, b) in [(&full, &other), (&less, &full), (&full, &less)] {
+            assert!(is_odd(a, b));
+        }
     }
 
     #[test]

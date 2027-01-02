@@ -7,6 +7,9 @@
 #[allow(dead_code, reason = "its `write_file` is for stick write's tests")]
 #[path = "data/release/offer.rs"]
 mod offer;
+#[macro_use]
+#[path = "data/update.rs"]
+mod update;
 
 use bko_backup::exit::{Exit, Stop};
 use bko_backup::run::bundle::Programs;
@@ -14,103 +17,34 @@ use bko_backup::run::report::Report;
 use bko_backup::run::{Host, Paths, Start};
 use bko_backup::stick::Media;
 use bko_backup::stick::fixture::{
-    Cut, Fixture, Left, NEW_ID, STICK_B, StickKind, marker, small_fat,
+    AtCall, Cut, Fixture, Left, NEW_ID, STICK_B, StickKind, small_fat,
 };
 use bko_backup::stick::gpt::sample::{part, put, table};
 use bko_backup::stick::gpt::{self, BACKUPS_NAME, Entry, Table};
-use bko_backup::stick::iso;
 use bko_backup::stick::renew::{Ask, renew};
 use bko_holt::bytes::{ByteSource as _, MemSource, sha256_hex};
 use bko_holt::fatfs::Volume;
-use bko_holt::fatfs::testimg::{Node, dir, file};
-use bko_holt::json::{Value, parse};
+use bko_holt::fatfs::testimg::{dir, file};
+use bko_holt::json::parse;
 use bko_holt::testutil::TempDir;
 use offer::{Offer, arch};
 use std::collections::BTreeMap;
 use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use update::{
+    ADA, NEW, PASSWORD, RUSTIC, at, computer, config, image_for, lay, noise, old_config, system,
+    whose_backups,
+};
 
 const SDB: &str = "/dev/sdb (Cruzer Blade, 0.0 GB, serial AA0001)";
 const STICK_JSON: &str = "backotter/stick.json";
 const SECTORS: u64 = 12288;
 /// Partition 4, up to the last table.
 const P4: (u64, u64) = (8192, SECTORS - 64);
-/// The image's partitions 1 to 3, and its size.
-const NEW: [(u64, u64); 3] = [(64, 1999), (2000, 2999), (3000, 3599)];
-const IMAGE: u64 = 4200;
-const PASSWORD: &str = "correct horse";
-const ADA: &str = "backotter/machines/aaaa";
 const NEXT: &str = "backotter/machines/bbbb";
 
 type Files = BTreeMap<String, Vec<u8>>;
-
-fn noise(seed: u64, sectors: u64) -> Vec<u8> {
-    (0..sectors * 64)
-        .flat_map(|i| (i + seed).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes())
-        .collect()
-}
-
-fn at(sector: u64) -> usize {
-    usize::try_from(sector * 512).unwrap()
-}
-
-fn lay(disk: &mut [u8], sector: u64, b: &[u8]) {
-    disk[at(sector)..at(sector) + b.len()].copy_from_slice(b);
-}
-
-fn stick_json(id: Option<&str>) -> String {
-    let id = id.map_or("null".into(), |id| format!("\"{id}\""));
-    format!(
-        r#"{{"format": "backotter-stick", "schema": 1, "image_id": "{}", "stick_id": {id}}}"#,
-        bko_backup::stick::fixture::IMAGE_ID
-    )
-}
-
-/// A partition 1 built on the day BUILT: its marker for PLATFORM, and its info.
-fn system(built: &str, platform: &str, processor: &str, sectors: u64) -> Vec<u8> {
-    let mut doc = parse(&marker()).unwrap();
-    doc.put("built", format!("{built}T10:00:00Z"));
-    doc.put("platform", platform);
-    let mut config = doc.get("config_partition").unwrap().clone();
-    config.put("sectors", sectors);
-    doc.put("config_partition", config);
-    let info = format!("Ubuntu-Server 26.10 \"X\" - Official {processor} (20261010)");
-    iso::sample(&[("info", &info), ("backotter.json", &doc.pretty())])
-}
-
-/// A partition 3 of SECTORS, with OWN in the folder backotter and ROOT beside.
-fn config(sectors: u64, mut own: Vec<Node>, root: Vec<Node>, id: Option<&str>) -> Vec<u8> {
-    own.push(file("stick.json", stick_json(id)));
-    let mut all = vec![dir("backotter", own)];
-    all.extend(root);
-    small_fat(
-        u32::try_from(sectors).unwrap(),
-        bko_backup::stick::fixture::SERIAL,
-        bko_backup::stick::fixture::LABEL,
-        &all,
-    )
-}
-
-fn image_for(built: &str, platform: &str, processor: &str) -> Vec<u8> {
-    let mut b = noise(9000, IMAGE);
-    let parts = [(0x11, "ISO"), (0x12, "EFI"), (0x13, "config")];
-    let parts: Vec<Entry> = parts
-        .iter()
-        .zip(NEW)
-        .map(|(&(n, name), (first, last))| part(n, name, first, last))
-        .collect();
-    put(&mut b, &table(0x77, IMAGE, &parts));
-    lay(&mut b, 64, &system(built, platform, processor, 600));
-    let own = vec![
-        file("settings.json", "{}"),
-        dir("bin", vec![file("bko-holt", "new holt")]),
-        dir("machines", vec![]),
-    ];
-    let p3 = config(600, own, vec![file("README.txt", "new")], None);
-    lay(&mut b, NEW[2].0, &p3);
-    b
-}
 
 fn image() -> Vec<u8> {
     image_for("2027-01-02", "linux", arch())
@@ -130,27 +64,6 @@ fn own_files() -> Files {
     ]
     .map(|(p, t)| (p.to_string(), t.as_bytes().to_vec()))
     .into()
-}
-
-fn old_config(id: Option<&str>) -> Vec<u8> {
-    let machine = dir(
-        "0b54c3de-1111-4222-8333-444455556666",
-        vec![file("system.json", "{}")],
-    );
-    let own = vec![
-        file("settings.json", "{\"name\": \"drawer\"}"),
-        file("ssh_host_ed25519_key", "a key"),
-        file("empty", ""),
-        dir(
-            "reports",
-            vec![dir("2027", vec![file("Long name (1).txt", "r")])],
-        ),
-        dir("machines", vec![machine]),
-        dir("bin", vec![file("bko-holt", "old holt")]),
-        dir("stick-backup", vec![file("gpt.bin", "old table")]),
-    ];
-    let root = vec![file("README.txt", "old"), file("photo.jpg", "p")];
-    config(500, own, root, id)
 }
 
 fn old_table() -> Table {
@@ -196,6 +109,8 @@ struct Pc {
     image: PathBuf,
     offer: Option<Offer>,
     stop: Option<&'static AtomicBool>,
+    /// How many writes there were when sleep was held off, each time.
+    held: Vec<usize>,
 }
 
 /// How a command ended: its exit, a stop's code, and all it said.
@@ -207,28 +122,6 @@ impl End {
         self.2.join("\n")
     }
 }
-
-const RUSTIC: &str = r#"#!/bin/sh
-PATH=/usr/bin:/bin
-here=$(dirname "$0")
-echo "$*" >> "$here/rustic.log"
-while [ $# -gt 0 ]; do
-    case $1 in
-        --password-file) password=$(cat "$2"); shift;;
-        config) what=config;;
-        snapshots) what=snapshots;;
-    esac
-    shift
-done
-repo=${RUSTIC_REPOSITORY#local:}
-[ -e "$repo/config" ] || { echo "No repository config file found" >&2; exit 1; }
-[ -e "$repo/broken" ] && { echo "pack is damaged" >&2; exit 1; }
-if [ "$password" != "$(cat "$repo/pw")" ]; then
-    echo "The password that has been entered, seems to be incorrect" >&2
-    exit 1
-fi
-cat "$repo/$what.out"
-"#;
 
 impl Pc {
     fn new(disk: &[u8]) -> Self {
@@ -263,14 +156,10 @@ impl Pc {
             image: image_at,
             offer: None,
             stop: None,
+            held: Vec::new(),
         };
         pc.set_disk(disk);
-        pc.on_p4(
-            "backotter-backup.json",
-            &format!(
-                r#"{{"format": "backotter-stick-backup", "schema": 1, "stick_id": "{STICK_B}"}}"#
-            ),
-        );
+        pc.on_p4("backotter-backup.json", &whose_backups());
         pc.computer(ADA, "ada", PASSWORD, 2);
         pc
     }
@@ -295,27 +184,8 @@ impl Pc {
 
     /// A computer NAME in the folder AT of the backups, with so many BACKUPS.
     fn computer(&self, at: &str, name: &str, password: &str, backups: usize) {
-        let id = |n: usize| format!("{n:064x}");
-        let list: Vec<String> = (1..=backups)
-            .map(|n| {
-                format!(
-                    r#"{{"id":"{}","time":"2027-01-0{n}T10:00:00Z","tree":"e1","paths":["/"],"hostname":"{name}","username":"","uid":0,"gid":0}}"#,
-                    id(n)
-                )
-            })
-            .collect();
-        let config = format!(r#"{{"id":"{}","version":2}}"#, id(77));
-        let rows: Vec<String> = (1..=backups)
-            .map(|n| format!("bko27010{n}1000  checked  {name}  0000"))
-            .collect();
-        for (file, text) in [
-            ("repo/config", "x"),
-            ("repo/pw", password),
-            ("repo/config.out", &config),
-            ("repo/snapshots.out", &format!("[{}]", list.join(","))),
-            ("backups.txt", &rows.join("\n")),
-        ] {
-            self.on_p4(&format!("{at}/{file}"), text);
+        for (file, text) in computer(name, password, backups) {
+            self.on_p4(&format!("{at}/{file}"), &text);
         }
     }
 
@@ -385,8 +255,43 @@ impl Pc {
         self.fx.asked.last().unwrap()
     }
 
+    /// The saved copies, and those set aside.
+    fn copies(&self) -> Vec<PathBuf> {
+        let all = std::fs::read_dir(self.paths.state.join("stick-update"));
+        let mut all: Vec<_> = all
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap().path())
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// The folder of the saved copy of its first stick, there or not.
     fn pending(&self) -> PathBuf {
-        self.paths.state.join("stick-update").join(STICK_B)
+        let bytes = std::fs::metadata(self.fx.tree.p("/dev/sdb")).unwrap().len();
+        let key = sha256_hex(format!("{bytes}\nAA0001").as_bytes());
+        let name = format!("{STICK_B}-{}", &key[..8]);
+        self.paths.state.join("stick-update").join(name)
+    }
+
+    /// `update` once more, with the password.
+    fn again(&mut self) -> End {
+        self.fx.passwords = [PASSWORD.to_string()].into();
+        self.update()
+    }
+
+    /// `update`, cut off at its write or sync number AT.
+    fn cut(&mut self, at: usize) {
+        self.fx.calls.set(0);
+        self.fx.cut = Some(Cut {
+            at,
+            left: Left::All,
+        });
+        let end = self.again();
+        assert_eq!((end.0, end.1), (1, "write_failed"), "{}", end.all());
+        self.fx.cut = None;
+        self.fx.calls.set(0);
     }
 
     /// The stick, which was OLD, is updated with IMAGE, and has the files OWN.
@@ -471,45 +376,11 @@ impl Host for Pc {
     fn stick_media(&mut self) -> Option<&mut dyn Media> {
         Some(&mut self.fx)
     }
-    fn mount_target(
-        &mut self,
-        _: &str,
-        _: bool,
-        _: &mut dyn FnMut(&str),
-    ) -> Result<Option<PathBuf>, Stop> {
-        unreachable!()
-    }
-    fn pin(&mut self, _: &bko_backup::store::Machine) -> Result<PathBuf, String> {
-        unreachable!()
-    }
-    fn busy(&mut self) -> Vec<String> {
-        unreachable!()
-    }
     fn hold_awake(&mut self, _: &mut dyn FnMut(&str)) {
-        unreachable!()
+        assert_eq!(self.fx.word, "UPDATE");
+        self.held.push(self.fx.calls.get());
     }
-    fn dump(&mut self, _: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
-        unreachable!()
-    }
-    fn special(&self) -> bko_backup::special::Live {
-        unreachable!()
-    }
-    fn others(&mut self, _: &Value, _: &bko_backup::tree::Setup<'_>) -> Result<Vec<String>, Stop> {
-        unreachable!()
-    }
-    fn root_meta(&self) -> Result<Value, String> {
-        unreachable!()
-    }
-    fn build_tree(
-        &mut self,
-        _: &bko_backup::tree::Plan,
-        _: &mut dyn FnMut(&str),
-    ) -> Result<PathBuf, Stop> {
-        unreachable!()
-    }
-    fn release_tree(&mut self) -> Vec<String> {
-        unreachable!()
-    }
+    not_asked!();
 }
 
 #[test]
@@ -542,6 +413,10 @@ fn updated_and_proven() {
         ]
     );
     assert_eq!((pc.fx.word.as_str(), pc.fx.asked.len()), ("UPDATE", 1));
+    // Sleep was held off before the first write.
+    assert_eq!(pc.held, [0]);
+    // And no write went through the cache, which has whole pages.
+    assert_eq!(*pc.fx.past_cache.borrow(), [true]);
     assert_eq!(
         pc.fx.password_prompts,
         ["Backup password of ada (Enter: don't prove its backups): "]
@@ -553,6 +428,8 @@ fn updated_and_proven() {
         "comparing: 100%",
         &format!("The stick is updated: {SDB}"),
         "  ada: proven. Its 2 backups opened with the password.",
+        "The backups' entry in the table, and their first and last MiB, are as before.",
+        "Its settings and its ID are on it, as before.",
     ] {
         assert!(said.contains(want), "{want}\n{said}");
     }
@@ -719,7 +596,10 @@ fn a_stopped_stick_without_its_saved_copy() {
         "{}",
         end.all()
     );
-    let aside = other.pending().with_file_name(format!("{STICK_B}.old-1"));
+    let [aside] = &other.copies()[..] else {
+        panic!("{:?}", other.copies());
+    };
+    assert!(aside.to_string_lossy().ends_with(".old-1"));
     assert!(aside.join("files/backotter/ssh_host_ed25519_key").exists());
 }
 
@@ -778,6 +658,24 @@ fn sticks_that_are_refused() {
     with(&|disk| btrfs(disk, P4.0, "mine")).refused("not_our_backups", "bko-stick-backup");
     with(&parts(vec![p1, p2, p3, p4, part(5, "x", 4000, 4001)]))
         .refused("other_partitions", "after number 4");
+    // Two good tables that are another in a way that no update leaves.
+    let less = |disk: &mut Vec<u8>| {
+        let (sector, b) = t.with(&[p1, p2, Entry::NONE, p4]).at_end(SECTORS);
+        lay(disk, sector / 512, &b);
+    };
+    with(&less).refused("tables_differ", "no stopped update leaves");
+    // Copied to a stick of another size, which has nothing at its end, or its
+    // own old table.
+    let bigger = |disk: &mut Vec<u8>| disk.resize(disk.len() + (1 << 20), 0);
+    with(&bigger).refused("copied_stick", "copied from a stick of another size");
+    let over_another = |disk: &mut Vec<u8>| {
+        let (_, b) = t.at_start(SECTORS - 100);
+        lay(disk, 1, &b);
+        let other = part(0x44, BACKUPS_NAME, P4.0, P4.1);
+        let (sector, b) = t.with(&[p1, p2, p3, other]).at_end(SECTORS);
+        lay(disk, sector / 512, &b);
+    };
+    with(&over_another).refused("copied_stick", "copied from a stick of another size");
     let odds = |disk: &mut Vec<u8>| {
         let (sector, b) = t
             .with(&[p1, p2, p3, part(4, BACKUPS_NAME, 8200, P4.1)])
@@ -791,10 +689,156 @@ fn sticks_that_are_refused() {
     // Settings and backups that don't belong together.
     let other = "9d8c7b6a-0000-4000-8000-000000000003";
     with(&|disk| lay(disk, 2000, &old_config(Some(other)))).refused("other_stick_id", other);
-    with(&|disk| lay(disk, 2000, &old_config(None))).refused("other_stick_id", "no stick");
     let mut pc = Pc::new(&stick());
     std::fs::remove_file(pc.dir.path().join("p4/backotter-backup.json")).unwrap();
     pc.refused("not_our_backups", "backotter-backup.json");
+}
+
+/// Settings that can be read, but for one thing: nothing is lost for that.
+#[test]
+fn a_name_that_cant_be_kept() {
+    for (name, why) in [
+        (
+            "note: a.txt",
+            "the name \"note: a.txt\" in backotter can't be kept",
+        ),
+        (
+            "Schl\u{fc}ssel.txt",
+            "the name \"Schl\u{fc}ssel.txt\" in backotter",
+        ),
+        ("bin", "backotter/bin is a file for a folder"),
+    ] {
+        let mut disk = stick();
+        let own = vec![file("ssh_host_ed25519_key", "a key"), file(name, "x")];
+        lay(&mut disk, 2000, &config(500, own, vec![], Some(STICK_B)));
+        let mut pc = Pc::new(&disk);
+        pc.refused("not_kept", why);
+        pc.refused("not_kept", "Rename it, or move it off the stick");
+        // Not even the question whether to lose them all.
+        assert!(pc.fx.asked.is_empty());
+    }
+}
+
+/// Settings that can't be read on a stick that isn't a stopped one: an older
+/// copy here isn't put over them.
+#[test]
+fn unreadable_settings_and_an_older_copy() {
+    let old = stick();
+    let mut pc = Pc::new(&old);
+    pc.fx.reread_fails = Some("no".into());
+    assert_eq!(pc.update().0, 5);
+    pc.fx.reread_fails = None;
+    let mut disk = pc.disk();
+    disk[at(NEW[2].0)..at(NEW[2].0 + 4)].fill(0);
+    pc.set_disk(&disk);
+    pc.fx.calls.set(0);
+    pc.fx.asked.clear();
+    pc.refused("settings_unreadable", "so they aren't used");
+    let key = "files/backotter/ssh_host_ed25519_key";
+    assert!(pc.pending().join(key).exists() && pc.fx.asked.is_empty());
+    // The way on that it names: without either, after a question of its own.
+    std::fs::rename(pc.pending(), pc.dir.path().join("mine")).unwrap();
+    let end = pc.again();
+    assert_eq!(end.0, 0, "{}", end.all());
+    assert!(pc.fx.asked[0].contains("They can't be read"));
+    assert!(pc.fx.asked[0].contains("stop there: that removes every file"));
+    assert!(end.all().contains("settings were lost"), "{}", end.all());
+}
+
+/// Settings that name no stick, as `stick repair` can leave them, or whose
+/// `stick.json` is damaged: the backups name it.
+#[test]
+fn settings_without_an_id() {
+    let damaged = {
+        let mut own = vec![file("stick.json", "{")];
+        own.extend(own_files().into_iter().filter_map(|(p, b)| {
+            let name = p.strip_prefix("backotter/")?.to_string();
+            (!name.contains('/')).then(|| file(&name, b))
+        }));
+        small_fat(
+            500,
+            bko_backup::stick::fixture::SERIAL,
+            bko_backup::stick::fixture::LABEL,
+            &[dir("backotter", own)],
+        )
+    };
+    for p3 in [old_config(None), damaged] {
+        let mut disk = stick();
+        lay(&mut disk, 2000, &p3);
+        let mut pc = Pc::new(&disk);
+        let end = pc.update();
+        assert_eq!(end.0, 0, "{}", end.all());
+        assert!(pc.question().contains("don't name the stick's ID"));
+        let text = end.all();
+        assert!(
+            text.contains("Its ID is the one that its backups name"),
+            "{text}"
+        );
+        let (files, id) = settings(&pc.disk());
+        assert_eq!(id.as_deref(), Some(STICK_B));
+        assert_eq!(files["backotter/ssh_host_ed25519_key"], b"a key");
+    }
+}
+
+/// Two sticks with one ID, as one was copied from the other with `dd`: neither
+/// takes the other's saved settings, or removes them.
+#[test]
+fn copies_of_a_stick() {
+    let old = stick();
+    let mut pc = Pc::new(&old);
+    pc.cut(9);
+    let (stopped, own) = (pc.disk(), pc.pending());
+
+    // The other one, with a serial number of its own.
+    pc.set_disk(&old);
+    pc.fx.set_serial("sdb", "BB0001");
+    pc.fx.passwords = [PASSWORD.to_string()].into();
+    let mut ask = pc.ask();
+    ask.serial = Some("BB0001".into());
+    let end = pc.update_as(&ask);
+    assert_eq!(end.0, 0, "{}", end.all());
+    let told = format!("They are left as they are, in {}", own.display());
+    assert!(end.all().contains(&told), "{}", end.all());
+    assert_eq!(pc.copies(), std::slice::from_ref(&own));
+
+    // It is stopped as well, and has no copy here: not the first one's settings.
+    pc.set_disk(&stopped);
+    pc.fx.calls.set(0);
+    pc.fx.passwords = [PASSWORD.to_string()].into();
+    pc.fx.yes = false;
+    pc.refused_as(&ask, "not_confirmed", "NOSETTINGS");
+    assert!(pc.question().contains("use that reader again"));
+    assert_eq!(pc.copies(), [own]);
+
+    // And the first one gets its own.
+    pc.fx.yes = true;
+    pc.fx.set_serial("sdb", "AA0001");
+    let end = pc.again();
+    assert_eq!(end.0, 0, "{}", end.all());
+    pc.is_updated(&old, &image(), &own_files(), "the first stick");
+    assert!(pc.copies().is_empty());
+}
+
+/// A run without the settings that is cut when the new ones are on the stick.
+#[test]
+fn settings_that_an_earlier_run_lost() {
+    let mut first = Pc::new(&stick());
+    first.cut(9);
+    let mut pc = Pc::new(&first.disk());
+    assert_eq!(pc.update().0, 0);
+    let calls = pc.fx.calls.get();
+    for at in calls - 2..=calls {
+        let mut pc = Pc::new(&first.disk());
+        pc.cut(at);
+        let end = pc.again();
+        assert_eq!(end.0, 0, "{}", end.all());
+        assert!(
+            !end.all().contains("ID are on it, as before"),
+            "{}",
+            end.all()
+        );
+        assert!(end.all().contains("settings on it again"), "{}", end.all());
+    }
 }
 
 #[test]
@@ -985,6 +1029,13 @@ fn passwords() {
     pc.untouched(&old);
     let mut pc = Pc::new(&old);
     pc.on_p4(&format!("{ADA}/repo/broken"), "");
+    pc.refused(
+        "backups_dont_open",
+        "The cause may be this computer or the stick",
+    );
+    let mut pc = Pc::new(&old);
+    pc.on_p4(&format!("{ADA}/repo/snapshots/1"), "");
+    std::fs::remove_file(pc.dir.path().join("p4").join(ADA).join("repo/config")).unwrap();
     pc.refused("backups_dont_open", "in danger");
     let mut pc = Pc::new(&old);
     pc.fx.backups = None;
@@ -1057,8 +1108,351 @@ fn backups_that_changed_are_told() {
     }));
     let end = pc.update();
     assert_eq!((end.0, end.1), (1, "backups_changed"), "{}", end.all());
-    assert!(end.all().contains("another than before"), "{}", end.all());
+    let gone = "2 of the 2 backups of ada aren't there any more (00000000, 00000000)";
+    assert!(end.all().contains(gone), "{}", end.all());
     assert!(pc.pending().exists());
+
+    // Running it again doesn't make that go away, and writes nothing.
+    let calls = pc.fx.calls.get();
+    let now = pc.disk();
+    for passwords in [PASSWORD, ""] {
+        pc.fx.passwords = [passwords.to_string()].into();
+        let end = pc.update();
+        assert_eq!((end.0, end.1), (1, "backups_changed"), "{}", end.all());
+        assert!(end.all().contains(gone), "{}", end.all());
+        assert!(!end.all().contains("proven"), "{}", end.all());
+    }
+    // Nor does another image: what is on the stick is complete.
+    std::fs::write(&pc.image, image_for("2027-01-03", "linux", arch())).unwrap();
+    let end = pc.again();
+    assert_eq!((end.0, end.1), (1, "backups_changed"), "{}", end.all());
+    assert!(end.all().contains("Nothing was written"), "{}", end.all());
+    assert_eq!(pc.fx.calls.get(), calls);
+    assert!(pc.disk() == now && pc.pending().join("files").exists());
+
+    // The way on that it names.  No backup is there, so none is proven.
+    std::fs::remove_dir_all(pc.pending()).unwrap();
+    let end = pc.again();
+    assert_eq!(end.0, 0, "{}", end.all());
+    assert!(end.all().contains("ada: nothing to prove"), "{}", end.all());
+    assert!(!end.all().contains("proven"), "{}", end.all());
+}
+
+/// What one run found goes on to the next, which can't see it without the password.
+#[test]
+fn a_change_outlives_a_second_cut() {
+    let mut other = Pc::new(&stick());
+    other.cut(9);
+    // (The second: a stopped one whose settings are on another computer.)
+    for disk in [stick(), other.disk()] {
+        let mut pc = Pc::new(&disk);
+        pc.cut(9);
+        pc.computer(ADA, "ada", PASSWORD, 1);
+        pc.cut(9);
+        pc.fx.passwords = [String::new()].into();
+        let end = pc.update();
+        assert_eq!((end.0, end.1), (1, "backups_changed"), "{}", end.all());
+        let gone = "1 of the 2 backups of ada aren't there any more";
+        assert!(end.all().contains(gone), "{}", end.all());
+    }
+}
+
+/// A stick that is pulled out while its backups are looked at shows none of
+/// them.  That isn't told, or noted, as harm.
+#[test]
+fn pulled_out_while_the_backups_are_looked_at() {
+    let old = stick();
+    let seq = "/sys/block/sdb/diskseq";
+    let machines = |fx: &Fixture| fx.backups.clone().unwrap().join("backotter");
+    let pull = move |fx: &mut Fixture| {
+        fx.tree.file(seq, "8\n");
+        let at = machines(fx);
+        std::fs::rename(&at, at.with_extension("out")).unwrap();
+    };
+    let plug = move |fx: &mut Fixture| {
+        let at = machines(fx);
+        std::fs::rename(at.with_extension("out"), &at).unwrap();
+        fx.tree.file(seq, "9\n");
+    };
+    let mut pc = Pc::new(&old);
+    pc.fx.tree.file(seq, "7\n");
+    // At the last opening.
+    pc.fx.at_confirm = Some(Box::new(move |fx: &mut Fixture| {
+        fx.at_backups = Some(Box::new(pull));
+    }));
+    let end = pc.update();
+    assert_eq!(end.0, 5, "{}", end.all());
+    assert!(!pc.pending().join("changed").exists());
+    // And when a later run looks at them.
+    plug(&mut pc.fx);
+    pc.fx.at_backups = Some(Box::new(pull));
+    let end = pc.again();
+    assert_eq!((end.0, end.1), (3, "unreadable"), "{}", end.all());
+    assert!(!pc.pending().join("changed").exists());
+    plug(&mut pc.fx);
+    let end = pc.again();
+    assert_eq!(end.0, 0, "{}", end.all());
+    pc.is_updated(&old, &image(), &own_files(), "plugged in again");
+
+    // Right after the last write, when partition 4's edges are compared.
+    let mut pc = Pc::new(&old);
+    assert_eq!(pc.update().0, 0);
+    let last = pc.fx.calls.get();
+    let mut pc = Pc::new(&old);
+    let (disk, kept) = (pc.fx.tree.p("/dev/sdb"), pc.dir.path().join("kept"));
+    let (dev, copy) = (disk.clone(), kept.clone());
+    let out: AtCall = Box::new(move |_| {
+        std::fs::copy(&dev, &copy).unwrap();
+        let f = std::fs::File::options().write(true).open(&dev).unwrap();
+        f.set_len(P4.0 * 512 + 512).unwrap();
+    });
+    *pc.fx.at_call.borrow_mut() = Some((last, out));
+    let end = pc.update();
+    assert_eq!(end.0, 5, "{}", end.all());
+    assert!(!pc.pending().join("changed").exists());
+    std::fs::copy(kept, disk).unwrap();
+    let end = pc.again();
+    assert_eq!(end.0, 0, "{}", end.all());
+    pc.is_updated(&old, &image(), &own_files(), "plugged in again");
+}
+
+/// A rerun is measured by what the first run found, not by what it finds.
+#[test]
+fn backups_that_changed_between_two_runs() {
+    let old = stick();
+    for at in [9, 15] {
+        // One is gone: the rescue system is finished first, if it is torn.
+        let mut pc = Pc::new(&old);
+        pc.cut(at);
+        pc.computer(ADA, "ada", PASSWORD, 1);
+        let end = pc.again();
+        assert_eq!((end.0, end.1), (1, "backups_changed"), "{}", end.all());
+        let gone = "1 of the 2 backups of ada aren't there any more";
+        assert!(end.all().contains(gone), "{}", end.all());
+        if at == 9 {
+            assert!(
+                pc.question()
+                    .contains("WARNING: some of its backups changed")
+            );
+            assert!(pc.question().contains(gone));
+            assert!(end.all().contains("rescue system on the stick is complete"));
+        }
+        assert!(pc.pending().join("files").exists());
+        let calls = pc.fx.calls.get();
+        let end = pc.again();
+        assert_eq!((end.0, end.1), (1, "backups_changed"), "{}", end.all());
+        assert_eq!(pc.fx.calls.get(), calls);
+
+        // More of them are fine.
+        let mut pc = Pc::new(&old);
+        pc.cut(at);
+        pc.computer(ADA, "ada", PASSWORD, 3);
+        pc.computer(NEXT, "babbage", PASSWORD, 1);
+        let end = pc.again();
+        assert_eq!(end.0, 0, "{}", end.all());
+        assert!(
+            end.all().contains("ada: proven. Its 3 backups"),
+            "{}",
+            end.all()
+        );
+        pc.is_updated(&old, &image(), &own_files(), "more backups");
+
+        // A computer that wasn't opened by the first run, but by the second.
+        let mut pc = Pc::new(&old);
+        pc.fx.cut = Some(Cut {
+            at,
+            left: Left::All,
+        });
+        pc.fx.passwords = [String::new()].into();
+        assert_eq!(pc.update().0, 1);
+        pc.cut(at);
+        pc.computer(ADA, "ada", PASSWORD, 1);
+        let end = pc.again();
+        assert_eq!((end.0, end.1), (1, "backups_changed"), "{}", end.all());
+
+        // A computer that is there no more.
+        let mut pc = Pc::new(&old);
+        pc.cut(at);
+        std::fs::remove_dir_all(pc.dir.path().join("p4").join(ADA)).unwrap();
+        let end = pc.again();
+        assert_eq!((end.0, end.1), (1, "backups_changed"), "{}", end.all());
+        assert!(
+            end.all()
+                .contains("the backups of ada aren't there any more")
+        );
+    }
+}
+
+/// The edges of partition 4 are another than when the update began: no failure,
+/// as a mount does that, but never "as before".
+#[test]
+fn edges_that_changed_between_two_runs() {
+    let mut old = stick();
+    for (at_first, at_second) in [(9, None), (15, None), (9, Some(9)), (15, Some(15))] {
+        for place in [at(P4.0) + 100, at(P4.1)] {
+            let mut pc = Pc::new(&old);
+            pc.cut(at_first);
+            let mut disk = pc.disk();
+            disk[place] ^= 0xff;
+            pc.set_disk(&disk);
+            if let Some(at) = at_second {
+                pc.cut(at);
+            }
+            let end = pc.again();
+            assert_eq!(end.0, 0, "{}", end.all());
+            let text = end.all();
+            assert!(
+                text.contains("first or last MiB is another than then"),
+                "{text}"
+            );
+            assert!(!text.contains("MiB, are as"), "{text}");
+            old[place] ^= 0xff;
+            pc.is_updated(&old, &image(), &own_files(), "another edge");
+            old[place] ^= 0xff;
+        }
+    }
+    // The same: said so, with when it began.
+    let mut pc = Pc::new(&old);
+    pc.cut(9);
+    let end = pc.again();
+    let want = "first and last MiB, are as they were when this update began, on 2027-01-15";
+    assert!(end.all().contains(want), "{}", end.all());
+    // And when only the proof is missing.
+    let mut pc = Pc::new(&old);
+    pc.fx.reread_fails = Some("no".into());
+    assert_eq!(pc.update().0, 5);
+    pc.fx.reread_fails = None;
+    let mut disk = pc.disk();
+    disk[at(P4.1)] ^= 1;
+    pc.set_disk(&disk);
+    let end = pc.again();
+    assert_eq!(end.0, 0, "{}", end.all());
+    let text = end.all();
+    assert!(
+        text.contains("first or last MiB is another than then"),
+        "{text}"
+    );
+    assert!(!text.contains("every byte of the rescue system"), "{text}");
+}
+
+/// Harm done to partition 4, or to its entry, while the stick is written.
+#[test]
+fn harm_during_the_writes_is_seen() {
+    let old = stick();
+    let mut pc = Pc::new(&old);
+    assert_eq!(pc.update().0, 0);
+    let last = pc.fx.calls.get();
+    let flip = |place: usize| -> AtCall {
+        Box::new(move |disk| {
+            let sector = place as u64 / 512 * 512;
+            let mut b = disk.read(sector, 512).unwrap();
+            b[place % 512] ^= 1;
+            disk.write(sector, &b).unwrap();
+        })
+    };
+    let entry: AtCall = Box::new(|disk| {
+        let now = gpt::both(&MemSource(disk.read(0, at(SECTORS)).unwrap()));
+        let mut now = now.start.unwrap();
+        let mut p4 = now.part(4);
+        p4.0[20] ^= 1;
+        now = now.with(&[now.part(1), now.part(2), now.part(3), p4]);
+        for (place, b) in [now.at_start(SECTORS), now.at_end(SECTORS)] {
+            disk.write(place, &b).unwrap();
+        }
+    });
+    let harms = [
+        (5, flip(at(P4.0) + 100)),
+        (last, flip(at(P4.1) + 511)),
+        (last, entry),
+    ];
+    for (n, harm) in harms {
+        let mut pc = Pc::new(&old);
+        *pc.fx.at_call.borrow_mut() = Some((n, harm));
+        let end = pc.update();
+        assert_eq!((end.0, end.1), (1, "backups_changed"), "{}", end.all());
+        assert!(
+            end.all().contains("partition isn't as it was"),
+            "{}",
+            end.all()
+        );
+        assert!(pc.pending().join("changed").exists());
+        // The same again, or refused: never as if all were well.
+        assert_ne!(pc.again().0, 0);
+        assert!(pc.pending().join("files").exists());
+    }
+}
+
+/// Another stick, or another card, in its place at each later moment.
+#[test]
+fn swapped_meanwhile() {
+    let old = stick();
+    // While it is taken: the kernel gave its name to another.
+    let mut pc = Pc::new(&old);
+    pc.fx.at_take = Some(Box::new(|fx: &mut Fixture| fx.set_serial("sdb", "XX")));
+    pc.refused("disk_changed", "another disk, or changed");
+
+    // When it is written, before its backups are opened once more.
+    let mut pc = Pc::new(&old);
+    pc.fx.tree.file("/sys/block/sdb/diskseq", "7\n");
+    pc.fx.at_reread = Some(Box::new(|fx: &mut Fixture| {
+        fx.tree.file("/sys/block/sdb/diskseq", "8\n");
+    }));
+    let end = pc.update();
+    assert_eq!(end.0, 5, "{}", end.all());
+    assert!(
+        end.all().contains("another is in its place"),
+        "{}",
+        end.all()
+    );
+    assert!(!end.all().contains("proven"), "{}", end.all());
+    assert!(pc.pending().join("whole").exists());
+
+    // The backups that are opened then name another stick.
+    let mut pc = Pc::new(&old);
+    let marker = pc.dir.path().join("p4/backotter-backup.json");
+    pc.fx.at_take = Some(Box::new(move |_: &mut Fixture| {
+        let text = std::fs::read_to_string(&marker).unwrap();
+        std::fs::write(&marker, text.replace(STICK_B, NEW_ID)).unwrap();
+    }));
+    let end = pc.update();
+    assert_eq!((end.0, end.1), (1, "backups_changed"), "{}", end.all());
+    assert!(
+        end.all().contains("another stick than before"),
+        "{}",
+        end.all()
+    );
+}
+
+/// Only some failures of the last opening are signs of damage.
+#[test]
+fn why_the_backups_dont_open_again() {
+    let old = stick();
+    for (file, text, exit, why) in [
+        ("broken", "", 5, "pack is damaged"),
+        ("pw", "another", 1, "password isn't taken any more"),
+        ("config", "", 1, "has no config file"),
+    ] {
+        let mut pc = Pc::new(&old);
+        // (Without it, a repository that has no config was never finished.)
+        pc.on_p4(&format!("{ADA}/repo/snapshots/1"), "");
+        let p = pc.dir.path().join("p4").join(ADA).join("repo").join(file);
+        let now = p.clone();
+        pc.fx.at_take = Some(Box::new(move |_: &mut Fixture| match file {
+            "config" => std::fs::remove_file(now).unwrap(),
+            _ => std::fs::write(now, text).unwrap(),
+        }));
+        let end = pc.update();
+        assert_eq!(end.0, exit, "{}", end.all());
+        assert!(end.all().contains(why), "{}", end.all());
+        assert_eq!(end.all().contains("may be failing"), exit == 1);
+        if exit == 5 {
+            assert!(end.all().contains("run the same command"), "{}", end.all());
+            std::fs::remove_file(p).unwrap();
+            let end = pc.again();
+            assert_eq!(end.0, 0, "{}", end.all());
+            pc.is_updated(&old, &image(), &own_files(), "opened later");
+        }
+    }
 }
 
 #[test]
@@ -1229,6 +1623,13 @@ fn the_list() {
     assert!(
         end.2[1].ends_with(&pc.image.display().to_string()),
         "{end:?}"
+    );
+    ask.image = Some("/x/my images/it's.img".into());
+    ask.sha256 = None;
+    ask.manifest = Some("/x/a b.json".into());
+    assert_eq!(
+        pc.update_as(&ask).2[1],
+        r"To update it: sudo bko-backup stick update --manifest '/x/a b.json' --serial AA0001 '/x/my images/it'\''s.img'"
     );
     pc.untouched(&stick());
 

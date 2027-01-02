@@ -146,6 +146,10 @@ struct Part {
 /// repair`'s prompt waits, or right after an unmount.
 pub type AtConfirm = Box<dyn FnOnce(&mut Fixture)>;
 
+/// What a test does to the taken disk right after a write or sync of `stick
+/// update`.
+pub type AtCall = Box<dyn FnOnce(&mut dyn Raw)>;
+
 /// The machine: a `Media` whose sticks a test plugs in, damages and looks at.
 #[allow(
     clippy::struct_excessive_bools,
@@ -216,6 +220,8 @@ pub struct Fixture {
     pub flash: Flash,
     /// What `reread` fails with when it is to wait for partitions.
     pub reread_fails: Option<String>,
+    /// Run once, at the next `reread` that is to wait for partitions.
+    pub at_reread: Option<AtConfirm>,
     /// `reread` leaves the partitions as they are (`stick update`'s tests: a
     /// stick whose whole disk is real bytes).
     pub keeps_partitions: bool,
@@ -236,6 +242,11 @@ pub struct Fixture {
     pub cut: Option<Cut>,
     /// The writes and syncs of `stick update` so far.
     pub calls: std::rc::Rc<std::cell::Cell<usize>>,
+    /// Run once, right after this write or sync, counted from 1.
+    pub at_call: std::rc::Rc<std::cell::RefCell<Option<(usize, AtCall)>>>,
+    /// Whether `writer` was given a disk that is written past the cache, each
+    /// time.
+    pub past_cache: std::rc::Rc<std::cell::RefCell<Vec<bool>>>,
 }
 
 /// What of the writes since the last sync is on the stick after a cut.
@@ -261,6 +272,7 @@ struct Cutter<'a> {
     disk: &'a mut Taken,
     cut: Option<Cut>,
     calls: std::rc::Rc<std::cell::Cell<usize>>,
+    at_call: std::rc::Rc<std::cell::RefCell<Option<(usize, AtCall)>>>,
     /// The writes since the last sync: where, and what was there.
     open: Vec<(u64, Vec<u8>)>,
 }
@@ -268,6 +280,11 @@ struct Cutter<'a> {
 impl Cutter<'_> {
     fn works(&mut self) -> std::io::Result<()> {
         self.calls.set(self.calls.get() + 1);
+        let now = |(at, _): &mut (usize, AtCall)| *at == self.calls.get();
+        let act = self.at_call.borrow_mut().take_if(now);
+        if let Some((_, act)) = act {
+            act(self.disk);
+        }
         let Some(cut) = self.cut.filter(|cut| self.calls.get() >= cut.at) else {
             return Ok(());
         };
@@ -476,6 +493,7 @@ impl Fixture {
             at_take: None,
             flash: Flash::Good,
             reread_fails: None,
+            at_reread: None,
             keeps_partitions: false,
             backups: None,
             at_backups: None,
@@ -485,6 +503,8 @@ impl Fixture {
             file: None,
             cut: None,
             calls: std::rc::Rc::default(),
+            at_call: std::rc::Rc::default(),
+            past_cache: std::rc::Rc::default(),
         };
         fx.add_stick(disk, kind, None);
         fx
@@ -961,10 +981,12 @@ impl Media for Fixture {
     }
 
     fn writer<'a>(&self, t: &'a mut Taken) -> Box<dyn Raw + 'a> {
+        self.past_cache.borrow_mut().push(t.is_by_sectors());
         Box::new(Cutter {
             disk: t,
             cut: self.cut,
             calls: self.calls.clone(),
+            at_call: self.at_call.clone(),
             open: Vec::new(),
         })
     }
@@ -1064,6 +1086,9 @@ impl Media for Fixture {
     fn reread(&mut self, d: &Disk, parts: bool) -> Result<(), String> {
         if self.flash == Flash::ReadOnly {
             return Ok(());
+        }
+        if let Some(meanwhile) = self.at_reread.take_if(|_| parts) {
+            meanwhile(self);
         }
         if self.keeps_partitions {
             return match &self.reread_fails {

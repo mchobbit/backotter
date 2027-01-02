@@ -7,11 +7,12 @@
 //! and is zeroed right after; it is on no command line and in no log.
 
 use super::image::shown;
+use super::pending::Noted;
 use super::{Media, SMALL_MAX, failed, refused};
 use crate::exit::Stop;
 use crate::program::Program;
 use crate::rustic::argv::Cache;
-use crate::rustic::{Probe, Repo, Rustic};
+use crate::rustic::{Failed, Probe, Repo, Rustic};
 use crate::setup::ask::Pw;
 use crate::setup::{password_file, zero_out};
 use crate::{installid, state, store};
@@ -186,9 +187,41 @@ pub enum Known {
     Skipped,
 }
 
+/// Why backups aren't known to be good, in words.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Why {
+    /// They aren't what they must be: a sign of damage.
+    Harmed(String),
+    /// They couldn't be looked at.  This computer may be the cause as well.
+    Unknown(String),
+}
+
+impl From<String> for Why {
+    fn from(why: String) -> Self {
+        Why::Unknown(why)
+    }
+}
+
+impl From<Failed> for Why {
+    fn from(e: Failed) -> Self {
+        Why::Unknown(e.to_string())
+    }
+}
+
+impl Why {
+    /// The same of the computer NAME's backups.
+    fn of(self, name: &str) -> Self {
+        let of = |why| format!("the backups of {name} don't open: {why}");
+        match self {
+            Why::Harmed(why) => Why::Harmed(of(why)),
+            Why::Unknown(why) => Why::Unknown(of(why)),
+        }
+    }
+}
+
 impl Opener<'_> {
     /// The IDs of the backups of C at TOP; None: PW isn't its password.
-    fn open(&self, top: &Path, c: &Computer, pw: &Pw) -> Result<Option<Vec<String>>, String> {
+    fn open(&self, top: &Path, c: &Computer, pw: &Pw) -> Result<Option<Vec<String>>, Why> {
         let file = password_file(self.work, PASSWORD, pw.as_str()).map_err(|e| e.text)?;
         let done = self.with(top, c, &file);
         zero_out(&file);
@@ -196,12 +229,7 @@ impl Opener<'_> {
         done
     }
 
-    fn with(
-        &self,
-        top: &Path,
-        c: &Computer,
-        password: &Path,
-    ) -> Result<Option<Vec<String>>, String> {
+    fn with(&self, top: &Path, c: &Computer, password: &Path) -> Result<Option<Vec<String>>, Why> {
         let repo = Repo::local(top.join(&c.repo))?;
         let mut rustic = Rustic::new(self.exe.clone(), self.work, password, repo, Cache::None)?;
         if let Some(stop) = self.stop {
@@ -210,16 +238,21 @@ impl Opener<'_> {
         match rustic.probe() {
             Probe::Opens(_) => {}
             Probe::WrongPassword => return Ok(None),
-            Probe::NoConfig => return Err("the repository has no config file".into()),
-            Probe::Unreachable(why) => return Err(why),
-            Probe::Failed(e) => return Err(e.to_string()),
+            Probe::NoConfig => {
+                return Err(Why::Harmed("the repository has no config file".into()));
+            }
+            Probe::Unreachable(why) => return Err(why.into()),
+            Probe::Failed(e) => return Err(e.into()),
         }
-        let all = rustic.snapshots().map_err(|e| e.to_string())?;
+        let all = rustic.snapshots()?;
         let mut ids: Vec<String> = all.into_iter().map(|s| s.id).collect();
         ids.sort();
         Ok(Some(ids))
     }
 }
+
+/// What is told when it isn't known whose fault it is.
+pub const UNKNOWN: &str = "The cause may be this computer or the stick. Try again, or use another computer. If they don't open there either, copy them off the stick first";
 
 /// Opens the backups of each of ALL at TOP with passwords that M asks for.  One
 /// that opened a computer's is tried on the next first.
@@ -236,12 +269,17 @@ pub fn ask(
 ) -> Result<Vec<Known>, Stop> {
     let mut known: Vec<Known> = Vec::new();
     for c in all {
-        let dont_open = |why: String| {
+        let dont_open = |why: Why| {
+            let (Why::Harmed(what) | Why::Unknown(what)) = &why;
+            let then = match why {
+                Why::Harmed(_) => "They are in danger already. Copy them off the stick first",
+                Why::Unknown(_) => UNKNOWN,
+            };
+            let name = &c.name;
             refused(
                 "backups_dont_open",
                 format!(
-                    "the backups of {} on the stick don't open: {why}. They are in danger already. Copy them off the stick first. Nothing was written",
-                    c.name
+                    "the backups of {name} on the stick don't open: {what}. {then}. Nothing was written"
                 ),
             )
         };
@@ -250,7 +288,7 @@ pub fn ask(
             if let Known::Open(pw, _) = k
                 && let Some(ids) = o.open(top, c, pw).map_err(dont_open)?
             {
-                let pw = Pw::new(pw.as_str().into()).map_err(dont_open)?;
+                let pw = Pw::new(pw.as_str().into()).map_err(|why| dont_open(why.into()))?;
                 found = Some(Known::Open(pw, ids));
                 break;
             }
@@ -295,50 +333,104 @@ pub fn ask(
 ///
 /// # Errors
 ///
-/// They don't open, or aren't the same backups, in words.
-pub fn again(o: &Opener<'_>, top: &Path, all: &[Computer], known: &[Known]) -> Result<(), String> {
-    if computers(top)? != all {
-        return Err("other computers are listed on it than before".into());
-    }
+/// They don't open, or some are gone.
+pub fn again(o: &Opener<'_>, top: &Path, all: &[Computer], known: &[Known]) -> Result<(), Why> {
+    let there = computers(top)?;
+    let mut now = Vec::new();
     for (c, known) in all.iter().zip(known) {
-        let Known::Open(pw, before) = known else {
+        if !there.iter().any(|t| t.repo == c.repo) {
             continue;
+        }
+        let ids = match known {
+            Known::Skipped => None,
+            Known::Open(pw, _) => {
+                let ids = o.open(top, c, pw).map_err(|why| why.of(&c.name))?;
+                let wrong = || Why::Harmed("the same password isn't taken any more".into());
+                Some(ids.ok_or_else(|| wrong().of(&c.name))?)
+            }
         };
-        let now = o.open(top, c, pw);
-        match now.map_err(|why| format!("the backups of {} don't open: {why}", c.name))? {
-            None => {
-                return Err(format!(
-                    "the password of {} doesn't open its backups",
-                    c.name
-                ));
-            }
-            Some(now) if now != *before => {
-                return Err(format!(
-                    "the list of {}'s backups is another than before",
-                    c.name
-                ));
-            }
-            Some(_) => {}
+        now.push(c.noted(ids));
+    }
+    missing(&noted(all, known), &now).map_or(Ok(()), |why| Err(Why::Harmed(why)))
+}
+
+impl Computer {
+    fn noted(&self, backups: Option<Vec<String>>) -> Noted {
+        Noted {
+            repo: self.repo.to_string_lossy().into_owned(),
+            name: self.name.clone(),
+            backups,
         }
     }
-    Ok(())
+}
+
+/// ALL as they are noted, with the IDs that are KNOWN.
+pub fn noted(all: &[Computer], known: &[Known]) -> Vec<Noted> {
+    let ids = |known: &Known| match known {
+        Known::Open(_, ids) => Some(ids.clone()),
+        Known::Skipped => None,
+    };
+    let each = all.iter().zip(known);
+    each.map(|(c, known)| c.noted(ids(known))).collect()
+}
+
+/// What of FIRST isn't there NOW, in words; None: all is, as far as the backups
+/// were opened both times.  There may be more now.
+pub fn missing(first: &[Noted], now: &[Noted]) -> Option<String> {
+    let lost = |c: &Noted| {
+        let name = &c.name;
+        let Some(there) = now.iter().find(|n| n.repo == c.repo) else {
+            return Some(format!("the backups of {name} aren't there any more"));
+        };
+        let (had, has) = (c.backups.as_ref()?, there.backups.as_ref()?);
+        let gone: Vec<&str> = had
+            .iter()
+            .filter(|id| !has.contains(id))
+            .map(|id| id.get(..8).unwrap_or(id))
+            .collect();
+        let few = gone
+            .get(..5)
+            .map_or_else(|| gone.join(", "), |f| f.join(", ") + ", ...");
+        (!gone.is_empty()).then(|| {
+            let (n, all) = (gone.len(), had.len());
+            format!("{n} of the {all} backups of {name} aren't there any more ({few})")
+        })
+    };
+    let all: Vec<String> = first.iter().filter_map(lost).collect();
+    (!all.is_empty()).then(|| all.join("; "))
+}
+
+/// FIRST, and what is only known NOW: a computer whose backups weren't opened
+/// then, or that wasn't there.
+pub fn with_new(first: &[Noted], now: &[Noted]) -> Vec<Noted> {
+    let mut all = first.to_vec();
+    for c in now {
+        match all.iter_mut().find(|f| f.repo == c.repo) {
+            Some(f) if f.backups.is_none() => f.backups.clone_from(&c.backups),
+            Some(_) => {}
+            None => all.push(c.clone()),
+        }
+    }
+    all
 }
 
 /// What was proven, a line for each computer.
 pub fn proven(all: &[Computer], known: &[Known]) -> Vec<String> {
-    let line = |(c, known): (&Computer, &Known)| match known {
-        Known::Open(_, ids) => {
-            let n = ids.len();
-            let s = if n == 1 { "" } else { "s" };
-            format!(
-                "  {}: proven. Its {n} backup{s} opened with the password.",
-                c.name
-            )
-        }
-        Known::Skipped => format!(
-            "  {}: not proven. No password was given, so its backups weren't opened.",
-            c.name
-        ),
+    let line = |(c, known): (&Computer, &Known)| {
+        let what = match known {
+            Known::Open(_, ids) if ids.is_empty() => {
+                "nothing to prove. The password opens it, and there is no backup in it.".into()
+            }
+            Known::Open(_, ids) => {
+                let n = ids.len();
+                let s = if n == 1 { "" } else { "s" };
+                format!("proven. Its {n} backup{s} opened with the password.")
+            }
+            Known::Skipped => {
+                "not proven. No password was given, so its backups weren't opened.".into()
+            }
+        };
+        format!("  {}: {what}", c.name)
     };
     all.iter().zip(known).map(line).collect()
 }

@@ -32,6 +32,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Guard<'a> {
     out: &'a mut dyn Raw,
     keep: Range<u64>,
+    /// Whether a write was asked of the stick.
+    wrote: bool,
 }
 
 impl<'a> Guard<'a> {
@@ -40,6 +42,7 @@ impl<'a> Guard<'a> {
         Guard {
             keep: backups.start()..backups.end(),
             out,
+            wrote: false,
         }
     }
 
@@ -65,6 +68,7 @@ impl<'a> Guard<'a> {
                 "this write would reach into the backups, and was refused: a fault in this program";
             return Err(Bad::Write(at, why.into()));
         }
+        self.wrote = true;
         self.out
             .write(at, b)
             .and_then(|()| self.out.sync())
@@ -299,6 +303,14 @@ impl Plan {
 /// What is done with the bytes that belong at a place.
 type Act<'a> = dyn FnMut(u64, &[u8]) -> Result<(), Bad> + 'a;
 
+/// Why `carry_out` didn't do it all.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Torn {
+    pub bad: Bad,
+    /// Whether the stick may have been written; else it is as it was.
+    pub wrote: bool,
+}
+
 /// Does what PLAN says on OUT: IMAGE's bytes, but for partition 3, which is
 /// SETTINGS.  PIECE: how much is written between two flushes.  SAY gets a line
 /// at each tenth.
@@ -315,11 +327,27 @@ pub fn carry_out(
     piece: usize,
     stop: Option<&AtomicBool>,
     say: &mut dyn FnMut(&str),
+) -> Result<(), Torn> {
+    let mut out = Guard::new(out, &plan.backups());
+    let done = steps(&mut out, plan, image, settings, piece, stop, say);
+    done.map_err(|bad| Torn {
+        bad,
+        wrote: out.wrote,
+    })
+}
+
+fn steps(
+    out: &mut Guard<'_>,
+    plan: &Plan,
+    image: &Checked,
+    settings: &Checked,
+    piece: usize,
+    stop: Option<&AtomicBool>,
+    say: &mut dyn FnMut(&str),
 ) -> Result<(), Bad> {
     stopped(stop)?;
-    let mut out = Guard::new(out, &plan.backups());
-    mend(&mut out, plan)?;
-    tables(&mut out, plan, &plan.closed)?;
+    mend(out, plan)?;
+    tables(out, plan, &plan.closed)?;
     out.put(0, &gpt::protective(plan.sectors))?;
 
     let system = plan.system();
@@ -348,7 +376,7 @@ pub fn carry_out(
     pass("writing", &mut |at, b| out.write(at, b))?;
     pass("comparing", &mut |at, b| out.compare(at, b))?;
 
-    tables(&mut out, plan, &plan.full)?;
+    tables(out, plan, &plan.full)?;
     out.put(0, &plan.boot)
 }
 
@@ -552,7 +580,7 @@ mod tests {
     }
 
     impl Work {
-        fn run(&self, out: &mut Mem) -> Result<(), Bad> {
+        fn run(&self, out: &mut Mem) -> Result<(), Torn> {
             carry_out(
                 out,
                 &self.plan,
@@ -678,7 +706,8 @@ mod tests {
             &t.with(&[t.part(1), t.part(2), t.part(3), part(4, "x", 401, 500)]),
         );
         for mut out in [none, other] {
-            assert!(matches!(w.run(&mut out), Err(Bad::Compare(_))));
+            let torn = w.run(&mut out).unwrap_err();
+            assert!(matches!(torn.bad, Bad::Compare(_)) && !torn.wrote);
             assert!(out.log.is_empty());
         }
     }
@@ -733,14 +762,15 @@ mod tests {
         for (wrong, writes) in [(1000 * 512, 1), (300 * 512, 3 + 10)] {
             let mut out = Mem::new(old.clone());
             out.wrong = Some(wrong);
-            assert!(matches!(w.run(&mut out), Err(Bad::Compare(_))));
+            let torn = w.run(&mut out).unwrap_err();
+            assert!(matches!(torn.bad, Bad::Compare(_)) && torn.wrote);
             assert_eq!(out.log.len(), writes, "{wrong}");
         }
         // (Another reader: that one still has the piece it checked.)
         let w = work(&t, 399).unwrap();
         std::fs::write(w.dir.path().join("image"), noise(7, 500)).unwrap();
         let mut out = Mem::new(old.clone());
-        assert!(matches!(w.run(&mut out), Err(Bad::Image(_))));
+        assert!(matches!(w.run(&mut out).unwrap_err().bad, Bad::Image(_)));
         assert!(out.disk[64 * 512..300 * 512] == old[64 * 512..300 * 512]);
     }
 
@@ -755,7 +785,11 @@ mod tests {
         };
         let mut out = Mem::new(old.clone());
         let mut say = |_: &str| stop.store(true, Ordering::SeqCst);
-        assert_eq!(run(&mut out, &mut say), Err(Bad::Stopped));
+        let stopped = |wrote| {
+            let bad = Bad::Stopped;
+            Err(Torn { bad, wrote })
+        };
+        assert_eq!(run(&mut out, &mut say), stopped(true));
         assert_eq!(out.log.len(), 4);
         // Stopped at the last line: the full table is written all the same.
         stop.store(false, Ordering::SeqCst);
@@ -764,7 +798,7 @@ mod tests {
         assert!(out.disk == w.done(&old));
         // Before the first write.
         let mut out = Mem::new(old);
-        assert_eq!(run(&mut out, &mut |_| {}), Err(Bad::Stopped));
+        assert_eq!(run(&mut out, &mut |_| {}), stopped(false));
         assert!(out.log.is_empty());
     }
 

@@ -336,6 +336,11 @@ impl Taken {
         Ok(())
     }
 
+    /// Whether `by_sectors` was called, and it isn't `written` yet.
+    pub fn is_by_sectors(&self) -> bool {
+        self.sectors.is_some()
+    }
+
     /// Still the card or stick that was taken.
     ///
     /// # Errors

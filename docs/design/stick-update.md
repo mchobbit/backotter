@@ -171,15 +171,18 @@ Through the cache, Linux writes whole pages, and a page can reach into partition
 
 ### The saved copy
 
-It is in `/var/lib/backotter/stick-update/STICK_ID/`, for root only:
+It is in `/var/lib/backotter/stick-update/STICK_ID-KEY/`, for root only. KEY is made of the stick's
+serial number and size. A stick that was copied with `dd` has the same stick ID, but another serial
+number or size, so each has a saved copy of its own, and neither gets the other's settings.
 
 | Name | What it holds |
 |---|---|
-| `note.json` | format `bko-backup-stick-update`, schema 1: the stick in words, the time, the stick's ID, partition 4's entry and its file system's ID, the GUIDs of partitions 1 to 3, whether the settings were saved |
+| `note.json` | format `bko-backup-stick-update`, schema 1: the stick in words, the time, the stick's ID, serial number and size, partition 4's entry and its file system's ID, the GUIDs of partitions 1 to 3, whether the settings were saved, whether an earlier run lost them. And `began`, below |
 | `files/` | the settings |
 | `start.bin`, `end.bin` | the stick's first 64 and last 63 sectors. No program reads them. They are for a person, if all else fails |
 | `started` | empty. It is there once the stick may have been written. A copy without it is removed by the next run |
 | `whole` | the SHA-256 sum of the image that is complete on the stick: only the last look at the backups is missing |
+| `changed` | why the backups aren't what they were, once a run has seen that |
 | `p3.img` | the new partition 3, removed when the writes end |
 
 `stick write` keeps its copy in another folder, `stick-saved`. Neither command reads, changes or
@@ -187,7 +190,31 @@ removes the other's.
 
 A saved copy is used only when partition 4's entry and its file system's ID are the same too. When
 the stick has settings of its own, those count. A saved copy with files that the stick lacks is then
-moved to `STICK_ID.old-1`, and the command says so.
+moved to `STICK_ID-KEY.old-1`, and the command says so.
+
+The saved settings are put back only on a stopped stick: one whose table lists no partition 3. If the
+stick has a partition 3 that can't be read, and there is a saved copy, the command refuses and names
+both. The stick may have been used since, and the copy may be older.
+
+### What the backups are compared with
+
+Before the first write, `note.json` gets what the backups are, in `began`: the time, the SHA-256 sums
+of partition 4's first and last MiB, and for each computer the IDs of its backups (or that they
+weren't opened). A later run keeps these values, and compares with them, until an update is finished.
+
+| What is found | What the command does |
+|---|---|
+| A backup, or a computer, is gone | Ends with `backups_changed` (exit 1), and keeps the saved copy. If the stick is a stopped one, it finishes the rescue system first. Else it writes nothing. |
+| There are more backups | Nothing: that is normal. |
+| Partition 4's first or last MiB is another than when this run began | `backups_changed` (exit 1): nothing else can have written to it. |
+| ... is another than when an earlier run began | Says so, and doesn't say "as before". It is no failure: a desktop that mounts the stick changes it. |
+| An earlier run ended with `backups_changed` | Ends the same way again, until the person moves the saved copy away. The message says how. |
+| The last opening fails: wrong password, no `config` file, or the backups of another stick | `backups_changed` (exit 1). |
+| The stick can't be read any more, as when it was pulled out | No sign of harm, and none is noted. Exit 5 once the rescue system is complete; before that, the command refuses. |
+| The last opening fails for another reason: rustic-bko couldn't run, or took too long | Says why, and ends with exit 5. The same command then only proves the backups. |
+
+"Proven" is said only of a computer whose backups were opened in this run, and only if there is at
+least one.
 
 ### What was chosen without asking
 
@@ -200,7 +227,9 @@ Each is marked `DECISION(name)` in the code.
 | `stick-update-rescue-system` | Refused on any rescue system, also one that runs from memory. |
 | `stick-update-no-skip` | Only `UPDATE`, typed at a terminal, starts it. |
 | `stick-update-not-proven` | Exit 0 when the person pressed Enter at the password. The result says "not proven". |
-| `stick-update-status-5` | Exit 5 when the rescue system is good, but the backups couldn't be mounted again. The same command then only proves them. |
+| `stick-update-status-5` | Exit 5 when the rescue system is good, but the backups couldn't be mounted or opened again, and nothing says that they are damaged. The same command then only proves them. |
+| `stick-update-no-id` | Settings that name no stick ID (`stick repair` can leave them so), or a damaged `stick.json`: the stick gets the ID that its backups name, and the question says so. Only another valid ID is refused. |
+| `stick-update-copied-sticks` | A stick with another serial number or size is another stick, though its ID is the same. Each has its own saved copy. |
 | `stick-update-unfinished-repo` | A computer's folder with no `config` and no snapshot is passed over: a first backup was stopped there. |
 
 Also chosen:
@@ -211,6 +240,15 @@ Also chosen:
   three times at most. Each computer is reported as "proven" or "not proven".
 - **Hidden backups:** it looks for a `BKOBACKUP` file system at each whole MiB before partition 4, or
   in the first 9 GiB when the table names no partition 4.
+- **A file name that can't be kept** in `backotter/` (only plain letters, digits and signs can): the
+  command refuses, names the file, and says to rename it or move it. The same goes for a name that is
+  there twice, and for more folders than can be kept. `NOSETTINGS` is only for settings that are gone
+  or can't be read.
+- **Two good partition tables that differ:** refused, unless one of them lists partition 4 alone and
+  is otherwise the same. That is what a stopped update leaves. A stick that was copied from one of
+  another size is refused with a message of its own.
+- **Sleep** is held off from `UPDATE` to the end, as `bko-backup run` does it. Where that can't be
+  done, the command says so.
 - **The processor:** the image's `.disk/info` must name this PC's, as `stick write` asks of a release.
 
 ### Known limits
@@ -220,11 +258,23 @@ Also chosen:
   PC can finish it.
 - **`stick write` on a stopped stick:** it knows backups by what Linux shows. While the first table is
   damaged it may not see them. Finish the update first.
-- **A rerun of step 7:** partition 4's entry and its file system's ID are compared with the saved note.
-  Its first and last MiB and the list of backups are not, as the note doesn't hold them.
 - **The first and last MiB** are compared, not all of partition 4. The guard, the writes past the cache
   and the opened backups stand for the rest.
 - **Opening a backup** proves the password and the list of snapshots. It doesn't read every file.
+- **Pressing Enter at the password** in a later run: the IDs of that computer's backups aren't compared
+  then. The result says "not proven".
+- **Cheap flash:** no byte of partition 4 is ever written. But a stick that is pulled out during a write
+  can damage sectors beside the written ones, inside its own flash. No order of writes prevents that.
+  The end of partition 4 lies beside the last table. That is why its last MiB is compared.
+- **A card that is swapped in a reader** is noticed by the kernel's number for it (`diskseq`). Linux
+  before 5.15 has no such number. There, only the kernel's own errors tell. `stick write` has the same
+  limit.
+- **Another card reader** shows a card under another serial number. The command then doesn't use the
+  settings saved for the first one. It names the folder, and says to use the first reader again.
+- **Two copied sticks with one serial number and one size** can't be told apart. They share a saved copy.
+- **Core dumps** could hold the password. `bko-backup` turns them off for itself and for rustic-bko
+  (`RLIMIT_CORE` 0), in every command. Some systems give each dump to a program of their own; that
+  one has to keep to the limit. systemd's does.
 - **The image is read twice** before the question when it is signed: for the release, and for the sums
   of its pieces.
 
@@ -234,8 +284,11 @@ Also chosen:
 - `backup/tests/stick_update.rs`: the whole command on a stick that is a file, without root. It is cut
   at every write and every flush, with four ways in which the last write may have landed, and run again.
   With `BKO_BACKUP_TEST_RUSTIC=/path/rustic-bko` it also opens a real repository that can't be written.
+  It also harms partition 4 during the writes and between two runs, and swaps the stick at each moment.
   With `BKO_BACKUP_TEST_IMAGE=/path/IMAGE.img`, `iso.rs`'s test reads a real rescue image.
-- `backup/tests/stick_update_root.rs`: real loop devices, mounts and a real btrfs. It needs root.
+- `backup/tests/stick_update_root.rs`: the whole command on a real loop device, with real mounts and a
+  real btrfs. It needs root. Without root it tests nothing, and says so loudly; as root it fails when
+  a tool or btrfs is missing.
 
 **To test** in QEMU: `testvm/stick-update-check.py` plugs virtual sticks into a guest, which are plain
 files, and runs the command there. It never touches a USB device of the host. `build OUT` makes the

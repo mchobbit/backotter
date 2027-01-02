@@ -3,9 +3,25 @@
 //! asks of Linux, on a loop device with partitions of its own (a sparse file in
 //! a tmpfs).  A partition 3 in a file is mounted and filled, and no loop device
 //! is left; the backups are mounted read-only, by their partition and, when the
-//! first table is damaged, by their place on the disk; and the writes past the
-//! cache leave every byte of them as it was.  No other device is opened to be
-//! written.
+//! first table is damaged, by their place on the disk; and the whole command
+//! (`renew`) leaves every byte of them as it was.  No other device is opened to
+//! be written.
+//!
+//! The command gets the machine's own `Media`, `Live`, but for what a person
+//! types, and for sysfs, which has the loop device as a stick on USB.
+//! rustic-bko is a shell script.
+//!
+//! Not as root it tests nothing, and says so; as root it fails when something
+//! that it needs is missing.
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "only its `arch` is used here")]
+#[path = "data/release/offer.rs"]
+mod offer;
+#[cfg(target_os = "linux")]
+#[macro_use]
+#[path = "data/update.rs"]
+mod update;
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -14,21 +30,35 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use crate::offer::arch;
+    use crate::update::{
+        ADA, IMAGE, NEW, PASSWORD, RUSTIC, at, computer, image_for, lay, old_config, protected,
+        system, whose_backups,
+    };
+    use bko_backup::exit::{Exit, Stop};
     use bko_backup::ns;
+    use bko_backup::run::bundle::Programs;
+    use bko_backup::run::report::Report;
+    use bko_backup::run::{Host, Paths, Start};
+    use bko_backup::setup::ask::Pw;
     use bko_backup::stick::Media;
-    use bko_backup::stick::carry::{Checked, Plan, carry_out};
     use bko_backup::stick::find::{Disk, disks};
-    use bko_backup::stick::fixture::small_fat;
+    use bko_backup::stick::fixture::{STICK_B, small_fat};
     use bko_backup::stick::gpt::sample::{part, put, table};
     use bko_backup::stick::gpt::{BACKUPS_NAME, Table, both};
     use bko_backup::stick::live::Live;
-    use bko_backup::stick::raw::Raw as _;
-    use bko_holt::bytes::MemSource;
+    use bko_backup::stick::raw::{Raw, Taken};
+    use bko_backup::stick::renew::{Ask, renew};
+    use bko_holt::bytes::{MemSource, sha256_hex};
     use bko_holt::fatfs::Volume;
     use bko_holt::fatfs::testimg::{dir, file};
-    use std::os::unix::fs::FileExt as _;
-    use std::path::Path;
+    use bko_holt::sys::Sys;
+    use bko_holt::testutil::Tree;
+    use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
+    use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
 
     const CHILD: &str = "BKO_BACKUP_STICK_TEST_CHILD";
     /// 200 MiB, partition 4 from 8 MiB up to the last table.
@@ -41,25 +71,27 @@ mod linux {
             return;
         }
         if bko_holt::sys::euid() != 0 {
-            println!("stick_update_root: not root, skipped");
+            let line = "*".repeat(72);
+            eprintln!(
+                "{line}\nstick_update_root: NOT RUN, so NOTHING was tested here: it needs root.\nRun it as root in a test guest (testvm/stick-update-check.py, case root).\n{line}"
+            );
+            println!("stick_update_root: skipped, nothing was tested: not root");
             return;
         }
-        let tools = [
+        // As root it was meant to run: what is missing is a failure.
+        for tool in [
             "losetup",
             "blockdev",
             "mount",
             "umount",
             "nsenter",
             "mkfs.btrfs",
-        ];
-        if !tools.iter().all(|t| bko_backup::tool::which(t).is_some()) {
-            println!("stick_update_root: not all of {tools:?} here, skipped");
-            return;
+        ] {
+            let there = bko_backup::tool::which(tool).is_some();
+            assert!(there, "NOTHING was tested: {tool} isn't installed");
         }
-        if !Live::default().btrfs() {
-            println!("stick_update_root: this Linux has no btrfs, skipped");
-            return;
-        }
+        let btrfs = Live::default().btrfs();
+        assert!(btrfs, "NOTHING was tested: this Linux has no btrfs");
         let mut child = Command::new(std::env::current_exe().unwrap());
         let out = child.env(CHILD, "1").output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
@@ -131,13 +163,13 @@ mod linux {
             "-t",
             "tmpfs",
             "-o",
-            "size=600m",
+            "size=900m,mode=700",
             "tmpfs",
             "/run/bko-backup/t",
         ]);
         config_in_a_file(folder);
 
-        // Partition 4: a btrfs with a file in it.
+        // Partition 4: a btrfs with a computer's backups.
         let p4 = folder.join("p4");
         let size = (P4.1 + 1 - P4.0) * 512;
         std::fs::File::create(&p4).unwrap().set_len(size).unwrap();
@@ -147,10 +179,20 @@ mod linux {
         std::fs::create_dir(&at).unwrap();
         let at = at.to_str().unwrap();
         sh(&["mount", "-o", "loop", p4, at]);
-        std::fs::write(Path::new(at).join("backup"), "kept").unwrap();
+        let top = Path::new(at);
+        std::fs::write(top.join("backup"), "kept").unwrap();
+        std::fs::write(top.join("backotter-backup.json"), whose_backups()).unwrap();
+        for (name, text) in computer("ada", PASSWORD, 2) {
+            let p = top.join(ADA).join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
         sh(&["umount", at]);
         let mut disk = vec![0; usize::try_from(SECTORS * 512).unwrap()];
+        lay(&mut disk, 64, &system("2026-12-17", "linux", arch(), 500));
+        lay(&mut disk, 2000, &old_config(Some(STICK_B)));
         put(&mut disk, &old_table());
+        protected(&mut disk);
         let start = usize::try_from(P4.0 * 512).unwrap();
         let b = std::fs::read(p4).unwrap();
         disk[start..start + b.len()].copy_from_slice(&b);
@@ -162,12 +204,26 @@ mod linux {
         assert!(dev.starts_with("/dev/loop"), "{dev}");
         let dev = Dev(dev);
         backups(&dev);
-        written(&dev, folder, &disk);
+        whole(&dev, folder, &disk);
         println!("stick_update_root-child: ok");
     }
 
     fn loops() -> usize {
         sh(&["losetup", "-a"]).lines().count()
+    }
+
+    /// Whether only BEFORE loop devices are left.  One goes when its last user
+    /// closes it, and udev may still look at it after the unmount.
+    fn loops_gone(before: usize) -> bool {
+        let end = Instant::now() + Duration::from_secs(20);
+        while loops() != before {
+            if Instant::now() > end {
+                eprintln!("{}", sh(&["losetup", "-a"]));
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
     }
 
     fn config_in_a_file(folder: &Path) {
@@ -190,7 +246,7 @@ mod linux {
             "a file is put into a partition 3 that is a file",
             vol.read_file(&e, 100).unwrap() == b"r",
         );
-        check("no loop device is left", loops() == before);
+        check("no loop device is left", loops_gone(before));
     }
 
     /// The backups mounted as the command does.
@@ -204,7 +260,7 @@ mod linux {
         let wrote = std::fs::write(top.join("x"), "x");
         check("and nothing can be written there", wrote.is_err());
         m.unmount_backups().unwrap();
-        check("no loop device is left of it", loops() == before);
+        check("no loop device is left of it", loops_gone(before));
     }
 
     fn backups(dev: &Dev) {
@@ -217,82 +273,270 @@ mod linux {
         open(&mut m, &none, "by their place on the disk");
     }
 
-    /// An update's writes on the disk, which held OLD.
-    fn written(dev: &Dev, folder: &Path, old: &[u8]) {
-        let new = table(
-            0x77,
-            5000,
-            &[
-                part(0x11, "ISO", 64, 1999),
-                part(0x12, "EFI", 2000, 2999),
-                part(0x13, "config", 3000, 3599),
-            ],
+    /// The machine's own `Media`, whose sysfs has the loop device as a stick on
+    /// USB with the serial number LOOP0001, and a person who types.
+    struct Seat {
+        live: Live,
+        name: String,
+        tree: Tree,
+        sys: Sys,
+        asked: Vec<String>,
+        past_cache: std::cell::Cell<bool>,
+    }
+
+    impl Seat {
+        fn new(dev: &Dev) -> Self {
+            let tree = Tree::new("bko-backup-stick-update-root");
+            tree.symlink(&dev.0, &dev.0);
+            let seat = Seat {
+                live: Live::default(),
+                name: dev.0.strip_prefix("/dev/").unwrap().into(),
+                sys: Sys::sysroot(tree.root(), true),
+                tree,
+                asked: Vec::new(),
+                past_cache: std::cell::Cell::new(false),
+            };
+            seat.show();
+            seat
+        }
+
+        /// What sysfs and the mount tables have now, put in its tree.
+        fn show(&self) {
+            let base = format!("/sys/block/{}", self.name);
+            let copy = |p: &str| {
+                if let Ok(text) = std::fs::read_to_string(p) {
+                    self.tree.file(p, text);
+                }
+            };
+            // (Only files of its own are below it.)
+            let _ = std::fs::remove_dir_all(self.tree.p(&base));
+            for name in [
+                "dev",
+                "size",
+                "removable",
+                "ro",
+                "diskseq",
+                "queue/logical_block_size",
+            ] {
+                copy(&format!("{base}/{name}"));
+            }
+            for e in std::fs::read_dir(&base).unwrap() {
+                let at = e.unwrap().path();
+                if at.join("partition").exists() {
+                    let at = at.to_str().unwrap();
+                    for name in ["dev", "partition", "size"] {
+                        copy(&format!("{at}/{name}"));
+                    }
+                    self.tree.dir(&format!("{at}/holders"));
+                }
+            }
+            for p in ["/proc/self/mountinfo", "/proc/1/mountinfo", "/proc/swaps"] {
+                copy(p);
+            }
+            let devno = std::fs::read_to_string(format!("{base}/dev")).unwrap();
+            self.tree
+                .dir(&format!("{base}/holders"))
+                .file(&format!("{base}/device/model"), "Loop\n")
+                .file(
+                    &format!("/run/udev/data/b{}", devno.trim()),
+                    "E:ID_BUS=usb\nE:ID_SERIAL_SHORT=LOOP0001\n",
+                );
+        }
+    }
+
+    impl Media for Seat {
+        fn sys(&self) -> &Sys {
+            &self.sys
+        }
+        fn marker(&mut self, _: &str) -> Result<Option<String>, String> {
+            unreachable!()
+        }
+        fn mount(&mut self, _: &str, _: bool) -> Result<PathBuf, String> {
+            unreachable!()
+        }
+        fn fsck(&mut self, _: &str, _: bool) -> Result<i32, String> {
+            unreachable!()
+        }
+        fn mkfs(&mut self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        fn unmount(&mut self) -> Result<(), String> {
+            self.live.unmount()
+        }
+        fn free(&self, at: &Path) -> Option<u64> {
+            self.live.free(at)
+        }
+        fn confirm(&mut self, prompt: &str, _: &str) -> bool {
+            self.asked.push(prompt.into());
+            true
+        }
+        fn at_terminal(&self) -> bool {
+            true
+        }
+        fn password(&mut self, _: &str) -> Result<Option<Pw>, String> {
+            Pw::new(PASSWORD.into()).map(Some)
+        }
+        fn take(&mut self, d: &Disk) -> Result<Taken, String> {
+            self.live.take(d)
+        }
+        fn reread(&mut self, d: &Disk, parts: bool) -> Result<(), String> {
+            let done = self.live.reread(d, parts);
+            self.show();
+            done
+        }
+        fn writer<'a>(&self, t: &'a mut Taken) -> Box<dyn Raw + 'a> {
+            self.past_cache.set(t.is_by_sectors());
+            self.live.writer(t)
+        }
+        fn mount_file(&mut self, file: &Path) -> Result<PathBuf, String> {
+            self.live.mount_file(file)
+        }
+        fn btrfs(&mut self) -> bool {
+            self.live.btrfs()
+        }
+        fn mount_backups(&mut self, d: &Disk, start: u64, bytes: u64) -> Result<PathBuf, String> {
+            self.live.mount_backups(d, start, bytes)
+        }
+        fn unmount_backups(&mut self) -> Result<(), String> {
+            self.live.unmount_backups()
+        }
+        fn claim(&mut self, dev: &str, devno: &str) -> Result<(), String> {
+            self.live.claim(dev, devno)
+        }
+        fn new_uuid(&mut self) -> Result<String, String> {
+            self.live.new_uuid()
+        }
+    }
+
+    struct Pc {
+        seat: Seat,
+        paths: Paths,
+        exe: PathBuf,
+    }
+
+    impl Host for Pc {
+        fn paths(&self) -> &Paths {
+            &self.paths
+        }
+        fn start(&mut self, _: Start, _: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+            Ok(())
+        }
+        fn open_bundle(&mut self, _: &mut dyn FnMut(&str)) -> Result<Programs, Stop> {
+            Ok(Programs {
+                holt: self.exe.as_path().into(),
+                rustic: self.exe.as_path().into(),
+                backup: None,
+                dir: self.exe.parent().unwrap().into(),
+            })
+        }
+        fn stop_flag(&self) -> Option<&'static AtomicBool> {
+            None
+        }
+        fn now(&self) -> i64 {
+            1_800_000_000
+        }
+        fn stick_media(&mut self) -> Option<&mut dyn Media> {
+            Some(&mut self.seat)
+        }
+        fn hold_awake(&mut self, _: &mut dyn FnMut(&str)) {}
+        not_asked!();
+    }
+
+    /// The whole command on the stick, which is the file `disk` in FOLDER and
+    /// held OLD; then once more with its first table damaged.
+    fn whole(dev: &Dev, folder: &Path, old: &[u8]) {
+        let place = |name: &str| folder.join(name);
+        let new = image_for("2027-01-02", "linux", arch());
+        assert_eq!(new.len(), at(IMAGE));
+        std::fs::write(place("new.img"), &new).unwrap();
+        let exe = place("rustic-bko");
+        std::fs::write(&exe, RUSTIC).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir(place("work")).unwrap();
+        std::fs::set_permissions(place("work"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut pc = Pc {
+            seat: Seat::new(dev),
+            paths: Paths {
+                state: place("state"),
+                logs: place("logs"),
+                bundle: place("bundle"),
+                cache: place("cache"),
+                work: place("work"),
+                pin: place("pin"),
+                hooks_pending: place("hooks-pending"),
+            },
+            exe,
+        };
+        let ask = Ask {
+            serial: Some("LOOP0001".into()),
+            image: Some(place("new.img")),
+            manifest: None,
+            sha256: Some(sha256_hex(&new)),
+        };
+        let before = loops();
+        for what in ["the whole command", "with the first table damaged"] {
+            let log = place("run.log");
+            let mut rep = Report::default();
+            rep.log_to(std::fs::File::create(&log).unwrap(), PathBuf::new());
+            let done = renew(&mut pc, &|| unreachable!(), &ask, &mut rep);
+            let said = std::fs::read_to_string(log).unwrap();
+            check(
+                &format!("{what}: exit 0 ({said}{done:?})"),
+                done == Ok(Exit::Checked),
+            );
+            let proven = "ada: proven. Its 2 backups opened with the password.";
+            check("its backups are proven", said.contains(proven));
+            check("the writes went past the cache", pc.seat.past_cache.get());
+            check("no loop device is left of it", loops_gone(before));
+            let copies = std::fs::read_dir(place("state/stick-update")).unwrap();
+            check("no saved copy is left", copies.count() == 0);
+            is_updated(&std::fs::read(place("disk")).unwrap(), old, &new);
+            let mut m = Live::default();
+            let d = dev.disk(&m);
+            check("its new partitions show", d.parts.len() == 4);
+            open(&mut m, &d, "after it");
+
+            // Linux shows no partition then, and the backups open.
+            let f = std::fs::File::options().write(true).open(&dev.0).unwrap();
+            f.write_all_at(&[0xff; 512], 512).unwrap();
+            f.sync_all().unwrap();
+            drop(f);
+            let _ = m.reread(&d, false);
+            let d = dev.disk(&m);
+            open(&mut m, &d, "with the first table damaged");
+            pc.seat.show();
+        }
+    }
+
+    /// NOW is the disk OLD with the rescue system NEW.
+    fn is_updated(now: &[u8], old: &[u8], new: &[u8]) {
+        let range = |first: u64, last: u64| at(first)..at(last + 1);
+        let same = now[range(NEW[2].1 + 1, P4.1)] == old[range(NEW[2].1 + 1, P4.1)];
+        check("every byte of the backups is as it was", same);
+        check("its boot sector", now[..512] == new[..512]);
+        let system = range(NEW[0].0, NEW[1].1);
+        check(
+            "the rescue system is there",
+            now[system.clone()] == new[system],
         );
-        let image: Vec<u8> = (0..5000u32 * 128).flat_map(u32::to_le_bytes).collect();
-        let checked = |name: &str, b: &[u8]| {
-            let p = folder.join(name);
-            std::fs::write(&p, b).unwrap();
-            Checked::new(std::fs::File::open(p).unwrap(), None)
+        let tables = both(&MemSource(now.to_vec()));
+        let (start, end) = (tables.start.unwrap(), tables.end.unwrap());
+        check("both tables are good and alike", start == end);
+        check(
+            "the backups' entry is as it was",
+            start.part(4) == old_table().part(4),
+        );
+        let p3 = MemSource(now[range(NEW[2].0, NEW[2].1)].to_vec());
+        let vol = Volume::open(&p3).unwrap();
+        let read = |p: &str| {
+            vol.read_file(&vol.find(p).unwrap().unwrap(), 1 << 20)
                 .unwrap()
-                .0
         };
-        let (rescue, settings) = (checked("image", &image), checked("p3", &vec![3; 600 * 512]));
-        let plan = Plan::new(
-            SECTORS,
-            &old_table(),
-            &new,
-            &[[9; 16]; 3],
-            image[..512].into(),
-        );
-        let plan = plan.unwrap();
-
-        let mut m = Live::default();
-        let d = dev.disk(&m);
-        let mut taken = m.take(&d).unwrap();
-        taken.by_sectors().unwrap();
-        check("its size", taken.size() == SECTORS * 512);
-        let put = carry_out(
-            &mut taken,
-            &plan,
-            &rescue,
-            &settings,
-            1 << 20,
-            None,
-            &mut |_| (),
-        );
-        check("the rescue system is written and compared", put == Ok(()));
-        taken.written();
-        m.reread(&d, true).unwrap();
-        let now = std::fs::read(&dev.0).unwrap();
-        let range = |first: u64, last: u64| {
-            usize::try_from(first * 512).unwrap()..usize::try_from((last + 1) * 512).unwrap()
-        };
-        check(
-            "it is there",
-            now[range(64, 2999)] == image[range(64, 2999)],
-        );
-        check(
-            "with its settings",
-            now[range(3000, 3599)] == vec![3; 600 * 512],
-        );
-        check(
-            "every byte of the backups is as it was",
-            now[range(3600, P4.1)] == old[range(3600, P4.1)],
-        );
-        let tables = both(&MemSource(now));
-        check("both tables", plan.is_open(&tables, &image[..512]));
-        let d = dev.disk(&m);
-        check("its new partitions show", d.parts.len() == 4);
-        open(&mut m, &d, "after it");
-        drop(taken);
-
-        // The first table damaged: Linux shows no partition, and the backups open.
-        let f = std::fs::File::options().write(true).open(&dev.0).unwrap();
-        f.write_all_at(&[0xff; 512], 512).unwrap();
-        f.sync_all().unwrap();
-        drop(f);
-        let _ = m.reread(&d, false);
-        let d = dev.disk(&m);
-        open(&mut m, &d, "with the first table damaged");
+        let key = read("backotter/ssh_host_ed25519_key");
+        check("its settings are kept", key == b"a key");
+        let id = String::from_utf8(read("backotter/stick.json")).unwrap();
+        check("and its ID", id.contains(STICK_B));
+        let holt = read("backotter/bin/bko-holt");
+        check("with the image's programs", holt == b"new holt");
     }
 }

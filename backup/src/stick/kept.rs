@@ -158,7 +158,7 @@ fn files_of(sys: &Sys, d: &Disk, name: &str, marker: &Marker) -> Result<Option<O
         .open_dev(&dev)
         .ok_or_else(|| unreadable("it can't be opened".into()))?;
     let vol = Volume::open(&src).map_err(unreadable)?;
-    let Some((files, others)) = listed(&vol).map_err(unreadable)? else {
+    let Some((files, others)) = listed(&vol).map_err(|no| unreadable(no.why()))? else {
         return Ok(None);
     };
     not_too_big(&d.words(), &files)?;
@@ -176,13 +176,36 @@ fn files_of(sys: &Sys, d: &Disk, name: &str, marker: &Marker) -> Result<Option<O
 /// What is saved: paths below the partition's root, and sizes.
 pub(super) type Files = Vec<(String, u64)>;
 
+/// Why the files of a config partition can't be saved, in words.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NotListed {
+    /// It can't be read.
+    Unreadable(String),
+    /// It can be read, and something on it can't be kept as it is.
+    NotKept(String),
+}
+
+impl NotListed {
+    pub(super) fn why(self) -> String {
+        match self {
+            NotListed::Unreadable(why) | NotListed::NotKept(why) => why,
+        }
+    }
+}
+
+impl From<String> for NotListed {
+    fn from(why: String) -> Self {
+        NotListed::Unreadable(why)
+    }
+}
+
 /// What of the config partition VOL is saved, and the names at its root that
 /// are lost; None: it has no `backotter` folder.
 ///
 /// # Errors
 ///
 /// It can't be read, or a name on it can't be kept.
-pub(super) fn listed(vol: &Volume<'_>) -> Result<Option<(Files, Vec<String>)>, String> {
+pub(super) fn listed(vol: &Volume<'_>) -> Result<Option<(Files, Vec<String>)>, NotListed> {
     let root = vol.read_dir(None)?;
     let is_dir = |e: &Entry| e.dir && e.name.eq_ignore_ascii_case(DIR);
     let Some(dir) = root.iter().find(|e| is_dir(e)) else {
@@ -214,29 +237,32 @@ pub(super) fn not_too_big(words: &str, files: &Files) -> Result<(), Stop> {
 
 /// The files below VOL's folder DIR (`backotter`) that are saved: their paths
 /// and sizes.
-fn files_below(vol: &Volume<'_>, dir: &Entry) -> Result<Vec<(String, u64)>, String> {
+fn files_below(vol: &Volume<'_>, dir: &Entry) -> Result<Files, NotListed> {
+    let not_kept = |why: String| Err(NotListed::NotKept(why));
     let mut files = Vec::new();
     let mut seen = BTreeSet::new();
     let mut to_look_in = vec![(DIR.to_string(), dir.clone())];
     while let Some((at, dir)) = to_look_in.pop() {
         for e in vol.read_dir(Some(&dir))? {
             if !can_be_kept(&e.name) {
-                return Err(format!(
+                return not_kept(format!(
                     "the name {:?} in {at} can't be kept (only plain letters, digits and signs can)",
                     e.name
                 ));
             }
             let path = format!("{at}/{}", e.name);
             if seen.len() == NAMES_MAX || path.len() > PATH_LEN_MAX {
-                return Err("its folders are damaged, or hold too much".into());
+                return not_kept("its folders are damaged, or hold too much".into());
             }
             if !seen.insert(path.to_ascii_lowercase()) {
-                return Err(format!("{path} is there twice"));
+                return not_kept(format!("{path} is there twice"));
             }
             let named = |(p, _): &&(&str, bool)| path.eq_ignore_ascii_case(p);
             match NOT_SAVED.iter().find(named) {
                 Some(&(_, folder)) if folder == e.dir => {}
-                Some(_) => return Err(format!("{path} is a file for a folder, or the reverse")),
+                Some(_) => {
+                    return not_kept(format!("{path} is a file for a folder, or the reverse"));
+                }
                 None if e.dir => to_look_in.push((path, e)),
                 None => files.push((path, e.size.into())),
             }

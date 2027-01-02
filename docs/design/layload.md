@@ -1414,6 +1414,8 @@ them too, last.
 - **A missing spare** is named as one.  So is a missing write journal, and close
   ends 0 there as before, but the array may not start by itself without it, or
   only read-only; its text has the commands that give it a journal again.
+  Where a member or a spare is missing too, its text says that the journal goes
+  back first: without one the array takes no other device.
 - **Two members with the same place:** the dump was made while `mdadm
   --replace` ran.  Load makes the array with the later one, so nothing is
   missing without the other, and nothing is said of it.

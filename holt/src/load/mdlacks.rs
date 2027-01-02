@@ -152,9 +152,17 @@ pub(crate) fn runs_without(
         return None;
     }
 
-    let array = Array::of(a);
-    let missing = gone.iter().enumerate().map(|(i, (m, node))| {
+    let is_journal = |m: &Value| {
         let state = m.get_str("state").unwrap_or_default();
+        place(m).is_none()
+            && (slot(m) == "journal" || state.split(',').any(|x| x.trim() == "journal"))
+    };
+    let journal = gone.iter().find(|(m, _)| is_journal(m));
+    let array = Array {
+        journal_gone: journal.map(|(_, node)| *node),
+        ..Array::of(a)
+    };
+    let missing = gone.iter().enumerate().map(|(i, (m, node))| {
         let (was, rest) = if let Some(n) = place(m) {
             // Another member that the dump has in its place is there, or is
             // the one that load made the array with (the last of them).
@@ -167,7 +175,7 @@ pub(crate) fn runs_without(
                 array.without_a_place(node, &needs, &left)
             };
             ("a member of it", rest)
-        } else if slot(m) == "journal" || state.split(',').any(|x| x.trim() == "journal") {
+        } else if is_journal(m) {
             ("its write journal", array.without_the_journal(node))
         } else {
             ("a spare of it", array.without_a_spare(node))
@@ -192,6 +200,8 @@ struct Array<'a> {
     full_name: Option<&'a str>,
     /// As mdadm prints it.
     uuid: Option<String>,
+    /// The node that had its write journal, where that is missing too.
+    journal_gone: Option<&'a str>,
 }
 
 impl<'a> Array<'a> {
@@ -201,6 +211,7 @@ impl<'a> Array<'a> {
             level: a.str_at(&["md", "level"]).unwrap_or_default(),
             full_name: a.str_at(&["md", "name"]),
             uuid: a.str_at(&["md", "uuid"]).and_then(mdadm_uuid),
+            journal_gone: None,
         }
     }
 
@@ -217,7 +228,8 @@ impl<'a> Array<'a> {
     }
 
     /// How to give it the device that NODE is here.  The shell follows the
-    /// by-id link: mdadm 4.4 refuses a name that is long or has a ':'.
+    /// by-id link: mdadm 4.4 refuses a name that is long or has a ':'.  Without its
+    /// write journal the array doesn't run, or only read-only, and takes no member.
     fn add(&self, node: &str) -> String {
         let (array, which) = match &self.uuid {
             Some(u) => (
@@ -232,8 +244,11 @@ impl<'a> Array<'a> {
                 ),
             ),
         };
+        let first = { self.journal_gone }.map_or(String::new(), |journal| {
+            format!("first give the array a journal again, as said of {journal}: without one it takes no other device. Then ")
+        });
         format!(
-            "run mdadm {array} --add DEVICE on the restored system, with {which}the name that {node} has there for DEVICE; that overwrites what is on it"
+            "{first}run mdadm {array} --add DEVICE on the restored system, with {which}the name that {node} has there for DEVICE; that overwrites what is on it"
         )
     }
 

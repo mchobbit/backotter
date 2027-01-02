@@ -295,3 +295,26 @@ fn a_member_left_out_is_not_missing() {
     assert_eq!(runs_without(&a, &out, &blank("b"), &[]), Some(vec![]));
     assert_eq!(runs_without(&a, &out, &blank("a"), &[]), None);
 }
+
+/// Without its write journal an array takes no member, so the journal goes back first.
+#[test]
+fn a_lost_journal_goes_back_before_the_others() {
+    const FIRST: &str = ", first give the array a journal again, as said of /dev/t4: without one it takes no other device. Then run mdadm ";
+    let a = array("raid5", 3, None, &["0", "1", "2", "none", "journal"]);
+    let said = |gone: &[usize], moved: &[(usize, usize)]| -> Vec<String> {
+        let all = missing(&a, gone, moved).unwrap().into_iter();
+        all.map(|(_, said)| said.unwrap()).collect()
+    };
+    for (gone, moved) in [(&[1, 3, 4][..], &[][..]), (&[1, 4], &[(3, 1)])] {
+        let all = said(gone, moved);
+        let (journal, others) = all.split_last().unwrap();
+        assert!(
+            !others.is_empty() && others.iter().all(|x| x.contains(FIRST)),
+            "{all:#?}"
+        );
+        // The journal's own text is as it is alone.
+        assert_eq!(journal, &said(&[4], &[])[0]);
+    }
+    // It is there, or the array has none: nothing is said of it.
+    assert!(!said(&[1, 3], &[]).iter().any(|x| x.contains("journal")));
+}

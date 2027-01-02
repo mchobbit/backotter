@@ -373,6 +373,44 @@ class Loaders(Compare):
         self.parked(src)
         self.differs(src, dst, "boot.efi.entries")
 
+    def oneshot(self, d, **other):
+        """The entry bs1-restore makes where none names a restored ESP; OTHER: what it has otherwise."""
+        self.entry(d, "BKO restored", "\\EFI\\boot\\bootx64.efi")
+        d["boot"]["efi"]["boot_order"].remove("0007")
+        new = d["boot"]["efi"]["entries"][-1]
+        new.update({"active": True, "hidden": False, "in_boot_order": None, "optional_data_bytes": 0, **other})
+
+    def test_backshot1s_own_entry_for_the_first_boot(self):
+        rule = "BackShot1's own entry for the first boot: BKO restored, \\EFI\\boot\\bootx64.efi"
+        src, dst = pair("solus49")
+        self.oneshot(dst)
+        self.same(src, dst, rule)
+        # The X13's Alpine: the source had no entry for its disk at all.
+        for d in (src, dst):
+            d["boot"]["efi"]["entries"] = [e for e in d["boot"]["efi"]["entries"]
+                                           if not e.get("partition") or e["description"] == "BKO restored"]
+        self.same(src, dst, rule)
+        # The name is the one bs1-restore gives.
+        self.assertIn('bs1-efi" oneshot "BKO restored"', (BS1 / "bs1-restore").read_text())
+
+    def test_a_first_boot_entry_that_is_a_difference(self):
+        for other in ({"description": "BKO rescue"}, {"file": "\\EFI\\alpine\\grubx64.efi"}, {"file": None}, {"active": False},
+                      {"hidden": True}, {"in_boot_order": 0}, {"optional_data_bytes": 4}):
+            with self.subTest(**other):
+                src, dst = pair("solus49")
+                self.oneshot(dst, **other)
+                self.differs(src, dst, "boot.efi.entries")
+        # Only the source has it.
+        src, dst = pair("solus49")
+        self.oneshot(src)
+        self.differs(src, dst, "boot.efi.entries")
+        # The source's own entry didn't come back: the one-shot doesn't hide that.
+        src, dst = pair("solus49")
+        self.oneshot(dst)
+        dst["boot"]["efi"]["entries"] = [e for e in dst["boot"]["efi"]["entries"]
+                                         if not e.get("partition") or e["description"] == "BKO restored"]
+        self.differs(src, dst, "boot.efi.entries")
+
     STICK = (" Boot0007* UEFI: SanDisk, Partition 3 HD(3,GPT,0c0c0c0c-0000-4000-8000-0000000000aa,0x800,0x1000)/File(\\EFI\\BOOT\\BOOTX64.EFI)\n"
              "                    da0p3:/EFI/BOOT/BOOTX64.EFI (null)\n")
     OWN = (" Boot0008* FreeBSD HD(1,GPT,{},0x28,0x82000)/File(\\efi\\freebsd\\loader.efi)\n"
@@ -506,6 +544,31 @@ class Boots(Compare):
                 self.differs(*self.grub(a, b), "boot.cmdline")
         src["boot"]["grub"]["grubenv"]["saved_entry"] = "1"
         self.differs(src, dst, "boot.grub.grubenv.saved_entry")
+
+    def test_an_older_dumps_last_word(self):
+        """Before 2026-12-20 the last word kept /proc/cmdline's newline, and a bare
+        one (`ro`) wasn't picked into storage (ubuntu-24.04-20261116-133442)."""
+        line = "BOOT_IMAGE=/boot/vmlinuz-6.8.0-149-generic root=UUID=x ro"
+
+        def ran(line, old=False):
+            w = line.split()
+            storage = {k: v for k, _, v in (x.partition("=") for x in (w[:-1] if old else w)) if k in ("BOOT_IMAGE", "root", "ro", "rw")}
+            return {"raw": line, "words": w[:-1] + [w[-1] + "\n"] if old else w, "storage": storage}
+
+        def both(old, new):
+            src, dst = pair("ubuntu24-uefi")
+            src["boot"]["cmdline"], dst["boot"]["cmdline"] = old, new
+            return src, dst
+        self.assertNotIn("ro", ran(line, old=True)["storage"])
+        self.assertIn("filled in from the other dump: source boot.cmdline.storage.ro", self.same(*both(ran(line, old=True), ran(line))))
+        self.same(*both(ran(line, old=True), ran(line + " vt.handoff=7")), "GRUB's words for one boot: vt.handoff=7 only on the restored system")
+        # Another word is a difference, and so is a field missing with no newline to explain it.
+        self.differs(*both(ran(line, old=True), ran(line[:-2] + "rw")), "boot.cmdline.")
+        self.differs(*both(ran(line, old=True), ran(line[:-3])), "boot.cmdline.")
+        new = ran(line)
+        del new["storage"]["ro"]
+        self.differs(*both(new, ran(line)), "boot.cmdline.storage.ro")
+        self.differs(*both(ran(line, old=True), new | {"storage": {**new["storage"], "ro": "x"}}), "boot.cmdline.storage.ro")
 
     def test_a_swaps_priority(self):
         for p, q, same in ((-2, -1, True), (100, -1, False), (-2, 5, False), (10, 20, False)):

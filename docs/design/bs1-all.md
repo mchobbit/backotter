@@ -516,6 +516,9 @@ layouts joined once each fresh install passed on the A100 (F8-F11,
 and **bs1-all doesn't drive them**: they run by hand with `backshot1 --on
 a100-bsd` (README, "FreeBSD: the a100-bsd lane").
 
+2027-01-02: the lane has no FreeBSD stick, so none of this can run until a new
+one is named (README, "Testbeds").
+
 A sitting of their own, on the A100 after its lane's last row (or before its
 first). At the start the user unplugs the Linux stick, plugs in the FreeBSD
 stick (`STICK_SERIAL` 20240418000000) and the lane drive `BS1BSD`
@@ -645,7 +648,8 @@ testbed's lock unless named read-only.
      tuxedo-tomte.service transactional-update.timer rebootmgr.service
      pve-daily-update.timer pop-system-updater.service
      mintupdate-automation-upgrade.timer
-     mintupdate-automation-autoremove.timer snapd.service snapd.socket`.
+     mintupdate-automation-autoremove.timer snapd.service snapd.socket
+     cachyos-rate-mirrors.timer`.
      None of bs1-common's `UPDATERS`, `SNAPSHOTTERS`, `UPDATER_DAEMONS`,
      `SYSUPDATE_MASK` may be in it (a test parses bs1-common and checks);
   4. each user unit of `USER_UNITS` (`gnome-software.service`) that the

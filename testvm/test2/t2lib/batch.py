@@ -2,8 +2,9 @@
 pieces B1 and the supervisor).  Impure: the batch dir, child processes, locks, signals.
 
     t2 batch FILE [plan] [--hosts H,H] [--prev BATCH] [--id NAME] [--json]
-                  [--dirty-ok] [--allow-update] [--reparse]
-    t2 batch resume BATCH          t2 batch status          t2 batch ls [--last N]
+                  [--dirty-ok] [--allow-update] [--reparse] [--stop-starts HH:MM] [--stop-at HH:MM]
+    t2 batch resume BATCH [--stop-starts HH:MM|now] [--stop-at HH:MM]
+    t2 batch status                t2 batch ls [--last N]
     t2 batch report BATCH [--prev BATCH] [--json]     t2 batch summary BATCH [--no-fetch]
     t2 batch log BATCH [ENTRY:]CELL [--tail N] [--head N] [--file NAME] [--list]
     (the output: t2lib/batchout.py, its rules t2lib/batchreport.py; BATCH.md "Analysing a batch")
@@ -34,6 +35,10 @@ test MAC_ROOT; on the default root they always run), T2_BATCH_FACTS (a JSON {hos
 [D, M]}: the hosts' ceilings, instead of the probe and MAC_ROOT/facts/), T2_BATCH_LIVE (a JSON
 {host: pick-host probe}: the live probe), T2_BATCH_PLAN (1: plan t2 words per set on a test root
 too; 0: never), T2_BATCH_AWAY_S (a loop turn this late means the Mac was away; default 120).
+
+A stop time (BATCH.md, "A stop time"): after --stop-starts no entry starts, and the t2 children get
+T2_STOP_STARTS_AT, at which their own guards (run.RunGuards) stop their starts; at --stop-at the
+driver stops as on a TERM (interrupt(): one SIGINT to each t2 child, whose host jobs finish).
 
 What runs at once, and where, is batchsched's (§4.5): simulate() first, then decide() with its
 finish (the no-idle-host rule), with pick-host's live probe only when an entry waits for shares.
@@ -98,6 +103,74 @@ def env_f(name, default):
         return float(os.environ.get(name) or default)
     except ValueError:
         return float(default)
+
+
+# --- the stop time (BATCH.md, "A stop time") -------------------------------------------------------------
+
+CLOCK_RE = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)\Z")
+EPOCH_RE = re.compile(r"@(\d{9,11})\Z")   # a program's own way to name one moment: a clock time comes twice when summer time ends
+STOP_KEEP_S = 12 * 3600            # a resume keeps its batch's own stop times this long past the last of them
+
+
+def clock_near(hhmm, now, after=True):
+    """The epoch time of the next (AFTER) or the last local HH:MM from NOW: by the local calendar,
+    so it is right past midnight and on the nights when summer time begins or ends.  @EPOCH is that
+    moment itself, wherever NOW is."""
+    m = EPOCH_RE.match(str(hhmm))
+    if m:
+        return float(m.group(1))
+    m = CLOCK_RE.match(str(hhmm))
+    if not m:
+        raise Usage(f"a stop time is HH:MM, local time, or @EPOCH, not {hhmm!r}")
+    d = time.localtime(now)
+    ts = [time.mktime((d.tm_year, d.tm_mon, d.tm_mday + k, int(m.group(1)), int(m.group(2)), 0, 0, 0, -1))
+          for k in (-2, -1, 0, 1, 2)]
+    return min(t for t in ts if t > now) if after else max(t for t in ts if t <= now)
+
+
+def stop_times(starts, at, now):
+    """{starts, at, starts_t, at_t} of --stop-starts STARTS (HH:MM, or now) and --stop-at AT (HH:MM),
+    either None.  AT is the next one; STARTS the last one before it, so that a batch started or
+    resumed between the two starts nothing."""
+    out = {"starts": starts, "at": at, "starts_t": None, "at_t": None}
+    if at:
+        out["at_t"] = clock_near(at, now)
+    if starts == "now":
+        out["starts_t"] = now
+    elif starts:
+        out["starts_t"] = clock_near(starts, out["at_t"], after=False) if at else clock_near(starts, now)
+    return out
+
+
+def resumed_stop(old, starts, at, now):
+    """A resume's stop times: those it was given, else its batch's own (OLD) while their night
+    lasts (up to --stop-at; with --stop-starts alone, STOP_KEEP_S past it), else the same clock times again, from NOW (an
+    @EPOCH was for once: none)."""
+    if starts or at:
+        return stop_times(starts, at, now)
+    old = old or {}
+    if not (old.get("starts") or old.get("at")):
+        return {}
+    end = old.get("at_t") or (old.get("starts_t") or 0) + STOP_KEEP_S
+    if now < end:
+        return old
+    if any(str(old.get(k) or "").startswith("@") for k in ("starts", "at")):
+        return {}                      # (one moment, and it is past: no time of any other night)
+    return stop_times(None if old.get("starts") == "now" else old.get("starts"), old.get("at"), now)
+
+
+def fmt_clock(t):
+    return time.strftime("%a %H:%M", time.localtime(t))
+
+
+def stop_words(stop):
+    """`nothing starts after Sat 03:30, stops at Sat 04:30`, or None."""
+    w = []
+    if (stop or {}).get("starts_t"):
+        w.append(f"nothing starts after {fmt_clock(stop['starts_t'])}")
+    if (stop or {}).get("at_t"):
+        w.append(f"stops at {fmt_clock(stop['at_t'])}")
+    return ", ".join(w) or None
 
 
 # --- paths and small files ----------------------------------------------------------------------
@@ -216,6 +289,11 @@ class DriverLock:
         write_json(self.info, {"batch": batch, "pid": os.getpid(), "start": utc_now()})
         return self
 
+    def held(self):
+        """The holder's record ({} when it has none yet) while another process holds it, else None."""
+        from . import run as runmod
+        return (read_json(self.info) or {}) if runmod._probe(self.path) else None
+
     def rename(self, batch):
         """The holder's batch id, once it is known (cmd_file takes the lock before make_dir)."""
         if self.fd is not None:
@@ -311,6 +389,13 @@ def status_of(entry, rc):
     if entry.kind == "cmd":
         return "PASS" if rc == 0 else "FAIL"
     return {0: "PASS", 1: "FAIL", 2: "REFUSED", 3: "ERROR", 127: "ERROR"}.get(rc, "FAIL")
+
+
+def refusal(tail):
+    """Why a t2 that exited 2 says it refused: its last own line in TAIL (the entry's log), or None."""
+    lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    own = [ln[4:] for ln in lines if ln.startswith("t2: ")]
+    return (own or lines or [None])[-1]
 
 
 def retry_shaped(status, rows=None):
@@ -669,6 +754,15 @@ class Driver:
     def settings(self):
         return self.batch.settings
 
+    # -- the stop time
+    def stop_doc(self):
+        return self.doc.get("stop") or {}
+
+    def starts_over(self, now=None):
+        """True once --stop-starts has come: no entry starts any more."""
+        t = self.stop_doc().get("starts_t")
+        return t is not None and (time.time() if now is None else now) >= t
+
     # -- sentinels
     def sentinels(self, e):
         d = self.edir(e.id)
@@ -747,6 +841,9 @@ class Driver:
         env["T2_UNKNOWN_MAX"] = str(max(20, -(-pat // POLL_S_HOSTJOB)))
         env["T2_BATCH_PATIENCE_S"] = str(pat or 7200)
         env["T2_SSH"] = ssh_with_patience(env.get("T2_SSH"))
+        env.pop("T2_STOP_STARTS_AT", None)
+        if self.stop_doc().get("starts_t"):
+            env["T2_STOP_STARTS_AT"] = str(int(self.stop_doc()["starts_t"]))
         return env
 
     def spawn(self, e, hosts, pools, why, argv=None, place=True, predicted_end=None):
@@ -932,14 +1029,14 @@ class Driver:
         retry = e.retry if e.retry is not None else int(self.settings().get("retry") or 0)
         rows = self.cell_rows(e, status) if status in ("FAIL", "PASS") and e.kind != "cmd" else None
         self._rows[e.id] = rows
-        if retry_shaped(status, rows) and s.get("attempts", 1) <= retry and not self.stop:
+        if retry_shaped(status, rows) and s.get("attempts", 1) <= retry and not self.stop and not self.starts_over():
             self.archive(e)
             s.update(status="pending", late=True, wait=f"retry after exit {rc}", run=None)
             self.log(f"exit {rc} ({status}): re-queued behind the unstarted entries (retry {s['attempts']} of {retry})",
                      e.id)
             self._rows.pop(e.id, None)
             return
-        self.finish(e, status, rc)
+        self.finish(e, status, rc, refusal(tail) if status == "REFUSED" else None)
 
     def died_starting(self, e, rc):
         """The batch's SIGINT reached E's t2 while Python was still starting: that is exit 1 ("Fatal
@@ -1174,6 +1271,14 @@ class Driver:
 
     def schedule(self, now):
         """decide(), then the starts it makes; lock-wait clocks; schedule.txt."""
+        if self.starts_over(now):   # (only a resume that waits for a session's lock goes on: it starts no cell)
+            if not self.state.get("starts_over"):
+                self.state["starts_over"] = now
+                self.log(f"the stop time {self.stop_doc().get('starts')} has come: no entry starts any more")
+            for e in self.entries:
+                if self.st(e.id).get("status") == "resume-wait" and not self.stop:
+                    self.try_resume(e)
+            return 0, []
         ps = self.profiles()
         cap = self.cap()
         sess = self.sessions()
@@ -1348,6 +1453,9 @@ class Driver:
         try:
             self.table = H.load()
             self.log(f"driver pid {os.getpid()} {'resumes' if resume else 'starts'} the batch")
+            if stop_words(self.stop_doc()):
+                self.log(f"stop time: {stop_words(self.stop_doc())}")
+            self.state.pop("starts_over", None)
             if resume or not self.ceilings:
                 got = ceilings_of(batch_facts(self.hosts, self.root, probe=resume))
                 if got:
@@ -1399,6 +1507,11 @@ class Driver:
             self.last_turn = now
             self.reap()
             self.discover()
+            at = self.stop_doc().get("at_t")
+            left = [self.st(e.id).get("status") for e in self.entries if self.st(e.id).get("status") not in FINAL]
+            if self.stop is None and at is not None and now >= at and left \
+                    and (not self.starts_over(now) or any(x in LIVE for x in left)):   # (else: the end, below)
+                self.stop = f"the stop time {self.stop_doc().get('at')}"
             if self.stop:
                 self.interrupt()
                 self.log(f"stopped by {self.stop}: exit 130")
@@ -1409,6 +1522,12 @@ class Driver:
                 self.beacon(finish)
             self.save()
             live = [e for e in self.entries if self.st(e.id).get("status") in LIVE]
+            if not live and self.starts_over(now):
+                for e in self.entries:
+                    if self.st(e.id).get("status") not in FINAL:
+                        self.finish(e, "SKIPPED", None, f"the stop time {self.stop_doc().get('starts')} came before it started",
+                                    valve=False)
+                return self.end()
             if not live and not started:
                 waiting = [a for a in acts if isinstance(a, bs.Wait)]
                 if waiting and not self.valve and any(a.session for a in waiting):
@@ -1611,7 +1730,8 @@ class Usage(Exception):
 
 
 USAGE = ("t2 batch FILE [plan] [--hosts H,H] [--prev BATCH] [--id NAME] [--json] [--dirty-ok] [--allow-update] "
-         "[--reparse] | t2 batch resume BATCH | t2 batch status | t2 batch ls [--last N] | "
+         "[--reparse] [--stop-starts HH:MM] [--stop-at HH:MM] | t2 batch resume BATCH [--stop-starts HH:MM|now] "
+         "[--stop-at HH:MM] | t2 batch status | t2 batch ls [--last N] | "
          "t2 batch report BATCH [--prev BATCH] [--json] | t2 batch summary BATCH [--no-fetch] | "
          "t2 batch log BATCH [ENTRY:]CELL [--tail N] [--head N] [--file NAME] [--list]")
 
@@ -1683,7 +1803,10 @@ def main(argv, checkout):
 
 def cmd_file(argv, checkout):
     opts, rest = take_opts(argv, {"--hosts": True, "--prev": True, "--id": True, "--json": False,
-                                  "--dirty-ok": False, "--allow-update": False, "--reparse": False})
+                                  "--dirty-ok": False, "--allow-update": False, "--reparse": False,
+                                  "--stop-starts": True, "--stop-at": True})
+    now = time.time()
+    stop = stop_times(opts.get("--stop-starts"), opts.get("--stop-at"), now)
     if not rest or len(rest) > 2 or (len(rest) == 2 and rest[1] != "plan"):
         raise Usage(USAGE)
     path = find_file(rest[0])
@@ -1694,8 +1817,11 @@ def cmd_file(argv, checkout):
     hosts = batch_hosts(batch, opts, table)
     known = known_names(checkout, [h for h in hosts if h in H.known(table)] or list(H.defaults(table)))
     refused = bf.refusals(batch, table, known, bool(opts.get("--allow-update")), hosts)
+    if stop["starts_t"] or stop["at_t"]:
+        refused += [f"{e.id}: a stop time holds for t2 and cmd entries only: {e.kind}'s queue on the hosts goes on "
+                    "starting (BATCH.md, \"A stop time\")" for e in batch.entries if e.kind in HOST_AUTONOMOUS]
     if len(rest) == 2:
-        return cmd_plan(batch, hosts, table, refused, opts, path, checkout, known)
+        return cmd_plan(batch, hosts, table, refused, opts, path, checkout, known, stop)
     root = default_mac_root()
     bid = opts.get("--id")
     if bid is not None and (not NAME_RE.match(bid) or bid.startswith(".")):
@@ -1732,10 +1858,14 @@ def _cmd_file_locked(batch, path, hosts, table, known, refused, opts, checkout, 
             if refused:
                 return refuse(refused)
             reparse(bdir, doc, batch, known)
+        set_stop(bdir, opts, time.time())
         say(f"t2 batch: continuing {existing}")
         return Driver(bdir, checkout, root).drive(resume=True, lock=lock)
     if refused:
         return refuse(refused)
+    stop = stop_times(opts.get("--stop-starts"), opts.get("--stop-at"), time.time())
+    if stop["starts_t"] is not None and stop["starts_t"] <= time.time():
+        return refuse([f"the stop time {stop['starts']} has passed: nothing would start"])
     facts = {}
     bad = preflight(batch, hosts, table, checkout, root, opts, facts, locked=True)
     if bad:
@@ -1751,6 +1881,12 @@ def refuse(items, head="refused"):
     for x in items:
         err(f"{head}: {x}")
     return EXIT_REFUSED
+
+
+def in_origin_main(checkout):
+    """Whether CHECKOUT's HEAD is a commit of origin/main, as this repository last fetched it."""
+    return subprocess.run(["git", "-C", checkout, "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main"],
+                          capture_output=True).returncode == 0
 
 
 def preflight(batch, hosts, table, checkout, root, opts, facts_out=None, locked=False):
@@ -1769,8 +1905,9 @@ def preflight(batch, hosts, table, checkout, root, opts, facts_out=None, locked=
     if not opts.get("--dirty-ok"):
         br = subprocess.run(["git", "-C", checkout, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True)
         st = subprocess.run(["git", "-C", checkout, "status", "--porcelain"], capture_output=True, text=True)
-        if br.stdout.strip() != "main":
-            bad.append(f"the checkout is on {br.stdout.strip() or '?'}, not main (--dirty-ok to go on)")
+        if br.stdout.strip() != "main" and not in_origin_main(checkout):
+            bad.append(f"the checkout is on {'no branch' if br.stdout.strip() == 'HEAD' else br.stdout.strip() or '?'}, not main, "
+                       "and its commit isn't part of origin/main as last fetched (--dirty-ok to go on)")
         if st.returncode != 0 or st.stdout.strip():
             n = len(st.stdout.strip().splitlines())
             bad.append(f"the checkout has {n} uncommitted change(s): a PASS from an uncommitted copy doesn't count "
@@ -1812,11 +1949,24 @@ def make_dir(bdir, bid, batch, path, hosts, known, opts, ceilings=None):
            "batch": batch.to_json(), "args": args,
            "options": {"dirty_ok": bool(opts.get("--dirty-ok")), "allow_update": bool(opts.get("--allow-update"))},
            "prev": opts.get("--prev") or batch.settings.get("prev"), "ceilings": dict(ceilings or {})}
+    stop = stop_times(opts.get("--stop-starts"), opts.get("--stop-at"), doc["created"])
+    if stop["starts_t"] or stop["at_t"]:
+        doc["stop"] = stop
     write_json(os.path.join(bdir, "batch.json"), doc)
     write_json(os.path.join(bdir, "state.json"), {"entries": {e.id: {"status": "pending", "attempts": 0, "resumes": 0,
                                                                      "lock_wait_s": 0.0} for e in batch.entries}})
     with open(os.path.join(bdir, "batch.log"), "a", encoding="utf-8") as f:
         f.write(f"{utc_now()} batch {bid} of {path}: {len(batch.entries)} entries on {','.join(hosts)}\n")
+
+
+def set_stop(bdir, opts, now):
+    """A resume's stop times (resumed_stop), kept in its batch.json."""
+    path = os.path.join(bdir, "batch.json")
+    doc = read_json(path) or {}
+    stop = resumed_stop(doc.get("stop"), opts.get("--stop-starts"), opts.get("--stop-at"), now)
+    if stop != (doc.get("stop") or {}):
+        doc["stop"] = stop
+        write_json(path, doc)
 
 
 def reparse(bdir, doc, batch, known):
@@ -1873,7 +2023,7 @@ def plan_schedule(batch, hosts, table, checkout, root=None, path=None, facts=Non
     return sim, ser, ps, cap, notes
 
 
-def cmd_plan(batch, hosts, table, refused, opts, path, checkout=None, known=None):
+def cmd_plan(batch, hosts, table, refused, opts, path, checkout=None, known=None, stop=None):
     now = time.time()
     root = default_mac_root()
     checkout = checkout or os.path.dirname(os.path.dirname(T2_DIR))
@@ -1891,6 +2041,8 @@ def cmd_plan(batch, hosts, table, refused, opts, path, checkout=None, known=None
     sim, ser, ps, cap, more = plan_schedule(batch, hosts, table, checkout, root, path, facts,
                                             planner=planner if planner is not None else False, now=now, known=known)
     notes += more
+    if stop_words(stop):
+        notes.append(f"stop time: {stop_words(stop)}")
     if opts.get("--json"):
         say(json.dumps({"batch": batch.to_json(), "hosts": hosts, "schedule": sim.to_json(),
                         "serial_finish": ser.finish, "refused": refused, "notes": notes,
@@ -1904,9 +2056,9 @@ def cmd_plan(batch, hosts, table, refused, opts, path, checkout=None, known=None
 
 
 def cmd_resume(argv, checkout):
-    opts, rest = take_opts(argv, {})
+    opts, rest = take_opts(argv, {"--stop-starts": True, "--stop-at": True})
     if len(rest) != 1:
-        raise Usage("t2 batch resume BATCH")
+        raise Usage("t2 batch resume BATCH [--stop-starts HH:MM|now] [--stop-at HH:MM]")
     root = default_mac_root()
     bdir = batch_dir(rest[0], root)
     if not os.path.isfile(os.path.join(bdir, "batch.json")):
@@ -1916,7 +2068,17 @@ def cmd_resume(argv, checkout):
         st = read_json(os.path.join(bdir, "state.json"), {}) or {}
         say(f"t2 batch: {os.path.basename(bdir)} has finished (exit {st.get('exit')}): nothing to resume")
         return int(st.get("exit") or 0)
-    return Driver(bdir, checkout, root).drive(resume=True)
+    lock = DriverLock(root)
+    try:
+        lock.acquire(os.path.basename(bdir))
+    except Busy as ex:
+        err(str(ex))
+        return EXIT_REFUSED
+    try:
+        set_stop(bdir, opts, time.time())   # (under the lock: a running driver's batch.json is its own)
+        return Driver(bdir, checkout, root).drive(resume=True, lock=lock)
+    finally:
+        lock.release()
 
 
 def cmd_status(argv, checkout):

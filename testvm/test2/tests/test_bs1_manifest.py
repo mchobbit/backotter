@@ -1683,6 +1683,302 @@ class AptListchangesTimer(unittest.TestCase):
         self.assertNotIn(f"added: {self.PYC}", out)
 
 
+class CachyosMirrors(unittest.TestCase):
+    """cachyos-rate-mirrors.timer, overdue in an older backup, rates the
+    mirrors at the restored system's first boot (x13, cachyos-20261116-163026
+    on 2027-01-02): its `install --backup` renames each list to LIST-backup,
+    which so proves what was restored.  Only with that proof is a changed
+    list expected, and nothing else in etc/pacman.d."""
+
+    D = "etc/pacman.d"
+    LISTS = ("mirrorlist", "cachyos-mirrorlist", "cachyos-v3-mirrorlist", "cachyos-v4-mirrorlist")
+    LINK = "etc/systemd/system/timers.target.wants/cachyos-rate-mirrors.timer"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "usr/bin/cachyos-rate-mirrors", "#!/usr/bin/env bash\n")
+        put(self.root, f"{self.D}/gnupg/trustdb.gpg", "trust")
+        for i, n in enumerate(self.LISTS):
+            p = put(self.root, f"{self.D}/{n}", f"Server = https://old/{n}\n")
+            os.utime(p, ns=(0, 1794845330900473817 + i))
+        (self.root / self.LINK).parent.mkdir(parents=True)
+        os.symlink("/usr/lib/systemd/system/cachyos-rate-mirrors.timer", self.root / self.LINK)
+
+    def rate(self, *names):
+        for n in names or self.LISTS:
+            p = self.root / self.D / n
+            p.rename(f"{p}-backup")
+            put(self.root, f"{self.D}/{n}", f"Server = https://new/{n}\n")
+
+    def compare(self, change):
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def refused(self, change, *lines):
+        """CHANGE fails the comparison, for LINES and nothing else."""
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        found = [ln for ln in out.splitlines() if re.match(r"(missing|added|changed): \D", ln)]
+        self.assertEqual(sorted(found), sorted(lines), out)
+
+    def test_rated(self):
+        rc, out = self.compare(self.rate)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("CachyOS: cachyos-rate-mirrors wrote " + " ".join(f"{self.D}/{n}" for n in self.LISTS), out)
+        self.assertIn("added: 4, of which unexpected: 0", out)
+        self.assertIn("changed: 4, of which unexpected: 0", out)
+
+    def test_rated_in_part(self):
+        """The script stops at the first rating that fails."""
+        rc, out = self.compare(lambda: self.rate("mirrorlist"))
+        self.assertEqual(rc, 0, out)
+
+    def test_rated_before_the_backup_too(self):
+        for n in self.LISTS:
+            put(self.root, f"{self.D}/{n}-backup", "older\n")
+        rc, out = self.compare(self.rate)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("changed: 8, of which unexpected: 0", out)
+
+    def test_changed_with_no_backup(self):
+        m = f"{self.D}/mirrorlist"
+        self.refused(lambda: put(self.root, m, "other\n"), f"changed: {m}")
+
+    def test_a_backup_that_is_not_the_baselines(self):
+        """Other bytes, or another mtime alone: a restore's fault, or a second run."""
+        m = f"{self.D}/mirrorlist"
+
+        def bytes_(): put(self.root, f"{m}-backup", "damaged\n")
+        def mtime(): os.utime(self.root / f"{m}-backup", ns=(0, 1))
+        for spoil in (bytes_, mtime):
+            with self.subTest(spoil=spoil.__name__):
+                def change():
+                    self.rate()
+                    spoil()
+                self.refused(change, f"changed: {m}", f"added: {m}-backup")
+            shutil.rmtree(self.t / "root")
+            self.setUp()
+
+    def test_a_list_with_another_mode(self):
+        def change():
+            self.rate()
+            (self.root / self.D / "mirrorlist").chmod(0o600)
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"changed: {self.D}/mirrorlist (mode", out)
+
+    def test_a_list_gone(self):
+        m = f"{self.D}/mirrorlist"
+
+        def change():
+            self.rate()
+            (self.root / m).unlink()
+        self.refused(change, f"missing: {m}", f"added: {m}-backup")
+
+    def test_nothing_else_there(self):
+        """The same run's boot changed gnupg/trustdb.gpg: not this script's."""
+        def change():
+            self.rate()
+            put(self.root, f"{self.D}/gnupg/trustdb.gpg", "trusT")
+            put(self.root, f"{self.D}/other-backup")
+        self.refused(change, f"changed: {self.D}/gnupg/trustdb.gpg", f"added: {self.D}/other-backup")
+
+    def test_without_the_script_or_its_timer(self):
+        for gone in ("usr/bin/cachyos-rate-mirrors", self.LINK):
+            with self.subTest(gone=gone):
+                (self.root / gone).unlink()
+                self.refused(lambda: self.rate("mirrorlist"), f"changed: {self.D}/mirrorlist", f"added: {self.D}/mirrorlist-backup")
+            shutil.rmtree(self.t / "root")
+            self.setUp()
+
+
+class XfsScrubAll(unittest.TestCase):
+    """Debian 13's xfs_scrub_all.timer, overdue since the backup, fired at the
+    restored system's first boot, and Python wrote the bytecode of what the
+    script imports (lib-debian13, debian-13-20261116-151543: 62 files on g3,
+    2026-12-17; x13, 2027-01-02): expected (user, 2027-01-02), and nothing
+    wider."""
+
+    SITE = "usr/lib/python3.13/__pycache__/sitecustomize.cpython-313.pyc"
+    SIGNAL = "usr/lib/python3.13/__pycache__/signal.cpython-313.pyc"
+    DBUS = "usr/lib/python3/dist-packages/dbus/__pycache__/bus.cpython-313.pyc"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        for p in M.SCRUB_NEEDS:
+            put(self.root, p, "#\n")
+        self.link(M.SCRUB_TIMER_LINK, f"/usr/lib/systemd/system/{M.SCRUB_TIMER}")
+        put(self.root, M.SCRUB_STAMP)
+        self.touch(1794841566)
+        for pyc, py in M.SCRUB_PYC.items():
+            (self.root / pyc).parent.mkdir(parents=True, exist_ok=True)
+            if pyc != self.SITE:
+                put(self.root, py, f"# {py}\n")
+        self.link(M.SCRUB_PYC[self.SITE], "/etc/python3.13/sitecustomize.py")
+        put(self.root, "usr/lib/python3.13/ftplib.py", "#\n")
+
+    def link(self, rel, target):
+        (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, self.root / rel)
+
+    def touch(self, when):
+        os.utime(self.root / M.SCRUB_STAMP, (when, when))
+
+    def compare(self, change, os_id="debian", dumps=True):
+        """M.compare before and after CHANGE; the rows' owner made root's."""
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        layout = self.t / "layout.json"
+        layout.write_text(json.dumps({"os": {"id": os_id}, "storage": {}}))
+        for out, step in ((a, lambda: None), (b, change)):
+            step()
+            with mock.patch.object(M, "xattrs", lambda p: "-"):
+                M.write(str(self.root), str(out))
+            rows = [l.split("\t") for l in out.read_text().splitlines()]
+            out.write_text("".join("\t".join(r if r[0].startswith("/") else [*r[:2], "0", "0", *r[4:]]) + "\n" for r in rows))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b), lvm=(str(layout), str(layout)) if dumps else None)
+        return rc, buf.getvalue()
+
+    def fired(self, *more, stamp=True, pycs=None):
+        """The boot: the timer's stamp, the bytecode, and MORE's changes."""
+        def change():
+            if stamp:
+                self.touch(1797517179)
+            for p in M.SCRUB_PYC if pycs is None else pycs:
+                put(self.root, p, "pyc")
+            for f in more:
+                f()
+        return change
+
+    def fails(self, change, *lines, **kw):
+        rc, out = self.compare(change, **kw)
+        self.assertEqual(rc, 1, out)
+        for l in lines:
+            self.assertIn(l, out)
+        return out
+
+    def test_the_modules(self):
+        self.assertEqual(len(M.SCRUB_PYC), 62)
+        self.assertEqual(M.SCRUB_PYC[self.DBUS], "usr/lib/python3/dist-packages/dbus/bus.py")
+
+    def test_debian(self):
+        rc, out = self.compare(self.fired())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("added: 62, of which unexpected: 0\n", out)
+        self.assertIn("xfs_scrub_all: its timer fired since the backup", out)
+        self.assertIn("their .py the baseline's: 62\n", out)
+
+    def test_timer_not_fired(self):
+        out = self.fails(self.fired(stamp=False), f"added: {self.SIGNAL}\n", "added: 62, of which unexpected: 62\n")
+        self.assertNotIn("xfs_scrub_all:", out)
+
+    def test_stamp_older_or_gone(self):
+        self.fails(self.fired(lambda: self.touch(1794841000)), f"added: {self.SIGNAL}\n")
+        self.touch(1794841566)
+        for p in M.SCRUB_PYC:
+            (self.root / p).unlink()
+        self.fails(self.fired((self.root / M.SCRUB_STAMP).unlink), f"added: {self.SIGNAL}\n")
+
+    def test_another_os(self):
+        for os_id in ("ubuntu", "sparky", None):
+            with self.subTest(os_id):
+                self.fails(self.fired(), f"added: {self.SIGNAL}\n", os_id=os_id)
+                for p in M.SCRUB_PYC:
+                    (self.root / p).unlink()
+                self.touch(1794841566)
+
+    def test_no_dumps(self):
+        """bs1-d7's round trip compares without them: strict, as it was."""
+        self.fails(self.fired(), f"added: {self.SIGNAL}\n", dumps=False)
+
+    def test_no_such_job(self):
+        for p in (*M.SCRUB_NEEDS, M.SCRUB_TIMER_LINK):
+            with self.subTest(p):
+                self.doCleanups()
+                self.setUp()
+                (self.root / p).unlink()
+                self.fails(self.fired(), f"added: {self.SIGNAL}\n")
+
+    def test_another_module(self):
+        """A .pyc of a module the job doesn't import, its .py there or not, or
+        another Python's or an -O one."""
+        others = ["usr/lib/python3.13/__pycache__/ftplib.cpython-313.pyc", "usr/lib/python3.13/__pycache__/stray.cpython-313.pyc",
+                  "usr/lib/python3.13/__pycache__/signal.cpython-312.pyc", "usr/lib/python3.13/__pycache__/signal.cpython-313.opt-1.pyc",
+                  "usr/lib/python3.13/signal.pyc", "opt/app/__pycache__/main.cpython-313.pyc"]
+        (self.root / "opt/app/__pycache__").mkdir(parents=True)
+        out = self.fails(self.fired(pycs=[*M.SCRUB_PYC, *others]), *(f"added: {p}\n" for p in others),
+                         "added: 68, of which unexpected: 6\n")
+        self.assertNotIn(f"added: {self.SIGNAL}\n", out)
+
+    def test_another_new_file(self):
+        self.fails(self.fired(lambda: put(self.root, "usr/lib/python3.13/evil.py")), "added: usr/lib/python3.13/evil.py\n",
+                   "added: 63, of which unexpected: 1\n")
+
+    def test_source_changed(self):
+        src = M.SCRUB_PYC[self.SIGNAL]
+        self.fails(self.fired(lambda: put(self.root, src, "other\n")), f"changed: {src}\n", f"added: {self.SIGNAL}\n",
+                   "added: 62, of which unexpected: 1\n")
+
+    def test_source_gone(self):
+        src = M.SCRUB_PYC[self.SIGNAL]
+        self.fails(self.fired((self.root / src).unlink), f"missing: {src}\n", f"added: {self.SIGNAL}\n")
+
+    def test_source_not_in_the_baseline(self):
+        src = self.root / M.SCRUB_PYC[self.SIGNAL]
+        src.unlink()
+        self.fails(self.fired(), f"added: {self.SIGNAL}\n", "added: 62, of which unexpected: 1\n")
+
+    def test_symlinked_source_moved(self):
+        src = M.SCRUB_PYC[self.SITE]
+
+        def move():
+            (self.root / src).unlink()
+            self.link(src, "/tmp/sitecustomize.py")
+        self.fails(self.fired(move), f"changed: {src}\n", f"added: {self.SITE}\n")
+
+    def test_existing_pyc_changed_or_gone(self):
+        put(self.root, self.SIGNAL, "old")
+        self.fails(self.fired(), f"changed: {self.SIGNAL}\n")
+        put(self.root, self.SIGNAL, "old")
+        self.fails(self.fired((self.root / self.SIGNAL).unlink, pycs=[]), f"missing: {self.SIGNAL}\n")
+
+    def test_another_file_changed_or_gone(self):
+        for p in (M.SCRUB_NEEDS[0], "usr/lib/python3.13/ftplib.py"):
+            put(self.root, p, "#\n")
+            self.fails(self.fired(lambda: put(self.root, p, "other\n")), f"changed: {p}\n")
+            self.fails(self.fired((self.root / p).unlink), f"missing: {p}\n")
+
+    def test_not_a_plain_root_file(self):
+        def chmod():
+            (self.root / self.SIGNAL).chmod(0o666)
+        self.fails(self.fired(chmod), f"added: {self.SIGNAL}\n")
+        (self.root / self.SIGNAL).unlink()
+
+        def symlink():
+            self.link(self.SIGNAL, "/tmp/x")
+        self.fails(self.fired(symlink, pycs=[]), f"added: {self.SIGNAL}\n")
+        row = lambda uid: {self.SIGNAL: ["0o100644", uid, "0", "3", "1", "ab", "-"], M.SCRUB_PYC[self.SIGNAL]: ["0o100644", "0", "0", "3", "1", "cd", "-"]}
+        self.assertTrue(M.scrub_ok("added", self.SIGNAL, row("0"), row("0")))
+        self.assertFalse(M.scrub_ok("added", self.SIGNAL, row("0"), row("1000")))
+
+    def test_a_pycache_directory_made(self):
+        d = str(Path(self.DBUS).parent)
+        shutil.rmtree(self.root / d)
+        self.fails(self.fired(), f"added: {d}\n", "added: 63, of which unexpected: 1\n")
+
+
 def acl(uid, user=7, named=5, group=5, mask=5, other=0, *more):
     """A system.posix_acl_access value: USER_OBJ, USER uid, GROUP_OBJ, MASK,
     OTHER (and MORE (tag, perm, id))."""

@@ -100,6 +100,126 @@ class Case(unittest.TestCase):
         self.assertIn(said, out)
 
 
+class TrustCheck(Case):
+    """gpg's trust check of pacman's keyring, due on 2026-12-31 in two backups
+    of November, at the first boot of their restores on 2027-01-02 (x13):
+    biglinux-20261117-145933, a pubring.gpg, and cachyos-20261116-163026, a
+    pubring.kbx.  The rows are those of the backups and of gpg's replay."""
+    D = "etc/pacman.d/gnupg/"
+
+    def ring(self, **change):
+        rows = {"trustdb.gpg": row(size=15640, extra="t1"), "pubring.gpg": row(size=1463027, extra="k1"),
+                "pubring.gpg~": row(size=1463027, extra="k0"), "tofu.db": row(size=49152, extra="f")}
+        rows.update(change)
+        return {self.D + n: r for n, r in rows.items() if r}
+
+    TRUST = row(size=15640, extra="t2", mtime=LATER)
+    DONE = {"trustdb.gpg": TRUST, "pubring.gpg": row(size=1463027, extra="k1", mtime=LATER), "pubring.gpg~": row(size=1463027, extra="k1")}
+
+    def refused(self, old, new, *names):
+        """The comparison fails for the keyring's NAMES, and nothing else."""
+        rc, out = self.compare(old, new)
+        self.assertEqual(rc, 1, out)
+        found = [ln.split(" (")[0] for ln in out.splitlines() if ln.startswith(tuple(f"{k}: {self.D}" for k in ("missing", "added", "changed")))]
+        self.assertEqual(sorted(ln.rsplit("/", 1)[1] for ln in found), sorted(names), out)
+
+    def test_an_old_keyring(self):
+        rc, out = self.compare(self.ring(), self.ring(**self.DONE))
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"gpg: a trust check that was due wrote {self.D}trustdb.gpg {self.D}pubring.gpg {self.D}pubring.gpg~ ", out)
+        self.assertIn("changed: 3, of which unexpected: 0", out)
+
+    def test_a_keybox(self):
+        box = {"pubring.gpg": row(size=0, extra="e"), "pubring.gpg~": None, "pubring.kbx": row(size=9, extra="k"), "pubring.kbx~": row(size=8, extra="j")}
+        rc, out = self.compare(self.ring(**box), self.ring(**{**box, "trustdb.gpg": self.TRUST}))
+        self.assertEqual(rc, 0, out)
+        self.refused(self.ring(**box), self.ring(**{**box, "trustdb.gpg": self.TRUST, "pubring.kbx": row(size=9, extra="K", mtime=LATER)}),
+                     "trustdb.gpg", "pubring.kbx")
+        self.refused(self.ring(**box), self.ring(**{**box, "trustdb.gpg": self.TRUST, "pubring.kbx": None}), "trustdb.gpg", "pubring.kbx")
+
+    def test_other_keys(self):
+        for ring in (row(size=1463027, extra="k2", mtime=LATER), row(size=1463999, extra="k2", mtime=LATER)):
+            self.refused(self.ring(), self.ring(**{**self.DONE, "pubring.gpg": ring}), *self.DONE)
+        self.refused(self.ring(), self.ring(**{**self.DONE, "pubring.gpg": None}), *self.DONE)
+        self.refused(self.ring(), self.ring(**{**self.DONE, "pubring.kbx": row()}), *self.DONE, "pubring.kbx")
+
+    def test_no_keyring_to_tell_by(self):
+        for none in ({"pubring.gpg": None, "pubring.gpg~": None}, {"pubring.gpg": row(size=0, extra="e"), "pubring.gpg~": None}):
+            self.refused(self.ring(**none), self.ring(**{**none, "trustdb.gpg": self.TRUST}), "trustdb.gpg")
+
+    def test_a_backup_keyring_that_is_not_the_old_one(self):
+        self.refused(self.ring(), self.ring(**{**self.DONE, "pubring.gpg~": row(size=1463027, extra="k3")}), "pubring.gpg", "pubring.gpg~")
+        self.refused(self.ring(), self.ring(**{**self.DONE, "pubring.gpg~": None}), "pubring.gpg", "pubring.gpg~")
+
+    def test_no_trust_check(self):
+        """The keyring written, and not the database."""
+        self.refused(self.ring(), self.ring(**{**self.DONE, "trustdb.gpg": row(size=15640, extra="t1")}), "pubring.gpg", "pubring.gpg~")
+
+    def test_the_databases_own_fields(self):
+        for trust in (row(size=0, extra="e", mtime=LATER), row(size=15640, extra="t2", mtime="1780000000000000000"),
+                      row("0o100600", size=15640, extra="t2", mtime=LATER), row(uid=1000, size=15640, extra="t2", mtime=LATER)):
+            with self.subTest(trust=trust):
+                self.refused(self.ring(), self.ring(**{"trustdb.gpg": trust}), "trustdb.gpg")
+        self.refused(self.ring(), self.ring(**{"trustdb.gpg": None}), "trustdb.gpg")
+
+    def test_the_rest_of_the_keyring(self):
+        self.refused(self.ring(), self.ring(**self.DONE, **{"tofu.db": row(size=49152, extra="g", mtime=LATER)}), "tofu.db")
+
+
+class FlatpakLists(Case):
+    """A newer list of a Flatpak remote's programs, fetched at the login, in
+    place of the backup's (biglinux-20261117-145933 on x13, 2027-01-02)."""
+    TOP = "var/lib/flatpak/appstream/flathub/x86_64"
+    OLD, NEW = "811b46ab" * 8, "0123abcd" * 8
+
+    def lists(self, *commits, active):
+        rows = {self.TOP: row(DIR), f"{self.TOP}/.timestamp": row(size=0), f"{self.TOP}/active": row(LINK, extra=active)}
+        for c in commits:
+            d = f"{self.TOP}/{c}"
+            rows |= {d: row(DIR), f"{d}/appstream.xml.gz": row(extra=c[:8]), f"{d}/icons": row(DIR), f"{d}/icons/64x64": row(DIR),
+                     f"{d}/icons/64x64/a.png": row(), f"{d}/icons/flatpak": row(DIR), f"{d}/icons/flatpak/64x64": row(LINK, extra="../64x64")}
+        return rows
+
+    def missing(self, new, n, old=None):
+        rc, out = self.compare(old or self.lists(self.OLD, active=self.OLD), new)
+        self.assertEqual(rc, 1 if n else 0, out)
+        self.assertIn(f"of which unexpected: {n}\nadded: ", out)
+        return out
+
+    def test_replaced(self):
+        out = self.missing(self.lists(self.NEW, active=self.NEW), 0)
+        self.assertIn(f"flatpak: {self.TOP}/{self.OLD} is gone, and {self.NEW} is the active list in its place", out)
+        self.assertIn("missing: 7, of which unexpected: 0", out)
+
+    def test_lost(self):
+        """No list in its place, or one that isn't there, isn't the active one
+        or is empty."""
+        new = self.lists(self.NEW, active=self.NEW)
+        xml = f"{self.TOP}/{self.NEW}/appstream.xml.gz"
+        self.missing(self.lists(active=self.OLD), 7)
+        self.missing(self.lists(active=self.NEW), 7)
+        self.missing(self.lists(self.NEW, active=self.OLD), 7)
+        self.missing({p: r for p, r in new.items() if p != xml}, 7)
+        self.missing({**new, xml: row(size=0)}, 7)
+        self.missing({p: r for p, r in new.items() if p != f"{self.TOP}/active"}, 8)
+
+    def test_lost_in_part(self):
+        new = self.lists(self.NEW, self.OLD, active=self.NEW)
+        del new[f"{self.TOP}/{self.OLD}/icons/64x64/a.png"]
+        self.missing(new, 1)
+
+    def test_a_list_that_was_not_the_active_one(self):
+        other = "f" * 64
+        self.missing(self.lists(self.NEW, active=self.NEW), 7, old=self.lists(self.OLD, other, active=other))
+
+    def test_another_directory(self):
+        """A remote's own, and what isn't a list."""
+        old = self.lists(self.OLD, active=self.OLD)
+        new = self.lists(self.NEW, active=self.NEW)
+        for p in ("var/lib/flatpak/appstream/other/x86_64/" + self.OLD, "var/lib/flatpak/app/org.x.Y", f"{self.TOP}/notes"):
+            self.missing(new, 1, old={**old, p: row(DIR)})
+
+
 # Files and directories in what the lists take for a boot's: what a restore
 # that lost an owner, a mode or an attribute would leave wrong there.
 FILES = ["var/lib/NetworkManager/secret_key", "var/lib/postgresql/17/main/base/1/2", "var/spool/cron/crontabs/m", "var/log/wtmp", "var/cache/man/index.db",
@@ -467,7 +587,7 @@ class Gone(Case):
 
     def test_what_never_came_back(self):
         for rel in ("var/lib/NetworkManager", "var/lib/NetworkManager/secret_key", "var/lib/selinux/targeted/active/policy.kern", "var/lib/AccountsService/users/m",
-                    "var/lib/bluetooth/00:11/settings", "var/lib/fwupd/pending.db", "var/spool/cron/crontabs/m", "var/spool/cron", "var/log/wtmp", "var/log/journal",
+                    "var/lib/bluetooth/00:11/settings", "var/lib/fwupd/pending.db", "var/lib/snapd/state.json", "var/spool/cron/crontabs/m", "var/spool/cron", "var/log/wtmp", "var/log/journal",
                     "var/log/journal/32984b89bf5845c38eff22b4f43d5b3c/system.journal", "var/log/dpkg.log", "var/backups/dpkg.status", "home/m/.config/autostart/x.desktop",
                     "home/m/.local/share/keyrings/login.keyring", "home/m/.local/share/flatpak/app/org.x/current", "home/m/.bash_history", "root/.config/x", "root/.ssh/known_hosts",
                     "etc/NetworkManager/system-connections/wifi.nmconnection", "etc/cups/printers.conf", "etc/ssh/ssh_host_rsa_key", "etc/resolv.conf", "etc/selinux/x/active/y",
@@ -485,7 +605,7 @@ class Gone(Case):
                     "root/.cache/keyring-4B2S01", "home/m/.cache/x", "var/lib/lightdm/.cache/x", "home/m/.local/share/gvfs-metadata/root-be827500.log",
                     "var/lib/lightdm/.local/share/gvfs-metadata/root-1be0d2a1.log", "home/default/.config/pearOS NiceC0re Installer/blob_storage/9ab6140f",
                     "home/m/.local/share/flatpak/repo/tmp/staging-e8e23e72/x", "home/m/.local/share/gnome-shell/notifications", "var/lib/chrony/192.0.2.1.nts",
-                    "var/lib/sudo/ts/1000", "var/vlogs/x", "boot/grub/grub-btrfs.cfg", "boot/grub/locale/en_AU.mo", "boot/grub2/i386-pc/pkcs1_v15.mod",
+                    "var/lib/snapd/maintenance.json", "var/lib/sudo/ts/1000", "var/vlogs/x", "boot/grub/grub-btrfs.cfg", "boot/grub/locale/en_AU.mo", "boot/grub2/i386-pc/pkcs1_v15.mod",
                     STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var/tmp-FWNC03", STEAM + "steamrt64/pv-runtime/steam-runtime-steamrt/var/tmp-FWNC03/usr/bin/x",
                     STEAM + "config/htmlcache/Default/blob_storage/e21819ab-b720-439e-835d-066a619730e3",
                     STEAM + "appcache/httpcache/3f/3f1c0e5b_0", STEAM + "config/htmlcache/Default/Code Cache/js/b0236e0ed9ec20d2_0",
@@ -611,6 +731,46 @@ class Gone(Case):
         self.lacks("nix/var/nix/temproots/1714", 0, others={"etc/NIXOS": row()})
         self.lacks("var/run/bs1-cron/6415", 0, others={M.FREEBSD_SOURCE: row()})
         self.lacks("var/lib/x", 1, others={"etc/NIXOS": row()})
+
+    def test_udisks_mount_points(self):
+        """zorin-18-20261116-181641 on x13, 2027-01-02: backed up with one
+        drive and stick in, verified with others."""
+        head = f"{M.PASSWD_USERS}\t" + json.dumps({"root": 0, "m": 1000}) + "\n"
+        user = row("0o40750", size=4096, **{ACL: acl((1, 7), (2, 5, 1000), (4, 5), (16, 5), (32, 0))})
+        point = row("0o40700", size=4096)
+        state, gone, new = M.UDISKS_STATE, "media/m/mybig512", "media/m/Ubuntu-Server 26.10 amd64"
+        was = {"media/m": user, state: row(), gone: point, "media/m/BACKOTTER": point}
+        now = {"media/m": user, state: row(extra="bb"), new: point, "media/m/BACKOTTER": point}
+        rc, out = self.compare(was, now, head=head)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("missing: 1, of which unexpected: 0\n", out)
+        self.assertIn("added: 1, of which unexpected: 0\n", out)
+        self.assertIn(f"udisks: {gone}, an empty mount point of udisksd's, is gone", out)
+        self.assertIn(f"udisks: {new}, an empty mount point of udisksd's, is new", out)
+
+        def but(d, *without, **rows):
+            return {**{k: v for k, v in d.items() if k not in without}, **rows.get("more", {})}
+        other = row("0o40750", size=4096, **{ACL: acl((1, 7), (2, 5, 1001), (4, 5), (16, 5), (32, 0))})
+        for why, a, b, line in (
+                ("held a file", but(was, more={gone + "/x": row()}), now, f"missing: {gone}"),
+                ("has a file", was, but(now, more={new + "/x": row()}), f"added: {new}"),
+                ("mode, gone", but(was, more={gone: row(DIR)}), now, f"missing: {gone}"),
+                ("mode, new", was, but(now, more={new: row(DIR)}), f"added: {new}"),
+                ("owner, gone", but(was, more={gone: row("0o40700", uid=1000)}), now, f"missing: {gone}"),
+                ("owner, new", was, but(now, more={new: row("0o40700", uid=1000)}), f"added: {new}"),
+                ("attributes", but(was, more={gone: row("0o40700", **{"user.x": b"1"})}), now, f"missing: {gone}"),
+                ("a file", but(was, more={gone: row("0o100700")}), now, f"missing: {gone}"),
+                ("another's directory", but(was, more={"media/m": other}), but(now, more={"media/m": other}), f"missing: {gone}"),
+                ("no record before", but(was, state), now, f"missing: {gone}"),
+                ("the record as it was", was, but(now, more={state: row()}), f"missing: {gone}"),
+                ("the record lost", was, but(now, state), f"missing: {gone}"),
+                ("no record now", was, but(now, state), f"added: {new}"),
+                ("elsewhere", but(was, more={"mnt/m/x": point}), now, "missing: mnt/m/x"),
+                ("deeper", but(was, more={"media/m/a/b": point}), now, "missing: media/m/a/b")):
+            with self.subTest(why=why):
+                rc, out = self.compare(a, b, head=head)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"\n{line}\n", out)
 
     def test_by_the_path_the_running_system_has(self):
         # deepin's var and homes.

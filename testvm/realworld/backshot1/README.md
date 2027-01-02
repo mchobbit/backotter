@@ -34,9 +34,9 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 | conf | machine | internal disk | onboard MAC | backup drive | cleared for wiping |
 |---|---|---|---|---|---|
 | `a100.conf` | Lenovo A100 (F0J6006UFR) | Samsung PM9C1a 512 GB, `S7XMNF0Y787118` | `1c:83:41:e8:f7:38` | `bs1-a100` | yes |
-| `a100-bsd.conf` (FreeBSD lane) | the same | the same | the same | its own, `BS1BSD` (UFS) | yes |
+| `a100-bsd.conf` (FreeBSD lane) | the same | the same | the same | its own, `BS1BSD` (UFS) | yes; no FreeBSD stick for now (below) |
 | `x13.conf` | ThinkPad X13 | Micron 256 GB, `214532A60C34` | `84:a9:38:9f:66:52` | `bs1-x13` | yes |
-| `x13-bsd.conf` (FreeBSD lane, for MidnightBSD) | the same | the same | the same | its own `BS1BSD` (a 125 GB Lexar stick, `5403529639613871`, since 2026-12-28) | yes |
+| `x13-bsd.conf` (FreeBSD lane, for MidnightBSD) | the same | the same | the same | its own `BS1BSD` (a 125 GB Lexar stick, `5403529639613871`, since 2026-12-28) | yes; no FreeBSD stick for now (below) |
 | `g3.conf` | GMKtec NucBox G3 Pro (`choubox` until 2026-12-13) | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | `bs1-g3` | disabled for now (user, 2027-01-01): its screen goes black midway through booting, cause unknown; cleared for wiping since 2026-12-13 |
 
 `backshot1 --on x13 STEP` names one (or a conf's path); `BS1_CONF=x13` in the
@@ -47,6 +47,14 @@ disk's serial.  Two USB Ethernet adapters move between the machines, so the
 driver looks for those MACs on each.  A conf with `USB_MACS_NONE=yes` leaves
 them out and sweeps its `ONBOARD_MACS` alone (bs1-d7's g3-d7.conf, which must
 never ask the A100); `backshot1 macs` prints the list a conf makes.
+
+**No FreeBSD stick for now** (2027-01-02).  g3's rescue stick `FC27186B4E209`
+was faulty and is retired.  The user agreed to erase the FreeBSD lane's stick,
+the PNY `07188A90D1861099`, and it is g3's now.  So `STICK_SERIAL` is empty in
+`a100-bsd.conf` and `x13-bsd.conf`, and the lane's disk guard refuses any stick
+plugged in: no install, `format-lane`, `to-stick` or `phase2`.  Asked for a
+FreeBSD, GhostBSD or MidnightBSD run, say so.  For a new stick: put its serial
+in both files, and undo this note and the two rows above.
 
 ### g3's switch
 
@@ -2661,9 +2669,9 @@ and 15.2 on 2026-12-19 (`tools-20261218b-152`, the 15.1-based stick):
 | `ufs` | none | PASS, `cycle` | 52,837 | `freebsd-15.2-20261219-065200` |
 | `zfs-bootpool-geli` | drive (family F), typed once at the install's first boot | PASS, `cycle` | 52,854 | `freebsd-15.2-20261219-083232` |
 
-**Hardware.**  The FreeBSD stick (`STICK_SERIAL` 20240418000000 for these runs; since
-2026-12-27 a 58 GB PNY, 07188A90D1861099, not yet booted; keyed:
-`backotter@` by key, root by `mdo`) and the lane drive, a 128 GB PNY USB
+**Hardware.**  The FreeBSD stick (`STICK_SERIAL` 20240418000000 for these runs; from
+2026-12-27 to 2027-01-02 a 58 GB PNY, 07188A90D1861099, now g3's Linux stick;
+none since: "Testbeds" above; keyed: `backotter@` by key, root by `mdo`) and the lane drive, a 128 GB PNY USB
 2.0 stick (`LANE_SERIAL` 0719940DA82A3D44), GPT + UFS2 labelled `BS1BSD`,
 in one of the A100's own ports: the card reader it replaced, behind the
 USB2 hub, gave CRC errors.  The PNY takes no SYNCHRONIZE CACHE, so
@@ -2943,7 +2951,8 @@ the ESP is in no fstab line and not mounted.
 MidnightBSD 4.1.0 on the same lane: `midnightbsd-bootstrap.sh`
 (testvm/realworld/), run on the FreeBSD stick.  Its conf is
 `x13-bsd.conf` (`--on x13-bsd`): the X13, with the A100 lane's
-stick moved over and a drive of its own.  **Rehearsed in QEMU only**
+stick moved over (none since 2027-01-02: "Testbeds" above) and a drive of its
+own.  **Rehearsed in QEMU only**
 (2026-12-27); results and what is open: docs/design/midnightbsd.md,
 "BackShot1 on the X13 (G7)".  **For the first run, follow "The run" there**:
 the person's steps, what must hold before anything is erased, how to stop.
@@ -4380,9 +4389,25 @@ that was 0700 may be 0755 (`steam_rewritten`).  A user's journal
 `user-UID@...` file beside it is the same journal by its creation time
 (`user.crtime_usec`), mode, owner and attributes (`journal_archived`).  The
 comparison names the two; with no such file the journal is lost, and `verify`
-fails.  Anything else that is
+fails.  An empty mount point udisksd made for a drive
+(`/media/USER/LABEL`) may be gone, or be new: udisksd removes, when it starts,
+those of drives that aren't mounted, and makes one for each drive the desktop
+mounts (`udisks_mount_point`).  Anything else that is
 gone, from `/var/lib`, `/var/spool` or a home too, fails `verify`.  The systems' own lists
 still take what those systems remove.
+
+Two things happen at the first boot of a restore made weeks after its backup,
+and the comparison names each:
+- flatpak replaces its list of a remote's programs
+  (`var/lib/flatpak/appstream/REMOTE/ARCH/COMMIT`) with a newer one.  The old
+  list may be gone only when all of it is, and `active` names another list
+  that is there (`flatpak_lists_replaced`).
+- gpg checks the trust of pacman's keys once a date in `trustdb.gpg` has
+  passed.  It writes `trustdb.gpg` and, for an old `pubring.gpg`, that file and
+  `pubring.gpg~` too.  They may have changed only while the keyring has the
+  baseline's bytes (`trust_checked`).  The manifest can't tell what changed
+  inside `trustdb.gpg`: only the strict comparison, before the first boot,
+  shows that it came back as it was.
 
 A few files a boot writes again must keep their content (`REMADE`):
 `/etc/machine-id`, systemd-boot's `entry-token`, and OpenRC's saved console
@@ -4393,6 +4418,12 @@ On Linux Lite (a baseline with `etc/llver`; `LINUXLITE_REMADE`, user,
 at every boot, and the hicolor `256x256/apps/ubuntu-logo-icon.png` link,
 which `etc/cron.hourly/logo` removes and links again; a new mtime only, the
 same bytes or target, mode and owner.
+On Debian (the source's dump says `debian`), a new Python bytecode file
+(`.pyc`) is expected when `xfs_scrub_all.timer` has fired since the backup
+(user, 2027-01-02; `scrub_ran`, `scrub_ok`).  Only the 62 files that
+`xfs_scrub_all` makes Python 3.13 write count (`SCRUB_MODULES`), each root's,
+0644, and only if its `.py` is the baseline's.  Any other new `.pyc`, a new
+`__pycache__` directory, and a file changed or gone still fail `verify`.
 On openKylin, its overlay uppers are matched as `/etc` and `/var/lib`, and
 its own boot writes have their lists (`OPENKYLIN_*`; "openKylin 3.0 SP1"
 above).
@@ -4570,7 +4601,9 @@ aren't in the backup; a disk with another kernel name; the
 other testbed's names; the firmware's own `UEFI OS` entry, and on FreeBSD the
 stick's; the source's own boot entry that the A100's firmware had parked
 (hidden, behind a `VenHw(99e275e7-...)` path) while other systems had the disk,
-if the same entry is there in use too; what a systemd-boot left in the firmware (`LoaderSystemToken`,
+if the same entry is there in use too; the one-shot `BKO restored` entry that
+`bs1-restore` makes for the first boot where no entry names a restored ESP;
+what a systemd-boot left in the firmware (`LoaderSystemToken`,
 `LoaderConfigTimeout`); a source that ran an older kernel or loader than the
 one it had installed; a ZFS vdev's other name; a swap with a random key;
 VitruvianOS's own GRUB menu, which load makes Debian's (approved for that system:

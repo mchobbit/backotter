@@ -1100,7 +1100,7 @@ class Ask(unittest.TestCase):
         text = SCRIPT.read_text()
         self.funcs = "".join(function(text, n) for n in (
             "key_test", "new_keyfile", "key_note", "key_bytes", "key_old", "key_given", "key_new", "ask_keys",
-            "token_words", "printable", "snap_text", "part_info", "snapshot_list"))
+            "token_words", "printable", "snap_text", "unlisted_words", "part_info", "snapshot_list"))
         for h in ("h1", "h2"):
             (t / f"{h}.img").write_text("header")
             (t / f"{h}.img.pass").write_text(OLD)
@@ -1255,6 +1255,11 @@ hsize() {{ echo "$1 B"; }}
 
     def test_snap_text_names_a_partition_left_empty(self):
         # bko-stick-backup --leave-empty's tag (audit 2026-12-23 review, c979130b).
+        r = self.run_bash('snap_text - "unlisted:boot-environments"; unlisted_words volumes; unlisted_words boot-environments')
+        self.assertEqual(r.stdout.splitlines(), [
+            " (couldn't be listed: boot-environments)",
+            "The PC's ZFS volumes couldn't be listed when this backup was made: it has the content of none.",
+            "The PC's other boot environments couldn't be listed when this backup was made: some may not be in it."])
         r = self.run_bash('snap_text 100 "left-empty:sda3,excluded:/srv"')
         self.assertEqual(r.stdout.strip(), "(100 B, left empty: sda3, left out: /srv)")
 

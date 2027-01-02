@@ -254,6 +254,9 @@ class Gaps(Base):
         self.assertEqual(self.gaps(d, ["/mnt"]), [["path", "/data", "0", "/dev/vdb1, ext4"]])
         self.assertEqual(self.gaps(d, ["/mnt"], opened={"extra": [{"target": "/data"}]}), [])
         self.assertEqual(self.gaps(d, ["/mnt"], opened={"unmounted": [{"name": "/dev/vdb1"}]}), [])
+        # A boot environment's row has its datasets, or its device (ABRoot's).
+        for row in {"name": "vos-a", "device": "/dev/vdb1"}, {"name": "rpool/ROOT/old", "datasets": ["rpool/ROOT/old", "/dev/vdb1"]}:
+            self.assertEqual(self.gaps(d, ["/mnt"], opened={"unmounted": [row]}), [])
 
     def test_unread_volume_matched_whole(self):
         d = layout(lvs={"v": [lv("a"), lv("a-b"), lv("r", "raid1"), lv("on", active="dm-1")]})
@@ -804,9 +807,10 @@ accept_empty_confirm; read -r e; echo "NEXT=$e"
         self.assertEqual([l.split("\t")[0] for l in r.stdout.splitlines()], [snap(1)["id"]], r.stderr)
 
     def test_words_for_a_folder_and_a_volume(self):
-        r = subprocess.run([BASH, "-c", function(self.TEXT, "left_words") + "left_words /home; left_words v/a; left_words /boot/efi"], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([BASH, "-c", function(self.TEXT, "left_words") + "left_words /home; left_words v/a; left_words /dev/vdb1; left_words /boot/efi"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.stdout, "This backup left out the contents of /home: it comes back as an empty folder.\n"
-                                   "This backup left out the volume v/a: it comes back EMPTY.\n"
+                                   "This backup doesn't have what is in v/a: it comes back EMPTY.\n"
+                                   "This backup doesn't have what is on /dev/vdb1: the restore doesn't bring it back.\n"
                                    "This backup holds no files of /boot/efi: the restore puts only a boot loader in it.\n")
 
 

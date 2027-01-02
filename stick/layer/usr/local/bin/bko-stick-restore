@@ -1295,14 +1295,25 @@ open_repo() {
 }
 
 # left_words WHAT: what a backup left out (its excluded: tag): a folder's
-# contents, or a raw volume, VG/LV.
+# contents, or what is in a volume, a boot environment, a dataset or a disk.
 left_words() {
     if [[ $1 == @(/boot/efi|/efi) ]]; then
         echo "This backup holds no files of $1: the restore puts only a boot loader in it."
+    elif [[ $1 == /dev/* ]]; then
+        echo "This backup doesn't have what is on $1: the restore doesn't bring it back."
     elif [[ $1 == /* ]]; then
         echo "This backup left out the contents of $1: it comes back as an empty folder."
     else
-        echo "This backup left out the volume $1: it comes back EMPTY."
+        echo "This backup doesn't have what is in $1: it comes back EMPTY."
+    fi
+}
+
+# unlisted_words WHAT: what its unlisted: tag says, volumes or boot-environments.
+unlisted_words() {
+    if [[ $1 == volumes ]]; then
+        echo "The PC's ZFS volumes couldn't be listed when this backup was made: it has the content of none."
+    else
+        echo "The PC's other boot environments couldn't be listed when this backup was made: some may not be in it."
     fi
 }
 
@@ -1377,6 +1388,7 @@ for n in sys.argv[2:]:
 # array or pool (degraded:NAME, stick-stacks D2) says "degraded source: NAME",
 # a PARTIAL one (partial:N) "PARTIAL: N path(s) not backed up whole", or what
 # its layout's own warnings said of a restore (restore-refused, restore-asks);
+# one whose volumes or boot environments couldn't be listed (unlisted:WHAT) says so;
 # one that left a partition empty (left-empty:NAME, --leave-empty) "left
 # empty: NAME".
 snap_text() {
@@ -1385,6 +1397,7 @@ snap_text() {
     for p in ${2//,/ }; do
         case $p in
             excluded:*) t+="${t:+, }left out: ${p#excluded:}" ;;
+            unlisted:*) t+="${t:+, }couldn't be listed: $(printable "${p#unlisted:}")" ;;
             left-empty:*) t+="${t:+, }left empty: $(printable "${p#left-empty:}")" ;;
             degraded:*) t+="${t:+, }degraded source: ${p#degraded:}" ;;
             partial:*) t+="${t:+, }PARTIAL: ${p#partial:} path(s) not backed up whole" ;;
@@ -2205,13 +2218,17 @@ fi
 IFS=$'\t' read -r SNAP_ID SNAP_WHEN snap_stamp SNAP_BYTES SNAP_TAGS SNAP_PATH <<<"${SNAPS[$pick]}"
 [[ $SNAP_PATH == /* ]] || die "snapshot $SNAP_ID holds no path to restore from"
 say "restoring snapshot $SNAP_ID of $SNAP_WHEN, $SNAP_PATH"
-EXCLUDED=() EMPTIED=()
+EXCLUDED=() EMPTIED=() UNLISTED=()
 for t in ${SNAP_TAGS//,/ }; do
     [[ $t != excluded:* ]] || EXCLUDED+=("${t#excluded:}")
     [[ $t != left-empty:* ]] || EMPTIED+=("${t#left-empty:}")
+    [[ $t != unlisted:* ]] || UNLISTED+=("${t#unlisted:}")
 done
 for p in "${EXCLUDED[@]}"; do
     say "$(left_words "$p")"
+done
+for p in ${UNLISTED[@]+"${UNLISTED[@]}"}; do
+    say "$(unlisted_words "$p")"
 done
 for p in ${EMPTIED[@]+"${EMPTIED[@]}"}; do
     say "This backup left the partition $(printable "$p") empty (bko-stick-backup --leave-empty): it comes back with nothing restored in it."
@@ -2643,6 +2660,9 @@ STEP="waiting for confirmation"
     echo "The backup: ${HOST:-no hostname}, $OS, made $SNAP_WHEN$(snap_text "$SNAP_BYTES" "")."
     for p in "${EXCLUDED[@]}"; do
         left_words "$p"
+    done
+    for p in ${UNLISTED[@]+"${UNLISTED[@]}"}; do
+        unlisted_words "$p"
     done
     for x in ${EMPTIED_WORDS[@]+"${EMPTIED_WORDS[@]}"}; do echo "$x"; done
     [[ -z $PARTIAL_N ]] || echo "This backup is PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made; they don't come back as they were."

@@ -1400,7 +1400,15 @@ stacked_disks() {
 #                                         datasets (F6): backed up from AT on
 #                                         the stick as TARGET (/run/bko-be/...)
 #   unmounted  TEXT                       not backed up, and why
-#   never      TEXT                       unmounted, but for away's and lost's
+#   never      TEXT                       unmounted, but for what is a part below
+#   volumes    NAME BYTES WHY             the ZFS volumes whose content isn't
+#                                         saved
+#   bes        WHAT NAME BYTES WHY        what else of the pools isn't saved:
+#                                         other boot environments, ZFS datasets
+#                                         that may hold files, and the disks or
+#                                         partitions of a pool that isn't open
+#   unlisted   WHAT POOLS WHY             volumes, or boot-environments, that
+#                                         couldn't be listed
 #   away       TARGET SPEC                fstab mounts it when it is there, and
 #                                         it isn't (nofail, noauto)
 #   lost       TARGET SPEC                fstab needs it, and it is on a disk
@@ -1457,8 +1465,8 @@ elif part == "unmounted":
 elif part in ("never", "away", "lost"):
     # (By the words of bko-holt source open: it has no field for it.)
     for u in d.get("unmounted") or []:
-        # (A ZFS volume that the backup lacks, and a file system on one: "volumes".)
-        if u.get("volume") or u.get("kind") == "volume" and u.get("partial") is not False:
+        # (What the backup lacks, and a file system on a volume: the parts below.)
+        if u.get("partial") or u.get("volume") or u.get("kind") == "volume" and u.get("partial") is not False:
             continue
         why, kind = one(u.get("why")), "never"
         m = re.fullmatch(r"(.*) isn.t here(?:; (?:nofail|noauto), so not mounted|( \(a degraded machine.s missing disk\?\)))", why)
@@ -1471,10 +1479,19 @@ elif part == "volumes":
     # and what fstab mounts from it.
     un = d.get("unmounted") or []
     for u in un:
-        if u.get("kind") == "volume" and u.get("partial") is not False:
+        if u.get("kind") == "volume" and u.get("partial") is not False and not u.get("unlisted"):
             at = [one(f.get("file")) for f in un if f.get("volume") == u.get("name")]
             on = "; " + " and ".join(at) + (" is" if len(at) == 1 else " are") + " on it" if at else ""
             print("\t".join((one(u.get("name")), str(u.get("size_bytes") or 0), one(u.get("why")) + on)))
+elif part == "bes":
+    what = {"boot_environment": "boot environment", "dataset": "ZFS dataset", "filesystem": "disk or partition"}
+    for u in d.get("unmounted") or []:
+        if u.get("partial") and not u.get("unlisted") and u.get("kind") != "volume":
+            print("\t".join((what.get(u.get("kind"), one(u.get("kind"))), one(u.get("name")), str(u.get("size_bytes") or 0), one(u.get("why")))))
+elif part == "unlisted":
+    for u in d.get("unmounted") or []:
+        if u.get("unlisted"):
+            print("\t".join(("volumes" if u.get("kind") == "volume" else "boot-environments", one(u.get("name")), one(u.get("why")))))
 elif part == "notes":
     for n in d.get("notes") or []:
         print(one(n))

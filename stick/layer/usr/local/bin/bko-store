@@ -448,21 +448,28 @@ def backup_name(s):
 
 # The tags that say what a snapshot left out (backups.txt's last column):
 # a folder's contents (excluded:PATH), a raw volume (excluded:VG/LV), a ZFS
-# volume's content (excluded:POOL/NAME), a partition left empty by choice
+# volume's content or the files of a dataset or another boot environment
+# (excluded:POOL/NAME), a disk or partition of a pool that wasn't opened
+# (excluded:/dev/NAME),
+# the pools' volumes or boot environments when they couldn't be listed
+# (unlisted:volumes, unlisted:boot-environments), a partition left empty by choice
 # (left-empty:NAME, bko-stick-backup --leave-empty), N paths not read whole
 # (partial:N, bko-stick-backup's unreadable files), an array or pool backed up
 # with a member missing (degraded:NAME), and what its layout's own warnings
 # say of a restore: refused as it is (restore-refused), or with a decision to
 # make (restore-asks).
-LEFT_OUT = ("excluded:", "left-empty:", "partial:", "degraded:", "restore-refused", "restore-asks")
+LEFT_OUT = ("excluded:", "unlisted:", "left-empty:", "partial:", "degraded:", "restore-refused", "restore-asks")
 
 
 def not_whole(tag):
     """Whether a "checked" backup with TAG is checked, but not whole: each of
     LEFT_OUT but a path's (a folder left out by choice, a file system that
-    wasn't open on the stick) and a partition's left empty by choice: the
-    backup is whole but for what its maker chose.  bko-stick-backup ends
-    PARTIAL for these too (PASS until 2027-01); the count is as it was."""
+    wasn't open on the stick; but /dev/NAME is a disk of a ZFS pool that wasn't
+    opened) and a partition's left empty by choice: the backup is whole but
+    for what its maker chose.  bko-stick-backup ends PARTIAL for these too
+    (PASS until 2027-01); the count is as it was."""
+    if tag.startswith("excluded:/dev/"):
+        return True
     return tag.startswith(LEFT_OUT) and not tag.startswith(("excluded:/", "left-empty:"))
 
 
@@ -472,9 +479,11 @@ def backups_txt(snaps_path, out, hostname=None):
              "# partial:N: N paths couldn't be read whole; degraded:NAME: the array or",
              "# pool NAME was backed up with a member missing; left-empty:NAME: the",
              "# partition NAME was left empty (a restore makes it again, empty).",
-             "# excluded:NAME: the folder or volume NAME was left out; restore-refused:",
-             "# a restore will refuse the backup as it is; restore-asks: a restore will",
-             "# need a decision.",
+             "# excluded:NAME: what is in the folder, volume, ZFS dataset, boot",
+             "# environment or disk NAME isn't in the backup; unlisted:volumes, unlisted:boot-environments: they",
+             "# couldn't be listed, so those that weren't saved can't be named;",
+             "# restore-refused: a restore will refuse the backup as it is; restore-asks:",
+             "# a restore will need a decision.",
              "# name  check  computer  snapshot  [what it left out, and what a restore will do]"]
     for s in snapshots(snaps_path):
         if s.get("label") == RAW_LABEL:
@@ -1155,7 +1164,7 @@ def gaps(d, list_path, targets_path, opened, src):
     src = src.rstrip("/")
     there = {t[len(src):] or "/" for t in there if t == src or t.startswith(src + "/")}
     there |= {e.get("target") for e in dicts(opened.get("extra"))} | {r["image"] for r in images}
-    said = {real(u.get("name")) for u in dicts(opened.get("unmounted"))}
+    said = {real(n) for u in dicts(opened.get("unmounted")) for n in [u.get("name"), u.get("device"), *(u.get("datasets") or [])] if n}
     for b in dicts(st.get("backup_sources")):
         path, node = str(b.get("path")), str(b.get("source"))
         dev = "/dev/%s" % b.get("device") if b.get("device") else node

@@ -409,7 +409,7 @@ class Unreadable(LibBase):
         return r.returncode, r.stdout.split("REASON=")[0]
 
     FINISH = """OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=()
-SNAP_ID=abc SNAP_CHECKED=yes LEFT_OUT=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() ZVOLS=() RAW_DIRTY=no RESULT=PARTIAL
+SNAP_ID=abc SNAP_CHECKED=yes LEFT_OUT=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() ZVOLS=() BES=() UNLISTED=() RAW_DIRTY=no RESULT=PARTIAL
 sync() { :; }
 """
 

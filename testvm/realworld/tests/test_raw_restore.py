@@ -163,7 +163,7 @@ class RawRestoreFlowTest(unittest.TestCase):
         if kw.get("prep"):
             kw["prep"]({0: "d0"})
         out = ("the 2 raw image(s) are in the snapshot, each of its volume's size\n"
-               "rawvg/snap (100 MiB) is NOT in the backup: a restore gives it back EMPTY\n")
+               "the volume rawvg/snap (100 MiB): you left it out, and a restore gives it back EMPTY\n")
         return (dict(self.facts) if kw.get("expect") != "REFUSED" else {}), out
 
     def prep_boot(self, a, res, case, who, base, script, ok, cut, keys_from=None, landed=None, extra=None,

@@ -4015,6 +4015,21 @@ fn a_text_file_with_a_byte_that_isnt_utf8_is_read() {
     assert_eq!(h.empty(&at("dir")), Some(true));
     assert_eq!(h.empty(at("dir").trim_end_matches("/dir")), Some(false));
     assert_eq!(h.empty(&at("none")), None);
+    // Only directories, at any depth; a node is content; one that can't be
+    // listed may hold files (root can list them all).
+    std::fs::create_dir_all(at("dir/a/b")).unwrap();
+    assert_eq!(h.only_dirs(&at("dir")), Some(true));
+    assert_eq!(h.only_dirs(&at("none")), None);
+    let shut = |m| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(m);
+        std::fs::set_permissions(at("dir/a"), mode).unwrap();
+    };
+    shut(0);
+    let root = std::fs::read_dir(at("dir/a")).is_ok();
+    assert_eq!(h.only_dirs(&at("dir")), root.then_some(true));
+    shut(0o700);
+    let _socket = std::os::unix::net::UnixListener::bind(at("dir/a/b/s")).unwrap();
+    assert_eq!(h.only_dirs(&at("dir")), Some(false));
     // A layer's whiteout: deleted in the installed system.
     let made = std::process::Command::new("mknod")
         .args([&at("gone"), "c", "0", "0"])

@@ -929,6 +929,28 @@ def case_partial(b: Bench) -> None:
         v.poweroff()
 
 
+def case_folders(b: Bench) -> None:
+    """A dataset that isn't mounted, with only the empty folder where another one is mounted: nothing is missing, PASS."""
+    pc, s = b.planted("freebsd15", "folders"), b.stick("folders")
+    t = b.work / "tool.raw"
+    sparse_copy(b.base, t)
+    with b.vm(t, [pc]) as v:
+        # (Mounted again at the end: the PC then has /tank/data in its root too, as after any start.)
+        v.ok(". /tmp/t/help.sh; src rw vtbd0 && zfs create -o mountpoint=/tank zroot/tank && zfs create zroot/tank/data && zfs unmount zroot/tank/data && "
+             "zfs unmount zroot/tank && zfs set canmount=off zroot/tank && mkdir -p /tmp/look && mount -t zfs -o ro zroot/tank /tmp/look && "
+             "[ \"$(ls -A /tmp/look)\" = data ] && umount /tmp/look && zfs mount zroot/tank/data && zfs list -o name,canmount,mounted,mountpoint; r=$?; srcend; (exit $r)", 200)
+        v.poweroff()
+    t.unlink()
+    with b.vm(s, [pc]) as v:
+        rc, out = backup(v)
+        print(rc, tail(out, 3000), flush=True)
+        log = v.run("grep 'not mounted: ' /var/run/bko-holt/stick-backup.log")[1]
+        check(rc == 0 and "RESULT: PASS" in out and "NOT saved" not in out, f"{rc}: {tail(out)}")
+        check(re.search(r"not mounted: zroot/tank: .*\(canmount=off\): it holds no files", log) is not None, log)
+        closed(v)
+        v.poweroff()
+
+
 def case_degraded(b: Bench) -> None:
     """A mirror of which one disk isn't there."""
     pc, s = b.pc("freebsd15-mirror", "degraded"), b.stick("degraded")

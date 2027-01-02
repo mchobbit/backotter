@@ -2045,11 +2045,12 @@ impl<'a> Opener<'a> {
     }
 
     /// The dataset D, which the system doesn't mount: its name, size, and
-    /// whether it holds files.
+    /// whether it holds files.  (Folders alone are none: the places where
+    /// others are mounted stay behind in it.)
     fn look_into(&mut self, d: &Dataset) -> R<()> {
         let look = self.look_dir();
         let argv = ["mount", "-t", "zfs", "-o", "ro,noatime", &d.name, &look];
-        let empty = self.peek(&d.name, &argv, |s, dir| s.h.empty(dir))?;
+        let no_files = self.peek(&d.name, &argv, |s, dir| s.h.only_dirs(dir))?;
         let set = if d.jailed {
             "jailed=on".to_string()
         } else if d.canmount != "on" {
@@ -2057,7 +2058,7 @@ impl<'a> Opener<'a> {
         } else {
             format!("mountpoint={}", d.mountpoint)
         };
-        let (files, says) = match empty {
+        let (files, says) = match no_files {
             Ok(Some(true)) => (Some(false), "it holds no files".to_string()),
             Ok(Some(false)) => (Some(true), "its files aren't saved".to_string()),
             Ok(None) => (

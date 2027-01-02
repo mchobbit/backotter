@@ -121,6 +121,11 @@ pub trait Host {
     fn empty(&self, path: &str) -> Option<bool> {
         Some(self.list(path).is_empty())
     }
+    /// Whether directory PATH, the top of a file system, has nothing but
+    /// directories in it, at any depth; None when one can't be listed.
+    fn only_dirs(&self, path: &str) -> Option<bool> {
+        self.empty(path)
+    }
     /// A directory of our own (mode 0700), with its parents.
     ///
     /// # Errors
@@ -263,6 +268,27 @@ impl RealHost {
     }
 }
 
+/// `Host::only_dirs`, up to the first thing that is no directory.  Not into
+/// another file system, nor ZFS's own `.zfs` (shown with snapdir=visible).
+pub(super) fn only_dirs(top: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = std::fs::symlink_metadata(top).ok()?.dev();
+    let mut dirs = vec![top.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(&dir).ok()? {
+            let e = e.ok()?;
+            if !e.file_type().ok()?.is_dir() {
+                return Some(false);
+            }
+            let zfs = dir == top && e.file_name() == ".zfs";
+            if !zfs && e.metadata().ok()?.dev() == dev {
+                dirs.push(e.path());
+            }
+        }
+    }
+    Some(true)
+}
+
 impl Host for RealHost {
     fn run(&self, argv: &[&str]) -> Out {
         self.log(&format!("$ {}", super::shell_words(argv)));
@@ -382,6 +408,10 @@ impl Host for RealHost {
             None => Some(true),
             Some(e) => e.ok().map(|_| false),
         }
+    }
+
+    fn only_dirs(&self, path: &str) -> Option<bool> {
+        only_dirs(Path::new(path))
     }
 
     fn mkdir(&self, path: &str) -> Result<(), String> {

@@ -368,6 +368,9 @@ impl Host for Model {
         of.map(|e| e.file_name().to_string_lossy().into_owned())
             .collect()
     }
+    fn only_dirs(&self, path: &str) -> Option<bool> {
+        crate::source::host::only_dirs(&self.p(path))
+    }
     fn mkdir(&self, path: &str) -> Result<(), String> {
         std::fs::create_dir_all(self.p(path)).map_err(|e| e.to_string())
     }
@@ -832,6 +835,45 @@ fn what_is_not_saved_is_named() {
     assert_eq!(of(8).get_u64("count"), Some(2));
     assert_eq!(of(9).get_u64("count"), Some(1));
     assert_eq!(of(12).get_str("name"), Some("/dev/vtbd0p2"));
+}
+
+/// The places where others are mounted stay in a dataset that isn't mounted
+/// itself: nothing is missing.
+#[test]
+fn a_dataset_with_only_folders_holds_no_files() {
+    let mut m = zfs_pc();
+    for (name, content) in [
+        ("zroot/var", &[("/data/", ""), ("/a/b/c/", "")][..]),
+        ("zroot/t1", &[("/data/", ""), ("/a/b/c", "x")]),
+        ("zroot/t2", &[("/a/link", "->b")]),
+        // (snapdir=visible)
+        ("zroot/t3", &[("/.zfs/snapshot/a/file", "x"), ("/a/", "")]),
+        ("zroot/t4", &[("/a/.zfs/file", "x")]),
+    ] {
+        if name != "zroot/var" {
+            m.datasets.push((name, "off", "/t", "off", "off"));
+        }
+        m.content.insert(name.into(), files(content));
+    }
+    let doc = Pc::new(m).opened();
+    let sets: Vec<String> = unsaved(&doc)
+        .into_iter()
+        .filter(|u| u.contains("dataset "))
+        .collect();
+    assert_eq!(
+        sets,
+        [
+            "dataset zroot/ROOT",
+            "dataset zroot/var",
+            "!dataset zroot/t1",
+            "!dataset zroot/t2",
+            "dataset zroot/t3",
+            "!dataset zroot/t4"
+        ]
+    );
+    let var = &doc.arr_at(&["unmounted"])[1];
+    assert_eq!(var.get_bool("holds_files"), Some(false));
+    assert!(var.get_str("why").unwrap().ends_with(": it holds no files"));
 }
 
 /// A mirror without one of its disks is read as it is, and marked.

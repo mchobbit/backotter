@@ -587,7 +587,7 @@ one.  The PC's disk images kept their SHA-256.
 | gmirror, graid, gstripe, gconcat, gjournal | refused | only once load makes them |
 | MBR disk with a BSD label inside | refused | when dump and load are shown to handle it |
 | A file system the system doesn't mount, not ZFS | refused | |
-| A ZFS dataset the system doesn't mount at start | named; PARTIAL if it holds files (D6) | |
+| A ZFS dataset the system doesn't mount at start | named; PARTIAL if it holds files (D6); folders alone, where others are mounted, are none | |
 | Two installed systems | refused | |
 | Linux or Windows, alone or beside FreeBSD | refused; for Linux, "use the Linux stick" | |
 
@@ -1168,7 +1168,10 @@ user's own FreeBSD: ask again before anything erases it.
   can't mount anything on a PC that is switched off.  A ZFS dataset the PC
   itself wouldn't mount at start (`canmount=noauto`, no real mount point) is
   looked into read-only and named, as on Linux; if it holds files, the rest is
-  backed up and the run ends PARTIAL.
+  backed up and the run ends PARTIAL.  Folders, at any depth, aren't files: a
+  pool's top dataset that isn't mounted keeps the folder where each of its
+  datasets is.  A link, a device node or a socket counts as a file, and so does
+  a folder that can't be read.
 - **D8** (user, 2026-12-27).  "Unless the OS explicitly makes something
   impossible, all promises must be identical", on the Linux stick and the BSD
   sticks alike.  More work or another design is no reason for a difference.

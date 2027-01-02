@@ -22,6 +22,7 @@ fails.  Run on a KVM host under cmp-run.sh --reserve 4 3 (fullstick: 11 3)."""
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import random
 import re
@@ -727,7 +728,7 @@ AGAIN = "Try again, and use another stick if it happens again"
 def case_letgo(b: Bench) -> None:
     """The stick is told to write out its own memory: after the YES, before the read-back and at the end.  It gives up the
     command each time, and the person goes on or doesn't; it says once that it lost data, the first, second or third time; it is pulled out at the third
-    (QEMU stops the PC at the error, until the stick is out)."""
+    (QEMU stops the PC at the error, until the stick is out); at the third it does it only when asked again, or is slow; it lost what was written last."""
     # (iotype: without it every read and write after the first flush fails too.)
     rule = '[inject-error]\nevent = "flush_to_disk"\niotype = "flush"\nerrno = "%d"\nonce = "%s"\n'
 
@@ -743,6 +744,9 @@ def case_letgo(b: Bench) -> None:
             ("same-y", rule % (5, "off"), ""),
             ("medium2", at(2) + rule % (61, "on") + 'state = "2"\n', f"{NOT_SAID} {lost}"),
             ("medium3", at(3) + rule % (61, "on") + 'state = "3"\n', f"{NOT_SAID} {lost}"),
+            ("again", at(3) + rule % (5, "on") + 'state = "3"\n', ""),
+            ("slow", "", ""),
+            ("lost-y", rule % (5, "off"), "what was written last doesn't read back from the stick as it was"),
             ("pulled", at(3) + rule % (5, "off") + 'state = "3"\n', TAKEN)):
         pc, s = b.planted("freebsd15-ufs", f"letgo-{name}"), b.stick(f"letgo-{name}")
         f = b.work / f"letgo-{name}.blkdebug"
@@ -757,7 +761,7 @@ def case_letgo(b: Bench) -> None:
                 t.answer(ASK, PW)
             t.answer(YES, "YES")
             said = ""
-            if name.startswith("same"):
+            if name.endswith(("-n", "-y")):
                 said = t.answer(r"Go on\?  y: go on   Enter: stop: ", name[-1], 120)
                 print(said[-900:], flush=True)
                 check("This stick can't confirm that it has saved everything: aborted (ABORTED COMMAND asc:0,6: " in said, name)
@@ -773,12 +777,30 @@ def case_letgo(b: Bench) -> None:
                 v.qmp("device_del", id="thestick")
                 time.sleep(1)
                 v.qmp("cont")
+            if name == "slow":
+                said = t.wait("Reading back what a restore needs", 900)
+                v.qmp("human-monitor-command", **{"command-line": 'qemu-io stick "break flush_to_disk A"'})
+                said += t.wait(r"Waiting for the stick to answer \(up to 4 minutes\)", 60)
+                check("up to 4" in said and "RESULT" not in said, tail(said))
+                v.qmp("human-monitor-command", **{"command-line": 'qemu-io stick "resume A"'})
+            if name == "lost-y":
+                said += t.wait("waiting 10 seconds for it", 900)
+                v.qmp("stop")
+                # (In partition 4, from 4 GiB on: one byte of restorable.json.)
+                with open(s, "r+b") as f4, mmap.mmap(f4.fileno(), 0) as m:
+                    n = m.find(b'"format": "backotter-stick-restorable"', 4 << 30)
+                    check(n > 0, "no restorable.json in the image")
+                    m[n + 3] ^= 1
+                v.qmp("cont")
             rc, out = t.end(900)
             said += out
             print(name, rc, tail(out, 1200), flush=True)
             unwritten(v)
-            if name == "same-y":
-                check(rc == 0 and "RESULT: PASS" in out and "This run waited 10 seconds for it at the end." in out, f"{name}: {rc}")
+            log = v.run("grep 'from the stick\\|first try' /var/run/bko-holt/stick-backup.log")[1]
+            if not why:
+                check(rc == 0 and "RESULT: PASS" in out and ("This run waited 10 seconds for it at the end." in out) == (name == "same-y"), f"{name}: {rc}")
+                check(("what was written last reads back from the stick as it was" in log) == (name != "slow"), log)
+                check(("but not at the first try: aborted" in log) == (name == "again"), log)
                 v.cut()
                 for p in (pc, s):
                     p.unlink()
@@ -791,7 +813,7 @@ def case_letgo(b: Bench) -> None:
             check(("Put it back in, start the PC from it, and back up again." in out) == (name == "pulled"), name)
             check((AGAIN in out) == (name not in ("pulled", "same-n")), name)
             check("PASS" not in out and "turn this PC off" not in out and "WARNING" not in out, name)
-            check(("Reading back what a restore needs" in said) == (name in ("medium3", "pulled")), f"{name}: the read-back")
+            check(("Reading back what a restore needs" in said) == (name in ("medium3", "pulled", "lost-y")), f"{name}: the read-back")
             unwritten(v)
             v.cut()
         with b.vm(s, [pc]) as v:    # Put back, and started again.

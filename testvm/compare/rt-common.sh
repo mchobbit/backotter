@@ -589,7 +589,8 @@ rt_node_diff() {  # A B
               else { print "  " $1 ": " k " " substr(x[k], 1, 200) " != " substr(v, 1, 200); bad = 1 }
           } }
         END { for (p in a) if (!(p in seen)) { print "  " p ": only in the first"; bad = 1 }
-              exit bad }' "$1" "$2" | sort
+              exit bad }' "$1" "$2" | LC_ALL=C sort
+    # (LC_ALL=C: in a UTF-8 locale macOS's sort stops at bytes that aren't, and prints nothing)
     # (sort hides awk's status: compared again)
     LC_ALL=C $rt_awk -F '\t' 'function strip(l) { gsub(/\t~[^\t]*/, "", l); return l }
         $1 == "\"unread\"" { bad = 1; next }
@@ -625,7 +626,7 @@ rt_snapshots() {  # BACKUP RESTORE REPO PATH...
 # one link (another link's file may be rewritten in place, by right).
 rt_links() { ls -ld "$1" | $rt_awk '{ print $2 }'; }
 rt_list_elsewhere() {
-    (cd /root/bko-rt-elsewhere && find . | sort | while IFS= read -r p; do
+    (cd /root/bko-rt-elsewhere && find . | LC_ALL=C sort | while IFS= read -r p; do
         if [ -f "$p" ] && [ ! -L "$p" ] && [ "$(rt_links "$p")" = 1 ]; then echo "$p $(cksum <"$p")"
         else echo "$p"; fi
     done)
@@ -690,7 +691,7 @@ rt_dot() {  # DIR
     fi
     if command -v lsextattr >/dev/null 2>&1; then
         for rt_ns in user system; do
-            for rt_x in $(lsextattr -q $rt_ns "$1" 2>/dev/null | tr ' \t' '\n\n' | sort); do
+            for rt_x in $(lsextattr -q $rt_ns "$1" 2>/dev/null | tr ' \t' '\n\n' | LC_ALL=C sort); do
                 echo "xattr $rt_ns $rt_x $(getextattr -q -x $rt_ns "$rt_x" "$1" | md5)"
             done
         done

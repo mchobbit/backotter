@@ -31,6 +31,7 @@
 # busy), print 2 MB and write files of 4 MB, far more than any needs, so a
 # decoder that doesn't end is a FAIL soon and doesn't fill the disk.
 set -u
+export LC_ALL=C   # in a UTF-8 locale macOS's grep stops at bytes that aren't; each LOCALE case sets its own
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/rt-decoder-test.XXXXXX") || exit 2
 trap 'rm -rf "$T"' EXIT

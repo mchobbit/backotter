@@ -33,6 +33,14 @@ fi
 exec "$REAL" "$@\""""
 
 
+def own_proc(test):
+    """A /proc of TEST's own, for BKO_HOLT_WARM_PROC: process 1 is in it, and Cap.process adds others."""
+    test.proc = os.path.join(test.t, "proc")
+    os.makedirs(os.path.join(test.proc, "self", "fd"))
+    test_holt_warm_cap.Cap.process(test, 1, "init", cwd="/")
+    return test.proc
+
+
 class Idle(HostPrune):
     """holt-warm-host.sh idle ROOT TAG MINUTES: exit 0 for a tag that nothing uses or that isn't there,
     1 for all else.  The script comes on stdin, as holt-warm sends it.
@@ -44,10 +52,7 @@ class Idle(HostPrune):
 
     def setUp(self):
         super().setUp()
-        self.proc = os.path.join(self.t, "proc")
-        os.makedirs(os.path.join(self.proc, "self", "fd"))
-        self.process(1, "init", cwd="/")
-        self.env["BKO_HOLT_WARM_PROC"] = self.proc
+        self.env["BKO_HOLT_WARM_PROC"] = own_proc(self)
         self.stand_in("nice", "exit 9")
 
     def run_idle(self, *args, script=None):
@@ -262,9 +267,9 @@ exec /usr/bin/rsync "${{a[@]}}"
                          ("chopin", "m@chopin.local\npicked\n"))
         self.assertEqual(os.path.exists(self.on("cage")), there)
 
-    def moves(self, name):
+    def moves(self, name, **env):
         """The next test of tag NAME runs on cage."""
-        r = self.hw("test", name)
+        r = self.hw("test", name, **env)
         self.assertEqual((r.returncode, self.ran_on()), (0, "cage"), r.stderr)
         self.assertIn(f"{name} moves from m@chopin.local, which is overloaded, to m@cage.local: a cold build", r.stderr)
 
@@ -374,7 +379,7 @@ exec /usr/bin/rsync "${{a[@]}}"
         self.recorded("t", minutes=120)
         count = os.path.join(self.t, "count")
         self.stand_in("find", crashes(1, count, "/cwd "))
-        self.moves("t")
+        self.moves("t", BKO_HOLT_WARM_PROC=own_proc(self))    # (a Mac has no /proc, and uses lsof)
         self.assertEqual(rd(count), "killed\n")
 
     def test_a_find_that_always_crashes_and_the_tag_stays(self):
@@ -382,7 +387,7 @@ exec /usr/bin/rsync "${{a[@]}}"
         self.recorded("t", minutes=120)
         count = os.path.join(self.t, "count")
         self.stand_in("find", crashes(99, count, "/cwd "))
-        r = self.hw("test", "t")
+        r = self.hw("test", "t", BKO_HOLT_WARM_PROC=own_proc(self))
         self.assertEqual((r.returncode, self.ran_on()), (0, "chopin"), r.stderr)
         self.assertRegex(r.stderr, r"(?m)^holt-warm: t stays on m@chopin\.local, which is overloaded: proc_links: ended by signal 6, 3 times\n"
                                    r"the open files can't be read$")

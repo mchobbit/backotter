@@ -34,7 +34,7 @@ use super::image::{
     unended, usage, why_not,
 };
 use super::kept::{self, Files, NotListed, is_linux};
-use super::pending::{self, Began, Edges, Pending, Which};
+use super::pending::{self, Began, Beside, Edges, Noted, Pending, Which};
 use super::proof::{self, Computer, Known, Opener, Why};
 use super::raw::{Bad, PIECE, Raw, Taken};
 use super::{Media, SMALL_MAX, STICK_JSON, cmd, failed, iso, refused};
@@ -48,6 +48,7 @@ use bko_holt::load::shell_quote;
 use bko_holt::probe::probe_all;
 use bko_holt::stick::{Marker, marker_path, parse_marker};
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -67,6 +68,9 @@ const NOTHING: &str = "Nothing was written to the stick";
 const MIB: u64 = 1 << 20;
 /// The word that goes on without the stick's settings.
 const WITHOUT: &str = "NOSETTINGS";
+/// The word that puts back settings that were saved for a disk with another
+/// serial number or size, or were set aside.
+const WITH: &str = "SETTINGS";
 
 // ---- The image
 
@@ -232,6 +236,24 @@ impl Scan {
     fn backups(&self) -> Entry {
         self.table.part(BACKUPS)
     }
+
+    /// Whether P was saved for a stick with these backups.
+    fn is_of(&self, p: &Pending) -> bool {
+        p.backups == self.backups() && p.fs == self.fs
+    }
+
+    /// Why the stick may not start a computer as it is, if it may not.
+    fn stopped(&self) -> Option<&'static str> {
+        // (The boot sector is written last.)
+        let no_code = self.boot.iter().take(446).all(|b| *b == 0);
+        match &self.tables.start {
+            Err(_) => Some("its first partition table is damaged, or its update was stopped"),
+            Ok(t) if no_code || !t.part(3).is_used() => {
+                Some("its rescue system is incomplete, as an update was stopped")
+            }
+            Ok(_) => None,
+        }
+    }
 }
 
 /// The sums of the first and the last MiB of partition P on SRC.
@@ -389,7 +411,7 @@ fn settings(src: &dyn ByteSource, p3: &Entry, words: &str) -> Result<Settings, S
         Err(NotListed::NotKept(why)) => Err(refused(
             "not_kept",
             format!(
-                "{words}: in its settings partition, {why}. Rename it, or move it off the stick, then run this again. {NOTHING}"
+                "{words}: in its settings partition, {why}. Rename it, or move it off the stick, then run this again. If that doesn't work, the partition may be damaged. {REPAIR} {NOTHING}"
             ),
         )),
     }
@@ -604,16 +626,19 @@ impl Way {
 
 /// The way for the stick S of SEEN, whose backups name the stick ID.  PENDING:
 /// what an earlier run left here.  WHOLE: the stick is as that run wanted it.
+/// OTHERS: what else this computer has of such a stick, in words.
 fn way(
     seen: &Scan,
     id: &str,
     pending: Option<Pending>,
     whole: bool,
+    others: Option<&str>,
     d: &Disk,
 ) -> Result<Way, Stop> {
     let words = d.words();
+    let also = others.map(|o| format!(" {o}")).unwrap_or_default();
     if let Some(p) = &pending
-        && (p.backups != seen.backups() || p.fs != seen.fs)
+        && !seen.is_of(p)
     {
         return Err(refused(
             "other_saved",
@@ -644,13 +669,18 @@ fn way(
         (Settings::Gone, Some(p)) if p.settings => Ok(Way::Resume(p)),
         (Settings::Gone, Some(p)) => Ok(Way::Without(
             format!(
-                "An earlier run went on without this stick's settings, on {}.",
+                "An earlier run went on without this stick's settings, on {}.{also}",
                 p.time
             ),
             Some(p),
         )),
         (Settings::Gone, None) => Ok(Way::Without(
-            "An update of this stick was stopped, and this computer has no copy of its settings. If it was started on another computer, finish it there: that one has them.".into(),
+            match others {
+                None => "An update of this stick was stopped, and this computer has no copy of its settings. If it was started on another computer, finish it there: that one has them.".into(),
+                Some(others) => format!(
+                    "An update of this stick was stopped. {others} If it was started on another computer, finish it there: that one has them."
+                ),
+            },
             None,
         )),
         // The stick isn't a stopped one: it may have been used since, and have newer settings.
@@ -663,10 +693,46 @@ fn way(
             ),
         )),
         (Settings::Bad(why), earlier) => Ok(Way::Without(
-            format!("They can't be read: {why}. {REPAIR}"),
+            format!("They can't be read: {why}. {REPAIR}{also}"),
             earlier,
         )),
     }
+}
+
+/// The copy B, for a person.
+fn copy_in_words(b: &Beside) -> String {
+    let dir = b.dir.display();
+    match &b.pending {
+        Some(p) => format!("{dir}, saved on {} from {}", p.time, shown(&p.disk)),
+        None => format!("{dir}, whose note can't be read"),
+    }
+}
+
+/// What this computer has beside the stick's own copy, ALL of it that has, or
+/// may have, settings, in words.  Those that FIT can take the own one's place,
+/// which is the folder OWN.
+fn others_in_words(all: &[Beside], own: &Path, fit: &dyn Fn(&Beside) -> bool) -> Option<String> {
+    let has = |b: &&Beside| b.pending.as_ref().is_none_or(|p| p.settings);
+    let (fits, rest): (Vec<&Beside>, Vec<&Beside>) = all.iter().filter(has).partition(|b| fit(b));
+    let list = |all: &[&Beside]| {
+        let all: Vec<String> = all.iter().map(|b| copy_in_words(b)).collect();
+        all.join("; ")
+    };
+    let mut text = Vec::new();
+    if !fits.is_empty() {
+        text.push(format!(
+            "This computer has saved settings that may be its: {}. To use them, stop here, and give that folder the name {}. If there is a folder with that name, move it away first.",
+            list(&fits),
+            own.display()
+        ));
+    }
+    if !rest.is_empty() {
+        text.push(format!(
+            "This computer has saved settings of a stick with the same ID, which can't be put back on this one as it is now: {}.",
+            list(&rest)
+        ));
+    }
+    (!text.is_empty()).then(|| text.join(" "))
 }
 
 /// What may help settings that can't be read.  (`stick repair` mends the FAT, or
@@ -744,6 +810,8 @@ fn room(m: &dyn Media, state: &Path, need: u64) -> Result<(), Stop> {
 struct Seen {
     disk: Disk,
     seq: Option<String>,
+    /// This computer's folder for such things.
+    state: PathBuf,
     scan: Scan,
     stick_id: String,
     way: Way,
@@ -754,6 +822,12 @@ struct Seen {
     began: Began,
     /// Why they weren't that any more, before this run wrote anything.
     changed: Option<String>,
+    /// The copies for other serial numbers or sizes that tell such a thing too.
+    told_by: Vec<Pending>,
+    /// Copies that were set aside, in words.
+    aside: Vec<String>,
+    /// The folder whose settings the person chose for this stick.
+    from: Option<PathBuf>,
 }
 
 impl Seen {
@@ -855,10 +929,19 @@ fn question(s: &Seen, image: &Image) -> String {
                 }
             }
         }
-        Way::Resume(p) => lines.push(format!(
-            "An update of it was stopped. Its settings, saved here on {}, are put back.",
-            p.time
-        )),
+        Way::Resume(p) => {
+            lines.push(format!(
+                "An update of it was stopped. Its settings, saved here on {}, are put back.",
+                p.time
+            ));
+            if !s.aside.is_empty() {
+                lines.push(format!(
+                    "WARNING: this computer also has: {}. If another stick has the same serial number and size, those may be this one's. To use them, stop here, move the folder {} away, and give the other one that name.",
+                    s.aside.join("; "),
+                    pending::place(&s.state, &s.which()).display()
+                ));
+            }
+        }
         Way::Without(..) => lines.push("Its settings are LOST: it gets new ones.".into()),
         Way::Prove(_) => {}
     }
@@ -997,6 +1080,8 @@ fn saved(raw: &mut dyn Raw, s: &Seen, to: &To<'_>, rep: &mut Report) -> Result<P
     let none = Files::new();
     let earlier = s.way.earlier();
     let (files, settings) = match (&s.way, &s.scan.settings) {
+        // (Copied, not moved: it may be another stick's all the same.)
+        (Way::Resume(_), _) if s.from.is_some() => (&none, true),
         (Way::Resume(p) | Way::Prove(p), _) => {
             let mut p = p.clone();
             // (Backups that weren't opened then, and were now.)
@@ -1054,6 +1139,10 @@ fn saved(raw: &mut dyn Raw, s: &Seen, to: &To<'_>, rep: &mut Report) -> Result<P
         changed: s.changed.clone(),
     };
     pending::save(to.state, new, &edges, earlier.is_some(), &mut |to| {
+        if let (Way::Resume(p), Some(_)) = (&s.way, &s.from) {
+            let names = p.files()?;
+            return kept::put_in(to, names.iter().map(PathBuf::as_path), &|f| p.read(f));
+        }
         if files.is_empty() {
             return kept::new_folder(to).map_err(|e| e.to_string());
         }
@@ -1139,6 +1228,29 @@ pub fn renew<'a>(
     ask: &Ask,
     rep: &mut Report,
 ) -> Result<Exit, Stop> {
+    let mut before = None;
+    update(h, here, ask, &mut before, rep).map_err(|mut stop| {
+        // Left as it was, and that is no good state.
+        if let Some(why) = before
+            && stop.text.contains("Nothing was written")
+            && !stop.text.contains("still incomplete")
+        {
+            let text = unended(&stop.text);
+            stop.text = format!("{text}. As it is now, the stick may not start a computer: {why}.");
+        }
+        stop
+    })
+}
+
+/// `renew`.  BEFORE gets why the stick may not start a computer as it is, if
+/// that is so.
+fn update<'a>(
+    h: &mut dyn Host,
+    here: &dyn Fn() -> Result<Here<'a>, Stop>,
+    ask: &Ask,
+    before: &mut Option<&'static str>,
+    rep: &mut Report,
+) -> Result<Exit, Stop> {
     h.start(Start::Check, &mut |l| rep.say(l))?;
     let (state, work) = (h.paths().state.clone(), h.paths().work.clone());
     let stop = h.stop_flag();
@@ -1171,6 +1283,7 @@ pub fn renew<'a>(
     let seq = diskseq(m.sys(), &disk);
     let src = source(m, &disk)?;
     let seen = scan(&src, &disk)?;
+    *before = seen.stopped();
     if hidden(&src, seen.backups().start()) {
         let text = format!("{}: {HIDDEN}. {NOTHING}", disk.words());
         return Err(refused("hidden_backups", text));
@@ -1460,25 +1573,26 @@ fn look(
     let which = which(&disk, &stick_id);
     let earlier = pending::load(to.state, &which)?;
     let guids = guids(m, &scan.table, earlier.as_ref())?;
-    let plan = plan(&disk, &scan, image, &guids)?;
+    let mut plan = plan(&disk, &scan, image, &guids)?;
     let whole = earlier.as_ref().is_some_and(|p| p.is_whole(&image.sum))
         && plan.is_open(&scan.tables, &scan.boot);
-    let mut way = way(&scan, &stick_id, earlier, whole, &disk)?;
+    let beside = pending::beside(to.state, &which);
+    let gone = scan.settings == Settings::Gone;
+    let fits = |b: &Beside| {
+        let its = b.pending.as_ref();
+        gone && its.is_some_and(|p| p.settings && scan.is_of(p))
+    };
+    let others = others_in_words(&beside, &pending::place(to.state, &which), &fits);
+    let mut way = way(&scan, &stick_id, earlier, whole, others.as_deref(), &disk)?;
     // DECISION(stick-update-copied-sticks): a stick with another serial number or size is another
     // stick, though its ID is the same. Each has a saved copy of its own. Alternative: one for each
     // ID. Asked for by the review of this command.
-    for dir in pending::beside(to.state, &which) {
-        let text = format!(
-            "This computer also has the saved settings of a stick with the same ID, but with another serial number or size. They are left as they are, in {}.",
-            dir.display()
-        );
-        match &mut way {
-            Way::Without(why, _) => {
-                *why = format!(
-                    "{why} {text} If it is this stick, and was in another card reader then, use that reader again."
-                );
-            }
-            _ => rep.say(&text),
+    if !matches!(way, Way::Without(..)) {
+        for b in beside.iter().filter(|b| !b.old) {
+            rep.say(&format!(
+                "This computer also has the saved settings of a stick with the same ID, but with another serial number or size. They are left as they are, in {}.",
+                b.dir.display()
+            ));
         }
     }
     let bytes: u64 = match &scan.settings {
@@ -1498,7 +1612,22 @@ fn look(
         refused("backups_dont_open", text)
     })?;
     let known = proof::ask(m, opener, top, &computers, &mut |l| rep.say(l))?;
+    let mut from = None;
+    if matches!(way, Way::Without(_, None))
+        && let (Some(b), None) = {
+            let mut all = beside.iter().filter(|b| fits(b));
+            (all.next(), all.next())
+        }
+        && let Some(p) = &b.pending
+        && wanted(m, &disk, b)
+    {
+        plan = self::plan(&disk, &scan, image, &self::guids(m, &scan.table, Some(p))?)?;
+        room(m, to.state, p.bytes() + p3.end() - p3.start())?;
+        from = Some(b.dir.clone());
+        way = Way::Resume(p.clone());
+    }
     let noted = proof::noted(&computers, &known);
+    let told_by = told_by(&beside, from.as_deref(), &scan, &noted);
     let (began, changed) = match way.earlier() {
         None => {
             let began = Began {
@@ -1510,31 +1639,16 @@ fn look(
         }
         Some(p) => {
             let mut began = p.began.clone();
-            let new = || {
-                let why = proof::missing(&began.computers, &noted)?;
-                Some(format!(
-                    "{why}. That is compared with {}, when this update began; if you removed them yourself since, that is why",
-                    began.time
-                ))
-            };
-            let changed = p.changed.clone().or_else(new);
             began.computers = proof::with_new(&began.computers, &noted);
-            (began, changed)
+            (began, fewer(p, &noted))
         }
     };
-    // (Before it is noted: a stick that was pulled out meanwhile has no files either.)
+    let changed = changed.or_else(|| told_by.first()?.changed.clone());
+    let aside = beside.iter().filter(|b| b.old && fits(b));
+    let aside = aside.filter(|b| Some(&b.dir) != from.as_ref());
+    let aside = aside.map(copy_in_words).collect();
     if changed.is_some() {
-        let there = diskseq(m.sys(), &disk) == seq
-            && source(m, &disk)?
-                .read_exact_at(scan.backups().start(), FIRST)
-                .is_some();
-        if !there {
-            let text = format!(
-                "{}: it can't be read any more. Take it out, plug it in again, and run the same command. {NOTHING}",
-                disk.words()
-            );
-            return Err(refused("unreadable", text));
-        }
+        still_there(m, &disk, seq.as_ref(), &scan)?;
     }
     let seen = Seen {
         disk,
@@ -1547,12 +1661,69 @@ fn look(
         known,
         began,
         changed,
+        told_by,
+        aside,
+        from,
+        state: to.state.into(),
     };
     // The stick has its settings, so nothing forces a write: the backups come first.
-    if let (Way::Fresh(Some(p)), Some(why)) = (&seen.way, &seen.changed) {
+    if let (Way::Fresh(p), Some(why)) = (&seen.way, &seen.changed)
+        && let Some(p) = p.as_ref().or(seen.told_by.first())
+    {
         return Err(attention(&seen, why, p, NOTHING));
     }
     Ok(seen)
+}
+
+/// Refuses D when it can't be read any more, before it is noted that its
+/// backups changed: a stick that was pulled out meanwhile has no files either.
+fn still_there(m: &dyn Media, d: &Disk, seq: Option<&String>, scan: &Scan) -> Result<(), Stop> {
+    let at = scan.backups().start();
+    if diskseq(m.sys(), d).as_ref() == seq && source(m, d)?.read_exact_at(at, FIRST).is_some() {
+        return Ok(());
+    }
+    let text = format!(
+        "{}: it can't be read any more. Take it out, plug it in again, and run the same command. {NOTHING}",
+        d.words()
+    );
+    Err(refused("unreadable", text))
+}
+
+/// The copies of ALL for the backups of SCAN that tell why these changed, which
+/// are NOW there: that follows a stick to another reader.  Not the copy FROM,
+/// which is this stick's now.
+fn told_by(all: &[Beside], from: Option<&Path>, scan: &Scan, now: &[Noted]) -> Vec<Pending> {
+    all.iter()
+        .filter(|b| !b.old && Some(b.dir.as_path()) != from)
+        .filter_map(|b| b.pending.clone().filter(|p| scan.is_of(p)))
+        .filter_map(|mut p| {
+            p.changed = Some(fewer(&p, now)?);
+            Some(p)
+        })
+        .collect()
+}
+
+/// Why the backups aren't what they were when P was saved, if that was noted, or
+/// NOW shows it.
+fn fewer(p: &Pending, now: &[Noted]) -> Option<String> {
+    p.changed.clone().or_else(|| {
+        let why = proof::missing(&p.began.computers, now, true)?;
+        Some(format!(
+            "{why}. That is compared with {}, when an update began. It is no damage if you removed them yourself since, or if this stick and the one of then are copies of each other",
+            p.began.time
+        ))
+    })
+}
+
+/// Whether the person says that the settings in B are those of the stick D,
+/// which has none.
+fn wanted(m: &mut dyn Media, d: &Disk, b: &Beside) -> bool {
+    let text = format!(
+        "{}\nThis stick's settings are missing, as an update of it was stopped. This computer has saved settings that may be its: {}. That stick had the same ID, and its backups are at the same place.\nIf it was this stick, perhaps in another card reader, type {WITH} to put them back. If one of two sticks was copied from the other, they may be the other one's. Anything else leaves them alone, and another question follows: ",
+        shown(&d.words()),
+        copy_in_words(b)
+    );
+    m.confirm(&text, WITH)
 }
 
 const WRITTEN: &str = "The rescue system on the stick is complete";
@@ -1564,10 +1735,22 @@ fn attention(s: &Seen, why: &str, copy: &Pending, done: &str) -> Stop {
         Ok(()) => "Until then, this command tells you this each time.".into(),
         Err(e) => format!("This couldn't be noted ({e}), so a later run may not tell it."),
     };
+    let mut also = String::new();
+    for p in s.told_by.iter().filter(|p| p.dir != copy.dir) {
+        let _ = write!(also, " Move this one away too: {}.", p.dir.display());
+    }
+    for p in &s.told_by {
+        let _ = write!(
+            also,
+            " The folder {} was saved from {}. If that is another stick than this one, keep the folder: it has that stick's settings.",
+            p.dir.display(),
+            shown(&p.disk)
+        );
+    }
     failed(
         "backups_changed",
         format!(
-            "{}: the backups need your attention: {why}. {done}. This command didn't write to the backups, so the stick may be failing. Copy them to another drive, and check them there. When they are safe, move this folder away: {}. It is what this command saved here before it wrote to the stick. {noted}",
+            "{}: the backups need your attention: {why}. {done}. This command didn't write to the backups, so the stick may be failing. Copy them to another drive, and check them there. When they are safe, move this folder away: {}. It is what this command saved here before it wrote to the stick.{also} {noted}",
             s.disk.words(),
             copy.dir.display()
         ),
@@ -1607,6 +1790,10 @@ fn done(s: &Seen, image: &Image, copy: &Pending, rep: &mut Report) -> Exit {
     ));
     rep.say(&compared(s));
     let no_id = matches!(&s.scan.settings, Settings::There { stick_id: None, .. });
+    let chosen = format!(
+        "Its settings are those that were saved here on {}. Check that they are this stick's.",
+        s.way.earlier().map_or("", |p| &p.time)
+    );
     rep.say(match (copy.settings, copy.lost) {
         (false, _) => {
             "Its settings were lost, and it has new ones. Put your keys and settings on it again."
@@ -1614,6 +1801,7 @@ fn done(s: &Seen, image: &Image, copy: &Pending, rep: &mut Report) -> Exit {
         (_, true) => {
             "An earlier run of this update went on without the settings that the stick had first, so those were lost. Those that it had now are on it. Put your keys and settings on it again, if you haven't."
         }
+        _ if s.from.is_some() || !s.aside.is_empty() => &chosen,
         _ if no_id => "Its settings are on it, as before. Its ID is the one that its backups name.",
         _ => "Its settings and its ID are on it, as before.",
     });
@@ -1630,6 +1818,12 @@ fn done(s: &Seen, image: &Image, copy: &Pending, rep: &mut Report) -> Exit {
     // (One left there does no harm: the next run sees that the stick has all of it.)
     if let Err(why) = copy.forget() {
         rep.say(&format!("The saved copy couldn't be removed: {why}"));
+    }
+    if let Some(from) = &s.from {
+        rep.say(&format!(
+            "The copy that they came from is still in {}. It has keys. Remove it when no stick needs it.",
+            from.display()
+        ));
     }
     rep.say("You can take the stick out. Try it once: start a computer from it.");
     Exit::Checked

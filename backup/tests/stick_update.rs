@@ -104,6 +104,8 @@ fn stick() -> Vec<u8> {
 /// A computer, a stick and an image.
 struct Pc {
     dir: TempDir,
+    /// The stick's, or its reader's.
+    serial: &'static str,
     paths: Paths,
     fx: Fixture,
     image: PathBuf,
@@ -151,6 +153,7 @@ impl Pc {
         fx.backups = Some(at("p4"));
         let mut pc = Pc {
             dir,
+            serial: "AA0001",
             paths,
             fx,
             image: image_at,
@@ -192,7 +195,7 @@ impl Pc {
     fn ask(&self) -> Ask {
         let image = std::fs::read(&self.image).unwrap_or_default();
         Ask {
-            serial: Some("AA0001".into()),
+            serial: Some(self.serial.into()),
             image: Some(self.image.clone()),
             manifest: None,
             sha256: Some(sha256_hex(&image)),
@@ -267,12 +270,18 @@ impl Pc {
         all
     }
 
-    /// The folder of the saved copy of its first stick, there or not.
+    /// The folder of the saved copy of its stick, there or not.
     fn pending(&self) -> PathBuf {
         let bytes = std::fs::metadata(self.fx.tree.p("/dev/sdb")).unwrap().len();
-        let key = sha256_hex(format!("{bytes}\nAA0001").as_bytes());
+        let key = sha256_hex(format!("{bytes}\n{}", self.serial).as_bytes());
         let name = format!("{STICK_B}-{}", &key[..8]);
         self.paths.state.join("stick-update").join(name)
+    }
+
+    /// Another stick, or another card reader.
+    fn reader(&mut self, serial: &'static str) {
+        self.fx.set_serial("sdb", serial);
+        self.serial = serial;
     }
 
     /// `update` once more, with the password.
@@ -714,6 +723,7 @@ fn a_name_that_cant_be_kept() {
         let mut pc = Pc::new(&disk);
         pc.refused("not_kept", why);
         pc.refused("not_kept", "Rename it, or move it off the stick");
+        pc.refused("not_kept", "You can first try bko-backup stick repair");
         // Not even the question whether to lose them all.
         assert!(pc.fx.asked.is_empty());
     }
@@ -791,32 +801,299 @@ fn copies_of_a_stick() {
 
     // The other one, with a serial number of its own.
     pc.set_disk(&old);
-    pc.fx.set_serial("sdb", "BB0001");
-    pc.fx.passwords = [PASSWORD.to_string()].into();
-    let mut ask = pc.ask();
-    ask.serial = Some("BB0001".into());
-    let end = pc.update_as(&ask);
+    pc.reader("BB0001");
+    let end = pc.again();
     assert_eq!(end.0, 0, "{}", end.all());
     let told = format!("They are left as they are, in {}", own.display());
     assert!(end.all().contains(&told), "{}", end.all());
     assert_eq!(pc.copies(), std::slice::from_ref(&own));
 
-    // It is stopped as well, and has no copy here: not the first one's settings.
+    // It is stopped as well, and has no copy here: the first one's settings are offered, and not
+    // taken by themselves.
     pc.set_disk(&stopped);
     pc.fx.calls.set(0);
+    pc.fx.asked.clear();
     pc.fx.passwords = [PASSWORD.to_string()].into();
     pc.fx.yes = false;
-    pc.refused_as(&ask, "not_confirmed", "NOSETTINGS");
-    assert!(pc.question().contains("use that reader again"));
+    pc.refused("not_confirmed", "NOSETTINGS wasn't typed");
+    let [with, without] = &pc.fx.asked[..] else {
+        panic!("{:?}", pc.fx.asked);
+    };
+    let named = format!("{}, saved on 2027-01-15", own.display());
+    assert!(with.contains(&named) && with.contains("serial AA0001"));
+    assert!(with.contains("type SETTINGS"), "{with}");
+    assert!(without.contains(&named), "{without}");
+    assert!(!without.contains("no copy"), "{without}");
     assert_eq!(pc.copies(), [own]);
 
     // And the first one gets its own.
     pc.fx.yes = true;
-    pc.fx.set_serial("sdb", "AA0001");
+    pc.reader("AA0001");
     let end = pc.again();
     assert_eq!(end.0, 0, "{}", end.all());
     pc.is_updated(&old, &image(), &own_files(), "the first stick");
     assert!(pc.copies().is_empty());
+}
+
+/// A card that is stopped in one reader, and finished in another.
+#[test]
+fn another_card_reader() {
+    let old = stick();
+    let mut pc = Pc::new(&old);
+    pc.cut(9);
+    let (stopped, first) = (pc.disk(), pc.pending());
+    pc.reader("READER2");
+    // Cut here too: the settings are chosen once.
+    pc.cut(9);
+    assert_eq!(pc.copies().len(), 2);
+    pc.fx.asked.clear();
+    let end = pc.again();
+    assert_eq!(end.0, 0, "{}", end.all());
+    assert_eq!(pc.fx.asked.len(), 1);
+    pc.is_updated(&old, &image(), &own_files(), "in another reader");
+    assert_eq!(pc.copies(), std::slice::from_ref(&first));
+
+    // All in one run: it says where the copy still is, and doesn't say "as before".
+    pc.set_disk(&stopped);
+    pc.fx.asked.clear();
+    let end = pc.again();
+    assert_eq!(end.0, 0, "{}", end.all());
+    assert!(pc.fx.asked[0].contains("type SETTINGS"));
+    let text = end.all();
+    let still = format!("came from is still in {}", first.display());
+    assert!(text.contains(&still), "{text}");
+    assert!(text.contains("Check that they are this stick's"), "{text}");
+    pc.is_updated(&old, &image(), &own_files(), "in another reader");
+
+    // Anything else doesn't use them.
+    pc.set_disk(&stopped);
+    pc.fx.yes = false;
+    pc.fx.at_confirm = Some(Box::new(|fx: &mut Fixture| {
+        fx.at_confirm = Some(Box::new(|fx: &mut Fixture| fx.yes = true));
+    }));
+    let end = pc.again();
+    assert_eq!(end.0, 0, "{}", end.all());
+    assert!(end.all().contains("settings were lost"), "{}", end.all());
+    assert!(first.join("files/backotter/ssh_host_ed25519_key").exists());
+
+    // Two copies: none is offered, and both are named.
+    let second = first.with_extension("old-1");
+    let sh = std::process::Command::new("cp")
+        .arg("-a")
+        .args([&first, &second])
+        .status();
+    assert!(sh.unwrap().success());
+    pc.set_disk(&stopped);
+    pc.fx.calls.set(0);
+    pc.fx.yes = false;
+    pc.fx.asked.clear();
+    pc.fx.passwords = [PASSWORD.to_string()].into();
+    pc.refused("not_confirmed", "NOSETTINGS wasn't typed");
+    assert_eq!(pc.fx.asked.len(), 1);
+    for dir in [&first, &second] {
+        assert!(pc.question().contains(&format!("{}, saved", dir.display())));
+    }
+}
+
+/// The stick, but for its key.
+fn with_key(key: &str) -> Vec<u8> {
+    let mut disk = stick();
+    let own = vec![file("ssh_host_ed25519_key", key)];
+    lay(&mut disk, 2000, &config(500, own, vec![], Some(STICK_B)));
+    disk
+}
+
+/// Two copies of a stick with one serial number and size, whose settings differ
+/// since: each copy here is named, and can be used.
+#[test]
+fn copies_with_one_serial_number() {
+    let key = |pc: &Pc| {
+        let (files, _) = settings(&pc.disk());
+        String::from_utf8(files["backotter/ssh_host_ed25519_key"].clone()).unwrap()
+    };
+    // Both are stopped: the second one's settings are in the folder of both.
+    let mut pc = Pc::new(&with_key("key of A"));
+    pc.cut(9);
+    let a = pc.disk();
+    pc.set_disk(&with_key("key of B"));
+    pc.cut(9);
+    pc.set_disk(&a);
+    let (own, aside) = (pc.pending(), pc.pending().with_extension("old-1"));
+    assert_eq!(pc.copies(), [own.clone(), aside.clone()]);
+    pc.fx.yes = false;
+    pc.fx.passwords = [PASSWORD.to_string()].into();
+    pc.refused("not_confirmed", "UPDATE wasn't typed");
+    let named = format!("{}, saved on 2027-01-15", aside.display());
+    assert!(pc.question().contains(&named), "{}", pc.question());
+    // As the question says.
+    let b = pc.dir.path().join("b");
+    std::fs::rename(&own, &b).unwrap();
+    std::fs::rename(&aside, &own).unwrap();
+    pc.fx.yes = true;
+    let end = pc.again();
+    assert_eq!(end.0, 0, "{}", end.all());
+    assert_eq!(key(&pc), "key of A");
+    assert!(end.all().contains("as before"));
+
+    // The second is finished: the first one's are offered.
+    let mut pc = Pc::new(&with_key("key of A"));
+    pc.cut(9);
+    pc.set_disk(&with_key("key of B"));
+    assert_eq!(pc.again().0, 0);
+    assert_eq!(
+        (key(&pc), pc.copies()),
+        ("key of B".into(), vec![aside_of(&pc)])
+    );
+    pc.set_disk(&a);
+    pc.fx.asked.clear();
+    let end = pc.again();
+    assert_eq!(end.0, 0, "{}", end.all());
+    assert!(pc.fx.asked[0].contains(&aside_of(&pc).display().to_string()));
+    assert_eq!(key(&pc), "key of A");
+}
+
+fn aside_of(pc: &Pc) -> PathBuf {
+    pc.pending().with_extension("old-1")
+}
+
+/// Backups that changed are told in another reader too, until all is moved away.
+#[test]
+fn backups_that_changed_and_another_card_reader() {
+    let gone = "1 of the 2 backups of ada aren't there any more";
+    // Noted in the first reader, or only to be seen in the second.
+    for noted in [true, false] {
+        let mut pc = Pc::new(&stick());
+        pc.fx.reread_fails = Some("no".into());
+        assert_eq!(pc.update().0, 5);
+        pc.fx.reread_fails = None;
+        pc.computer(ADA, "ada", PASSWORD, 1);
+        if noted {
+            assert_eq!(pc.again().1, "backups_changed");
+        }
+        let first = pc.pending();
+        pc.reader("READER2");
+        let calls = pc.fx.calls.get();
+        for _ in 0..2 {
+            let end = pc.again();
+            assert_eq!((end.0, end.1), (1, "backups_changed"), "{}", end.all());
+            let text = end.2.last().unwrap();
+            assert!(text.contains(gone), "{text}");
+            assert!(text.contains("Nothing was written"), "{text}");
+            let from = format!("The folder {} was saved from", first.display());
+            assert!(text.contains(&from), "{text}");
+            assert!(first.join("changed").exists());
+        }
+        assert_eq!(pc.fx.calls.get(), calls);
+        std::fs::remove_dir_all(&first).unwrap();
+        assert_eq!(pc.again().0, 0);
+    }
+    // On a stopped stick, whose rescue system is finished first.
+    let mut pc = Pc::new(&stick());
+    pc.cut(9);
+    pc.computer(ADA, "ada", PASSWORD, 1);
+    pc.reader("READER2");
+    for _ in 0..2 {
+        let end = pc.again();
+        assert_eq!((end.0, end.1), (1, "backups_changed"), "{}", end.all());
+        let text = end.2.last().unwrap();
+        assert!(
+            text.contains(gone) && text.contains("is complete"),
+            "{text}"
+        );
+    }
+    let end = pc.again();
+    for dir in pc.copies() {
+        let dir = dir.display().to_string();
+        assert!(end.all().contains(&dir), "{}", end.all());
+    }
+    assert_eq!(pc.copies().len(), 2);
+}
+
+/// The stick is used between two runs: bko-stick-backup moves an older stick's
+/// folder, and gives backups new tags, and so new IDs.
+#[test]
+fn a_stick_that_was_used_between_two_runs() {
+    for newer in [false, true] {
+        let mut pc = Pc::new(&stick());
+        let p4 = pc.dir.path().join("p4");
+        let (before, now) = (p4.join("backups/machines/aaaa"), p4.join(ADA));
+        assert!(now.ends_with("aaaa"));
+        std::fs::create_dir_all(before.parent().unwrap()).unwrap();
+        std::fs::rename(&now, &before).unwrap();
+        pc.fx.reread_fails = Some("no".into());
+        assert_eq!(pc.update().0, 5);
+        pc.fx.reread_fails = None;
+        std::fs::rename(&before, &now).unwrap();
+        let list = now.join("repo/snapshots.out");
+        let text = std::fs::read_to_string(&list).unwrap();
+        let (id, other) = (format!("{:064x}", 1), format!("{:064x}", 91));
+        let tagged = text.replace(
+            &format!(r#""id":"{id}""#),
+            &format!(r#""id":"{other}","original":"{id}""#),
+        );
+        assert_ne!(tagged, text);
+        std::fs::write(&list, tagged).unwrap();
+        if newer {
+            std::fs::write(&pc.image, image_for("2027-01-03", "linux", arch())).unwrap();
+        }
+        let end = pc.again();
+        assert_eq!(end.0, 0, "{}", end.all());
+        assert!(end.all().contains("ada: proven. Its 2 backups"));
+        // That isn't taken for harm, and harm is still seen.
+        pc.fx.reread_fails = Some("no".into());
+        std::fs::write(&pc.image, image_for("2027-01-04", "linux", arch())).unwrap();
+        assert_eq!(pc.again().0, 5);
+        pc.fx.reread_fails = None;
+        std::fs::write(&list, "[]").unwrap();
+        assert_eq!(pc.again().1, "backups_changed");
+    }
+}
+
+/// Folders that only damage makes: as settings that can't be read.
+#[test]
+fn damaged_folders() {
+    let mut deep = vec![file("x", "x")];
+    for _ in 0..6 {
+        deep = vec![dir(&"d".repeat(200), deep)];
+    }
+    let mut disk = stick();
+    lay(&mut disk, 2000, &config(500, deep, vec![], Some(STICK_B)));
+    let mut pc = Pc::new(&disk);
+    pc.fx.yes = false;
+    pc.refused("not_confirmed", "NOSETTINGS wasn't typed");
+    assert!(pc.question().contains("its folders are damaged"));
+}
+
+/// A stick that an earlier run left incomplete, and that isn't written now: it
+/// is told that it may not start a computer.  Else it isn't.
+#[test]
+fn incomplete_and_left_so() {
+    const SAID: &str = "the stick may not start a computer";
+    let old = stick();
+    let mut pc = Pc::new(&old);
+    assert_eq!(pc.update().0, 0);
+    let (calls, mut left) = (pc.fx.calls.get(), 0);
+    for at in 1..=calls {
+        let mut pc = Pc::new(&old);
+        pc.cut(at);
+        let disk = pc.disk();
+        let both = gpt::both(&MemSource(disk.clone()));
+        let starts =
+            disk[..446].iter().any(|b| *b != 0) && both.start.is_ok_and(|t| t.part(3).is_used());
+        for backups in [2, 1] {
+            pc.computer(ADA, "ada", PASSWORD, backups);
+            pc.fx.passwords = [PASSWORD.to_string()].into();
+            pc.fx.yes = backups == 1;
+            pc.fx.calls.set(0);
+            let end = pc.update();
+            let text = end.2.last().unwrap();
+            if text.contains("Nothing was written") {
+                assert_eq!(text.contains(SAID), !starts, "{at}: {text}");
+                left += 1;
+            }
+        }
+    }
+    assert!(left > calls, "{left}");
 }
 
 /// A run without the settings that is cut when the new ones are on the stick.

@@ -252,7 +252,8 @@ fn files_below(vol: &Volume<'_>, dir: &Entry) -> Result<Files, NotListed> {
             }
             let path = format!("{at}/{}", e.name);
             if seen.len() == NAMES_MAX || path.len() > PATH_LEN_MAX {
-                return not_kept("its folders are damaged, or hold too much".into());
+                let why = "its folders are damaged, or hold too much";
+                return Err(NotListed::Unreadable(why.into()));
             }
             if !seen.insert(path.to_ascii_lowercase()) {
                 return not_kept(format!("{path} is there twice"));
@@ -428,15 +429,28 @@ fn fill(sys: &Sys, own: &Own, part: &Path, saved: &Saved) -> Result<(), String> 
 ///
 /// Why they couldn't be.
 pub(super) fn copy_out(vol: &Volume<'_>, files: &Files, to: &Path) -> Result<(), String> {
+    let names = files.iter().map(|(path, _)| Path::new(path));
+    put_in(to, names, &|path| {
+        let path = path.to_str().ok_or("a name isn't text")?;
+        let entry = vol.find(path)?.ok_or_else(|| format!("{path} is gone"))?;
+        vol.read_file(&entry, MOST)
+    })
+}
+
+/// The files NAMES, which READ gives, put in the new folder TO.
+pub(super) fn put_in<'a>(
+    to: &Path,
+    names: impl Iterator<Item = &'a Path>,
+    read: &dyn Fn(&Path) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
     let at = |p: &Path| {
         let p = p.display().to_string();
         move |e: std::io::Error| format!("{p}: {e}")
     };
     new_folder(to).map_err(at(to))?;
     let mut folders = BTreeSet::from([to.to_path_buf()]);
-    for (path, _) in files {
-        let entry = vol.find(path)?.ok_or_else(|| format!("{path} is gone"))?;
-        let bytes = vol.read_file(&entry, MOST)?;
+    for path in names {
+        let bytes = read(path)?;
         let file = to.join(path);
         let above = file.ancestors().skip(1);
         folders.extend(above.take_while(|p| *p != to).map(Path::to_path_buf));

@@ -28,6 +28,7 @@
 use super::failed;
 use super::gpt::{self, Entry};
 use super::kept::{self, new_file, new_folder};
+use super::proof::Backups;
 use super::write::{put, sync_dir};
 use crate::exit::{Exit, Stop};
 use crate::state;
@@ -77,11 +78,11 @@ pub struct Began {
 /// A computer with backups on the stick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Noted {
-    /// Its repository, from the top of partition 4.
-    pub repo: String,
+    /// Its install ID.
+    pub id: String,
     pub name: String,
-    /// Its backups' IDs; None: they weren't opened.
-    pub backups: Option<Vec<String>>,
+    /// None: they weren't opened.
+    pub backups: Option<Backups>,
 }
 
 /// A stick whose update isn't finished.
@@ -114,14 +115,24 @@ pub struct Edges {
     pub end: Vec<u8>,
 }
 
-fn place(state: &Path, which: &Which) -> PathBuf {
+/// The folder in the state folder STATE of the copy for the stick WHICH.
+pub fn place(state: &Path, which: &Which) -> PathBuf {
     state.join(PENDING).join(which.folder())
 }
 
-/// The copies in the state folder STATE for other sticks with WHICH's
+/// A copy beside a stick's own.
+pub struct Beside {
+    pub dir: PathBuf,
+    /// Set aside: an update of a stick with its settings found others on it.
+    pub old: bool,
+    /// None: its note can't be read.
+    pub pending: Option<Pending>,
+}
+
+/// The other copies in the state folder STATE for a stick with WHICH's
 /// `stick_id`: this one was copied from such a stick, or the reverse, or is in
 /// another card reader now.
-pub fn beside(state: &Path, which: &Which) -> Vec<PathBuf> {
+pub fn beside(state: &Path, which: &Which) -> Vec<Beside> {
     let own = which.folder();
     let start = format!("{}-", which.stick_id);
     let there = fs::read_dir(state.join(PENDING)).into_iter().flatten();
@@ -130,14 +141,28 @@ pub fn beside(state: &Path, which: &Which) -> Vec<PathBuf> {
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            // (With a dot: one being made, or set aside.)
-            name.starts_with(&start) && name != own && !name.contains('.')
+            name.starts_with(&start) && name != own && !name.ends_with(".part")
         })
         .map(|e| e.path())
         .filter(|p| p.join(STARTED).exists())
         .collect();
     all.sort();
-    all
+    all.into_iter()
+        .map(|dir| Beside {
+            old: dir.extension().is_some(),
+            pending: note_in(&dir).ok(),
+            dir,
+        })
+        .collect()
+}
+
+/// What the note in the folder DIR tells.
+fn note_in(dir: &Path) -> Result<Pending, String> {
+    let text = state::read_own(dir, NOTE, NOTE_MAX)?.unwrap_or_default();
+    parse(&text)
+        .ok()
+        .and_then(|v| read(&v, dir))
+        .ok_or_else(|| format!("{} can't be used", dir.join(NOTE).display()))
 }
 
 /// The copy for the stick WHICH in the state folder STATE, if that stick may
@@ -165,15 +190,13 @@ pub fn load(state: &Path, which: &Which) -> Result<Option<Pending>, Stop> {
         );
         Stop::new(Exit::Usage, "bad_state", text)
     };
-    let text = state::read_own(&dir, NOTE, NOTE_MAX)
-        .map_err(bad)?
-        .unwrap_or_default();
-    parse(&text)
-        .ok()
-        .and_then(|v| read(&v, &dir))
-        .filter(|p| p.which == *which)
-        .map(Some)
-        .ok_or_else(|| bad(format!("{} can't be used", dir.join(NOTE).display())))
+    let mut p = note_in(&dir).map_err(bad)?;
+    if p.which.stick_id != which.stick_id {
+        return Err(bad(format!("{} can't be used", dir.join(NOTE).display())));
+    }
+    // (A person may have given this folder another copy, as the command tells them to.)
+    p.which = which.clone();
+    Ok(Some(p))
 }
 
 fn read(v: &Value, dir: &Path) -> Option<Pending> {
@@ -218,11 +241,14 @@ fn texts(v: &[Value]) -> Option<Vec<String>> {
 fn began(v: &Value) -> Option<Began> {
     let computer = |c: &Value| {
         Some(Noted {
-            repo: c.get_str("repo")?.into(),
+            id: c.get_str("id")?.into(),
             name: c.get_str("name")?.into(),
             backups: match c.get("backups")? {
                 Value::Null => None,
-                _ => Some(texts(c.get_arr("backups")?)?),
+                _ => Some(Backups {
+                    stay: texts(c.get_arr("backups")?)?,
+                    may_go: texts(c.get_arr("backups_of_bko_backup")?)?,
+                }),
             },
         })
     };
@@ -246,11 +272,15 @@ fn note(p: &Pending) -> String {
         .computers
         .iter()
         .map(|c| {
-            let ids = c.backups.as_ref();
+            let ids = |which: fn(&Backups) -> &Vec<String>| {
+                let its = c.backups.as_ref();
+                its.map_or(Value::Null, |its| texts(which(its)).into())
+            };
             Obj::new()
-                .set("repo", c.repo.as_str())
+                .set("id", c.id.as_str())
                 .set("name", c.name.as_str())
-                .set("backups", ids.map_or(Value::Null, |ids| texts(ids).into()))
+                .set("backups", ids(|b| &b.stay))
+                .set("backups_of_bko_backup", ids(|b| &b.may_go))
                 .build()
         })
         .collect();
@@ -401,6 +431,14 @@ impl Pending {
         kept::paths_below(&from).map_err(|e| format!("{}: {e}", from.display()))
     }
 
+    /// How much its files hold.
+    pub fn bytes(&self) -> u64 {
+        let all = self.files().unwrap_or_default();
+        let size =
+            |f: &PathBuf| fs::metadata(self.dir.join(FILES).join(f)).map_or(0, |md| md.len());
+        all.iter().map(size).sum()
+    }
+
     /// What its file P holds.
     ///
     /// # Errors
@@ -415,7 +453,7 @@ impl Pending {
         self.dir.join(CONFIG)
     }
 
-    /// It moved aside, never to be read again by this program: where to.
+    /// It moved aside, to be used only when a person says so: where to.
     ///
     /// # Errors
     ///
@@ -466,17 +504,23 @@ mod tests {
                 time: "2027-01-01T10:00:00Z".into(),
                 ends: ["aa".into(), "bb".into()],
                 computers: vec![
-                    noted("m/a/repo", Some(vec!["1".into(), "2".into()])),
-                    noted("m/b/repo", None),
+                    noted(
+                        "a",
+                        Some(Backups {
+                            stay: vec!["1".into(), "2".into()],
+                            may_go: vec!["4".into()],
+                        }),
+                    ),
+                    noted("b", None),
                 ],
             },
             changed: None,
         }
     }
 
-    fn noted(repo: &str, backups: Option<Vec<String>>) -> Noted {
+    fn noted(id: &str, backups: Option<Backups>) -> Noted {
         Noted {
-            repo: repo.into(),
+            id: id.into(),
             name: "ada".into(),
             backups,
         }
@@ -530,9 +574,12 @@ mod tests {
         bigger.bytes += 512;
         for other in [which("2"), bigger] {
             assert_eq!(load(&state, &other), Ok(None));
-            assert_eq!(beside(&state, &other), std::slice::from_ref(&p.dir));
+            let [b] = &beside(&state, &other)[..] else {
+                panic!()
+            };
+            assert_eq!((&b.pending, b.old), (&Some(p.clone()), false));
         }
-        assert_eq!(beside(&state, &which("1")), [""; 0].map(PathBuf::from));
+        assert!(beside(&state, &which("1")).is_empty());
         let key = PathBuf::from("backotter/key");
         assert_eq!(p.files(), Ok(vec![key.clone()]));
         assert_eq!(p.read(&key).unwrap(), b"secret");
@@ -549,7 +596,11 @@ mod tests {
         p.start().unwrap();
         // Set aside, it is no copy any more, and isn't lost.
         let old = p.set_aside().unwrap();
-        assert_eq!(beside(&state, &which("2")), [""; 0].map(PathBuf::from));
+        for (mine, n) in [("1", 1), ("2", 1)] {
+            let all = beside(&state, &which(mine));
+            assert_eq!(all.len(), n);
+            assert!(all[0].old && all[0].pending.is_some() && all[0].dir == old);
+        }
         assert_eq!(load(&state, &which("1")), Ok(None));
         assert_eq!(fs::read(old.join("files/backotter/key")).unwrap(), b"new");
         let p = saved(&state, "third");
@@ -566,7 +617,10 @@ mod tests {
         let mut p = saved(&state, "x");
         p.start().unwrap();
         p.backups_changed("2 are gone").unwrap();
-        p.began.computers[1].backups = Some(vec!["3".into()]);
+        p.began.computers[1].backups = Some(Backups {
+            stay: vec!["3".into()],
+            may_go: Vec::new(),
+        });
         p.note_again().unwrap();
         p.changed = Some("2 are gone".into());
         assert_eq!(load(&state, &which("1")), Ok(Some(p.clone())));

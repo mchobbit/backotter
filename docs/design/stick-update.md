@@ -196,16 +196,33 @@ The saved settings are put back only on a stopped stick: one whose table lists n
 stick has a partition 3 that can't be read, and there is a saved copy, the command refuses and names
 both. The stick may have been used since, and the copy may be older.
 
+A stopped stick may have no copy of its own, while this computer has another one for the same stick ID:
+saved for another serial number or size, or set aside as `.old-N`. What happens then:
+
+- **Exactly one of them fits** (it has settings, and partition 4's entry and file system ID are the
+  same): the command names it, with its date and disk, and asks for the word `SETTINGS`. Then it copies
+  those settings into the stick's own folder, and goes on. The copy that they came from stays, and the
+  result says so.
+- **More than one fits, or the answer is another one:** the `NOSETTINGS` question names each of them,
+  and says how to use one: give its folder the name of the stick's own.
+- **The stick has a copy of its own, and one that was set aside fits too:** the settings of its own copy
+  are put back. The `UPDATE` question names the other one, with its date, and says how to use it.
+
 ### What the backups are compared with
 
 Before the first write, `note.json` gets what the backups are, in `began`: the time, the SHA-256 sums
-of partition 4's first and last MiB, and for each computer the IDs of its backups (or that they
-weren't opened). A later run keeps these values, and compares with them, until an update is finished.
+of partition 4's first and last MiB, and for each computer its backups (or that they weren't opened). A
+computer is known by its install ID, and a backup by the ID that it was first saved with. So normal use
+between two runs is no harm: `bko-stick-backup` can move an older stick's folder from `backups/machines`
+to `backotter/machines`, and a changed tag gives a backup a new ID. A later run keeps these values, and
+compares with them, until an update is finished.
 
 | What is found | What the command does |
 |---|---|
 | A backup, or a computer, is gone | Ends with `backups_changed` (exit 1), and keeps the saved copy. If the stick is a stopped one, it finishes the rescue system first. Else it writes nothing. |
 | There are more backups | Nothing: that is normal. |
+| Backups that `bko-backup` made are gone, but not all of a computer's backups | Nothing, if it was between two runs: its keep policy removes old ones. `bko-stick-backup` removes no backup. |
+| A copy for another serial number or size, of the same backups, tells of such a thing, or shows it | The same as if it were the stick's own copy. The message names both folders, and the disk that the other one is for. |
 | Partition 4's first or last MiB is another than when this run began | `backups_changed` (exit 1): nothing else can have written to it. |
 | ... is another than when an earlier run began | Says so, and doesn't say "as before". It is no failure: a desktop that mounts the stick changes it. |
 | An earlier run ended with `backups_changed` | Ends the same way again, until the person moves the saved copy away. The message says how. |
@@ -242,8 +259,11 @@ Also chosen:
   in the first 9 GiB when the table names no partition 4.
 - **A file name that can't be kept** in `backotter/` (only plain letters, digits and signs can): the
   command refuses, names the file, and says to rename it or move it. The same goes for a name that is
-  there twice, and for more folders than can be kept. `NOSETTINGS` is only for settings that are gone
-  or can't be read.
+  there twice. As damage can make such names, it also gives the advice on `stick repair`. `NOSETTINGS`
+  is only for settings that are gone or can't be read. Folders that are too deep, or too many, count as
+  damaged, so as unreadable.
+- **A stick that may not start a computer:** each message that says "Nothing was written" also says
+  this, when an earlier run left the rescue system incomplete, or the first table is damaged.
 - **Two good partition tables that differ:** refused, unless one of them lists partition 4 alone and
   is otherwise the same. That is what a stopped update leaves. A stick that was copied from one of
   another size is refused with a message of its own.
@@ -269,9 +289,17 @@ Also chosen:
 - **A card that is swapped in a reader** is noticed by the kernel's number for it (`diskseq`). Linux
   before 5.15 has no such number. There, only the kernel's own errors tell. `stick write` has the same
   limit.
-- **Another card reader** shows a card under another serial number. The command then doesn't use the
-  settings saved for the first one. It names the folder, and says to use the first reader again.
-- **Two copied sticks with one serial number and one size** can't be told apart. They share a saved copy.
+- **Another card reader** shows a card under another serial number. The command can't know that it is the
+  same card. So it asks before it uses the settings that were saved for the first one.
+- **Two copied sticks with one serial number and one size** can't be told apart. They share a folder.
+  If the updates of both are stopped, the one that is finished first can get the other one's settings
+  and keys. The question names the copy that was set aside, with its date: only a person can tell which
+  is right. If they don't have the same backups, the command can also tell of missing backups that this
+  stick never had.
+- **A copied stick with fewer backups** than the one it was copied from can be told of missing backups
+  too, as long as an update of the other one isn't finished. The message says that this may be why.
+- **Backups that a person removes** between two runs look like harm. The message says that this may be
+  why, and how to go on.
 - **Core dumps** could hold the password. `bko-backup` turns them off for itself and for rustic-bko
   (`RLIMIT_CORE` 0), in every command. Some systems give each dump to a program of their own; that
   one has to keep to the limit. systemd's does.
@@ -285,6 +313,7 @@ Also chosen:
   at every write and every flush, with four ways in which the last write may have landed, and run again.
   With `BKO_BACKUP_TEST_RUSTIC=/path/rustic-bko` it also opens a real repository that can't be written.
   It also harms partition 4 during the writes and between two runs, and swaps the stick at each moment.
+  It moves a stopped stick to another card reader, and mixes up two copies with one serial number.
   With `BKO_BACKUP_TEST_IMAGE=/path/IMAGE.img`, `iso.rs`'s test reads a real rescue image.
 - `backup/tests/stick_update_root.rs`: the whole command on a real loop device, with real mounts and a
   real btrfs. It needs root. Without root it tests nothing, and says so loudly; as root it fails when

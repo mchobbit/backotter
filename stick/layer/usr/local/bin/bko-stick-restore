@@ -1861,7 +1861,7 @@ lacking_words() {
 finish() {
     local rc=$?
     trap - EXIT
-    trap '' INT HUP PIPE TERM
+    trap '' INT HUP PIPE TERM QUIT TSTP
     [[ $rc -eq 0 || $RESULT == PARTIAL ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
     # A failed restore's tree is let go, so that the restore can run again
@@ -1954,7 +1954,8 @@ stick_lock bko-stick-restore 1
 mkdir -p -m 700 "$HERE" "$WORK"
 rm -f "$PWF"        # a killed run's
 trap finish EXIT
-trap 'echo_on; die "interrupted during: $STEP"' INT TERM HUP
+trap 'echo_on; die "interrupted during: $STEP"' INT TERM HUP QUIT
+trap '' TSTP     # Ctrl-Z: it would come back with the shell's echo on at a passphrase
 LOG=$WORK/run.log
 : >"$LOG" || die "can't write $LOG"
 # rustic-bko's empty profile (holt-json.md, open question 5's open point,
@@ -2716,7 +2717,7 @@ confirm_word "Everything on the disks above will be erased.  Type ERASE to go on
 # half-restored disk won't boot.  Ignored, the signals are ignored by load and
 # the archiver too; a power cut still leaves the disks unbootable, and the
 # restore run again, in a new boot, starts over from the partition stage.
-trap '' INT HUP PIPE
+trap '' INT HUP PIPE QUIT
 trap 'die "stopped (SIGTERM) during: $STEP"' TERM
 ERASING=yes
 say "From here on Ctrl-C and hangups are ignored: a half-restored disk won't boot."

@@ -1437,15 +1437,18 @@ reopen() {
 # once the command that runs has ended; Ctrl-C ends that too.)
 stopped() {
     local who="a signal ($1)"
-    trap '' INT TERM HUP
+    trap '' INT TERM HUP QUIT
     [[ $1 != INT ]] || who="you (Ctrl-C)"
+    [[ $1 != QUIT ]] || who="you (Ctrl-\\)"
     echo_on
     tell
     tell "Stopping..."
     say "interrupted during: $STEP"
     die "stopped by $who"
 }
-stop_traps() { trap 'stopped INT' INT; trap 'stopped TERM' TERM; trap 'stopped HUP' HUP; }
+# (Ctrl-Z does nothing: a stopped run would hold the disks and the stick, and
+# go on with the echo that the shell had meanwhile.)
+stop_traps() { trap 'stopped INT' INT; trap 'stopped TERM' TERM; trap 'stopped HUP' HUP; trap 'stopped QUIT' QUIT; trap '' TSTP; }
 
 # stick_gone: whether the stick was pulled out, put back since or not (the
 # kernel numbers each disk that appears: STICK_SEQ).  stick_full: whether it is
@@ -1545,7 +1548,7 @@ unconfirmed() {
 finish() {
     local rc=$? last
     trap - EXIT TERM HUP
-    trap '' INT     # a second Ctrl-C doesn't leave the disks open
+    trap '' INT QUIT TSTP     # a second Ctrl-C doesn't leave the disks open
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
     why_fail
@@ -2336,7 +2339,7 @@ if [[ $NEW_PART == yes ]]; then
     step "adding partition $PARTNO to the stick" "Adding partition $PARTNO"
     # From sgdisk to the read-back of sector 0 nothing may stop it half-way:
     # sgdisk's sector 0 (no bootable entry) would break booting by BIOS.
-    trap '' INT TERM HUP
+    trap '' INT TERM HUP QUIT
     S0_PENDING=yes
     # -G: new disk and partition GUIDs, this stick's own.  Every stick written
     # from one IMG has the IMG's, and GRUB tells casper which stick it booted

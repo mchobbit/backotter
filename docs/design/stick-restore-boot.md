@@ -107,7 +107,7 @@ already do.
      the menu.
 8. **The restore:** `--through restore --commit`, then
    `--through close --commit`, as README.txt says.
-   - Once the first commit starts, Ctrl-C and hangups are ignored, with a
+   - Once the first commit starts, Ctrl-C, Ctrl-\ and hangups are ignored, with a
      line saying why: a half-restored disk won't boot.
    - A power cut leaves the disk unbootable. Running the restore again
      starts over from the partition stage.

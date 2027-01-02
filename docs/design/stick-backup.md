@@ -236,7 +236,9 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
   command whole.
 - **Ctrl-C** (or a signal) says "Stopping...", ends the command that runs,
   closes the disks and ends like any other stop, with the reason "stopped by
-  you (Ctrl-C)".  A second Ctrl-C meanwhile does nothing.
+  you (Ctrl-C)".  A second Ctrl-C meanwhile does nothing.  Ctrl-\ does the
+  same as Ctrl-C.  Ctrl-Z does nothing, here and in bko-stick-restore: the
+  terminal may drop what was typed of a line.
 - **A full stick, a stick that is pulled out** are said as that, with what to
   do; what the command said is in the log.  A stick is full too when btrfs has
   no room left for its own records, whatever `df` shows.  What the log on the

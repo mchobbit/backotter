@@ -485,7 +485,7 @@ printf 'Message:\\nThe password that has been entered, seems to be incorrect. No
 class OnTerminal(Base):
     """The same on a terminal: folded lines, pages, and keys typed ahead."""
 
-    def tty(self, snippet, rows=25, cols=80, keys=(), state="", typed=""):
+    def tty(self, snippet, rows=25, cols=80, keys=(), state="", typed="", ctty=False):
         """What the screen gets, its lines ended by \\n.  KEYS: (what it shows, what is typed
         then).  TYPED is typed before anything runs.  A page is gone on from with Enter."""
         exe(self.t / "s.sh", f"""set -uo pipefail
@@ -501,7 +501,8 @@ STEP=test REASON=
         if rows:
             fcntl.ioctl(side, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         os.write(main, typed.encode())
-        p = subprocess.Popen([BASH, str(self.t / "s.sh")], stdin=side, stdout=side, stderr=side, start_new_session=True)
+        p = subprocess.Popen([BASH, str(self.t / "s.sh")], stdin=side, stdout=side, stderr=side, start_new_session=True,
+                             preexec_fn=(lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0)) if ctty else None)
         os.close(side)
         out, keys, at, pages, end = b"", list(keys), 0, 0, time.monotonic() + 40
         while time.monotonic() < end:
@@ -631,12 +632,24 @@ whole "${EXCL[@]}"; confirm_screen | to_screen""").replace("what is in ", ""))
         self.assertEqual(re.findall(r"ECHO: (\S+)", out), ["-echo", "echo"])
         self.assertLess(out.index("-echo"), out.index("A: "))
         # No answer (Ctrl-D), and Ctrl-C, here and in bko-stick-restore.
-        for key, drop in ("\x04", ""), ("\x03", ""), ("\x03", "drop_typed() { echo WAITS; read -rs -t 3 -N 99 typed; }\n"):
-            out = self.tty(f"e() {{ {echo}; }}; trap e EXIT; die() {{ exit 1; }}; trap 'echo_on; exit 1' INT\n{drop}read_password 'A: ' a",
+        for key, drop in ("\x04", ""), ("\x03", ""), ("\x1c", ""), ("\x03", "drop_typed() { echo WAITS; read -rs -t 3 -N 99 typed; }\n"):
+            out = self.tty(f"e() {{ {echo}; }}; trap e EXIT; die() {{ exit 1; }}; trap 'echo_on; exit 1' INT QUIT\n{drop}read_password 'A: ' a",
                            keys=[("WAITS" if drop else "A: ", key)])
             self.assertIn("ECHO: echo", out)
         self.assertIn("echo_on\n", function(TEXT, "stopped"))
-        self.assertIn("""trap 'echo_on; die "interrupted during: $STEP"' INT TERM HUP""", (SCRIPT.parent / "bko-stick-restore").read_text())
+        self.assertIn("""trap 'echo_on; die "interrupted during: $STEP"' INT TERM HUP QUIT\ntrap '' TSTP""", (SCRIPT.parent / "bko-stick-restore").read_text())
+
+    def test_keys_that_stop_or_kill(self):
+        # Ctrl-\\ ends the run as Ctrl-C does: its EXIT trap closes the disks.  Ctrl-Z does nothing.
+        echo = "stty -a | grep -o -- '-*echo ' | sed 's/^/ECHO: /'"
+        for what, end in (("stop_traps", "stopped by you"), (re.search(r"^trap 'echo_on; .*\ntrap .*TSTP", (SCRIPT.parent / "bko-stick-restore").read_text(), re.M).group(0), "interrupted during: test")):
+            ask = f"e() {{ echo \"WHY $REASON\"; {echo}; }}; trap e EXIT\n{what}\nread_password 'A: ' a; echo \"GOT [$a]\""
+            out = self.tty(ask, keys=[("A: ", "\x1c")], ctty=True)
+            self.assertIn(f"WHY {end}", out)
+            self.assertIn("ECHO: echo", out)
+            out = self.tty(ask, keys=[("A: ", "x\x1ay\n")], ctty=True)     # (The terminal drops the x.)
+            self.assertIn("GOT [y]", out)
+            self.assertIn("ECHO: echo", out)
 
     def test_a_page_counts_the_rows_of_the_screen(self):
         # Paths that nothing can fold, each over several rows.

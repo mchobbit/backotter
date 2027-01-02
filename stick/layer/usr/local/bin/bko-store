@@ -853,7 +853,7 @@ def run_lines(cmd, ended):
     ended.append(rc if rc >= 0 else 128 - rc)
 
 
-STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
 
 def far_end(st, total, rc, saves):

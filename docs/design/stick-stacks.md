@@ -2038,6 +2038,13 @@ local and the first `.pyc` followed at 07:48:11.51.  No BackShot1 process
 wrote them, and nothing here can stop a timer of the restored system
 before its first boot.
 
+**Since 2027-01-02** (the user's choice) BackShot1's own verify expects these
+files too: bs1-manifest's `scrub_ran` and `scrub_ok`, after x13's restore of
+the same backup.  They take only the 62 files that the job writes, and only
+when a Debian's `xfs_scrub_all.timer` has fired since the backup.  So verify
+should now pass such a restore, and the allowance below is not reached for
+it.  `roundtrip`'s comparison gives bs1-manifest no dumps, so it stays strict.
+
 **Decided: the D7-only allowance** (the user's choice, 2026-12-17, of
 "D7-only allowance").  BackShot1's verify (bs1-verify, bs1-manifest) stays
 exactly as it is, and still FAILs such a restore; only `bs1-d7 install`

@@ -488,6 +488,21 @@ exec_sequence() {
          END { print "" }' "$1"
 }
 
+# stale_entries LABEL LOADER: from efibootmgr -v on stdin, "NUM<tab>LABEL"
+# for each Boot#### labelled exactly LABEL or starting LOADER (its path as
+# efibootmgr prints it, in any case).  ENVIRON, as awk -v would take the
+# path's backslashes for escapes.
+stale_entries() {
+    WANT=$1 LOADER=$2 awk '
+        BEGIN { want = ENVIRON["WANT"]; loader = tolower(ENVIRON["LOADER"]) }
+        /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/ {
+            num = substr($1, 5, 4); line = $0
+            sub(/^Boot[0-9A-Fa-f]+\*? ?/, "", line)
+            t = index(line, "\t"); lbl = t ? substr(line, 1, t - 1) : line
+            if (lbl == want || index(tolower(line), loader)) printf "%s\t%s\n", num, lbl
+        }'
+}
+
 # entropy_bytes POOLSIZE: machineid's new entropy file size, the kernel's
 # pool size (/proc/sys/kernel/random/poolsize) but at least 512.
 entropy_bytes() {
@@ -1065,6 +1080,14 @@ shellprocess remove-livecd shellprocess-remove-livecd.conf target
 
 # --- bootloader -------------------------------------------------------------------------
 step "the boot loader"
+# Not the installer's: an earlier pearOS's entries go first.  GRUB 2.16's
+# grub-install makes none when one with this loader's path is there ("GRUB
+# already registered with EFI"), even if its partition was erased long ago.
+nvram=$(in_root efibootmgr -v) || die "efibootmgr -v failed"
+while IFS=$'\t' read -r n lbl; do
+    echo "NVRAM: deleting Boot$n ($lbl)"
+    in_root efibootmgr -q -b "$n" -B </dev/null || die "can't delete Boot$n"
+done < <(stale_entries "$EFI_ID" "\\EFI\\$EFI_ID\\grubx64.efi" <<<"$nvram")
 in_root grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=$EFI_ID --force
 # installEFIFallback: EFI/pearOS_NiceC0re/grubx64.efi copied (shutil.copy2)
 # to bootx64.efi in the ESP's EFI/boot directory, in whatever case it has.

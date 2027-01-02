@@ -1094,7 +1094,8 @@ tbl() {
 }
 last_lba() { sed -n 's/^last-lba: *//p' "$W/tbl.txt"; }
 # layout DISK KEY_MIB: FIRST (where partition 4 starts, the first MiB after
-# 1-3, bko-stick-backup's rule), KEY_START, LAST (the last usable sector).
+# 1-3: bko-stick-backup's rule until 2027, and it still finishes an empty
+# BKOBACKUP there; it makes its own 5 GiB into the stick), KEY_START, LAST (the last usable sector).
 layout() {
     local ss total last end=0 n st sz nm
     ss=$(blockdev --getss "$1") && [ "$ss" = 512 ] || { say "$1's sectors are ${ss:-?} bytes, not 512"; return 1; }

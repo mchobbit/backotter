@@ -13,7 +13,8 @@ stick, a script before any bko-rescue screen, a restore to prove the backup).
 ## What the user does
 
 1. Write the stock Linux image (`backotter-live-linux-<version>-amd64.img`)
-   to a large stick, e.g. 256 GB.  The image fills its first few GB.
+   to a large stick, e.g. 256 GB (16 GB at the least).  The image fills its
+   first few GB; its first 5 GiB are kept for it, and the backups go after them.
 2. Boot the machine from it and start `bko-stick-backup`, one of two ways
    (docs/design/stick-backup-boot.md, since 2026-12-06):
    - at the GRUB menu, pick **Back up this PC to this stick** (or its
@@ -75,9 +76,9 @@ bko-stick-backup [--password-file FILE] [--exclude PATH]... [--leave-out VG/LV].
   and the run ends PARTIAL (see "Raw volumes").
 - `--try-anyway` goes ahead without a terminal when the room estimate says
   it won't fit (a terminal gets the menu instead).
-- `--wipe-old-backups` is the only way to format partition 4 over a
-  filesystem found where it would go (see "Growing the stick"); the
-  confirm screen names what it will overwrite.
+- `--wipe-old-backups` is the only way to make partition 4 on a stick that
+  still holds older backups, or another filesystem where it would go (see
+  "Growing the stick"); the confirm screen names all that is lost.
 
 `bko-stick-backup` and `bko-realworld-1a` mount the same places
 (`/mnt/bko-src`, `/mnt/bko-config`), so both take one lock,
@@ -107,7 +108,7 @@ machine leaves the stick and the disks byte-for-byte as they were.
    doesn't hold.  A
    filesystem on the internal disks that the installed system's fstab
    doesn't mount stops it, since it wouldn't be in the backup.
-3. **Check the stick's room**: the free space after the last partition
+3. **Check the stick's room**: the space from 5 GiB to the stick's end
    must be at least the installed system's used bytes plus 10% and 4 GiB,
    on the first run.  Later runs need only what is new, since rustic
    dedups against the repository: 4 GiB + max(0, used now - the latest
@@ -145,37 +146,148 @@ machine leaves the stick and the disks byte-for-byte as they were.
 The image is xorriso's hybrid ISO9660 with a hybrid MBR and a GPT whose
 backup header sits at the end of the image, not of the stick.
 
+### Where partition 4 starts
+
+The user's decision, 2027-01-01: **partitions 1 to 3, the image, are allotted
+the stick's first 5 GiB in total.  Partition 4 starts at exactly 5 GiB**
+(sector 10485760 of 512 bytes), not right after partition 3.  The image is
+about 1.2 GiB now; a later, bigger one can then be written in front of the
+backups without touching them.
+
+- **Sticks in use keep their partition 4 where it is**, right after
+  partition 3 (the rule from 2026-12-05 to 2026-12-31) or anywhere else.  It
+  is never moved or formatted again, and it backs up and restores as before.
+  Only a new partition 4 starts at 5 GiB.
+- **An image that ends past 5 GiB**: partition 4 then starts at the first
+  1 MiB boundary after partition 3, the old rule.  Refusing would leave the
+  stick with no backups at all, and this loses nothing: the search for older
+  backups (below) still comes first.
+- **A small stick** gets no other start.  With under 256 MiB after the 5 GiB
+  (any stick up to about 5.25 GiB) there is no partition to make, so it stops
+  before anything is unlocked, also with `--try-anyway`.  Otherwise the
+  estimate decides as always, and its refusal names the 5 GiB.  What fits at
+  a first backup, by that estimate (used bytes plus 10% and 4 GiB):
+
+  | Stick | After 5 GiB | The system may use | Before 2027 |
+  |---|---|---|---|
+  | 8 GB | 2.4 GiB | nothing: always refused, unless "Try anyway" | 2.1 GiB |
+  | 16 GB | 9.9 GiB | 5.4 GiB | 8.8 GiB |
+  | 32 GB | 24.8 GiB | 18.9 GiB | 22.4 GiB |
+  | 64 GB | 54.6 GiB | 46.0 GiB | 49.5 GiB |
+
+- **The image written again leaves partition 4 out of the GPT**, as before:
+  the backups at 5 GiB are then whole, but bko-stick-backup refuses them as
+  "old backups" (next section).  A tool that writes a new image and keeps
+  partition 4 in the table is not built.
+
+### How it is added
+
 - Partition 4 is ours if its GPT name is `BKOBACKUP`, it holds a btrfs
   labelled `BKOBACKUP`, and that btrfs has `/backotter-backup.json` naming
   this stick's `stick_id` (from BACKOTTER's `stick.json`).  Any other
   partition 4, or any partition after 3, stops it with nothing written.
 - **A partition 4 a stopped first run left** (power cut between the GPT and
   the marker) counts as ours to finish if it is named `BKOBACKUP`, starts
-  exactly where this run would put it (the first 1 MiB boundary after
-  partition 3), and either holds no filesystem signature at all, or is a
+  exactly at 5 GiB or at the first 1 MiB boundary after partition 3 (where
+  a run before 2027 put it), and either holds no filesystem signature at
+  all, or is a
   btrfs labelled `BKOBACKUP` with no marker and no files or subvolumes.
   The confirm screen says "this will finish the partition a stopped run
   left".  Anything else stays refused.  The marker is written before the
   `backups` subvolume, so a run stopped later than that is a normal
   later run.
-- **Old backups under a rewritten image**: with no partition 4 in the GPT,
-  the region where it would start is probed first (`blkid -p` at that
-  offset, then a scan of each MiB up to 4 GiB for a btrfs superblock
-  magic).  Any filesystem signature there refuses the run, with nothing
-  written; if it is a btrfs labelled `BKOBACKUP` the message says the old
-  backups are still on the stick and how to mount them read-only.
-  `--wipe-old-backups`, named on the confirm screen, is the only way past.
-  The probe also finds a btrfs by a superblock mirror alone (64 MiB or
-  256 GiB in, its bytenr checked), from 64 MiB before that offset on.
-  That is the usual re-flash: the 2026-12-06 image's tail (padding, backup
-  GPT) runs 0.19 MiB past partition 4's start, over the first superblock,
-  and on the real stick the probe missed it.  The message then says so and
-  gives a copy-off that writes nothing to the stick (a read-only mount
-  can't work: the kernel reads only the first superblock):
+  **One that only looks empty** (added 2027-01-01): a btrfs whose first
+  superblock is damaged gives `blkid` nothing either.  So before such a
+  partition is formatted, its three superblock places (64 KiB, 64 MiB and
+  256 GiB in) are read.  A superblock in any of them, a read error there or in
+  its first MiB, or a `blkid` status other than 0 or 2 stops the run, with
+  `--wipe-old-backups` too.  What the message advises:
+  - with a good mirror (its checksum right, and a copy of the chunk tree
+    there): `btrfs restore -u 1`, or `-u 2`.  Once the files are copied off,
+    `btrfs rescue super-recover` may repair the partition: it writes the
+    superblock again from a mirror.  (On a sparse file, with the first
+    superblock zeroed or with a wrong checksum, the partition came out byte for
+    byte as before the damage; btrfs-progs 7.3.)
+  - with no good mirror: no command, but somebody who recovers data.
+  - to give the backups up: write the image again, then
+    `--wipe-old-backups`.  It takes another tool than `bko-backup stick write`,
+    which refuses a stick that holds backups.  **Not after a read error**: the
+    run with `--wipe-old-backups` would stop at the same bad spot.  The message
+    then says to try once more, perhaps in another USB port, and else to use
+    another stick.
+- **Old backups under a rewritten image** (rules of 2027-01-01): with no
+  partition 4 in the GPT, the run looks for what an earlier one left, and
+  names all it finds, each with its place.  Anything found refuses the run,
+  with nothing written; `--wipe-old-backups`, named on the confirm screen, is
+  the only way past.  It looks:
+  - with `blkid -p` at the first 1 MiB boundary after partition 3 and at 5 GiB,
+    for any filesystem;
+  - for a btrfs superblock, by any of its three places (its own place in it
+    checked), at each MiB up to 4 GiB past the 5 GiB.  More than 64 MiB before
+    the end of the image only one labelled `BKOBACKUP` counts;
+  - **in the GPT's backup at the stick's end**, which writing an image leaves:
+    for a btrfs superblock at the start of each partition it lists, however far
+    in.  A partition it names `BKOBACKUP` refuses the run also when no
+    superblock is left, as after a much bigger image, **unless it was never
+    formatted**: a superblock place is there that the image, its tail and
+    1 MiB more did not reach, and every such place is blank.
+
+  **A read error anywhere in this search stops the run**, with
+  `--wipe-old-backups` too.  One bad sector that has nothing to do with backups
+  then makes the stick useless for new ones; a stick that starts to fail is no
+  place for a backup.  The message says to try once more, perhaps in another USB
+  port, and else to use another stick.  Writing the image again doesn't help
+  either, unless it happens to cover the bad spot.
+
+  **Known limit**: a bigger image and then a smaller one can hide an old
+  partition 4.  When the bigger one took all its superblocks, only the old GPT's
+  entry is left, and "was never formatted" goes by blank places: if the bigger
+  image left zeros where a superblock was, past the smaller one's end, the old
+  partition counts as never formatted, and the run formats over it without a
+  word.  btrfs can't open such a partition any more, but somebody who recovers
+  data might have found files in it.
+- **What the message says of old backups** goes by what is left:
+
+  | Found | It says | Files that came back (btrfs-progs 7.3, 4 files) |
+  |---|---|---|
+  | the first superblock, its checksum right | still on the stick; how to mount them read-only | |
+  | a mirror; at most 13 MiB of the start lost, to this image, or the first superblock only damaged | still on the stick, can most likely be read | 4 (1 and 12 MiB lost) |
+  | a mirror, but this image doesn't reach the first superblock, which is gone, or a copy of the chunk tree is gone too | still on the stick at least in part, can perhaps be read: an earlier, bigger image may have taken more | |
+  | a mirror and a copy of the chunk tree; more lost | part is lost, the rest can perhaps be read | 3 (20 and 28 MiB) |
+  | a mirror, no chunk tree (its copies are 21 to 37 MiB in) | btrfs can't open it; only data recovery | 0 (38 and 60 MiB) |
+  | no superblock with a right checksum | the same | |
+  | only the old GPT's entry | the same | |
+
+  A bigger image in between that took 13 to 21 MiB leaves no sign that this
+  sees: then "most likely" is too much said.
+
+  The chunk tree is looked for, not guessed from sizes: an earlier, bigger
+  image may have taken it.  The copy-off writes nothing to the stick (a
+  read-only mount can't work: the kernel reads only the first superblock):
   `mkdir -p DIR && l=$(losetup -r -f --show -o OFFSET /dev/sdX) &&
   btrfs restore -u 1 $l DIR`, DIR on another disk with the old btrfs's used
   bytes free (Q20 runs it; btrfs restore needs DIR to exist).
-  `--wipe-old-backups` still formats over it, with `mkfs.btrfs -f`.
+- **`--wipe-old-backups` clears what was found before the partition table is
+  written**: every superblock of each, then its first MiB (so that an ext4 or
+  any other filesystem goes too), never a byte of partitions 1 to 3 or of the
+  image's tail.  Otherwise what lies between the image and 5 GiB, where
+  nothing else overwrites it, would be found again after the next image.
+  Everything is read first and read back after; a failure stops the run with
+  the table as it was.  A signature that `blkid` still sees then is one near the
+  stick's end (Linux RAID metadata 0.90): `wipefs` tells where, and just those
+  bytes are zeroed, never the image's or a partition table's.  If it stays all
+  the same, the run says so and goes on, since it isn't a btrfs and `mkfs.btrfs
+  -f` formats over it; a btrfs still there stops it.
+  A power cut is safe at each point:
+
+  | Cut | The next run |
+  |---|---|
+  | before the clearing | refuses as before |
+  | during it | finds what is left (a btrfs's first superblock goes last, so it still opens) and refuses, or finds nothing; `--wipe-old-backups` gets past it, unless the stick can't be read |
+  | after it, before `sgdisk` | finds nothing, or only the old table's entry, as above |
+  | after `sgdisk`, before the format | finishes a stopped run's partition 4, which holds nothing |
+
+  `mkfs.btrfs` still gets `-f` then.
 - Before the first write: `sgdisk`, `partx`, `mkfs.btrfs` and `btrfs` (and
   the other tools it calls) must all be there.
 - Before writing: `sgdisk --backup` of the table and a copy of sector 0, both
@@ -187,7 +299,8 @@ backup header sits at the end of the image, not of the stick.
   stick, the first time), a new UUID is written there first
   (stick-config.md's own rule for the first write to a stick).
 - `sgdisk -e` (backup GPT to the end of the stick), then
-  `sgdisk -a 2048 -n 4:0:0 -t 4:8300 -c 4:BKOBACKUP -G` (1 MiB aligned;
+  `sgdisk -a 2048 -n 4:10485760:0 -t 4:8300 -c 4:BKOBACKUP -G` (512-byte
+  sectors; with others, 1 MiB and 5 GiB in the stick's own;
   `-G`: new disk and partition GUIDs, so that two sticks written from one
   IMG are told apart from then on: ro-boot.md, "Two sticks").  The old and
   new PARTUUIDs go to `/run/backotter/moved-partuuids` as soon as sgdisk
@@ -432,7 +545,7 @@ folder out so it does.
 
 1. **Estimate**: the used bytes of each filesystem it backs up (the
    read-only mounts; swap not counted), plus the margin (10% and 4 GiB),
-   against the room: the free space after the last partition on a first
+   against the room: the space from 5 GiB to the stick's end on a first
    run, the btrfs's free space later.
 2. **Candidates**, measured with `du -x -s --block-size=1` on the read-only
    tree: each mount point other than / and /boot*, each top-level folder of
@@ -716,7 +829,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 
 | # | Case | Pass means |
 |---|------|------------|
-| Q1 | First run, UEFI | partition 4 made, backup + `check --read-data` exit 0, "Done" printed |
+| Q1 | First run, UEFI | partition 4 made, 5 GiB into the stick, backup + `check --read-data` exit 0, "Done" printed |
 | Q2 | Boot the grown stick again, UEFI and BIOS | both reach the stick's shell (the grow didn't break booting) |
 | Q3 | Second run | same repository, second snapshot, check exit 0 |
 | Q4 | Restore from partition 4 with `bko-holt load --erase`, boot the guest | guest boots, compare finds 0 unexpected differences |
@@ -734,10 +847,10 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q17 | A stick of an image from before the two-stick fix (no `live-media=`) booted, with a current stick plugged in | refused ("another BackOtter stick is plugged in"); nothing written anywhere |
 | Q18 | A stick of another build plugged in too | a boot faked to name the other stick's partition (a bind mount over /proc/cmdline) is refused; then a run passes; partition 4 only on the booted stick, the other's overlay holds no writes |
 | Q19 | Two sticks of one image: S grown by a first run alone, T not; S booted beside the ungrown T, T booted beside S, then S beside the grown T | S's first run gives its partition 1 a new PARTUUID, and a later run in that boot isn't refused; S's runs pass on S (two snapshots) and T's passes (no refusal: the GUIDs differ); each time /cdrom is the booted stick, `live-media=` names its partition 1's PARTUUID, and the other holds no writes |
-| Q20 | A used stick with the image written over it again, its tail over the old partition 4's first superblock (zeros added up to it if the image's tail stops short) | refused, nothing written, naming the superblock's mirror; the printed copy-off command copies the repository to another disk, where `check --read-data` passes; with `--wipe-old-backups` PASS |
+| Q20 | A used stick with a bigger image written over it, as far as the old partition 4's first superblock (the image, then zeros up to there) | refused, nothing written, naming the superblock's mirror; the printed copy-off command copies the repository to another disk, where `check --read-data` passes; with `--wipe-old-backups` PASS |
 | Q21 | The GRUB entry "Back up this PC to this stick (serial console)" (picked through stick-backup-boot.md's `bko_entry` hook), a first run, everything typed on the serial console | the console starts the run at boot; password twice, `YES`, PASS, and Enter on the result screen powers the VM off; Q1's checks; exactly one run (one log dir in RAM, one on partition 4) though tty1 ran the console too, which says "The backup is running on ttyS0."; a restore from a rescue-entry boot, compared and booted |
 | Q22 | Q21's stick from the rescue entry (serial console), menu item 5 | no run at boot, the menu `[1-6]` (the stick holds Q21's backup: item 6 too); item 5's run PASSes and adds a snapshot; `m` returns to the menu; a `--dry-run` with tty3 as its terminal shows the keyboard note right before the password prompt (read from `/dev/vcs3`), and no run on ttyS0 shows it (Q21, Q22, Q24) |
-| Q23 | Q6's 4 GiB stick from the backup entry | "the stick hasn't room" at boot; at a terminal bko-stick-backup offers its folder menu, where the test picks Stop; the failure's result screen, Enter shows the menu; nothing written (overlays) |
+| Q23 | An 8 GiB stick from the backup entry (Q6's 4 GiB one until 2027: that now stops with no menu) | "the stick hasn't room" at boot; at a terminal bko-stick-backup offers its folder menu, where the test picks Stop; the failure's result screen, Enter shows the menu; nothing written (overlays) |
 | Q24 | `no` at the confirm screen of the run at boot | "nothing was changed", Enter shows the menu (`[1-5]`, no item 6: no backup on the stick); `^D` there ends the console and systemd restarts its getty: the menu again, no second run (one log dir); nothing written |
 | Q32 | The restore offered only with a backup (stick-restore-boot.md): GRUB's menu read off the serial console under OVMF and SeaBIOS (`graphics=off`), and the console's menu; a 32 GiB stick fresh, after a first run's PASS, after a first run killed in its backup step, and with restorable.json and README.txt's checked snapshot deleted | fresh: no restore entry, no item 6, `[1-5]` (both firmwares); after the PASS: both entries, item 6, `[1-6]` (both firmwares); half-made: none, and `bko-stick-restore` refuses ("This stick holds no backups"); deleted: item 6 but no entries, and a dry run says the newest backup's check can't be confirmed |
 | Q25 | The GRUB entry "Restore this PC from this stick (serial console)" onto a blank disk with the guest's serial, typed on the serial console | started at boot, the backup named, found by serial without a list; password, `ERASE`, PASS; D8's compare and Q4's (taken while the restore is stopped at its D8 step) find 0 unexpected differences; partition 4's sha256 unchanged, the stick's overlay empty; one run though tty1 ran the console ("The restore is running on ttyS0."); the stick unplugged (QMP `device_del`), Enter reboots by sysrq, and the same VM boots the restored guest |

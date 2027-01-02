@@ -728,7 +728,8 @@ def case_letgo(b: Bench) -> None:
     """The stick is told to write out its own memory: after the YES, before the read-back and at the end.  It gives up the
     command each time, and the person goes on or doesn't; it says once that it lost data, the first, second or third time; it is pulled out at the third
     (QEMU stops the PC at the error, until the stick is out)."""
-    rule = '[inject-error]\nevent = "flush_to_disk"\nerrno = "%d"\nonce = "%s"\n'
+    # (iotype: without it every read and write after the first flush fails too.)
+    rule = '[inject-error]\nevent = "flush_to_disk"\niotype = "flush"\nerrno = "%d"\nonce = "%s"\n'
 
     def at(n: int) -> str:
         """The next rule is for the Nth flush."""

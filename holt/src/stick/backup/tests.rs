@@ -2552,7 +2552,7 @@ fn w3_no_pass_for_a_stick_that_isnt_there_at_the_end() {
             ] {
                 assert!(!l.said(no), "{no}: {:#?}", l.did);
             }
-            assert!(l.log.contains("RESULT: FAIL."));
+            assert!(l.log.contains("RESULT: FAIL.") && l.said("(in memory: gone at shutdown)"));
             assert!(fails.is_none_or(|e| l.log.contains(e)));
         }
     }

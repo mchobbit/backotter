@@ -1837,7 +1837,9 @@ impl Run<'_> {
         let end = End::Fail(format!(
             "{why}.  Put it back in, start the PC from it, and back up again"
         ));
-        // (The log has the other result until here.)
+        // (The log has the other result until here, and the one on the stick
+        // keeps it: the one in memory is named.)
+        self.logs = None;
         for l in self.result_lines(&end) {
             self.pc.log(&l);
         }

@@ -581,6 +581,11 @@ fn a_row_is_told_of_in_the_plan() {
                 "nor below a mount, so it isn't in the backup",
                 "nor below a mount",
             );
+            // (Of fstab's line for /media.)
+            *l = l.replace(
+                ": the backup has none of its files, so it is made empty and not mounted for the restore",
+                &format!(", so it isn't mounted for the restore: the backup has its files at /.bko-holt/btrfs/{uuid}/@media (another note says what becomes of those)"),
+            );
         }
         let all = was.len();
         was.retain(|l| !l.contains("made empty, the backup having none of"));
@@ -588,8 +593,30 @@ fn a_row_is_told_of_in_the_plan() {
         assert_eq!(now, was, "{more:?}");
     }
     // One with everything in the backup's usual places has no row.
-    let (v, _) = of_btrfs(&[sv(5, "", "", "/mnt/top")]);
+    let top = sv(5, "", "", "/mnt/top");
+    let (v, _) = of_btrfs(&[top.clone()]);
     assert_eq!(plan(&with_row(&v, &[]), &[]), plan(&v, &[]));
+    // But where another mount hid those, the backup has them at the row alone.
+    for (below, over) in [(5, "/mnt/top"), (26, "/mnt")] {
+        let (v, _) = of_btrfs(&[
+            top.clone(),
+            format!("95 {below} 0:77 / {over} rw - tmpfs tmpfs rw"),
+        ]);
+        let (was, now) = (plan(&v, &[]).1, plan(&with_row(&v, &["/@rootfs"]), &[]).1);
+        let note = |plan: &[String], what: &str| {
+            let mut notes = plan.iter().filter(|l| l.starts_with("#   - "));
+            notes.any(|l| l.contains(what))
+        };
+        let (lost, there) = (
+            "its own, which aren't in the backup",
+            format!("its own, which the backup has at /.bko-holt/btrfs/{uuid};"),
+        );
+        let named = "the subvolumes @old (made empty), @media (made empty). ";
+        for (what, is_now) in [(lost, false), (&there, true), (named, true)] {
+            let has = [&was, &now].map(|plan| note(plan, what));
+            assert_eq!(has, [!is_now, is_now], "{over}: {what}: {now:#?}");
+        }
+    }
 }
 
 /// One answer gives up all of them, so the refusal names each; the way and the

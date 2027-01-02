@@ -574,11 +574,16 @@ impl Builder<'_> {
             .collect()
     }
 
-    /// The subvolumes of FS that no mount shows and that the backup has in ROW.
+    /// The subvolumes of FS that no mount showed the backup, and that it has in ROW.
     fn in_row<'f>(&self, fs: &'f Planned<'_>, row: &TopRow, mounts: &[Mount]) -> BTreeSet<&'f str> {
         let read = self.read_by_itself(fs);
+        let has_mount = |p: &str| mounts.iter().any(|m| m.subvol == p);
+        let shown = toprow::read_by_the_backup(&self.layout.v, mounts);
         let is_in_row = |p: &&str| {
-            unbacked(p, mounts, fs.others) && !read.contains(*p) && row.backup_path(p).is_some()
+            !has_mount(p)
+                && unbacked(p, &shown, fs.others)
+                && !read.contains(*p)
+                && row.backup_path(p).is_some()
         };
         let all = fs.subs.iter().map(|x| x.path.as_str());
         all.filter(is_in_row).collect()

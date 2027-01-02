@@ -490,7 +490,7 @@ pub(crate) fn backup_mount_points(v: &crate::json::Value) -> Vec<String> {
 }
 
 /// `inner` is `outer` or below it (`""` is the top level, above all).
-fn under(inner: &str, outer: &str) -> bool {
+pub(crate) fn under(inner: &str, outer: &str) -> bool {
     outer.is_empty() || inner == outer || inner.starts_with(&format!("{outer}/"))
 }
 

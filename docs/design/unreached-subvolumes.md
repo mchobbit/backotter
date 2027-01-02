@@ -58,7 +58,7 @@ The price: the rest shares nothing with the live system, so it takes its full si
 
 - Load takes an entry for the row if it has no `from`, its type is `btrfs`, and its path is exactly `/.bko-holt/btrfs/` and the UUID of an entry in `storage.btrfs`.
 - `exclude` has plain paths from the top level, no patterns. It is a new field. Load reads it only to know what the backup lacks. Which subvolumes are reached, it works out itself, as now.
-- A row is ignored if the backup also read the top level by a normal mount: then everything is reached.
+- A row is ignored if the backup also read the top level by a normal mount: then everything is reached. A mount that another one hid doesn't count: the backup read nothing there.
 - A row of a btrfs that `--reformat` turns into another type is not restored. A note says so.
 - A path that is reached keeps its usual backup path. The row is only asked where there is none (`shared::backup_path`).
 
@@ -296,7 +296,7 @@ Tests, as root on a real btrfs (`exec/tests/loop_tests.rs`):
 **Slice 4b.** The steps in `commands/sharing.rs`; `filled_late`; quotas; space; status; texts.
 Tests: a plan with only a rest; quotas with a limit and only a rest; a read-only subvolume of the rest after boot; the names in status, with and without the disk open; the old and the new list with an older load's reader.
 
-**Slice 5.** As in 3.8. `testvm/rescue/holt_schema.py` learns `rest`.
+**Slice 5.** As in 3.8. Also with raw volumes: the message of `bko-stick-backup` on what load keeps of the system's `/.bko-holt` has to name `btrfs/` among what it leaves out, and so has the backup's own list of excludes. `testvm/rescue/holt_schema.py` learns `rest`.
 
 **Slice 6.** `NotMade` and its users (`commands/btrfsplan.rs`, `commands/btrfs.rs`, `commands.rs`, `space.rs`).
 Tests: each reason; btrbk's snapshot isn't made; one known to be empty, and one of an older dump, are made empty; one that fstab needs; one with something in it that is made; the refusal for the default subvolume, with and without a row. Golden plan of `biglinux`: only the wording changes.
@@ -315,6 +315,7 @@ Tests: each reason; btrbk's snapshot isn't made; one known to be empty, and one 
 | No row, a read-only snapshot in an unmounted place, which the dump knows to have files | empty subvolume | not made (Choice 1); snapshots with lower IDs than it may so keep the source's IDs |
 | No row, Timeshift or Nobara | not made | not made; other words |
 | Timeshift's folder in the normal backup (top level mounted), and one part of a date failed | the date stays listed | not listed: its `info.json` gets another name, and its good part is read-only, until Try again has made the other part |
+| No row, raw volumes in the layout, and the installed system has a `/.bko-holt/btrfs` of its own (left by an older load, 3.9) | restored | left out (slice 2 does so) |
 | Row: Timeshift's, Nobara's, btrbk's snapshots | not made, or empty | restored, sharing with the live system; same IDs where possible |
 | Row: reached snapshots beside those | | the same contents; some IDs nearer to the source's (3.2) |
 | Row: old roots | empty, the source's ID | restored, sharing; a new ID |
@@ -367,6 +368,8 @@ Not on guests: layouts without a row. Their golden plans must be the same to the
 **What stage 4 has to settle.**
 - R8 makes load ask about files that the backup may well have. Stage 4 lifts that, once load looks into the backup before it erases.
 - An older load counts the row as the files themselves, and doesn't ask (3.9). Either the row gets a form that older loads don't count, or the backup's README says it.
+- bko-backup's own reader of the dump (`backup/src/tree/sources.rs`, `one`) wants a `source` in each entry, and the row has none.
+- The writer has to match the form of 3.1 exactly. An entry at the row's path with a `from`, or of another type, is an ordinary source for load.
 
 ## 8. Where the design is out of date
 

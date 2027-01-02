@@ -95,6 +95,7 @@ use super::landing::{Dir, Goes, Landing, Only, There, Told};
 use super::layout::{may_mount_btrfs, mounts_btrfs};
 use super::plan::and_list;
 use super::shared::{self, glob_literal, glob_path, under_dir};
+use super::toprow::TopRow;
 use crate::covered::{self, Seen};
 use crate::json::Value;
 use crate::mounts::{last_value, split_options};
@@ -758,10 +759,14 @@ impl Builder<'_> {
     ) -> String {
         let UnmountedLine { at, src, .. } = line;
         let dir = self.dir_on(src, line.subvol.as_deref());
+        let row_path = self.row_path(src, line.subvol.as_deref());
         let files = match landing.home(&dir) {
             Some(p) => back_through(&p, self.by_hand(src).as_ref() == Some(&p)),
             // (Other notes say what becomes of them.)
             None if landing.has_part_of(&dir) => ", so it isn't mounted for the restore".into(),
+            None if let Some(at) = &row_path => {
+                format!(", so it isn't mounted for the restore: the backup has its files at {at} (another note says what becomes of those)")
+            }
             None if self.left_empty(src).is_some() => {
                 ": the backup has none of its files, and it isn't mounted for the restore, which leaves it as it is".into()
             }
@@ -1328,17 +1333,29 @@ impl Builder<'_> {
     /// or has at another place.
     fn unlisted_hidden(&self, u: &Unlisted) -> Option<String> {
         let c = self.hidden_by(&u.from, &u.device, u.subvol.as_deref())?;
+        let where_it_is = match self.row_path(&u.device, u.subvol.as_deref()) {
+            Some(at) => format!("which the backup has at {at}"),
+            None => "which aren't in the backup".into(),
+        };
+        let own = match c.seen {
+            Seen::Nothing => format!(", and not its own, {where_it_is}"),
+            Seen::All | Seen::Moot => String::new(),
+            _ => format!(", and not the rest of its own, {where_it_is}"),
+        };
         Some(format!(
-            "so what the backup has under {} goes onto it: the files that were seen there, with {} mounted over {}{}",
+            "so what the backup has under {} goes onto it: the files that were seen there, with {} mounted over {}{own}",
             u.path,
             c.name(&self.layout.v),
             c.over(&u.from),
-            match c.seen {
-                Seen::Nothing => ", and not its own, which aren't in the backup",
-                Seen::All | Seen::Moot => "",
-                _ => ", and not the rest of its own, which aren't in the backup",
-            }
         ))
+    }
+
+    /// Where the backup has the files of SUBVOL, of the btrfs on SRC, if no mount
+    /// showed them then (load/toprow.rs).
+    fn row_path(&self, src: &str, subvol: Option<&str>) -> Option<String> {
+        let v = &self.layout.v;
+        let row = TopRow::of(v, covered::btrfs(v, &[src])?)?;
+        row.backup_path(subvol?)
     }
 
     /// The mount stage's mount at OTHER (an fstab line's) of a filesystem

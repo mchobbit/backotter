@@ -19,7 +19,7 @@
 
 use crate::covered;
 use crate::json::{Obj, Value};
-use crate::load::shared::under_dir;
+use crate::load::shared::{Mount, under, under_dir};
 
 /// Where a backup has the top level of each btrfs, by its UUID.
 pub(crate) const DIR: &str = "/.bko-holt/btrfs";
@@ -49,9 +49,9 @@ pub(crate) fn set_apart(v: &mut Value) {
         return;
     }
     let kept = |row: &Value| {
-        let of = |k: &str| row.get(k).cloned();
-        let kept = Obj::new().set_some("path", of("path"));
-        kept.set_some("exclude", of("exclude")).build()
+        let path = covered::trim(row.get_str("path").unwrap_or_default());
+        let kept = Obj::new().set("path", path);
+        kept.set_some("exclude", row.get("exclude").cloned()).build()
     };
     let rows: Vec<Value> = rows.iter().map(kept).collect();
     if let Some(storage) = v.get_mut(ROWS[0]) {
@@ -86,12 +86,26 @@ impl TopRow {
         })
     }
 
-    /// Where the backup has PATH, a subvolume's from the top level.  None: it was left
-    /// out, by itself or with a directory above it.
+    /// Where the backup has PATH, a subvolume's from the top level ("": that itself).
+    /// None: it was left out, by itself or with a directory above it.
     pub(crate) fn backup_path(&self, path: &str) -> Option<String> {
-        let is_out = self.left_out.iter().any(|dir| under_dir(path, dir));
-        (!is_out).then(|| format!("{}/{path}", self.at))
+        let is_out = self.left_out.iter().any(|dir| under(path, dir));
+        (!is_out).then(|| covered::trim(&format!("{}/{path}", self.at)).to_string())
     }
+}
+
+/// Those of MOUNTS, a btrfs's, whose files the backup of dump V has: not one that
+/// another mount hid, which is back among the dump's sources (`covered::put_back`).
+pub(crate) fn read_by_the_backup(v: &Value, mounts: &[Mount]) -> Vec<Mount> {
+    let sources = v.arr_at(&["storage", "backup_sources"]);
+    let is_hidden = |m: &&Mount| {
+        sources.iter().any(|s| {
+            s.get(covered::INSTEAD).is_some()
+                && s.get_str("path").map(covered::trim) == Some(covered::trim(&m.target))
+                && covered::source_subvol(v, s).as_ref() == Some(&m.subvol)
+        })
+    };
+    mounts.iter().filter(|m| !is_hidden(m)).cloned().collect()
 }
 
 /// The paths in the backup of those rows of dump V that are of none of its btrfs.
@@ -118,8 +132,10 @@ fn is_top_read(v: &Value, fs: &Value) -> bool {
         covered::source_subvol(v, s).as_deref() == Some("")
             && mounts.all(|e| covered::directory(e).is_empty())
     };
-    let mut sources = v.arr_at(&["storage", "backup_sources"]).iter();
-    sources.any(|s| is_its(&s) && shows_all(s))
+    // (A claim of `covered::put_back`'s is a mount that another one hid.)
+    let sources = v.arr_at(&["storage", "backup_sources"]).iter();
+    let mut read = sources.map(|s| s.get(covered::INSTEAD).unwrap_or(s));
+    read.any(|s| is_its(&s) && shows_all(s))
 }
 
 #[cfg(test)]
@@ -176,6 +192,12 @@ mod tests {
             let at = is_there.then(|| format!("/.bko-holt/btrfs/U/{path}"));
             assert_eq!(row.backup_path(path), at, "{path}");
         }
+        assert_eq!(row.backup_path("").as_deref(), Some("/.bko-holt/btrfs/U"));
+        // All of it was left out; and a slash at the path's end says nothing.
+        let all = ROW.replace(r#""/@", "#, r#""/", "#);
+        let row = row_of(&mut dump(&all.replace("/U\"", "/U/\""), "")).unwrap();
+        assert_eq!(row.at, "/.bko-holt/btrfs/U");
+        assert_eq!(["", "@old"].map(|p| row.backup_path(p)), [None, None]);
     }
 
     /// Ignored: one of another btrfs, one of a directory, and one beside a mount that
@@ -196,6 +218,27 @@ mod tests {
             let mut v = dump(&format!("{top}, {ROW}"), &mount);
             assert_eq!(row_of(&mut v).is_none(), is_ignored, "{root}");
             assert_eq!(of_no_btrfs(&v), [""; 0]);
+        }
+    }
+
+    /// A mount of the top level that another one hid, as load puts it back among the
+    /// sources: the backup has none of its files.  But what is there in place of a
+    /// claim, it has.
+    #[test]
+    fn a_hidden_mount_of_the_top_level_shows_nothing() {
+        let top = r#"{"path": "/mnt/top", "from": "/mnt/top", "device": "vda2", "fstype": "btrfs", "subvol": "/", "instead": null}"#;
+        let over = r#"{"path": "/mnt/top", "from": "/mnt/top", "device": null, "fstype": "tmpfs", "subvol": null, "instead": TOP}"#;
+        let over = over.replace("TOP", &top.replace(r#", "instead": null"#, ""));
+        for (sources, is_hidden) in [(top, true), (&over, false)] {
+            let mut v = dump(&format!("{sources}, {ROW}"), "");
+            assert_eq!(row_of(&mut v).is_some(), is_hidden, "{sources}");
+            let mount = |target: &str, subvol: &str| Mount {
+                target: target.into(),
+                subvol: subvol.into(),
+            };
+            let all = [mount("/", "@"), mount("/mnt/top/", "")];
+            let read = read_by_the_backup(&v, &all);
+            assert_eq!(read, all[..if is_hidden { 1 } else { 2 }], "{sources}");
         }
     }
 }

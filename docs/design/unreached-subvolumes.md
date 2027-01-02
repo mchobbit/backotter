@@ -136,19 +136,20 @@ rustic-bko ... restore --numeric-id --target-metadata --verify-existing --glob-f
 
 **Built in slice 4a** (`load/snapshots/rest.rs`, and the words in `load/state.rs`); no plan has the step until slice 4b. What slice 4b needs to know, and what is different from the points below:
 
-- `rest TOP [--sub PATH]... [--leave PATH]... [--keep-free BYTES] --from SNAPSHOT:/.bko-holt/btrfs/UUID --run ARCHIVER...`. `--sub`: each subvolume of the rest. `--leave`: the reached ones, and each snapshot of the btrfs that isn't in the rest, also one that isn't made. The step itself leaves out the files beside all of these. Its environment needs `RUSTIC_STRICT_EXIT=true`, as `fill`'s does.
-- `list-begin TOP BACKUP LATE... --rest [PATH...]`: `--rest` also where the rest is only the top level's own files.
+- `rest TOP [--sub PATH]... [--leave PATH]... [--keep-free BYTES] --from SNAPSHOT:/.bko-holt/btrfs/UUID --run ARCHIVER...`. `--sub`: each subvolume of the rest. `--leave`: the reached ones, and each snapshot of the btrfs that isn't in the rest, also one that isn't made. The step itself leaves out the files beside all of these. Its environment needs `RUSTIC_STRICT_EXIT=true`, as `fill`'s does: without it a run in which files failed would count as whole. `Sharing::by_archiver` sets it.
+- `list-begin TOP [--record FILE]... [--rest [--sub PATH]...] BACKUP LATE...`: `--rest` also where the rest is only the top level's own files. The options come first, as a subvolume may be called like one.
 - After a failure the step itself puts TOP's old times back. So one `keep_times` after it is right in both cases.
 - `top` is written once the archiver has ended well, also if a subvolume was left out by point 2. Later runs then touch nothing, but name that one again and fail. Else Go on would write over the user's files at each try, or end with 0.
-- A subvolume that holds only directories after the run is looked for in the backup. One that isn't there is named as missing, and the step fails: the dump says that the backup has it.
-- If the run ends well with less than the reserve free, it counts: all is there. While it runs, load stops it a little early, by as much as was written since the last look.
+- After the run each subvolume is looked for in the backup, one `ls` each. One that isn't there is named as missing, also if somebody stored files in it, and the step fails: the dump says that the backup has it.
+- If the run ends well with less than the reserve free, it counts: all is there. While it runs, load stops it early: by as much as was written since the last look, and by at least 128 MiB, also at the first look. So a try with less than 128 MiB beside the reserve stops at once, even if it had only a little to write. The run with the real archiver, in RAM, used at most 108 MiB of them (2027-01-02).
+- **What the user stored in the top level itself before the rest ran is overwritten**, where the backup has a file of that name: the list has no word for that place. So is what is in a directory or a subvolume of the user's where the backup has a directory, and a second name (a hard link) that the user gave a restored file. Slice 4b's end text must say that files in the top level can be overwritten.
 - The warning in "One line to leave out" is dropped where load makes events of the archiver's warnings (exec.rs), not in the step. The log keeps it.
 
 1. If the list has the word `top`: done already.
 2. Look at each subvolume of the rest. Three are left out and named as missing:
    - one that isn't there, or the archiver would make a plain directory;
    - one that isn't on the list as `ours` or `whole`: it is somebody else's (LIVE R6);
-   - one that the list has as `empty`, with files in it now: the system was used since, and something stored files there (`is_strangers` has this rule already).
+   - one that the list has as `empty`, with files in it now: the system was used since, and something stored files there. The subvolumes nested in it don't count, nor the directories, nor the files beside a snapshot, as load makes these itself.
 3. Take the word `empty` off the others, and their read-only flags. Save the list, and sync. An earlier run may have set those flags; with them every further try would fail.
 4. Write the globs. Left out, each with `!/X` and `!/X/**`: the reached subvolumes, the late snapshots, those of point 2, the files beside each Timeshift and Snapper snapshot (3.6), `.bko-holt-state` and `.bko-holt-state.new`.
 5. Run it, and watch the free space (`--keep-free`).
@@ -159,9 +160,9 @@ rustic-bko ... restore --numeric-id --target-metadata --verify-existing --glob-f
 - The globs count from the row's path, not from the backup's root (rustic_core, `NodeStreamer` starts with an empty path) [S0].
 - *Names.* They are escaped (`glob_literal`). The archiver cuts off white space at a glob's end, with `--glob` as well, and the line `!/X` can end with some. So **the last character, if it is white space, goes in braces: `!/two { }`**. That works for a space, a tab, CR, a line break and a no-break space [S0]. (A backslash helps for a space only. Before a tab it stops the whole run: "dangling '\'".) A name with a line break can't be written in a file, so it is given by `--glob`.
 - *One line to leave out.* The archiver always says `[WARN] Note: additional entries exist in destination` here, as the list and the reached subvolumes aren't in the backup [S0]. Under `--json` load would pass it on as a warning. `rest` drops exactly this line.
-- **`list-begin`** gets the rest's subvolumes too: each is `ours`, and also `empty` if it has nothing in it then.
+- **`list-begin`** gets the rest's subvolumes too: each is `ours`, and also `empty` if it has no file in it then (nested subvolumes and directories don't count: a `/data` with Snapper's `.snapshots` is empty).
 - **The word `top` lives as long as `whole` does** (`begin`, snapshots.rs:1326): a new restore keeps it only for the same backup, and only if the list didn't say `booted`. Kept wrongly, a new restore would skip the rest without a word.
-- **The free space.** For a snapshot, what isn't on the disk yet may take half of the reserve, as the snapshot is deleted then (`Room::is_low`). Nothing of the rest is deleted, so here all of that counts. The archiver is paused and everything brought to the disk before load believes it, as now. So the full reserve stays free.
+- **The free space.** For a snapshot, what isn't on the disk yet may take half of the reserve, as the snapshot is deleted then (`Room::is_low`). Nothing of the rest is deleted, so here all of that counts. The archiver is paused and everything brought to the disk before load believes it, as now. With the margin of 128 MiB above, the full reserve stays free.
 
 **When it fails**
 

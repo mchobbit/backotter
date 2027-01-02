@@ -17,7 +17,7 @@
 //! once all that could be restored was.  From then on no run touches any of it again.  A
 //! subvolume that couldn't be filled is named, each time, and the step fails.
 
-use super::{Done, Fill, Host, Snap, Times, flags, no_list, of, read_list, save, text_of};
+use super::{Done, Fill, HIDDEN, Host, Snap, Times, flags, no_list, of, read_list, save, text_of};
 use crate::load::late::EXIT_LOW;
 use crate::load::shared::{beside, glob_literal, under_dir};
 use crate::load::shtools::RUN;
@@ -25,7 +25,7 @@ use crate::load::state::{self, State};
 use crate::report::human;
 use std::cell::Cell;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The archiver's warning that says nothing here: the list and the subvolumes of
 /// `--leave` aren't in the backup's top level, ever.
@@ -33,6 +33,10 @@ pub(crate) const NOTE: &str = "Note: additional entries exist in destination";
 
 /// What the top level's own files are called.
 const OWN: &str = "the top level's own files";
+
+/// So much may be written between two looks at the free space, at the least that is counted
+/// on: a run that began near the reserve had up to 122 MiB less at the next.
+const AHEAD: u64 = 128 << 20;
 
 struct Rest<'a> {
     host: &'a dyn Host,
@@ -47,9 +51,10 @@ type Lacks<'a> = Vec<(&'a str, String)>;
 
 /// The step with ARGS on the btrfs at TOP: its exit status.
 pub(super) fn run(host: &dyn Host, top: &Path, args: &[String]) -> Done<u8> {
-    let at = args.iter().position(|a| a == RUN);
-    let (args, archiver) = args.split_at(at.ok_or("rest: no --run")?);
-    let flags = flags(args)?;
+    let (flags, archiver) = flags(args)?;
+    if archiver.is_empty() {
+        return Err(format!("rest: no {RUN}"));
+    }
     let all = |f: &str| {
         let its = flags.iter().filter(|(k, _)| *k == f);
         its.map(|(_, v)| *v).collect::<Vec<_>>()
@@ -71,7 +76,7 @@ pub(super) fn run(host: &dyn Host, top: &Path, args: &[String]) -> Done<u8> {
             keep_free: keep_free
                 .transpose()
                 .map_err(|_| "rest: --keep-free needs a number")?,
-            archiver: archiver[1..].iter().map(String::as_str).collect(),
+            archiver: archiver.iter().map(String::as_str).collect(),
         },
     }
     .restore()
@@ -126,9 +131,23 @@ impl<'a> Rest<'a> {
         format!("{}/{path}", self.how.from)
     }
 
+    /// The files beside all snapshots.
+    fn records(&self) -> impl Iterator<Item = String> + '_ {
+        let all = self.subs.iter().chain(&self.leave);
+        all.flat_map(|p| files_beside(p))
+    }
+
     /// Those of `subs` that must not be filled.
     fn lacks(&self) -> Done<Lacks<'a>> {
         let mut out: Lacks<'a> = Vec::new();
+        // (Load may have restored those already.)
+        let records = self.records().flat_map(|file| {
+            let file = self.top.join(file);
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            [file.with_file_name(format!("{HIDDEN}{name}")), file]
+        });
+        let records: Vec<PathBuf> = records.collect();
+        let has_files = |place: &Path| has_files(self.host, place, &records);
         for path in &self.subs {
             let place = self.top.join(path);
             let mut others = self.leave.iter().chain(out.iter().map(|(p, _)| p));
@@ -136,7 +155,7 @@ impl<'a> Rest<'a> {
                 format!("it is in {above}, which nothing is restored into here")
             } else if !self.host.is_sub(&place) {
                 "its subvolume isn't there any more".to_string()
-            } else if self.snap(path).is_strangers()? {
+            } else if self.snap(path).is_anothers(has_files)? {
                 "something else is there, which load didn't make and doesn't touch (a subvolume, or files in the empty one that load left)".to_string()
             } else {
                 continue;
@@ -206,7 +225,8 @@ impl<'a> Rest<'a> {
             let place = s.place();
             if !self.host.is_sub(&place) {
                 lacks.push((path, "it came back as a directory, not a subvolume".into()));
-            } else if !has_files(&place) && !s.has(&self.how.archiver, &self.at(path)) {
+            } else if !s.has(&self.how.archiver, &self.at(path)) {
+                // (Also where somebody stored files in it.)
                 lacks.push((path, "the backup hasn't got it".into()));
             } else {
                 list.whole.insert(s.uuid(&place)?, path.into());
@@ -222,8 +242,7 @@ impl<'a> Rest<'a> {
 
     /// The archiver's run, without what LACKS names: its exit status.
     fn archive(&self, lacks: &Lacks<'_>) -> Done<u8> {
-        let known = self.subs.iter().chain(&self.leave);
-        let mut out: Vec<String> = known.flat_map(|p| files_beside(p)).collect();
+        let mut out: Vec<String> = self.records().collect();
         out.extend([state::NAME, state::NEW].map(String::from));
         let paths = self.leave.iter().chain(lacks.iter().map(|(p, _)| p));
         let (text, others) = globs(paths.copied().chain(out.iter().map(String::as_str)));
@@ -275,16 +294,25 @@ impl<'a> Rest<'a> {
             less = before.unwrap_or(left).saturating_sub(left);
         }
         last.set((Some(left), less));
-        Ok(left < keep.saturating_add(less))
+        Ok(left < keep.saturating_add(less.max(AHEAD)))
     }
 }
 
-/// Whether DIR has anything but directories, as a subvolume has that the backup filled.
-/// (Those that are there may only lead to others nested in it.)
-fn has_files(dir: &Path) -> bool {
-    let is_dir =
-        |e: std::io::Result<fs::DirEntry>| e.and_then(|e| e.file_type()).is_ok_and(|t| t.is_dir());
-    fs::read_dir(dir).is_ok_and(|mut all| !all.all(is_dir))
+/// Whether DIR has anything but directories and KNOWN, at any depth, but not in the
+/// subvolumes nested in it: `format` makes those, and the directories that lead to them.
+/// One that can't be read isn't taken for empty.
+pub(super) fn has_files(host: &dyn Host, dir: &Path, known: &[PathBuf]) -> bool {
+    let is_file = |e: std::io::Result<fs::DirEntry>| {
+        let Ok((path, kind)) = e.and_then(|e| Ok((e.path(), e.file_type()?))) else {
+            return true;
+        };
+        if kind.is_dir() {
+            !host.is_sub(&path) && has_files(host, &path, known)
+        } else {
+            !known.contains(&path)
+        }
+    };
+    fs::read_dir(dir).map_or(true, |mut all| all.any(is_file))
 }
 
 #[cfg(all(test, target_os = "linux"))]

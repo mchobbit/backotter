@@ -162,7 +162,7 @@ impl Scene {
         });
         s.attach("dst");
         sh(&s.top(), FORMAT);
-        s.runs(&of_list(&[&["--rest"], &SUBS[..]].concat()));
+        s.runs(&of_list(Some(&SUBS)));
         s.b.write("run/bko-holt/boot.done", "");
         s.runs(&Cmd::new(&["bko-holt", VERB, "list-booted", TOP]));
         fs::remove_file(s.b.path("run/bko-holt/boot.done")).unwrap();
@@ -265,7 +265,7 @@ fn all_of_it_comes_back() {
         rm @/one ../t; chmod 777 dir; echo new >@data/new; "#;
     sh(&s.top(), &format!("{harm}{set}"));
     State::delete(&s.top()).unwrap();
-    s.runs(&of_list(&[&["--rest"], &SUBS[..]].concat()));
+    s.runs(&of_list(Some(&SUBS)));
     s.b.write("run/bko-holt/boot.done", "");
     s.runs(&Cmd::new(&["bko-holt", VERB, "list-booted", TOP]));
     s.runs(&s.step(&[]));
@@ -352,6 +352,27 @@ fn no_room_for_all_of_it() {
     assert!(s.live() == live);
 }
 
+/// The same where little more than the reserve is free as it begins, and at the tries after
+/// that.
+#[test]
+#[ignore = "needs BKO_HOLT_ARCHIVER, a rustic-bko, and root: a loop device, btrfs"]
+fn no_room_from_the_first_look_on() {
+    let s = Scene::new("near", "500M");
+    let free = || crate::sys::statvfs(&s.top()).unwrap().2;
+    for more in [200, 135, 100, 20] {
+        sh(&s.top(), "rm -f @data/big; btrfs filesystem sync .");
+        let keep = free() - (more << 20);
+        for n in 1..=3 {
+            let step = s.step(&["--keep-free", &keep.to_string()]);
+            s.fails(&step, EXIT_LOW, &["was left free", "@data"]);
+            sh(&s.top(), "btrfs filesystem sync .");
+            let left = free();
+            println!("{more} MiB more than the reserve, try {n}: {} MiB left of them", (left.saturating_sub(keep)) >> 20);
+            assert!(left >= keep, "{more} {n}: {} KiB too little", (keep - left) >> 10);
+        }
+    }
+}
+
 /// The backup hasn't got the top level, or one subvolume.
 #[test]
 #[ignore = "needs BKO_HOLT_ARCHIVER, a rustic-bko, and root: a loop device, btrfs"]
@@ -377,6 +398,7 @@ fn what_a_real_backup_hasnt_got() {
     );
     all.ours.insert(uuid.trim().into());
     all.write(&s.top()).unwrap();
+    sh(&s.top(), "echo mine >@gone/mine");
     s.fails(
         &s.step(&["--sub", "@gone"]),
         1,

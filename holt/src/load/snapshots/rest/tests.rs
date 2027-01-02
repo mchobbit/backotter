@@ -11,9 +11,14 @@ mod real;
 const FROM: &str = "latest:/.bko-holt/btrfs/u";
 const SNAP: &str = "timeshift-btrfs/snapshots/d/@";
 
-fn of_list(rest: &[&str]) -> Cmd {
-    let begin = ["bko-holt", VERB, "list-begin", TOP, "abcd1234", SNAP];
-    Cmd::new(&[&begin, rest].concat())
+/// The list begins, with a rest of the subvolumes REST.
+fn of_list(rest: Option<&[&str]>) -> Cmd {
+    let mut a = vec!["bko-holt", VERB, "list-begin", TOP];
+    a.extend(rest.map(|_| "--rest"));
+    let subs = rest.unwrap_or_default().iter();
+    a.extend(subs.flat_map(|s| ["--sub", s]));
+    a.extend(["abcd1234", SNAP]);
+    Cmd::new(&a)
 }
 
 /// The step for the subvolumes SUBS, with MORE.
@@ -58,7 +63,7 @@ fn bench(name: &str, subs: &[&str]) -> Bench {
     let old = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     let top = fs::File::open(b.path(TOP)).unwrap();
     top.set_modified(old).unwrap();
-    runs(&b, &of_list(&[&["--rest"], subs].concat()));
+    runs(&b, &of_list(Some(subs)));
     b
 }
 
@@ -68,9 +73,8 @@ fn one_run_restores_all_of_it() {
     let b = bench("one", &["@old", "@old/var"]);
     let all = list(&b);
     assert!(all.has_rest && !all.top);
-    // (What another is nested in isn't empty.)
-    let var = format!("u{}", b.id("@old/var").unwrap());
-    assert_eq!((all.ours.len(), all.empty), (2, [var].into()));
+    // (One with no more than another nested in it is empty too.)
+    assert_eq!((all.ours.len(), all.empty.len()), (2, 2));
     let ro = format!("{TOP}/@old/var");
     runs(
         &b,
@@ -154,7 +158,7 @@ fn what_may_not_be_filled() {
         let text = b.read("run/bko-holt/rest.globs");
         assert!(text.contains(&format!("!/{p}\n!/{p}/**\n")), "{text}");
     }
-    assert!(list(&b).top && list(&b).empty.len() == 3);
+    assert!(list(&b).top && list(&b).empty.len() == 4);
     b.log("");
     let said = fails(
         &b,
@@ -186,7 +190,7 @@ fn a_failure_leaves_what_is_there() {
     fails(&b, &c, 1, &[&gone, all]);
     b.write("gone", "");
     // No room.
-    b.write("free", "999\n");
+    b.write("free", &format!("{}\n", 999 + AHEAD));
     fails(
         &b,
         &c,
@@ -201,7 +205,7 @@ fn a_failure_leaves_what_is_there() {
     fails(&b, &c, 1, &["Input/output error"]);
     fs::remove_file(b.path("no-sync")).unwrap();
     assert!(!list(&b).top && time(&b) == was);
-    b.write("free", "1000\n");
+    b.write("free", &format!("{}\n", 1000 + AHEAD));
     b.write(&format!("{TOP}/@data/new"), "");
     fs::remove_file(b.top("from")).unwrap();
     runs(&b, &c);
@@ -218,8 +222,47 @@ fn one_that_the_backup_hasnt_got() {
     all.empty.clear();
     all.write(&b.path(TOP)).unwrap();
     let c = step(&["@a", "@a/b", "@c"], &[]);
-    fails(&b, &c, 1, &["@a: not restored: the backup hasn't got it"]);
-    assert_eq!(whole(&b), ["@a/b", "@c"]);
+    // (A file that somebody stored in it is no sign that the backup has it.)
+    let said = ["@a", "@c"].map(|p| format!("{p}: not restored: the backup hasn't got it"));
+    fails(&b, &c, 1, &said.each_ref().map(String::as_str));
+    assert_eq!((whole(&b), list(&b).top), (vec!["@a/b".to_string()], true));
+}
+
+/// One that holds others is left alone too, if files came into it before the step: but
+/// what load itself puts there, a snapshot and the files beside it, is none of that.
+#[test]
+fn files_since_in_one_that_holds_another() {
+    let subs = ["@data", "@data/snaps", "@old", "@old/a/b/in"];
+    let b = Bench::new("rest-nest");
+    subs.iter().for_each(|s| b.subvolume(s));
+    runs(&b, &of_list(Some(&subs)));
+    let snapshot = "@data/snaps/1/snapshot";
+    b.subvolume(snapshot);
+    for name in ["info.xml", ".bko-holt-info.xml"] {
+        b.write(&format!("{TOP}/@data/snaps/1/{name}"), "load's");
+    }
+    b.write(&format!("{TOP}/{snapshot}/file"), "load's");
+    b.write(&format!("{TOP}/@old/a/b/mine"), "mine");
+    let c = step(&subs, &["--leave", snapshot]);
+    let said = fails(&b, &c, 1, &["@old: not restored: something else is there"]);
+    assert!(said.contains("@old/a/b/in: not restored: it is in @old, which"), "{said}");
+    assert_eq!(whole(&b), ["@data", "@data/snaps"]);
+}
+
+/// Subvolumes called as the options are.
+#[test]
+fn names_like_options() {
+    let subs = ["--run", "--rest", "--sub", "--from"];
+    let b = bench("options", &subs);
+    b.subvolume("--record");
+    let mut c = of_list(Some(&subs));
+    c.argv.push("--record".into());
+    runs(&b, &c);
+    assert_eq!((list(&b).ours.len(), list(&b).empty.len()), (5, 4));
+    runs(&b, &step(&subs, &["--leave", "--run/x", "--leave", "--record"]));
+    assert_eq!((whole(&b).len(), list(&b).top), (4, true));
+    let text = b.read("run/bko-holt/rest.globs");
+    assert!(text.contains("!/--record\n!/--record/**\n"), "{text}");
 }
 
 /// The step needs the list, but not where the btrfs was finished before.
@@ -300,18 +343,27 @@ fn all_of_the_reserve_stays_free() {
             archiver: Vec::new(),
         },
     };
-    let (r, last) = (rest(Some(100)), Cell::new((None, 0)));
+    let (r, last) = (rest(Some(10 * AHEAD)), Cell::new((None, 0)));
     let look = |free, unwritten| {
-        host.0.set(Room { free, unwritten });
+        host.0.set(Room {
+            free: free * AHEAD,
+            unwritten: unwritten * AHEAD,
+        });
         r.is_low(false, &last).unwrap()
     };
-    assert!(!look(300, 0) && !look(300, 50));
-    // 90 less than before: as much again would leave 70.
-    assert!(look(300, 140));
+    assert!(!look(30, 0) && !look(30, 5));
+    // 9 less than before: as much again would leave 7.
+    assert!(look(30, 14));
     // It compresses to half of that; then it doesn't.
     assert!(!r.is_low(true, &last).unwrap());
-    assert!(!look(230, 0) && look(150, 0) && r.is_low(true, &last).unwrap());
-    assert!(!look(150, 0) && look(99, 0));
+    assert!(!look(23, 0) && look(15, 0) && r.is_low(true, &last).unwrap());
+    assert!(!look(15, 0) && look(9, 0));
+    // Near the reserve it doesn't begin.
+    let first = |free| {
+        last.set((None, 0));
+        look(free, 0)
+    };
+    assert!(!first(11) && first(10));
     host.0.set(Room {
         free: 0,
         unwritten: 0,
@@ -326,7 +378,7 @@ fn a_new_restore() {
     let b = bench("new", &["@a", "@b"]);
     let c = step(&["@a", "@b"], &[]);
     let begin = |backup: &str| {
-        let mut c = of_list(&["--rest", "@a", "@b"]);
+        let mut c = of_list(Some(&["@a", "@b"]));
         c.env.push((BACKUP.into(), backup.into()));
         c
     };
@@ -361,8 +413,8 @@ fn a_new_restore() {
     runs(&b, &c);
     assert_eq!(whole(&b), ["@a", "@b"]);
     // Without the option there is no rest.
-    runs(&b, &of_list(&[]));
+    runs(&b, &of_list(None));
     assert!(!list(&b).has_rest && !list(&b).top);
-    runs(&b, &of_list(&["--rest"]));
+    runs(&b, &of_list(Some(&[])));
     assert!(list(&b).has_rest && list(&b).empty.is_empty());
 }

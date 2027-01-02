@@ -40,11 +40,10 @@
 //!     (`HIDDEN`) get their names back; those beside a Timeshift snapshot only once all
 //!     its parts are there, which `--part ID:PATH` and `--rw ID:PATH` name (the second,
 //!     if the source had it writable);
-//!   - `list-begin TOP [--record FILE]... BACKUP PATH... [--rest PATH...]`, as restore
-//!     starts: a new list, by which it may fill or replace what is at the PATHs, the late
-//!     snapshots' places.  Each FILE, one beside a snapshot that `fetch` restores, goes, but
-//!     not if that is whole.  `--rest`, also with no PATH: `rest` comes too, for the
-//!     subvolumes that follow;
+//!   - `list-begin TOP [--record FILE]... [--rest [--sub PATH]...] BACKUP PATH...`, as
+//!     restore starts: a new list, by which it may fill or replace what is at the PATHs, the
+//!     late snapshots' places.  Each FILE, one beside a snapshot that `fetch` restores, goes,
+//!     but not if that is whole.  `--rest`: `rest` comes too, for the subvolumes of `--sub`;
 //!   - `rest TOP ...`: what the backup has of a btrfs that no mount showed, and that isn't
 //!     made as a snapshot (load/snapshots/rest.rs);
 //!   - `list-boot TOP...`, as boot starts: the live system isn't complete now;
@@ -497,12 +496,17 @@ impl Snap<'_> {
     /// Whether a subvolume that load didn't make, and that wasn't there when restore
     /// began, is in the late snapshot's place; or load's empty one, with files since.
     fn is_strangers(&self) -> Done<bool> {
+        self.is_anothers(|place| !is_empty(place))
+    }
+
+    /// The same, where HAS_FILES says what is no empty one any more.
+    fn is_anothers(&self, has_files: impl Fn(&Path) -> bool) -> Done<bool> {
         let place = self.place();
         if !self.host.is_sub(&place) || self.is_whole(&place)? {
             return Ok(false);
         }
         let (its, all) = (self.uuid(&place)?, self.on_disk()?);
-        Ok(!all.ours.contains(&its) || all.empty.contains(&its) && !is_empty(&place))
+        Ok(!all.ours.contains(&its) || all.empty.contains(&its) && has_files(&place))
     }
 
     /// Whether VERB has something to do for the late one.
@@ -1454,12 +1458,15 @@ pub fn by_name(path: &str, id: u64, fstab: Option<&str>) -> String {
     )
 }
 
-/// ARGS' flags, those that take a value with it, as they come.
-fn flags<'a>(args: &'a [String]) -> Done<Vec<(&'a str, &'a str)>> {
+type Flags<'a> = Vec<(&'a str, &'a str)>;
+
+/// ARGS' flags, those that take a value with it, as they come; and what is after `RUN`.
+fn flags(args: &[String]) -> Done<(Flags<'_>, &[String])> {
     let mut out = Vec::new();
-    let mut rest = args.iter().map(String::as_str);
-    while let Some(f) = rest.next() {
+    let mut rest = args.iter();
+    while let Some(f) = rest.next().map(String::as_str) {
         let value = match f {
+            super::shtools::RUN => break,
             "--in-place" | "--read-back" | "--by-id" | "--stays" | "--ro" | "--late" | "--date" => {
                 ""
             }
@@ -1470,7 +1477,7 @@ fn flags<'a>(args: &'a [String]) -> Done<Vec<(&'a str, &'a str)>> {
         };
         out.push((f, value));
     }
-    Ok(out)
+    Ok((out, rest.as_slice()))
 }
 
 /// An error if TOP, where the plan mounts the btrfs whose UUID is its name, isn't on
@@ -1521,7 +1528,7 @@ fn begin(
     backup: &str,
     paths: &[String],
     records: &[&str],
-    rest: Option<&[String]>,
+    rest: Option<&[&str]>,
 ) -> Done {
     let old = read_list(top).unwrap_or_else(|e| {
         host.warn(&format!("warning: {e}; so a new one is made"));
@@ -1537,7 +1544,8 @@ fn begin(
     };
     let _ = fs::remove_file(host.run_dir().join(ABSENT));
     let rest = rest.unwrap_or_default();
-    for (i, path) in paths.iter().chain(rest).enumerate() {
+    let late = paths.iter().map(|p| (p.as_str(), false));
+    for (path, is_rest) in late.chain(rest.iter().map(|p| (*p, true))) {
         let s = Snap {
             host,
             top: top.into(),
@@ -1554,8 +1562,8 @@ fn begin(
             continue;
         }
         let its = s.uuid(&place)?;
-        if stays && old.whole.get(&its) == Some(path) {
-            new.whole.insert(its, path.clone());
+        if stays && old.whole.get(&its).is_some_and(|p| p == path) {
+            new.whole.insert(its, path.to_string());
             continue;
         }
         // (One that was whole had files: those of its user since, maybe.)
@@ -1563,7 +1571,7 @@ fn begin(
             new.begun.insert(its.clone());
         }
         // (Files that come into it before `rest` runs are somebody else's.)
-        if i >= paths.len() && is_empty(&place) {
+        if is_rest && !rest::has_files(host, &place, &[]) {
             new.empty.insert(its.clone());
         }
         new.ours.insert(its);
@@ -1583,7 +1591,7 @@ fn begin(
             _ => times.put_back()?,
         }
     }
-    let is_whole = |p: &String| new.whole.values().any(|w| w == p);
+    let is_whole = |p: &&str| new.whole.values().any(|w| w == p);
     new.top = new.has_rest && stays && old.top && rest.iter().all(is_whole);
     save(host, top, &new)
 }
@@ -1699,20 +1707,19 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
     if verb == "list-begin" {
         // (The options come first, as a subvolume may be called like one.)
         let (mut args, mut records) = (rest.iter(), Vec::new());
+        let (mut has_rest, mut subs) = (false, Vec::new());
         let backup = loop {
             match args.next().map(String::as_str) {
                 Some("--record") => records.extend(args.next().map(String::as_str)),
+                Some("--rest") => has_rest = true,
+                Some("--sub") => subs.extend(args.next().map(String::as_str)),
                 Some(backup) => break backup,
                 None => return Err(format!("bko-holt {VERB} {verb}: no BACKUP")),
             }
         };
         // (By hand there is only what the plan has.)
         let backup = host.backup().unwrap_or_else(|| backup.to_string());
-        let paths = args.as_slice();
-        let (late, rest) = match paths.iter().position(|p| p == "--rest") {
-            Some(i) => (&paths[..i], Some(&paths[i + 1..])),
-            None => (paths, None),
-        };
+        let (late, rest) = (args.as_slice(), has_rest.then_some(&subs[..]));
         return begin(host, Path::new(top), &backup, late, &records, rest).map(|()| 0);
     }
     if verb == "rest" {
@@ -1739,15 +1746,11 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
     let [path, id, rest @ ..] = rest else {
         return Err(format!("bko-holt {VERB} {verb}: no PATH and ID"));
     };
-    let (rest, archiver) = match rest.iter().position(|a| a == super::shtools::RUN) {
-        Some(i) => (&rest[..i], &rest[i + 1..]),
-        None => (rest, &rest[..0]),
-    };
     let (inner, rest) = match rest {
         [inner, rest @ ..] if verb == "nest" || verb == "id" => (inner.as_str(), rest),
         _ => ("", rest),
     };
-    let flags = flags(rest)?;
+    let (flags, archiver) = flags(rest)?;
     let all = |f: &str| -> Vec<&str> {
         flags
             .iter()

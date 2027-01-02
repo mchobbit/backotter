@@ -429,7 +429,8 @@ impl Pc for Real {
         if !on {
             self.quiet = None;
         } else if self.quiet.is_none() {
-            self.quiet = Quiet::hold(0);
+            // (The stick's menu turned the echo off already, for this only.)
+            self.quiet = Quiet::hold(0, std::env::var_os("BKO_ECHO_OFF").is_some());
         }
     }
 

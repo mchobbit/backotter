@@ -299,7 +299,9 @@ may_end() {
 # Only a BIOS PC's loader asks for the passphrase of the PC's own disk.
 run_backup() {
     trap ':' INT
-    stty -echo 2>/dev/null      # A password typed too early doesn't show.
+    # A password typed too early doesn't show.  bko-stick-backup takes over from
+    # here (BKO_ECHO_OFF), and "stty sane" ends it whether it starts or not.
+    stty -echo 2>/dev/null
     kldload -n zfs >/dev/null 2>&1
     clear 2>/dev/null
     echo "BackOtter: backing this PC up to this stick."
@@ -310,8 +312,7 @@ run_backup() {
         echo
     fi
     if "$HOLT" store release --all >/dev/null; then
-        stty echo 2>/dev/null   # bko-stick-backup hides it itself from here on.
-        "$BACKUP"
+        BKO_ECHO_OFF=1 "$BACKUP"
         rc=$?
     else
         echo "The backup wasn't started.  Nothing was written."

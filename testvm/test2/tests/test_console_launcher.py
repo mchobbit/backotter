@@ -625,12 +625,25 @@ def bsd_case(shell):
                 self.assertIn("BACK", r.stdout, (code, keys))
 
         def test_what_is_typed_before_the_backup_starts_does_not_show(self):
-            """A password typed too early.  bko-stick-backup hides it itself, and must find the echo on: it puts
-            back what was before it shows the YES."""
+            """A password typed too early: nothing shows until bko-stick-backup takes over, which is told that the echo
+            is off for it only.  Where it doesn't start, the echo comes back too."""
+            def order(log, *want):
+                at = [log.index(x) for x in want]
+                self.assertEqual(at, sorted(at), log)
+                self.assertEqual([x for x in log if x.startswith("stty")][:2], ["stty -echo", "stty sane"], log)
             lib = self.lib()
-            _, log = lib.run(self.fbsd(lib, backup=0) + 'run_backup', stdin="m\n")
-            at = [log.index(x) for x in ("stty -echo", "kldload -n zfs", "holt store release --all", "stty echo", "backup ", "stty sane")]
-            self.assertEqual(at, sorted(at), log)
+            pre = self.fbsd(lib, backup=0)
+            with open(os.path.join(lib.dir, "bko-stick-backup"), "w") as f:
+                f.write(f'#!/bin/sh\necho "backup, echo off: $BKO_ECHO_OFF" >>"{lib.log}"\n')
+            _, log = lib.run(pre + 'run_backup; echo "after: $BKO_ECHO_OFF" >>"$LOG"', stdin="m\n")
+            order(log, "stty -echo", "kldload -n zfs", "holt store release --all", "backup, echo off: 1", "stty sane", "after: ")
+            for kw, gone in (({}, True), ({"release": 1}, False)):
+                lib = self.lib()
+                pre = self.fbsd(lib, **kw)
+                if gone:
+                    os.unlink(os.path.join(lib.dir, "bko-stick-backup"))
+                _, log = lib.run(pre + 'run_backup', stdin="\n")
+                order(log, "stty -echo", "holt store release --all", "stty sane")
 
         def test_the_note_on_the_loaders_question_is_for_bios_pcs(self):
             for boot, said in (("BIOS", True), ("UEFI", False), ("", False)):

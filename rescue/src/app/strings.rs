@@ -515,6 +515,7 @@ pub fn gaps_text(when: &str, gaps: &[Gap]) -> String {
                 t.push_str(&format!("\n- Paths that couldn't be read whole when it was made: {n}.  They are missing, or come back without their owner and permissions."));
             }
             Gap::LeftOut(x) => left.push(x.clone()),
+            Gap::Unlisted(x) => t.push_str(&format!("\n- The computer's ZFS {x} couldn't be listed when it was made: some may not be in it.")),
             Gap::Chosen(x) => chosen.push(x.clone()),
             Gap::Degraded(x) => degraded.push(x.clone()),
             Gap::Refused => t.push_str("\n- Its disk layout said that a restore refuses it as it is.  If so, bko-rescue stops and says why."),
@@ -2869,7 +2870,7 @@ mod tests {
             review_head("lovelace", Some("Debian 13"), Some(INCOMPLETE), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),
             scan_failed("it took too long, and was stopped"),
             scan_skipped(&["sdc1".to_string(), "sdd2".to_string()]),
-            gaps_text("22 Nov 2026 02:00 CET", &[Gap::Partial(Some(3)), Gap::LeftOut("/srv".into()), Gap::Chosen("/home".into()), Gap::Degraded("md0".into()), Gap::Refused, Gap::Asks]),
+            gaps_text("22 Nov 2026 02:00 CET", &[Gap::Partial(Some(3)), Gap::LeftOut("/srv".into()), Gap::Unlisted("volumes".into()), Gap::Chosen("/home".into()), Gap::Degraded("md0".into()), Gap::Refused, Gap::Asks]),
             boot_kb("lovelace", "German", "English (US)", Some("German"), Some(YZ_SWAPPED_BOOT), None),
             boot_kb("lovelace", "English (US)", "German", None, None, Some("the passphrase for /home")),
             kb_start_differs("English (US)", "lovelace", &["English (US)".to_string(), "German".to_string()]),
@@ -2993,6 +2994,7 @@ mod tests {
         assert!(gaps_text("x", &[Gap::Partial(Some(1))]).contains("whole when it was made: 1.  "));
         assert!(gaps_text("x", &[Gap::Partial(None)]).contains("whole when it was made: an unknown number.  "));
         assert!(gaps_text("x", &[Gap::Degraded("md0".into())]).contains("made: md0.  Restored here, it may be degraded again, or the restore is refused.  \"Restore this PC\""));
+        assert!(gaps_text("x", &[Gap::Unlisted("boot environments".into())]).contains("ZFS boot environments couldn't be listed when it was made: some may not be in it."));
         assert!(gaps_text("x", &[Gap::Refused]).contains("a restore refuses it as it is") && gaps_text("x", &[Gap::Asks]).contains("needs a decision from you"));
     }
 

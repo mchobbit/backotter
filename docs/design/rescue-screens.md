@@ -989,13 +989,15 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   Review.  bko-stick-backup's tags say what a backup lacks: `partial:N`,
   `excluded:PATH` (a folder, or a raw volume as `VG/LV`), `left-empty:NAME`
   (a partition left out by choice; shown since 2027-01), `degraded:NAME`,
-  `restore-refused` and `restore-asks` (`Snap::gaps`).
+  `restore-refused` and `restore-asks` (`Snap::gaps`); since 2027-01 also
+  `unlisted:volumes` and `unlisted:boot-environments`, where those couldn't be
+  listed: "some may not be in it".
 - Since 2027-01 what the person chose to leave out is said as that: "You left
   this out when you backed up".  That is a partition (`left-empty:`), and a
   folder or volume that the tags call `chosen:` beside its `excluded:`.  All
   else keeps "Left out of it, so empty after a restore": a file system that
   wasn't open then (`not-open:PATH`), a ZFS volume, whose content no backup
-  has, and whatever an older backup left out, as
+  has, a boot environment or dataset whose files weren't saved, and whatever an older backup left out, as
   its tags don't say which it was.
   The mark and the question are the same for both.
 - Its tag column says "incomplete", or "degraded" when a degraded array or

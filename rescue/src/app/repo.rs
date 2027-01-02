@@ -460,6 +460,9 @@ pub enum Gap {
     /// what the tags don't say was a choice (`chosen:WHAT`): a folder, a file
     /// system that wasn't open or a volume, in a backup from before 2027.
     LeftOut(String),
+    /// `unlisted:volumes`, `unlisted:boot-environments`: they couldn't be
+    /// listed, so those it lacks have no names.
+    Unlisted(String),
     /// Left out by the person who backed up: `excluded:WHAT` beside
     /// `chosen:WHAT`, a folder's contents (`/home`) or a raw volume
     /// (`VG/LV`), or `left-empty:NAME`, a partition.  No damage.
@@ -519,6 +522,7 @@ fn gap(tag: &str, all: &[String]) -> Option<Gap> {
         Some(("partial", count)) => Some(Gap::Partial(count.parse().ok())),
         Some(("excluded", what)) if chosen(what, all) => Some(Gap::Chosen(clean(what))),
         Some(("excluded", what)) => Some(Gap::LeftOut(clean(what))),
+        Some(("unlisted", what)) => Some(Gap::Unlisted(clean(what).replace('-', " "))),
         Some(("left-empty", name)) => Some(Gap::Chosen(format!("the partition {}", clean(name)))),
         Some(("degraded", name)) => Some(Gap::Degraded(clean(name))),
         None if tag == "restore-refused" => Some(Gap::Refused),
@@ -1100,6 +1104,11 @@ mod tests {
             ("partial:", Gap::Partial(None), "incomplete"),
             ("partial:3:4", Gap::Partial(None), "incomplete"),
             ("excluded:/home", Gap::LeftOut("/home".into()), "incomplete"),
+            (
+                "unlisted:boot-environments",
+                Gap::Unlisted("boot environments".into()),
+                "incomplete",
+            ),
             (
                 "excluded:/srv/a:b",
                 Gap::LeftOut("/srv/a:b".into()),

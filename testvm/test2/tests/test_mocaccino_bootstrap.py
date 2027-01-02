@@ -27,6 +27,9 @@ import time
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
+
 if os.geteuid() == 0:
     # A run past the root check erases a disk.
     raise unittest.SkipTest("mocaccino-bootstrap.sh's tests don't run as root")
@@ -957,7 +960,8 @@ class RehearsalBs1(unittest.TestCase):
     def test_bs1_has_family_a_for_this(self):
         # What docs/design/mocaccino.md says BackShot1 does with this install:
         # GRUB opening /boot from LUKS is attended (lk_grub_luks, its reason
-        # first), and the cycle refuses an attended run.  lk_current_image
+        # first), and the cycle refuses an attended run that no Pi can type
+        # for.  lk_current_image
         # knows mocaccino-dracut's /boot/initramfs-vanilla-x86_64-K too, so
         # the dracut branch says family A as well (its image has no systemd
         # module: test_bs1_mocaccino.py).
@@ -967,7 +971,7 @@ class RehearsalBs1(unittest.TestCase):
         self.assertIn("GRUB asks for the passphrase of", (BS1 / "bs1-common").read_text())
         img = re.search(r"^lk_current_image\(\) \{.*?^\}", luks, re.M | re.S).group(0)
         self.assertIn('"${LK_CUR_ROOT-}/boot/initramfs-"*"-$(uname -m)-$k"', img)
-        self.assertRegex((BS1 / "backshot1").read_text(), r"attended\) die .*restore it by hand")
+        shtools.attended_cycle(self, BS1 / "backshot1")
 
     def test_vm_typed_wraps_qemu_in_console_boot(self):
         with tempfile.TemporaryDirectory() as t:

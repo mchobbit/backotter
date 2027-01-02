@@ -561,7 +561,7 @@ echo "linux-image-7.3.0-1-generic 7.3" >"$OUT/$L.manifest"; echo 1 >"$OUT/$L.siz
 
     def test_past_the_cadence_refuses(self):
         a = self.full()
-        a["base"]["os_epoch"] = str(datetime.date.today() - datetime.timedelta(days=15))
+        a["base"]["os_epoch"] = str(datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=15))    # (img_inputs.py counts in UTC)
         wr(self.d("provenance.json"), json.dumps(a))
         self.refused_before_the_move("--refresh-from", a["test"]["sha256"], "linux", why=r"past the cadence \(D3: 14\)")
 

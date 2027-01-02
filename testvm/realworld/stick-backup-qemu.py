@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q46 of docs/design/stick-backup.md.
+"""Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q49 of docs/design/stick-backup.md.
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
                             [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed [--keep-max GIB]]
@@ -198,6 +198,14 @@ opens them read-only on the stick again:
   Q46 a boot environment that isn't saved: void-zbm-enc with its other one hidden from
       the boot menu, and a dataset with files that nothing mounts (HIDE_BE): PARTIAL for
       both, by their names; restored as Q40's are, both are there again, empty
+  Q47 a btrfs subvolume that nothing mounts: fedora44 (Q35 and Q40: PASS as it is) with one
+      that has files, an empty one in it and a read-only snapshot of it (OLD_SUBVOL):
+      PARTIAL for the first alone; restored as Q40's are, it is there again, empty
+  Q48 a volume that LVM doesn't start by itself: rocky10-lvm (Q35 and Q40: PASS as it is)
+      with one in its own group, an ext4 with a file in it (SKIPPED_LV): refused, nothing
+      written; with --leave-out PARTIAL; restored as Q40's are, it is there again, empty
+  Q49 a ZFS dataset that fstab mounts something over: void-zbm with one at /boot/efi/data,
+      below the EFI partition (HIDDEN_SET): PARTIAL for it alone (not restored)
   Q43r Q43's backup restored as Q40's are (rt_restore, on a 64 GiB stick, rt-stick0),
       onto blank disks of the guest's and a blank second disk of the same size and serial:
       each rawvg LV (RAW_HASH: sha256, size) as the preparing boot hashed it on the
@@ -249,7 +257,7 @@ GiB, in Q10 (2026-12-06), so run it under `cmp-run.sh --reserve 17 8`
 (docs/design/stick-backup.md, "RAM disk").  A run of only the cases that use
 neither (each base is made only for the cases that use it) needs less:
 Q21,Q22 peaked at 10.0 GiB and Q23,Q24 at 2.9 GiB (2026-12-06).  The stacks
-cases (Q5, Q35-Q46) hold one guest's files at a time, and in Q40 and Q41 one
+cases (Q5, Q35-Q49) hold one guest's files at a time, and in Q40 and Q41 one
 backup and one restore of it at most: a restore's disks go when it ends, a
 backup's after its last restore (N5).  Each guest's peak is logged when it
 ends ("WORK_DIR's peak since the mark").  Measured with the bases and nothing
@@ -551,11 +559,13 @@ Q40_PEAK_GIB = {
 # guess, Q35's and their second disk (not run yet); Q43r, Q44r: a guess too, the part that
 # holds Q43's (Q44's) backup and its restore at once, Q42's 10.0 (the same guest's backup
 # and restore) and the two 512 MiB second disks; Q45 8.5: Q40's ubuntu26-zfs and its
-# volume's 64 MiB; Q46 7.0: Q40's void-zbm-enc; Q21,Q22 10.0
+# volume's 64 MiB; Q46 7.0: Q40's void-zbm-enc; Q47 7.1, Q48 6.5:
+# Q40's fedora44 and rocky10-lvm with a little more; Q49 5.0: a guess; Q21,Q22 10.0
 # and Q23,Q24 2.9 (2026-12-06).  Any other case: a full run's 15.3 (in Q10, 2026-12-06), the
 # figure the full run's `--reserve 17 8` came from.
 CASE_PEAK_GIB = {"Q5": 6.0, "Q35": 6.0, "Q36": 4.4, "Q37": 4.4, "Q38": 4.4, "Q39": 4.4, "Q41": 13.8,
                  "Q42": 10.0, "Q43": 7.0, "Q44": 7.0, "Q43r": 10.5, "Q44r": 10.5, "Q45": 8.5, "Q46": 7.0,
+                 "Q47": 7.1, "Q48": 6.5, "Q49": 5.0,
                  "Q21": 10.0, "Q22": 10.0, "Q23": 2.9, "Q24": 2.9}
 OTHER_PEAK_GIB = 15.3
 # Cases of several parts (guests, or Q41's drops) that free each part as it ends: with
@@ -1082,7 +1092,7 @@ def main() -> int:
     ap.add_argument("--old-img", help="an image from before the two-stick fix (no live-media=), for Q17")
     ap.add_argument("--holt", help="a bko-holt for the stick, in place of the image's")
     ap.add_argument("--vms", default=os.path.join(os.path.expanduser("~"), "backotter-work", "vms"),
-                    help="the guests' directories, for Q35-Q38 and Q40-Q46 (default ~/backotter-work/vms)")
+                    help="the guests' directories, for Q35-Q38 and Q40-Q49 (default ~/backotter-work/vms)")
     ap.add_argument("--stack-guests", help="Q35's guests, comma-separated (default: every one in STACKS)")
     ap.add_argument("--roundtrip-guests", help="Q40's guests, comma-separated (default: every one in ROUNDTRIP)")
     ap.add_argument("--save-repos", help="after each PASS or PARTIAL of Q5 and Q35-Q37, copy the machine folder "
@@ -1257,7 +1267,7 @@ def main() -> int:
         q5(a, res)
         jan.done(("Q5",), "q5-*.qcow2")
     for c, fn in (("Q35", q35), ("Q36", q36), ("Q37", q37), ("Q38", q38), ("Q39", q39), ("Q40", q40), ("Q41", q41),
-                  ("Q42", q42), ("Q45", q45), ("Q46", q46)):
+                  ("Q42", q42), ("Q45", q45), ("Q46", q46), ("Q47", q47), ("Q48", q48), ("Q49", q49)):
         if case(c):
             fn(a, res)
             jan.done((c,), f"{c.lower()}-*.qcow2", f"{c.lower()}-*.raw", f"{c.lower()}-*.fd")
@@ -2936,10 +2946,12 @@ STACKS = (("ubuntu26-luks", ()), ("alpine324-luks", ()), ("rocky10-lvm", ()), ("
           ("debian13-stack", ()), ("ubuntu26-zfs", ()), ("ubuntu26-zfsmirror", ()), ("void-zbm-enc", ("zfs_be",)),
           ("vanilla3", ("abroot_init",)), ("solus49", ("esp_cbm",)), ("proxmox9", ("esp_copy",)),
           (GPTAUTO_GUEST, ("esp_gpt_auto",)))
-STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42", "Q43", "Q44", "Q45", "Q46")
-# Those of STACKS with what no backup has, a ZFS volume's content or ABRoot's other root: theirs
-# is PARTIAL (the user, 2027-01-02).
-LACKING_GUESTS = ("proxmox9", "vanilla3")
+STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42", "Q43", "Q44", "Q45", "Q46", "Q47",
+               "Q48", "Q49")
+# Those of STACKS with what no backup has, a ZFS volume's content, ABRoot's other root or a
+# btrfs subvolume that nothing mounts (openSUSE's installer leaves a file of snapper's in @):
+# theirs is PARTIAL (the user, 2027-01-02).
+LACKING_GUESTS = ("proxmox9", "vanilla3", "leap16")
 _SPIKE = None
 
 
@@ -3215,10 +3227,12 @@ def facts_checks(res: Results, case: str, who: str, f: dict, expect: str, want_e
     part = [t for t in tags if t.startswith("partial:")]
     # A volume left out (excluded:VG/LV) is PARTIAL too, with no path unread, and a file system
     # that isn't open, here one on a lost disk (not-open:PATH beside its excluded:PATH), and a
-    # ZFS volume (excluded:POOL/NAME alone).
+    # ZFS volume, a dataset or a btrfs subvolume (excluded:NAME alone).  (A tag has a blank in a
+    # name as fstab does, \040.)
     volume = [t for t in tags if t.startswith("excluded:") and (not t.startswith("excluded:/") or "not-open:" + t[9:] in tags)]
     if expect == "PARTIAL" and volume and not part:
-        res.check(case, all(t.split(":", 1)[1] in (f.get("result") or "") for t in volume), f"{who}: RESULT names {volume}")
+        names = [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), t.split(":", 1)[1]) for t in volume]
+        res.check(case, all(n in (f.get("result") or "") for n in names), f"{who}: RESULT names {volume}")
     elif expect == "PARTIAL":
         n = int(part[0].split(":", 1)[1]) if len(part) == 1 and part[0].split(":", 1)[1].isdigit() else -1
         res.check(case, n >= 1 and rest.get("partial") == n and bool(f.get("unreadable")),
@@ -4349,7 +4363,7 @@ def rt_backup(a: argparse.Namespace, res: Results, case: str, g: str, drop: tupl
     return stack_run(a, res, case, g, drop=drop, during=during, stick_base=f"{w}/rt-stick0.qcow2",
                      want_extra=dict(STACKS).get(g, ()),
                      # (fstab's /boot/efi is on the first disk.)
-                     expect="PARTIAL" if 0 in drop and guest_uefi(os.path.join(a.vms, g)) else "PASS")
+                     expect="PARTIAL" if g in LACKING_GUESTS or 0 in drop and guest_uefi(os.path.join(a.vms, g)) else "PASS")
 
 
 def q40(a: argparse.Namespace, res: Results) -> None:
@@ -4568,6 +4582,7 @@ for i in $(seq 30); do [ -b "/dev/zvol/$p/vm-100" ] && [ -b "/dev/zvol/$p/swap" 
 dd if=/dev/urandom of="/dev/zvol/$p/vm-100" bs=1M count=64 conv=fsync status=none
 mkswap "/dev/zvol/$p/swap" >/dev/null
 sync
+udevadm settle
 zpool export "$p"
 echo "zvols in $p"
 """
@@ -4672,6 +4687,157 @@ def q46(a: argparse.Namespace, res: Results) -> None:
 
     rt_restore(a, res, case, g, after=hidden,
                want=tuple(f"This backup doesn't have what is in {x}: it comes back EMPTY." for x in (be, ds)))
+
+
+# Q47: beside the guest's subvolumes, one with 4 MiB in it, an empty one in that, and a read-only
+# snapshot of the first.
+OLD_SUBVOL = r"""set -e
+udevadm settle
+mkdir -p /run/q47
+mount -o subvolid=5 "$(blkid -t TYPE=btrfs -o device | head -n 1)" /run/q47
+btrfs subvolume create /run/q47/old-data
+dd if=/dev/urandom of="/run/q47/old-data/f" bs=1M count=4 conv=fsync status=none
+btrfs subvolume create /run/q47/old-data/empty
+btrfs subvolume snapshot -r /run/q47/old-data /run/q47/old-snapshot
+umount /run/q47
+echo "old-data in"
+"""
+OLD_SUBVOL_READ = r"""mkdir -p /run/q47
+mount -o ro,subvolid=5 "$(blkid -t TYPE=btrfs -o device | head -n 1)" /run/q47 || exit 1
+btrfs subvolume list /run/q47 | sed 's/.* path /subvolume /'
+echo "files $(find /run/q47/old-data ! -type d | wc -l)"
+umount /run/q47
+"""
+
+
+def lack_tags(facts: dict) -> list[str]:
+    """What the backup's tags say that it lacks."""
+    return sorted(t for t in facts.get("tags") or [] if re.match("excluded:|unlisted:|chosen:|not-open:|partial:", t))
+
+
+def q47(a: argparse.Namespace, res: Results) -> None:
+    """Q47: fedora44 with a btrfs subvolume that nothing mounts and that has a file in it
+    (OLD_SUBVOL): the backup is PARTIAL for it alone, not for an empty one or a snapshot; its
+    restore says that it comes back empty, and makes it again."""
+    case, g = "Q47", "fedora44"
+    facts, out = stack_run(a, res, case, g, expect="PARTIAL", stick_base=rt_stick0(a),
+                           prep=lambda b: prep_boot(a, res, case, g, b, OLD_SUBVOL, "old-data in", cut=False))
+    lack = (r"\n  the btrfs subvolume old-data: this PC doesn't mount it: its files aren't saved, "
+            r"and a restore makes it again, empty\n")
+    res.check(case, re.search(r"NOT saved, so this backup will be PARTIAL:" + lack + r"\n", out) is not None,
+              f"{g}: the confirm screen names the subvolume, and it alone")
+    res.check(case, re.search(r"but it lacks:" + lack, out) is not None, f"{g}: the result names it")
+    never = r"Never saved, and that is no fault:\n(  .*\n)*  "
+    res.check(case, re.search(never + r"old-data/empty \(subvolume\): this PC doesn't mount it: it holds no files\n", out)
+              and re.search(never + r"old-snapshot \(subvolume\): a snapshot that this PC doesn't mount: not backed up\n", out),
+              f"{g}: the empty one and the snapshot are no fault")
+    res.check(case, lack_tags(facts) == ["excluded:old-data"], f"{g}: tagged {lack_tags(facts)}")
+    if not facts.get("id"):
+        return
+
+    def again(vm: VM, rwho: str) -> None:
+        r = vm.root(OLD_SUBVOL_READ, 600)
+        save_out(a, case, f"{rwho}: the subvolumes", r.stdout + r.stderr)
+        res.check(case, re.search(r"^subvolume old-data$", r.stdout, re.M) and re.search(r"^files 0$", r.stdout, re.M),
+                  f"{rwho}: it is there again, empty")
+
+    rt_restore(a, res, case, g, after=again, want=("This backup doesn't have what is in old-data: it comes back EMPTY.",))
+
+
+# Q48: in the guest's volume group (its swap made smaller for it), an ext4 with a file in a volume
+# that LVM doesn't start by itself.
+SKIPPED_LV = r"""set -e
+l() { "$@" --devicesfile "" >/dev/null; }
+vg=$(lvs --devicesfile "" --noheadings -o vg_name,lv_name | awk '$2 == "swap" { print $1; exit }')
+l vgchange -ay "$vg"
+u=$(blkid -s UUID -o value "/dev/$vg/swap")
+l lvreduce --fs ignore -f -y -L -128M "$vg/swap"
+mkswap -U "$u" "/dev/$vg/swap" >/dev/null
+l lvcreate -y -L 64M -n old "$vg"
+mkfs.ext4 -q "/dev/$vg/old"
+mkdir -p /run/q48
+mount "/dev/$vg/old" /run/q48
+dd if=/dev/urandom of=/run/q48/f bs=1M count=4 conv=fsync status=none
+umount /run/q48
+l lvchange -k y "$vg/old"
+sync
+l vgchange -an "$vg"
+echo "skipped $vg/old"
+"""
+SKIPPED_LV_READ = r"""vg=$(lvs --devicesfile "" --noheadings -o vg_name,lv_name | awk '$2 == "old" { print $1; exit }')
+echo "attr $(lvs --devicesfile "" --noheadings -o lv_attr "$vg/old" | tr -d ' ')"
+lvchange --devicesfile "" -ay -K "$vg/old" || exit 1
+udevadm settle
+n=$(blockdev --getsize64 "/dev/$vg/old")
+cmp -s -n "$n" "/dev/$vg/old" /dev/zero && w=zeros || w=data
+echo "old $n $w"
+lvchange --devicesfile "" -an "$vg/old"
+"""
+
+
+def q48(a: argparse.Namespace, res: Results) -> None:
+    """Q48: rocky10-lvm with a volume in its group that LVM doesn't start by itself and that has
+    a file in it (SKIPPED_LV): refused before the first write, naming it and --leave-out; with
+    that, PARTIAL for it alone; its restore says that it comes back empty, and makes it again."""
+    case, g, lv = "Q48", "rocky10-lvm", "rl_rocky10-lvm/old"
+
+    def prep(b: dict[int, str]) -> bool:
+        return prep_boot(a, res, case, g, b, SKIPPED_LV, "skipped " + lv, cut=False)
+
+    stack_run(a, res, case, g, expect="REFUSED", stick_base=rt_stick0(a), prep=prep,
+              refusal=rf"{re.escape(lv)} can't be stored.*bko-stick-backup --leave-out {re.escape(lv)}")
+    facts, out = stack_run(a, res, case, g, label=f"{g}-leftout", expect="PARTIAL", more=f" --leave-out {lv}",
+                           stick_base=rt_stick0(a), prep=prep)
+    lack = rf"\n  the volume {re.escape(lv)} \(64 MiB\): you left it out, and a restore gives it back EMPTY\n"
+    res.check(case, re.search(r"NOT saved, so this backup will be PARTIAL:" + lack + r"\n", out) is not None,
+              f"{g}: the confirm screen names the volume, and it alone")
+    res.check(case, f"{lv} (lv)" not in out.split("### the log")[0], f"{g}: the volume isn't called no fault too")
+    res.check(case, re.search(r"but it lacks:" + lack, out) is not None, f"{g}: the result names it")
+    res.check(case, lack_tags(facts) == [f"chosen:{lv}", f"excluded:{lv}"], f"{g}: tagged {lack_tags(facts)}")
+    if not facts.get("id"):
+        return
+
+    def again(vm: VM, rwho: str) -> None:
+        r = vm.root(SKIPPED_LV_READ, 600)
+        save_out(a, case, f"{rwho}: the volume", r.stdout + r.stderr)
+        res.check(case, re.search(r"^attr \S{9}k$", r.stdout, re.M) and re.search(rf"^old {64 << 20} zeros$", r.stdout, re.M),
+                  f"{rwho}: it is there again, of its size and empty, and LVM doesn't start it ({r.stdout[-200:]!r})")
+
+    rt_restore(a, res, case, g, label=f"{g}-leftout", pre="y\n", after=again,
+               want=(f"This backup doesn't have what is in {lv}: it comes back EMPTY.",))
+
+
+# Q49: a dataset with 4 MiB at /boot/efi/data, mounted on the root's own file system before fstab
+# mounts the EFI partition over it.
+HIDDEN_SET = GUEST_POOL + r"""root=$(zpool get -H -o value bootfs "$p")
+mkdir -p /run/q49
+mount -t zfs -o zfsutil "$root" /run/q49
+mkdir -p /run/q49/boot/efi/data
+umount /run/q49
+zfs create -o mountpoint=/boot/efi/data "$p/data"
+d=$(zfs get -H -o value mountpoint "$p/data")
+mountpoint -q "$d" || zfs mount "$p/data"
+dd if=/dev/urandom of="$d/f" bs=1M count=4 conv=fsync status=none
+sync
+zpool export "$p"
+echo "data in $p"
+"""
+
+
+def q49(a: argparse.Namespace, res: Results) -> None:
+    """Q49: void-zbm with a dataset that the EFI partition is mounted over (HIDDEN_SET): the
+    backup is PARTIAL for it alone.  Not restored: load makes it again, empty, and leaves its
+    mount point's directory on the EFI partition, which D8's compare calls a difference (the
+    restore's RESULT is FAIL, 2027-01-02)."""
+    case, g, ds = "Q49", "void-zbm", "zroot/data"
+    facts, out = stack_run(a, res, case, g, expect="PARTIAL", stick_base=rt_stick0(a),
+                           prep=lambda b: prep_boot(a, res, case, g, b, HIDDEN_SET, "data in", cut=False))
+    lack = (rf"\n  the ZFS dataset {ds} \([^)]*\): this PC mounts /boot/efi over it: its files aren't saved, "
+            r"and a restore makes it again, empty\n")
+    res.check(case, re.search(r"NOT saved, so this backup will be PARTIAL:" + lack + r"\n", out) is not None,
+              f"{g}: the confirm screen names the dataset, and it alone")
+    res.check(case, re.search(r"but it lacks:" + lack, out) is not None, f"{g}: the result names it")
+    res.check(case, lack_tags(facts) == [f"excluded:{ds}"], f"{g}: tagged {lack_tags(facts)}")
 
 
 # Q43, Q44: a volume group on the second disk, BKOS1D9, that nothing of the guest's knows.

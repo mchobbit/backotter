@@ -1242,15 +1242,21 @@ pub fn resume_choices_unsure(when: &str) -> String {
     format!("Go on: only for a restore of the same backup, the one of {when}.  Which backup it was isn't known here.  Nothing is erased, so files of another would stay on these disks.\n{rest}")
 }
 /// The choices where the system there is complete, and only its other
-/// snapshots are left to make.
-pub fn resume_choices_snapshots() -> String {
-    let rest = RESUME_CHOICES.split_once('\n').map_or("", |x| x.1);
-    format!("Go on: nothing is erased, and the system on these disks stays as it is.  Only its other snapshots are made.\n{rest}")
+/// snapshots and subvolumes are left.  REST: not all are snapshots, and those others
+/// may have been used since: their files are written over.
+pub fn resume_choices_snapshots(rest: bool) -> String {
+    let again = RESUME_CHOICES.split_once('\n').map_or("", |x| x.1);
+    let only = if rest {
+        "Only its other snapshots and subvolumes are restored, over what is in those subvolumes, also in the top level of the btrfs: first save elsewhere what you changed or stored there."
+    } else {
+        "Only its other snapshots are made."
+    };
+    format!("Go on: nothing is erased, and the system on these disks stays as it is.  {only}\n{again}")
 }
 /// CHOICES where only the opened disks tell how far the restore got.
 pub fn resume_choices_ask_again(choices: &str) -> String {
     let (go_on, rest) = choices.split_once('\n').unwrap_or((choices, ""));
-    format!("{go_on}  A complete system there stays as it is: only its other snapshots are made.\n{rest}")
+    format!("{go_on}  A complete system there stays as it is: only its other snapshots and subvolumes are restored.  What you changed in those since may be written over: save it elsewhere first.\n{rest}")
 }
 pub fn resume_only_again(why: &str) -> String {
     format!("It can't be gone on with: {why}.\nStart again erases everything on these disks first.  Review comes next and asks for the serials.")
@@ -2103,8 +2109,8 @@ pub fn stop_text(name: &str, copying: bool, erase: Erase) -> String {
     }
     format!("{first}\n\nThe disks are then half written: {name} won't start from them.  The next screen can go on from where it stopped while this computer stays on; after a restart, the restore may have to start again from the beginning.\n\n{BACKUP_SAFE}")
 }
-/// The same while the other snapshots are made.
-pub const STOP_SNAPSHOTS: &str = "The system itself is complete: only its other snapshots are still being made.  Stop interrupts the one being made now.  The next screen can go on from there, and so can Go on after a restart from this stick.";
+/// The same while the other snapshots and subvolumes are restored.
+pub const STOP_SNAPSHOTS: &str = "The system itself is complete: only its other snapshots and subvolumes are still being restored.  Stop interrupts the one being restored now.  The next screen can go on from there, and so can Go on after a restart from this stick.";
 pub const DRY_STOP_TITLE: &str = "Stop the dry run?";
 pub const DRY_STOP_TEXT: &str = "Nothing has been written, and nothing will be: stopping only ends the list of commands early.";
 pub const BTN_KEEP_GOING: &str = "Keep going";
@@ -2126,24 +2132,27 @@ pub const LOG_NONE: &str = "bko-holt hasn't written a log yet.";
 pub fn done_title(name: &str) -> String {
     format!("{name} is restored")
 }
-pub fn done_title_missing(name: &str) -> String {
-    format!("{name} is restored, but not all its snapshots")
+/// REST: not all that are missing are snapshots.
+pub fn done_title_missing(name: &str, rest: bool) -> String {
+    format!("{name} is restored, but not all its {}", if rest { "subvolumes" } else { "snapshots" })
 }
 /// Done where N btrfs snapshots aren't there, or aren't all they were; what each
-/// lacks is among the warnings.  WIPED: the passwords are.  LATER: they can be
+/// lacks is among the warnings.  REST: not all are snapshots, and a later try writes
+/// over what is in those others.  WIPED: the passwords are.  LATER: they can be
 /// made after a restart too (bko-holt's stage `snapshots`).
-pub fn snapshots_missing(n: usize, wiped: bool, later: bool) -> String {
-    let (were, them) = if n == 1 { ("A btrfs snapshot wasn't".to_string(), "it") } else { (format!("{n} btrfs snapshots weren't"), "them") };
+pub fn snapshots_missing(n: usize, rest: bool, wiped: bool, later: bool) -> String {
+    let what = if rest { "subvolume" } else { "snapshot" };
+    let (were, them) = if n == 1 { (format!("A btrfs {what} wasn't"), "it") } else { (format!("{n} btrfs {what}s weren't"), "them") };
     let ask = if wiped { ", and asks for the backup's password again" } else { "" };
-    let (before, or) = if later { ("", format!("  Or restart first: Go on, from this stick, restores {them} later.")) } else { (", before a restart,", String::new()) };
+    let (before, or) = if later { ("", format!("  Or restart first: Go on, from this stick, restores {them} later.{}", if rest { format!("  Until then, store nothing in {them}: it may be written over.") } else { String::new() })) } else { (", before a restart,", String::new()) };
     format!("The system itself is complete.  {were} restored completely, but the backup still has {them}: Try again{before} restores {them}{ask}.{or}")
 }
 /// After the warnings, where one of them names what is left of a snapshot
 /// (bko-holt's own words, load/late.rs).
 pub const SNAPSHOT_KEPT: &str = "A name that starts with .bko-holt-unfinished is in the top level of the btrfs: if the system doesn't show that, mount the btrfs with -o subvolid=5.  It takes up space.  You may delete it, with btrfs subvolume delete.";
-/// Try again for those, which bko-holt's status can't go on to: WHY.
+/// Try again for those snapshots and subvolumes, which bko-holt's status can't go on to: WHY.
 pub fn snapshots_no_go(why: &str) -> String {
-    format!("Those snapshots can't be restored in this session: {why}.  The system itself is complete, and the backup still has them.")
+    format!("What is missing can't be restored in this session: {why}.  The system itself is complete, and the backup still has what is missing.")
 }
 pub fn dry_done_title(name: &str) -> String {
     format!("The dry run of {name} is done")
@@ -2324,10 +2333,10 @@ pub const POWER_OFF_TEXT: &str = "The disks stay as they are, half written.  Aft
 pub const POWER_OFF_NOT_ERASED: &str = "The disks stay as they are.  This attempt has not erased the disks yet.  After a restart, the restore has to start again from the beginning.";
 /// And where they may have been erased, or not, or written by something else.
 pub const POWER_OFF_UNSURE: &str = "The disks stay as they are.  After a restart, the restore may have to start again from the beginning.";
-/// And where the system is complete, without its other snapshots.
-pub const POWER_OFF_SNAPSHOTS: &str = "The system on these disks is complete: it starts, without its other snapshots.  After a restart from this stick, Go on makes them.";
+/// And where the system is complete, without its other snapshots and subvolumes.
+pub const POWER_OFF_SNAPSHOTS: &str = "The system on these disks is complete: it starts, without its other snapshots and subvolumes.  After a restart from this stick, Go on restores them.  Until then, store nothing in them: it may be written over.";
 /// The same, but none of them was begun.
-pub const POWER_OFF_SNAPSHOTS_FIRST: &str = "The system on these disks is complete: it starts, without its other snapshots.  Make those before a restart: after one, Go on may copy the backup's files over the system again, also over what was changed since.";
+pub const POWER_OFF_SNAPSHOTS_FIRST: &str = "The system on these disks is complete: it starts, without its other snapshots and subvolumes.  Restore those before a restart: after one, Go on may copy the backup's files over the system again, also over what was changed since.";
 pub const NOT_STARTED: &str = "bko-holt couldn't be started";
 pub const MAY_RUN_TITLE: &str = "the restore may be running";
 /// systemd doesn't say whether it started bko-holt, in UNIT (WHY: what came
@@ -2376,10 +2385,10 @@ pub fn go_on_refused(why: &str) -> String {
 }
 /// The rest of the restore reads the backup, after the wipe.
 pub const PASSWORD_AGAIN_TITLE: &str = "The backup's password is needed again";
-/// COMPLETE: only the other snapshots are left to make.  WAITS: and none was
+/// COMPLETE: only the other snapshots and subvolumes are left.  WAITS: and none was
 /// begun, so after a restart Go on may not know that the system is complete.
 pub fn password_again(complete: bool, waits: bool) -> String {
-    let first = if complete { "The system itself is complete.  Its other snapshots are still to be made, from the backup" } else { "The rest of the restore reads the backup" };
+    let first = if complete { "The system itself is complete.  Its other snapshots and subvolumes are still to be restored, from the backup" } else { "The rest of the restore reads the backup" };
     let before = if complete && waits { "\n\nDo this before a restart.  After one, Go on may copy the backup's files over the system again, also over what was changed since." } else { "" };
     format!("{first}, but the password has been wiped from this computer's memory.\n\nType it again on the next screen, then choose the same backup and the same disks: bko-rescue finds the restore begun here, and offers to go on with it.{before}")
 }
@@ -2440,7 +2449,7 @@ pub const STOPPED_WHAT: &str = "you stopped the restore.";
 pub fn stopped_why(stage: Option<&str>) -> String {
     let copy = match stage {
         Some("restore") => " (the copy of your files was interrupted)",
-        Some("snapshots") => " (the snapshot being made was interrupted)",
+        Some("snapshots") => " (the snapshot or subvolume being restored was interrupted)",
         _ => "",
     };
     format!("the command that was running was let finish{copy}, and nothing ran after it.")
@@ -2821,15 +2830,16 @@ mod tests {
             holt_lacks_what(LACKS_SSH_KEY),
             holt_no_sftp_what("lovelace", "sftp://nas.local/backotter/lovelace"),
             found_of(&["lovelace".to_string(), "babbage".to_string()]),
-            done_title_missing("lovelace"),
-            snapshots_missing(1, false, false),
-            snapshots_missing(2, true, true),
+            done_title_missing("lovelace", false),
+            done_title_missing("lovelace", true),
+            snapshots_missing(1, false, false, false),
+            snapshots_missing(2, true, true, true),
             snapshots_no_go("x"),
             password_again(true, true),
             password_again(false, false),
             no_go_on(NO_GO_ON),
             go_on_refused("x"),
-            resume_choices_ask_again(&resume_choices_snapshots()),
+            resume_choices_ask_again(&resume_choices_snapshots(true)),
             store_kept("WD Elements 25A3, 4.00 TB", "/run/bko-store/sdb4"),
             drive_labelled("BKO BACKUP"),
             drive_by_uuid("ABCD-1234"),

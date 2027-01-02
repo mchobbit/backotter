@@ -2108,7 +2108,10 @@ reverse-video space: the bar is reverse-video spaces in every profile
   has them.  One that the backup hasn't got is only a warning.  If something was
   left of one, < Warnings > says how to get to it.  < Try again > runs the
   stages that `status` gives; it asks for the backup's password again, as the
-  secrets are gone by then.
+  secrets are gone by then.  Where one of them is no snapshot (`rest`: what no
+  mount of its btrfs showed), title and text say "subvolumes", and that nothing
+  is to be stored in them until they are restored: Go on writes over it.  Resume
+  says that too, and to save elsewhere what was changed there.
 - A dry run's Done ("The dry run of lovelace is done") says "Nothing was
   written: 92 commands would have run, and none did.  Your disks are as
   they were.", then, where the archiver ran read-only (open question 5),

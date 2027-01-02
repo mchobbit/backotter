@@ -370,10 +370,10 @@ def wait_any(d, phrases, secs, since=None):
 
 
 def not_all(text):
-    """Stops where TEXT, bko-rescue's end, says that not all snapshots are restored: that
-    title begins as Done's does."""
-    if re.search(r"is restored, but\s+not all its snapshots", text):
-        raise Stop("the restore ended without all its snapshots: %s" % text[-1500:])
+    """Stops where TEXT, bko-rescue's end, says that not all snapshots, or not all
+    subvolumes, are restored: that title begins as Done's does."""
+    if re.search(r"is restored, but\s+not all its (snapshots|subvolumes)", text):
+        raise Stop("the restore ended without all its snapshots or subvolumes: %s" % text[-1500:])
 
 
 class Flow:

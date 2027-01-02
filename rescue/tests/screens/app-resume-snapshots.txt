@@ -10,7 +10,7 @@
   │   [x] Make partitions           [x] Set up encryption                    │  
   │   [x] Make filesystems          [ ] Ready the filesystems                │  
   │   [x] Copy your files back      [x] Make it bootable                     │  
-  │   [ ] Make the other snapshots  [ ] Finish                               │  
+  │   [ ] Restore other subvolumes  [ ] Finish                               │  
   │                                                                          │  
   │ Go on: nothing is erased, and the system on these disks stays as it is.  │  
   │ Only its other snapshots are made.                                       │  
@@ -64,7 +64,7 @@ s 0;40
   |   [x] Make partitions           [x] Set up encryption                    |  
   |   [x] Make filesystems          [ ] Ready the filesystems                |  
   |   [x] Copy your files back      [x] Make it bootable                     |  
-  |   [ ] Make the other snapshots  [ ] Finish                               |  
+  |   [ ] Restore other subvolumes  [ ] Finish                               |  
   |                                                                          |  
   | Go on: nothing is erased, and the system on these disks stays as it is.  |  
   | Only its other snapshots are made.                                       |  

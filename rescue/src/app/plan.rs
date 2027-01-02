@@ -1042,6 +1042,9 @@ pub struct Status {
     /// (`resume.ask_again`: after a reboot, what tells it is in a closed
     /// container).
     pub ask_again: bool,
+    /// Something that no mount of a btrfs showed is left to restore
+    /// (`snapshots_missing`, `rest`): Go on writes it over what is there.
+    pub rest_left: bool,
     /// The targets that hold an earlier restore of the layout with no
     /// record of this session (`ours`, not the source's own disk:
     /// `same_identity` false, `recorded` false): a reboot forgot them.
@@ -1102,7 +1105,7 @@ impl Status {
         stages_of(self.has_snapshots())
     }
 
-    /// Go on makes the other snapshots, and leaves the system as it is.
+    /// Go on restores the other snapshots and subvolumes, and leaves the system as it is.
     pub fn only_snapshots(&self) -> bool {
         let runs = |stage| self.resume_stages.iter().any(|x| x == stage);
         runs(SNAPSHOTS) && !runs("restore") && !runs("boot")
@@ -1216,6 +1219,7 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
         why_not,
         resume_stages,
         ask_again: go_on && resume.get_bool("ask_again") == Some(true),
+        rest_left: v.arr_at(&["snapshots_missing"]).iter().any(|x| x.get_bool("rest") == Some(true) && x.get_str("state") != Some("not-in-backup")),
         // Fail closed: only a disk bko-holt says open may take (`resumable`:
         // known to be another disk than the source's own); a bko-holt
         // that doesn't say gives none.
@@ -2097,6 +2101,11 @@ mod tests {
         assert!(!old.ask_again && !old.only_snapshots() && old.plan_stages().all(|x| x != SNAPSHOTS));
         let new = status_with(r#""stages": [{"name": "snapshots", "state": "not_done"}], "resume": {"go_on": true, "stages": ["mount", "snapshots", "close"], "ask_again": true}"#);
         assert!(new.ask_again && new.only_snapshots() && new.plan_stages().eq(STAGES.iter().copied()));
+        assert!(!new.rest_left);
+        for (state, left) in [("not-made-yet", true), ("incomplete", true), ("not-in-backup", false)] {
+            let st = status_with(&format!(r#""snapshots_missing": [{{"path": "@old", "state": "incomplete"}}, {{"path": "/", "state": "{state}", "rest": true}}]"#));
+            assert_eq!(st.rest_left, left, "{state}");
+        }
         // A stage this doesn't know: no Go on, and nothing to ask again.
         let odd = status_with(r#""resume": {"go_on": true, "stages": ["mount", "x"], "ask_again": true}"#);
         assert!(!odd.go_on && !odd.ask_again);

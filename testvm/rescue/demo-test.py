@@ -546,6 +546,14 @@ def test_schema_checker():
         f.write("\n".join(x.replace('"restore"', '"snapshots"') for x in sn) + "\n")
     p = run(path)
     check(p.returncode == 0, "holt_schema: the same in the snapshots stage passes (%s)" % p.stdout.strip()[-800:])
+    # And what no mount of a btrfs showed: one command, and a line for each that it left out.
+    def rest(x):
+        return x.replace(',"text":"@s/', ',"rest":true,"text":"@s/')
+    both = sn[:6] + [lost % ("failed", 2, 3, 3, 3)] + sn[6:7] + sn[8:]
+    with open(path, "w") as f:
+        f.write("\n".join(rest(x).replace('"restore"', '"snapshots"') for x in both) + "\n")
+    p = run(path)
+    check(p.returncode == 0, "holt_schema: two failures of one command, which restores what no mount showed, pass (%s)" % p.stdout.strip()[-800:])
     # app-rec-snapshots is built: its words are load's, and bko-rescue's its.
     repo = os.path.join(HERE, "..", "..")
     late, exec_, strings = (open(os.path.join(repo, p)).read() for p in ("holt/src/load/late.rs", "holt/src/load/exec.rs", "rescue/src/app/strings.rs"))
@@ -562,6 +570,7 @@ def test_schema_checker():
         "snapshots_failed without the names": sn[:-2] + [re.sub(r',"missing":.*\]', "", sn[-2]), sn[-1]],
         "another failure with names": sn[:-2] + [sn[-2].replace("snapshots_failed", "cmd_failed"), sn[-1].replace('"exit":7', '"exit":1')],
         "snapshots_failed while the stage is going": sn[:-3] + sn[-2:],
+        "a rest that isn't true": [rest(x).replace('"rest":true', '"rest":false') for x in both],
         "a snapshot_failed of another command": sn[:5] + [sn[5].replace('"n":2', '"n":1')] + sn[6:],
         "a snapshot_failed outside the stages that make snapshots": sn[:5] + [sn[5].replace('"stage":"restore"', '"stage":"boot"')] + sn[6:],
     })

@@ -1156,6 +1156,8 @@ pub struct Follow {
     pub missing: Option<Vec<Warning>>,
     /// Of one of them something was left under another name (`kept_as`).
     pub kept: bool,
+    /// One of them is no snapshot, but of what no mount of its btrfs showed (`rest`).
+    pub rest: bool,
     /// A `problems` event's codes and texts: nothing ran.
     pub problems: Option<Vec<(Clean, Clean)>>,
     pub refusal: Option<Refusal>,
@@ -1187,7 +1189,7 @@ pub fn stage_label(name: &str) -> Option<&'static str> {
         "mount" => "Ready the filesystems",
         "restore" => "Copy your files back",
         "boot" => "Make it bootable",
-        "snapshots" => "Make the other snapshots",
+        "snapshots" => "Restore other subvolumes",
         "close" => "Finish",
         _ => return None,
     })
@@ -1651,6 +1653,7 @@ impl Follow {
         let in_backup = |x: &&Value| x.get_str("state") != Some("not-in-backup");
         let missing: Vec<&Value> = v.arr_at(&["missing"]).iter().filter(in_backup).take(MISSING_MAX).collect();
         self.kept = missing.iter().any(|x| x.get_str("kept_as").is_some());
+        self.rest = missing.iter().any(|x| x.get_bool("rest") == Some(true));
         let warning = |x: &&Value| Warning { cmd: true, text: line_of(x, "text", "?", cap::PROBLEM) };
         self.missing = Some(missing.iter().map(warning).collect());
     }
@@ -2543,7 +2546,9 @@ The fake's restore: not reached.
         let f = failed(r#"[{"text":"a\nb"},{"state":"not-in-backup","text":"c","kept_as":"x"},{"state":"failed"}]"#);
         assert_eq!(f.missing.unwrap(), [Warning { cmd: true, text: o("a?b") }, Warning { cmd: true, text: o("?") }]);
         assert!(!f.kept, "the one kept isn't one of these");
-        assert!(failed(r#"[{"text":"a"},{"kept_as":"x.old"}]"#).kept);
+        assert!(!f.rest && failed(r#"[{"text":"a"},{"kept_as":"x.old"}]"#).kept);
+        assert!(failed(r#"[{"text":"a"},{"path":"/","text":"b","rest":true}]"#).rest);
+        assert!(!failed(r#"[{"text":"a"},{"state":"not-in-backup","text":"b","rest":true}]"#).rest);
         assert_eq!(failed("null").missing, Some(vec![]));
         let many = vec![r#"{"n":1}"#; MISSING_MAX + 1].join(",");
         assert_eq!(failed(&format!("[{many}]")).missing.unwrap().len(), MISSING_MAX);

@@ -1,0 +1,78 @@
+ BackOtter rescue                                                           Done
+  ┌──────────── lovelace is restored, but not all its subvolumes ────────────┐  
+  │                                                                          │  
+  │   [x] Make partitions           [x] Set up RAID and encryption           │  
+  │   [x] Make filesystems          [x] Ready the filesystems                │  
+  │   [x] Copy your files back      [x] Make it bootable                     │  
+  │   [x] Restore other subvolumes  [x] Finish         in 0 s                │  
+  │                                                                          │  
+  │ There was 1 warning.  Warnings shows it.                                 │  
+  │                                                                          │  
+  │ The system itself is complete.  A btrfs subvolume wasn't restored        │  
+  │ completely, but the backup still has it: Try again restores it.  Or      │  
+  │ restart first: Go on, from this stick, restores it later.  Until then,   │  
+  │ store nothing in it: it may be written over.                             │  
+  │                                                                          │  
+  │ At the next start, type the passphrase you chose for the disks.          │  
+  │                                                                          │  
+  │ The log is on the stick, in lovelace's folder.                           │  
+  │                                                                          │  
+  │ Remove the stick, then press Enter to restart into lovelace.             │  
+  │                                                                          │  
+  │  < Restart >   < Warnings >   < Try again >   < Shell >   < Power off >  │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+ Tab: buttons | Enter: press | s: shell | w: warnings                           
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddDDDDDDDDDDDDdddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbssssssssssssssssssssssssssb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                           Done
+  +------------ lovelace is restored, but not all its subvolumes ------------+  
+  |                                                                          |  
+  |   [x] Make partitions           [x] Set up RAID and encryption           |  
+  |   [x] Make filesystems          [x] Ready the filesystems                |  
+  |   [x] Copy your files back      [x] Make it bootable                     |  
+  |   [x] Restore other subvolumes  [x] Finish         in 0 s                |  
+  |                                                                          |  
+  | There was 1 warning.  Warnings shows it.                                 |  
+  |                                                                          |  
+  | The system itself is complete.  A btrfs subvolume wasn't restored        |  
+  | completely, but the backup still has it: Try again restores it.  Or      |  
+  | restart first: Go on, from this stick, restores it later.  Until then,   |  
+  | store nothing in it: it may be written over.                             |  
+  |                                                                          |  
+  | At the next start, type the passphrase you chose for the disks.          |  
+  |                                                                          |  
+  | The log is on the stick, in lovelace's folder.                           |  
+  |                                                                          |  
+  | Remove the stick, then press Enter to restart into lovelace.             |  
+  |                                                                          |  
+  |  < Restart >   < Warnings >   < Try again >   < Shell >   < Power off >  |  
+  +--------------------------------------------------------------------------+  
+ Tab: buttons | Enter: press | s: shell | w: warnings                           

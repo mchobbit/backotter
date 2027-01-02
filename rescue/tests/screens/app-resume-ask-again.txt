@@ -1,5 +1,4 @@
  BackOtter rescue                                                         Resume
-                                                                                
   ┌─────────────────── A restore was started here before ────────────────────┐  
   │                                                                          │  
   │ These disks already hold part of a restore of lovelace:                  │  
@@ -9,21 +8,21 @@
   │   [x] Make partitions           [x] Set up encryption                    │  
   │   [x] Make filesystems          [ ] Ready the filesystems                │  
   │   [ ] Copy your files back      [ ] Make it bootable                     │  
-  │   [ ] Make the other snapshots  [ ] Finish                               │  
+  │   [ ] Restore other subvolumes  [ ] Finish                               │  
   │                                                                          │  
   │ Go on: only for a restore of the same backup, the one of 22 Nov 2026     │  
   │ 02:00 UTC+01:00.  Which backup it was isn't known here.  Nothing is      │  
   │ erased, so files of another would stay on these disks.  A complete       │  
-  │ system there stays as it is: only its other snapshots are made.          │  
+  │ system there stays as it is: only its other snapshots and subvolumes are │  
+  │ restored.  What you changed in those since may be written over: save it  │  
+  │ elsewhere first.                                                         │  
   │ Start again: everything on these disks is erased first.                  │  
   │ Either way, Review comes next and asks for the serials.                  │  
   │                                                                          │  
   │                 < Go on >    < Start again >    < Back >                 │  
   └──────────────────────────────────────────────────────────────────────────┘  
-                                                                                
  Tab: buttons | Enter: press | Esc: back                                        
 
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
@@ -43,17 +42,17 @@ bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddDDDDDDDDddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
-bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbsssssssssssssssssssssssssssssssssssssssb
 
 D 0;1;7;30;47
 b 0;37;44
 d 0;30;47
 s 0;40
  BackOtter rescue                                                         Resume
-                                                                                
   +------------------- A restore was started here before --------------------+  
   |                                                                          |  
   | These disks already hold part of a restore of lovelace:                  |  
@@ -63,16 +62,17 @@ s 0;40
   |   [x] Make partitions           [x] Set up encryption                    |  
   |   [x] Make filesystems          [ ] Ready the filesystems                |  
   |   [ ] Copy your files back      [ ] Make it bootable                     |  
-  |   [ ] Make the other snapshots  [ ] Finish                               |  
+  |   [ ] Restore other subvolumes  [ ] Finish                               |  
   |                                                                          |  
   | Go on: only for a restore of the same backup, the one of 22 Nov 2026     |  
   | 02:00 UTC+01:00.  Which backup it was isn't known here.  Nothing is      |  
   | erased, so files of another would stay on these disks.  A complete       |  
-  | system there stays as it is: only its other snapshots are made.          |  
+  | system there stays as it is: only its other snapshots and subvolumes are |  
+  | restored.  What you changed in those since may be written over: save it  |  
+  | elsewhere first.                                                         |  
   | Start again: everything on these disks is erased first.                  |  
   | Either way, Review comes next and asks for the serials.                  |  
   |                                                                          |  
   |                 < Go on >    < Start again >    < Back >                 |  
   +--------------------------------------------------------------------------+  
-                                                                                
  Tab: buttons | Enter: press | Esc: back                                        

@@ -8,7 +8,7 @@
   │   [x] Make partitions           [x] Set up RAID and encryption           │  
   │   [x] Make filesystems          [x] Ready the filesystems                │  
   │   [x] Copy your files back      [x] Make it bootable                     │  
-  │   [x] Make the other snapshots  [x] Finish         in 0 s                │  
+  │   [x] Restore other subvolumes  [x] Finish         in 0 s                │  
   │                                                                          │  
   │ The log is on the stick, in lovelace's folder.                           │  
   │                                                                          │  
@@ -62,7 +62,7 @@ s 0;40
   |   [x] Make partitions           [x] Set up RAID and encryption           |  
   |   [x] Make filesystems          [x] Ready the filesystems                |  
   |   [x] Copy your files back      [x] Make it bootable                     |  
-  |   [x] Make the other snapshots  [x] Finish         in 0 s                |  
+  |   [x] Restore other subvolumes  [x] Finish         in 0 s                |  
   |                                                                          |  
   | The log is on the stick, in lovelace's folder.                           |  
   |                                                                          |  

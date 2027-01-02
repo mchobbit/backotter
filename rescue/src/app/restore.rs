@@ -404,6 +404,8 @@ pub(crate) struct Warned {
     /// something of one.
     missing: Vec<Warning>,
     has_kept: bool,
+    /// One of them is no snapshot (`Follow::rest`).
+    rest: bool,
 }
 
 impl Warned {
@@ -422,6 +424,7 @@ impl Warned {
         if restores || f.missing.is_some() {
             self.missing = f.missing.clone().unwrap_or_default();
             self.has_kept = f.kept;
+            self.rest = f.rest;
         }
     }
 
@@ -749,14 +752,14 @@ impl Restore {
         self.rows.iter().find(|r| r.name == stage).map(|r| r.mark)
     }
 
-    /// The system starts, and only its other snapshots aren't all made.
+    /// The system starts, and only its other snapshots and subvolumes aren't all restored.
     fn lacks_only_snapshots(&self) -> bool {
         let rows = self.merged();
         let is = |stage: &str, done: bool| rows.iter().any(|r| r.name == stage && (r.mark == Mark::Done) == done);
         is("restore", true) && is("boot", true) && is(SNAPSHOTS, false)
     }
 
-    /// The stage that makes the other snapshots hasn't begun here.  Only its
+    /// The stage that restores the other snapshots and subvolumes hasn't begun here.  Only its
     /// start puts on the disks that the system is complete.
     fn snapshots_wait(&self) -> bool {
         self.merged().iter().any(|r| r.name == SNAPSHOTS && r.mark == Mark::Waiting)
@@ -1886,7 +1889,7 @@ impl App {
         let mut head = String::new();
         let missing = self.warned.missing.len();
         if missing > 0 {
-            head.push_str(&s::snapshots_missing(missing, self.secrets_wiped, r.mark(SNAPSHOTS).is_some()));
+            head.push_str(&s::snapshots_missing(missing, self.warned.rest, self.secrets_wiped, r.mark(SNAPSHOTS).is_some()));
             head.push_str("\n\n");
         }
         if !self.keys.is_empty() {
@@ -1924,7 +1927,7 @@ impl App {
             let first = self.accept_empty_boot.iter().find(|b| b.1.is_some()).map(|b| Clean::line(&b.0, cap::LINE));
             (text, way) = build(&format!("{}\n\n", s::boot_areas_short(first.as_ref().map_or("", Clean::as_str), boot.len() - 1)));
         }
-        let title = if missing > 0 { s::done_title_missing(&host) } else { s::done_title(&host) };
+        let title = if missing > 0 { s::done_title_missing(&host, self.warned.rest) } else { s::done_title(&host) };
         let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&title, cap::LINE)), text);
         m.buttons = vec![Button::other(s::BTN_RESTART, None, B_RESTART), Button::shell(), Button::other(s::BTN_POWER_OFF, None, B_POWER)];
         if missing > 0 {
@@ -2161,7 +2164,7 @@ impl App {
         let assemble = self.assemble();
         let (screen, title, words) = match end {
             End::Step { known } => (s::SCR_RESTORE, s::step_title(&host, *known), format!("{}\n\n{}", s::step_elsewhere(*known), s::go_on_there(pid))),
-            _ if !self.warned.missing.is_empty() => (s::SCR_DONE, s::done_title_missing(&host), s::restart_there(pid)),
+            _ if !self.warned.missing.is_empty() => (s::SCR_DONE, s::done_title_missing(&host, self.warned.rest), s::restart_there(pid)),
             _ => (s::SCR_DONE, s::done_title(&host), s::restart_there(pid)),
         };
         let took = r.took_ms.map(dur).filter(|_| matches!(end, End::Done));
@@ -3266,7 +3269,7 @@ mod tests {
         assert_eq!(l[3], format!("  [x] Finish{}in 36 min", " ".repeat(51 - 12)));
         // With the other snapshots.
         let rows: Vec<Row> = plan::stages_of(true).map(|n| Row::new(n, Mark::Done)).collect();
-        assert_eq!(rows_two(&rows, &[], Some("36 min")).lines().last(), Some("  [x] Make the other snapshots  [x] Finish         in 36 min"));
+        assert_eq!(rows_two(&rows, &[], Some("36 min")).lines().last(), Some("  [x] Restore other subvolumes  [x] Finish         in 36 min"));
     }
 
     /// A run whose job is over: only its events matter.

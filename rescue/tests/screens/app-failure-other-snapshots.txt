@@ -1,12 +1,12 @@
  BackOtter rescue                                                        Failure
                                                                                 
                                                                                 
-  ┌─────── Problem: the restore stopped at "Make the other snapshots" ───────┐  
+  ┌─────── Problem: the restore stopped at "Restore other subvolumes" ───────┐  
   │                                                                          │  
   │   [x] Make partitions           [x] Set up RAID and encryption           │  
   │   [x] Make filesystems          [x] Ready the filesystems                │  
   │   [x] Copy your files back      [x] Make it bootable                     │  
-  │   [!] Make the other snapshots  [ ] Finish                               │  
+  │   [!] Restore other subvolumes  [ ] Finish                               │  
   │                                                                          │  
   │   it failed                                                              │  
   │                                                                          │  
@@ -55,12 +55,12 @@ s 0;40
  BackOtter rescue                                                        Failure
                                                                                 
                                                                                 
-  +------- Problem: the restore stopped at "Make the other snapshots" -------+  
+  +------- Problem: the restore stopped at "Restore other subvolumes" -------+  
   |                                                                          |  
   |   [x] Make partitions           [x] Set up RAID and encryption           |  
   |   [x] Make filesystems          [x] Ready the filesystems                |  
   |   [x] Copy your files back      [x] Make it bootable                     |  
-  |   [!] Make the other snapshots  [ ] Finish                               |  
+  |   [!] Restore other subvolumes  [ ] Finish                               |  
   |                                                                          |  
   |   it failed                                                              |  
   |                                                                          |  

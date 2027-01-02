@@ -4,12 +4,12 @@
                                                                                 
                                                                                 
                                                                                 
-                                                                                
   ┌─────────────────────────── Stop the restore? ────────────────────────────┐  
   │                                                                          │  
-  │ The system itself is complete: only its other snapshots are still being  │  
-  │ made.  Stop interrupts the one being made now.  The next screen can go   │  
-  │ on from there, and so can Go on after a restart from this stick.         │  
+  │ The system itself is complete: only its other snapshots and subvolumes   │  
+  │ are still being restored.  Stop interrupts the one being restored now.   │  
+  │ The next screen can go on from there, and so can Go on after a restart   │  
+  │ from this stick.                                                         │  
   │                                                                          │  
   │ Your backup is safe: nothing in it has been changed.                     │  
   │                                                                          │  
@@ -29,8 +29,8 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
@@ -58,12 +58,12 @@ s 0;40
                                                                                 
                                                                                 
                                                                                 
-                                                                                
   +--------------------------- Stop the restore? ----------------------------+  
   |                                                                          |  
-  | The system itself is complete: only its other snapshots are still being  |  
-  | made.  Stop interrupts the one being made now.  The next screen can go   |  
-  | on from there, and so can Go on after a restart from this stick.         |  
+  | The system itself is complete: only its other snapshots and subvolumes   |  
+  | are still being restored.  Stop interrupts the one being restored now.   |  
+  | The next screen can go on from there, and so can Go on after a restart   |  
+  | from this stick.                                                         |  
   |                                                                          |  
   | Your backup is safe: nothing in it has been changed.                     |  
   |                                                                          |  

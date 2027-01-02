@@ -289,13 +289,16 @@ PLAN = header(
     open=Opt(List(PLAN_CMD)),
     text=STR)
 
+REST = Opt(Const(True))
 # btrfs snapshots that aren't restored, or not completely: the path in the btrfs
 # (null: something of all of them), what kind of lack it is (not-made-yet: the
 # snapshots stage, after boot, makes it), its place in the
 # restored tree if its files aren't there, the files beside it that went with it,
 # the name of what could be restored of it, where that tree shows that, and why.
+# rest: it is no snapshot, but of what no mount of the btrfs showed (the path /: the
+# top level's own files).
 MISSING = List(Obj({"path": S_, "state": Enum("incomplete", "inexact", "not-in-backup", "not-made-yet"), "at": S_, "gone": List(STR),
-                    "kept_as": S_, "kept_at": S_, "text": STR}))
+                    "kept_as": S_, "kept_at": S_, "text": STR, "rest": REST}))
 STATUS = header(
     "bko-holt-status",
     exit=INT, target=STR,
@@ -468,9 +471,9 @@ EVENTS = {
     "progress": Obj({"stage": STR, "n": INT, "part": INT, "parts": INT, "bytes": I_, "total_bytes": I_, "secs": NUM,
                      "errors": INT}),
     "warning": Obj({"stage": STR, "n": INT, "source": Enum("archiver", "cmd"), "text": STR, "item": S_}),
-    # A btrfs snapshot that isn't live: the stage that makes it goes on without it.
-    "snapshot_failed": Obj({"stage": Enum("restore", "snapshots"), "n": INT, "path": S_, "at": S_, "cause": STR, "kept_as": S_, "text": STR}),
-    "snapshot_skipped": Obj({"stage": Enum("restore", "snapshots"), "n": INT, "path": S_, "at": S_, "cause": STR, "kept_as": S_, "text": STR}),
+    # A btrfs snapshot that isn't live: the stage that makes it goes on without it.  (rest: as in MISSING.)
+    "snapshot_failed": Obj({"stage": Enum("restore", "snapshots"), "n": INT, "path": S_, "at": S_, "cause": STR, "kept_as": S_, "text": STR, "rest": REST}),
+    "snapshot_skipped": Obj({"stage": Enum("restore", "snapshots"), "n": INT, "path": S_, "at": S_, "cause": STR, "kept_as": S_, "text": STR, "rest": REST}),
     "silent": Obj({"stage": STR, "n": INT, "secs": INT}),
     "cmd_done": Obj({"stage": STR, "n": INT, "status": I_, "signal": I_, "secs": NUM}),
     "stage_done": Obj({"stage": STR, "secs": NUM, "checked": BOOL,

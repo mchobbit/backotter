@@ -588,7 +588,7 @@ impl App {
             // bko-holt has no Go on with another.)
             let sure = st.makes_anew() || st.only_snapshots() || (st.snapshot.is_some() && st.snapshot == self.snap_arg());
             let choices = match sure {
-                _ if st.only_snapshots() => s::resume_choices_snapshots(),
+                _ if st.only_snapshots() => s::resume_choices_snapshots(st.rest_left),
                 true => s::RESUME_CHOICES.to_string(),
                 false => s::resume_choices_unsure(&self.snap_when().0),
             };

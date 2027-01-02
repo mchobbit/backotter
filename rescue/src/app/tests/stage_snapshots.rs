@@ -6,6 +6,7 @@ use super::*;
 
 const DONE: &str = "lovelace is restored";
 const NOT_ALL: &str = "lovelace is restored, but not all its snapshots";
+const NOT_ALL_REST: &str = "lovelace is restored, but not all its subvolumes";
 const AGAIN: &str = "The backup's password is needed again";
 const SHA: &str = "d96eb1cb050075fea9a149802f66715587293889b6fbaa05015e53c0edfd54b1";
 const ALL: [&str; 8] = ["partition", "assemble", "format", "mount", "restore", "boot", "snapshots", "close"];
@@ -156,7 +157,7 @@ fn boot_and_the_other_snapshots_are_one_run() {
     assert!(restored(&ui), "{:#?}", ui.titles());
     assert_eq!(runs(&t), ["only open", "only mount", "only restore", "through close"]);
     let done = ui.text(DONE, 0);
-    assert!(done.contains("[x] Make the other snapshots  [x] Finish"), "{done}");
+    assert!(done.contains("[x] Restore other subvolumes  [x] Finish"), "{done}");
     ui.golden(DONE, 0, "done-other-snapshots");
 }
 
@@ -170,7 +171,7 @@ fn a_complete_system_only_gets_its_other_snapshots() {
     assert!(restored(&ui), "{:#?}", ui.titles());
     assert_eq!(runs(&t), ["only open", "only mount", "through close"]);
     let r = ui.flat(s::RESUME_TITLE, 0);
-    assert!(r.contains("A complete system there stays as it is: only its other snapshots are made."), "{r}");
+    assert!(r.contains("A complete system there stays as it is: only its other snapshots and subvolumes are restored."), "{r}");
     ui.golden(s::RESUME_TITLE, 0, "resume-ask-again");
     // Another bko-rescue that follows `open` isn't told that it is the last.
     let seen = t.seen.borrow();
@@ -251,7 +252,7 @@ fn a_followed_open_isnt_done() {
     assert!(ui.titles().ends_with(&["debian13-stack isn't restored yet".to_string()]), "{:#?}", ui.titles());
 }
 
-const STOPPED: &str = "Problem: the restore stopped at \"Make the other snapshots\"";
+const STOPPED: &str = "Problem: the restore stopped at \"Restore other subvolumes\"";
 
 #[test]
 fn a_failed_boot_and_the_snapshots_are_tried_again_in_one_run() {
@@ -320,7 +321,7 @@ fn without_an_entry_after_the_wipe_boot_then_the_password() {
     // Nothing on the disks says yet that the system is complete.
     for x in [AGAIN, s::POWER_OFF_TITLE] {
         let m = ui.flat(x, 0);
-        assert!(m.contains("Go on may copy the backup's files over the system again") && !m.contains("Go on makes them"), "{m}");
+        assert!(m.contains("Go on may copy the backup's files over the system again") && !m.contains("Go on restores them"), "{m}");
     }
     assert_eq!(runs(&t), ["through close", "only boot"]);
 }
@@ -334,8 +335,8 @@ fn a_stop_during_the_snapshots_says_the_system_is_complete() {
     let mut t = t_of("app-rec-fail", vec![], vec![Some((first, 0))]);
     let ui = go(&mut t, &[&to_restore(b"for md1"), &[B(B_CANCEL), B(B_STOP), P, B(B_HELP), Back, B(B_POWER), Reply::Quit]]);
     let flat = |x| ui.flat(x, 0);
-    assert!(flat("Stop the restore?").contains("The system itself is complete: only its other snapshots are still being made."));
-    assert!(flat("Problem: the restore was stopped").contains("the snapshot being made was interrupted"));
+    assert!(flat("Stop the restore?").contains("The system itself is complete: only its other snapshots and subvolumes are still being restored."));
+    assert!(flat("Problem: the restore was stopped").contains("the snapshot or subvolume being restored was interrupted"));
     assert!(flat(s::POWER_OFF_TITLE).contains("The system on these disks is complete"));
     ui.golden("Stop the restore?", 0, "stop-other-snapshots");
 }
@@ -353,6 +354,29 @@ fn snapshots_missing_are_made_by_try_again() {
     assert!(d.contains("Or restart first: Go on, from this stick, restores it later."), "{d}");
     assert!(ui.titles().ends_with(&[NOT_ALL.to_string(), DONE.to_string()]), "{:#?}", ui.titles());
     assert_eq!(runs(&t), ["through close", "only mount", "through close"]);
+}
+
+#[test]
+fn what_no_mount_showed_is_written_over() {
+    // Not all that is missing is a snapshot (`rest`), and what is there may have been used since:
+    // Done and Resume say so.
+    let rest = |t: String| t.replace(r#""path":"@snapshots/9/snapshot""#, r#""rest":true,"path":"@data""#).replace("@snapshots/9/snapshot: skipped, no room", "@data: failed: no room");
+    let left = || {
+        let says = says(&["partition", "assemble", "format", "restore", "boot"], ONLY_SNAPSHOTS);
+        let with = |d: String| d.replacen('{', r#"{"snapshots_missing":[{"path":"@data","state":"incomplete","at":"/.bko-holt/btrfs/U/@data","rest":true}],"#, 1);
+        Box::new(move |d| with(says(d))) as Says
+    };
+    let (first, exit) = lacks_one(run(&ALL).unwrap()).unwrap();
+    let mut t = t_of("app-rec-fail", anew(vec![]), vec![Some((rest(first), exit))]);
+    let ui = go(&mut t, &[&to_restore(b"for md1"), &[P, Reply::Quit]]);
+    let d = ui.flat(NOT_ALL_REST, 0);
+    assert!(d.contains("A btrfs subvolume wasn't restored completely") && d.contains("Until then, store nothing in it: it may be written over."), "{d}");
+    ui.golden(NOT_ALL_REST, 0, "done-subvolumes");
+    let mut t = t_of("app-rec-goon", vec![left(), left()], vec![run(&["mount"]), only_snapshots()]);
+    let ui = go(&mut t, &[&go_on(), &[P, P, Reply::Quit]]);
+    let r = ui.flat(s::RESUME_TITLE, 0);
+    assert!(r.contains("first save elsewhere what you changed or stored there"), "{r}");
+    ui.golden(s::RESUME_TITLE, 0, "resume-subvolumes");
 }
 
 #[test]

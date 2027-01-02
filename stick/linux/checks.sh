@@ -16,6 +16,10 @@ check snapd-gone '! dpkg-query -W -f="\${db:Status-Status}" snapd 2>/dev/null | 
 check modem-firmware-kept 'ls -d /usr/lib/firmware/qcom/sdx61'
 check switch-firmware 'ls /usr/lib/firmware/mellanox 2>/dev/null | wc -l | sed "s/$/ mellanox files/"'
 check tools 'for c in python3 lvm mdadm cryptsetup sgdisk mkfs.ext4 mkfs.xfs mkfs.btrfs ssh; do command -v $c >/dev/null || { echo missing $c; exit 1; }; done; echo all present'
+# For whoever sits at the console (the user, 2027-01-01): bash with TAB completion, as
+# bko-rescue's shell starts it, and the usual small tools.
+check user-tools 'for c in "bash --version" "nano --version" "rsync --version" "less -V" "ifconfig lo" "ping -c 1 127.0.0.1"; do $c >/dev/null 2>&1 </dev/null || { echo "$c fails"; exit 1; }; done; ! systemctl is-enabled -q rsync.service || { echo "rsync.service is enabled"; exit 1; }; echo all run'
+check menu-bash 'ENV=/run/backotter/shell-env bash --rcfile /usr/lib/backotter/bashrc -ic "complete -p -D && alias menu" >/dev/null 2>&1 </dev/null && echo "completion and the menu alias" || { echo "no bash, no completion or no menu alias"; exit 1; }'
 check python 'python3 -c "import sys; print(sys.version.split()[0])"'
 check layer-tools 'for c in wpa_supplicant efibootmgr zpool zfs sshd; do command -v $c >/dev/null || { echo missing $c; exit 1; }; done; echo all present'
 check fs-tools 'for c in mkfs.vfat mkfs.jfs mkfs.nilfs2 mkfs.f2fs mkfs.bcachefs; do command -v $c >/dev/null || { echo missing $c; exit 1; }; done; bcachefs version'

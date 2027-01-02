@@ -596,7 +596,7 @@ class Run:
         ck.add("boot: the serial menu", True, f"after {time.monotonic() - self.t0:.0f} s")
         pub = open(self.key + ".pub").read().strip()
         lines = ["bko_g=$(stty -g)"] + imgboot.shell_lines(pub, self.cfg)
-        if not imgboot.bootstrap(self.con, bt, lines):
+        if not imgboot.bootstrap(self.con, bt, lines, to_sh=bt.TO_SH.get(self.p)):
             raise RuntimeError("no shell prompt after Shell at the serial menu")
         if self.con.expect(re.compile(rb"BKO-IMG-SSHD-(\d+)"), timeout=120) != 0 or self.con.last.group(1) != b"0":
             raise RuntimeError("sshd didn't start: " + self.con.last.group(0).decode())
@@ -804,6 +804,9 @@ class Run:
     def serial(self, outdir, ck):
         self.con.send("1\n")
         self.con.expect(bt.PROMPT, timeout=30)
+        if self.p in bt.TO_SH:
+            self.con.send(bt.TO_SH[self.p] + "\n")
+            self.con.expect(bt.PROMPT, timeout=30)
         self.con.send(f"sh {GUEST_DIR}/run.sh serial size\n")
         # The Esc timeout: the serial lines' (250 ms).
         data, start, end, marks, logged, _ = self.stream_console("serial", self.con, 0.25, outdir, ck, True)

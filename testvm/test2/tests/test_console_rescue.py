@@ -225,7 +225,7 @@ for kind, path in zip(boots[:-1:2], boots[1:-1:2]):
         l = line()
         if l is None:
             say("stuck"); sys.exit(3)
-        if l.startswith(b"export TERM="):
+        if l.startswith((b"test -z \"$BASH_VERSION\" || exec ", b"export TERM=")):   # (boot-test.py's TO_SH first)
             out(b"\r\n# ")
         elif l.startswith(b"check "):
             out(b"BKO-CHECK " + l.split()[1] + b" ok fine\r\n")

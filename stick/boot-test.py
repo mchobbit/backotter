@@ -337,6 +337,12 @@ MENU = re.compile(OLD_MENU.pattern + rb"|" + RESCUE_FIRST + rb"|" + PLAIN_FIRST)
 # What bko-rescue's shell runs to show the console's menu (the console exports BKO_MENU,
 # "console --menu"): exec, so that leaving the menu (Enter alone) goes back to bko-rescue.
 TO_MENU = "exec $BKO_MENU"
+# What is typed first at the BSD menu's Shell (to_sh): that is bash since 2027-01-01, where the
+# image has it (rescue-tui.md, "The shell"), and the checks are for the system's own sh, which
+# edits no long typed line once told not to.  So from a bash to what the item was before, and
+# nothing in an sh (an older image).  exec: "exit" still goes to the menu.
+TO_SH = {p: f'test -z "$BASH_VERSION" || exec /bin/sh {"-i" if p == "dragonfly" else "-l"}'
+         for p in ("freebsd", "netbsd", "openbsd", "dragonfly")}
 LOGIN = re.compile(rb"login: ")
 # Linux, then the BSDs' panics (at a line's start, or after NetBSD's
 # timestamp: not NetBSD's "ddb.onpanic: 1 -> 0"), debugger and root-device
@@ -748,6 +754,13 @@ class Console:
             self.proc.stdin.flush()
             if self.rate:
                 time.sleep(step / self.rate)
+
+
+def to_sh(con: Console, platform: str) -> None:
+    """At the menu's Shell, its prompt just matched: the system's own sh (TO_SH)."""
+    if platform in TO_SH:
+        con.send(TO_SH[platform] + "\n")
+        con.expect(PROMPT, timeout=30, nudge="\r")
 
 
 def host_arch() -> str:
@@ -2454,6 +2467,7 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             if got == 0:
                 con.send("1\n")   # BackOtter's console: "Shell"
                 con.expect(PROMPT, timeout=30, nudge="\r")
+                to_sh(con, platform)
             elif got is None:
                 con.send(user + "\n")
                 if con.expect(re.compile(rb"Password: $"), PROMPT, timeout=30) == 0:

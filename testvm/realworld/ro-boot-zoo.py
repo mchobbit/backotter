@@ -484,6 +484,7 @@ class Guest:
         if got == 0:
             con.send("1\n")
             con.expect(bt.PROMPT, timeout=30, nudge="\r")
+            bt.to_sh(con, self.plat)
         took = time.monotonic() - t0
         # Alone, then the prompt: stty may flush what is typed after it (FreeBSD does).
         con.send("export TERM=dumb; stty -echo" + (f"; {SH_LINE[self.plat]}" if self.plat in SH_LINE else "") + "\n")

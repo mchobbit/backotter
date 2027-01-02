@@ -90,9 +90,10 @@ def expect(con, *patterns, timeout, nudge=None):
     return con.expect(*patterns, timeout=timeout)
 
 
-def bootstrap(con, bt, lines, wait_prompt=30.0, wait_sshd=None, say=None):
+def bootstrap(con, bt, lines, wait_prompt=30.0, wait_sshd=None, say=None, to_sh=None):
     """At a menu that has just been matched: "Shell", then, once the shell's prompt has come,
-    the lines.  With WAIT_SSHD, then sshd's BKO-IMG-SSHD-n echo, at most that many seconds
+    TO_SH (boot-test.py's, for the platforms it names: from bash to the system's sh) and its
+    prompt, then the lines.  With WAIT_SSHD, then sshd's BKO-IMG-SSHD-n echo, at most that many seconds
     (a NetBSD console that stalls on the sshd line is nudged awake here).  True once the last
     line is typed (and, with WAIT_SSHD, sshd started: n is 0); False when the prompt or the
     echo didn't come, or sshd failed (SAY, a callable, is told why; the next menu tries
@@ -101,6 +102,9 @@ def bootstrap(con, bt, lines, wait_prompt=30.0, wait_sshd=None, say=None):
     con.send("1\n")
     try:
         expect(con, bt.PROMPT, timeout=wait_prompt, nudge="\r")
+        if to_sh:
+            con.send(to_sh + "\n")
+            expect(con, bt.PROMPT, timeout=wait_prompt, nudge="\r")
         for line in lines:
             con.send(line + "\n")
             time.sleep(0.2)
@@ -139,7 +143,7 @@ def rescue_up(con, bt, say):
     return ok is not False
 
 
-def serve(con, bt, lines, out=None):
+def serve(con, bt, lines, out=None, to_sh=None):
     """The console's thread: at each menu, bootstrap(), its sshd echo awaited; then con.notes
     (boot-test.py's nudges) and what failed as lines on OUT (stderr: $log.vm-run under both
     ht1.sh and ht1-bsd.sh).  Returns when the command's output ends."""
@@ -172,7 +176,8 @@ def serve(con, bt, lines, out=None):
         except (EOFError, OSError, ValueError):
             return
         try:
-            again = rescue_up(con, bt, say) and bootstrap(con, bt, lines, wait_sshd=SSHD_WAIT_S, say=say) is None
+            again = (rescue_up(con, bt, say)
+                     and bootstrap(con, bt, lines, wait_sshd=SSHD_WAIT_S, say=say, to_sh=to_sh) is None)
         except (EOFError, OSError, ValueError):
             return
         finally:
@@ -243,7 +248,7 @@ def relay(con, client):
         client.close()
 
 
-def serve_relay(con, bt, lines, out=None, listener=None):
+def serve_relay(con, bt, lines, out=None, listener=None, to_sh=None):
     """serve, with LISTENER (relay_listener's) looked at between menus: a client that
     connects gets the console (relay) until it closes."""
     out = out or sys.stderr
@@ -284,7 +289,8 @@ def serve_relay(con, bt, lines, out=None, listener=None):
         except (EOFError, OSError, ValueError):
             return
         try:
-            again = rescue_up(con, bt, say) and bootstrap(con, bt, lines, wait_sshd=SSHD_WAIT_S, say=say) is None
+            again = (rescue_up(con, bt, say)
+                     and bootstrap(con, bt, lines, wait_sshd=SSHD_WAIT_S, say=say, to_sh=to_sh) is None)
         except (EOFError, OSError, ValueError):
             return
         finally:
@@ -294,7 +300,7 @@ def serve_relay(con, bt, lines, out=None, listener=None):
 if os.environ.get("IMG_BOOT_RELAY"):
     _RELAY_PATH = os.environ["IMG_BOOT_RELAY"]
 
-    def serve(con, bt, lines, out=None):  # noqa: F811 (the relay's serve, IMG_BOOT_RELAY only)
+    def serve(con, bt, lines, out=None, to_sh=None):  # noqa: F811 (the relay's serve, IMG_BOOT_RELAY only)
         try:
             listener = relay_listener(_RELAY_PATH)
         except OSError as e:
@@ -302,7 +308,7 @@ if os.environ.get("IMG_BOOT_RELAY"):
             print(f"img-boot: console-rescue FAIL: no socket for rescue-drive.py at {_RELAY_PATH}: {e}; no sshd started",
                   file=out or sys.stderr, flush=True)
             return None
-        return serve_relay(con, bt, lines, out=out, listener=listener)
+        return serve_relay(con, bt, lines, out=out, listener=listener, to_sh=to_sh)
 
 
 # t2-only-end
@@ -329,7 +335,7 @@ def main():
     lines = shell_lines(pubkey, cfg)
     with open(log_path, "wb") as log:
         con = bt.Console(proc, log, rate, bt.NUDGE.get(platform))
-        t = threading.Thread(target=serve, args=(con, bt, lines), daemon=True)
+        t = threading.Thread(target=serve, args=(con, bt, lines, None, bt.TO_SH.get(platform)), daemon=True)
         t.start()
         rc = proc.wait()
         t.join(5)

@@ -76,6 +76,10 @@ check rootfs 'set -- $(mount -p | awk "\$2 == \"/\""); echo "$1 $3 $4"; test "$3
 check memory-dirs 'for d in /etc /root /home /var /tmp; do f=$(df "$d" | awk "NR == 2 { print \$1, \$6 }"); case $f in "tmpfs $d") ;; *) echo "$d is on $f"; exit 1 ;; esac; touch $d/.bko && rm $d/.bko || exit 1; done; echo "all tmpfs, writable"'
 check installer-gone 'test ! -e /etc/rc.local && test ! -e /usr/freebsd-packages && ! pgrep -q bsdinstall'
 check tools 'for c in gpart zpool zfs newfs newfs_msdos fsck_ffs fsck_msdosfs growfs tunefs geli gmirror graid gstripe gconcat mdconfig camcontrol nvmecontrol efibootmgr boot0cfg fstyp ssh sshd; do command -v $c >/dev/null || { echo missing $c; exit 1; }; done; echo all present'
+# For whoever sits at the console (the user, 2027-01-01): bash with TAB completion, as
+# bko-rescue's shell and the menu start it, and the usual small tools.
+check user-tools 'for c in "bash --version" "nano --version" "rsync --version" "less -V" "ifconfig lo0" "ping -c 1 127.0.0.1"; do $c >/dev/null 2>&1 </dev/null || { echo "$c fails"; exit 1; }; done; echo all run'
+check menu-bash 'ENV=/var/run/backotter/shell-env bash --rcfile /usr/local/lib/backotter/bashrc -ic "complete -p -D && alias menu" >/dev/null 2>&1 </dev/null && echo "completion and the menu alias" || { echo "no bash, no completion or no menu alias"; exit 1; }'
 check restic-bko '/usr/local/bin/restic-bko version'
 check rustic-bko '/usr/local/bin/rustic-bko --version'
 check bko-holt '/usr/local/bin/bko-holt --version | grep "^bko-holt [0-9]"'

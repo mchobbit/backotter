@@ -309,7 +309,7 @@ EOF
 
 assemble() {
     for f in base.tar.xz etc.tar.xz kern-GENERIC.tar.xz backotter.json config.img console \
-        remote-access sshd_config.backotter restic-bko bko-holt; do
+        remote-access sshd_config.backotter restic-bko bko-holt tools.sh tools.list bashrc; do
         [ -e "$in/$f" ] || die "no in/$f"
     done
     [ "$(stat -L -f %z "$in/config.img")" -eq $((CONFIG_SECTORS * SECTOR)) ] ||
@@ -322,6 +322,8 @@ assemble() {
         xz -dc "$s" | tar -C "$r" -xpf -
     done
     configure "$r"
+    . "$in/tools.sh"            # bash, nano and rsync
+    tools_install "$r"
 
     echo "Making the file systems"
     # 10% free blocks and inodes: room for nothing in particular, as / is

@@ -1077,6 +1077,19 @@ def merge_held(*maps):
     return out
 
 
+STOP_STARTS_ENV = "T2_STOP_STARTS_AT"
+
+
+def stop_starts_at():
+    """T2_STOP_STARTS_AT (an epoch time, s): the time after which a run starts nothing more, or None.
+    t2 batch --stop-starts sets it for its children (BATCH.md, "A stop time").  In no key."""
+    try:
+        t = float(os.environ.get(STOP_STARTS_ENV) or 0)
+    except ValueError:
+        return None
+    return t if t > 0 else None
+
+
 class RunGuards:
     """The stop rules that hold across a whole run or composite, thread-safe: the harness count,
     the write bytes per family and host, the swap rule's host holds (HostHolds: per host,
@@ -1090,7 +1103,8 @@ class RunGuards:
         add_harness(cell) -> count
         feed_host(family, host, swap_out_bytes=None, ours_bytes=None, allowed=None, kept=None)
                                                 -> why it tripped now, or None
-        trip(why); tripped() -> bool; why() -> [text]
+        trip(why); tripped() -> bool; why() -> [text]   (also once T2_STOP_STARTS_AT has come: clock_why(),
+                                                never kept in to_json: a later resume has its own time)
         held() -> {host: why} (both rules'); hold_notes() -> [text] (the swap rule's)
         feed_seen(host, seen) -> why it tripped now, or None   (HostWatch.feed)
         host_held() -> {host: why} (the host rule's alone)
@@ -1121,7 +1135,14 @@ class RunGuards:
         self.allowed = {}       # {(family, host): {cell: bytes of those a write allowance excuses}}
         self.kept = {}          # {(family, host): bytes of those a failed run's kept state wrote}
         self.reasons = []
+        self.stop_at = stop_starts_at()
         self._mu = threading.Lock()
+
+    def clock_why(self):
+        """Why nothing more starts by the clock, once T2_STOP_STARTS_AT has come, else None."""
+        if self.stop_at is None or time.time() < self.stop_at:
+            return None
+        return f"the stop time {time.strftime('%H:%M', time.localtime(self.stop_at))} has come: nothing more starts"
 
     def add_harness(self, cell=None):
         with self._mu:
@@ -1137,11 +1158,12 @@ class RunGuards:
 
     def tripped(self):
         with self._mu:
-            return bool(self.reasons)
+            return bool(self.reasons) or self.clock_why() is not None
 
     def why(self):
         with self._mu:
-            return list(self.reasons)
+            late = self.clock_why()
+            return list(self.reasons) + ([late] if late else [])
 
     def host_bytes(self, host):
         with self._mu:
@@ -2369,6 +2391,13 @@ def finish(word, ctx, plan, run, result, mac_root=None, out=print, pull=None):
     derived = derived_rows(plan, run, word, ctx, result, rows, notes=notes)
     write_derived(derived, mac_root)
     result.setdefault("derived", [r["id"] for r in derived])
+    clock = getattr(getattr(getattr(ctx, "run", None), "guards", None), "clock_why", None)
+    late = clock() if clock is not None else None
+    if late and not any(late in str(s) for s in result.get("stops") or []):
+        # (a runner whose last cells went unstarted between two looks: said, so they count as not run)
+        result["stops"] = list(result.get("stops") or []) + [f"stop-starts: {late}"]
+        if result.get("exit") is not None:
+            result["exit"] = max(int(result["exit"]), EXIT_FAIL)
     ex = result.get("exit")
     if ex is None:
         bad = any(c.get("verdict") in FAILING for c in result.get("cells") or [])

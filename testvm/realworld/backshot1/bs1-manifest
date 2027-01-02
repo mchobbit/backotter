@@ -10,7 +10,8 @@ bs1-manifest --compare OLD NEW [--reformatted] [--lvm LAYOUT AFTER] [--fitted]
                                      (--reformatted: after bs1-restore --reformat;
                                      --lvm: the source's and the restored system's
                                      bko-holt dumps, for the volume groups whose
-                                     LVM backup may be written anew: lvm_groups;
+                                     LVM backup may be written anew (lvm_groups)
+                                     and a Debian's xfs_scrub_all (scrub_ran);
                                      --fitted: load fitted the layout to a disk of
                                      another size, bs1-restore --fit-largest)
 bs1-manifest --strict BASELINE RESTORED --layout LAYOUT [--without PATH WHY]...
@@ -311,6 +312,12 @@ GONE = [
     # cupsd's print jobs, removed a day after they were printed, and the
     # PPDs of the network's printers, which cups-browsed adds and removes.
     "var/spool/cups/[cd][0-9]*", "etc/cups/ppd/*",
+    # snapd's note to its clients that it is down.  snapd writes it when it
+    # stops to wait for its socket, as it does where there are no snaps, and
+    # removes it at each start, whatever it says (Daemon.Start,
+    # updateMaintenanceFile, daemon.go).  bs1-hold stops a snapd that hasn't
+    # got that far, and so there is none (zorin-18-20261116-181641, x13).
+    "var/lib/snapd/maintenance.json",
     # chronyd's NTS cookies, a file per server; sudo's timestamps.
     "var/lib/chrony/*.nts", "var/lib/sudo/ts/*",
     # gvfsd-metadata's journals, each with a random name; gnome-shell's
@@ -1325,6 +1332,86 @@ def fwupd_conf_ok(label, rel, old, new):
             and links_same(a, b))
 
 
+# GnuPG's trust database has the date its next check is due: the day the next
+# of the keys or signatures it counted on expires.  The first gpg that runs
+# after that date, whatever it was started for, checks the trust anew and
+# writes the database.  With an old pubring.gpg (not a pubring.kbx) it also
+# writes its signature cache into the keyring: the keyring before that becomes
+# pubring.gpg~, and the new one has the same bytes.  In pacman's keyring that
+# day was 2026-12-31 both on BigLinux and on CachyOS, so a restore of a
+# November backup passed it at its first boot: pubring.gpg, pubring.gpg~ and
+# trustdb.gpg changed (x13, biglinux-20261117-145933 on 2027-01-02, whose
+# auto-unlock-pacman.service runs pacman-key at each boot), or trustdb.gpg
+# alone (cachyos-20261116-163026, a pubring.kbx).  gpg with its clock set to
+# those days does the same to the backups' keyrings: nothing before the date,
+# those files after it.
+# The manifest has only the database's hash, not the date, so what shows that
+# it was no more than that check is the keys: as long as the keyring holds the
+# baseline's bytes, the database may be another of the same size and a later
+# time; pubring.gpg may have a later time alone; and pubring.gpg~ may be the
+# baseline's pubring.gpg.  With a key added, changed or lost, or no keyring to
+# tell by, all of them stay unexpected.
+PACMAN_KEYS = "etc/pacman.d/gnupg"
+
+
+def trust_checked(old, new):
+    """The files of pacman's keyring that gpg's overdue trust check wrote since
+    the backup, [] if anything else may have."""
+    def row(rows, name):
+        r = rows.get(f"{PACMAN_KEYS}/{name}")
+        return r if r and stat.S_ISREG(int(r[0], 8)) else None
+    def later(name):
+        """Whether NAME is the baseline's but for its bytes, and written since."""
+        a, b = row(old, name), row(new, name)
+        return bool(a and b) and a[:4] == b[:4] and int(b[4]) > int(a[4])
+    def whole(name):
+        """Whether NAME has the baseline's bytes, or neither has a NAME."""
+        a, b = row(old, name), row(new, name)
+        return a is b is None or bool(a and b) and a[3] == b[3] and a[5] == b[5]
+    rings = [n for n in ("pubring.gpg", "pubring.kbx") if (r := row(old, n)) and int(r[3]) > 0]
+    if not rings or not later("trustdb.gpg") or not whole("pubring.gpg") or not whole("pubring.kbx"):
+        return []
+    ring, was, backup = row(old, "pubring.gpg"), row(old, "pubring.gpg~"), row(new, "pubring.gpg~")
+    names = ["trustdb.gpg"]
+    if "pubring.gpg" in rings and later("pubring.gpg") and backup and backup[3] == ring[3] and backup[5] == ring[5]:
+        names += ["pubring.gpg"] + (["pubring.gpg~"] if was and was[:3] == backup[:3] else [])
+    return [f"{PACMAN_KEYS}/{n}" for n in names]
+
+
+# The list of a Flatpak remote's programs, with their icons, is a directory
+# named for its commit, var/lib/flatpak/appstream/REMOTE/ARCH/COMMIT, and the
+# symlink `active` beside it names the current one.  When the software centre
+# fetches a newer list (pamac's tray at the login on BigLinux), flatpak adds
+# its directory, points `active` at it and removes the old directory: about
+# 6800 paths gone (biglinux-20261117-145933 on x13, 2027-01-02).  So what was
+# in the baseline's active list may be gone, only when none of it is left and
+# `active` names another commit whose list is there.
+FLATPAK_LIST = re.compile(r"(var/lib/flatpak/appstream/[^/]+/[^/]+)/([0-9a-f]{64})(?:/.*)?")
+
+
+def flatpak_lists_replaced(old, new):
+    """{the directory of a Flatpak remote's list that is gone: the one that
+    took its place}."""
+    def active(rows, top):
+        r = rows.get(f"{top}/active")
+        return r[5] if r and stat.S_ISLNK(int(r[0], 8)) else None
+    def has_list(d):
+        return any((r := new.get(f"{d}/{n}")) and stat.S_ISREG(int(r[0], 8)) and int(r[3]) > 0 for n in ("appstream.xml", "appstream.xml.gz"))
+    left = {m.group(1, 2) for p in new if (m := FLATPAK_LIST.fullmatch(p))}
+    gone = {}
+    for top, commit in sorted({m.group(1, 2) for p in old if (m := FLATPAK_LIST.fullmatch(p))} - left):
+        now = active(new, top)
+        if active(old, top) == commit and now and now != commit and FLATPAK_LIST.fullmatch(f"{top}/{now}") and has_list(f"{top}/{now}"):
+            gone[f"{top}/{commit}"] = f"{top}/{now}"
+    return gone
+
+
+def flatpak_list_gone(rel, gone):
+    """Whether REL, missing, was in a list of GONE (flatpak_lists_replaced's)."""
+    m = FLATPAK_LIST.fullmatch(rel)
+    return bool(m) and "/".join(m.group(1, 2)) in gone
+
+
 # apt-listchanges (Debian 13's 4.x).  Its apt-listchanges.timer
 # (OnCalendar=hourly, WantedBy=timers.target, enabled by the package) runs
 # apt-listchanges.service, a oneshot: `python3 -m
@@ -1381,6 +1468,113 @@ def alc_ok(label, rel, old, new):
     return bool(m) and stat.S_ISREG(int(new[rel][0], 8)) and src in old and stat.S_ISREG(int(old[src][0], 8))
 
 
+# CachyOS's cachyos-rate-mirrors.timer (enabled by the package; every ten
+# days, Persistent=true) is overdue in an older backup, so it fires at the
+# restored system's first boot: /usr/bin/cachyos-rate-mirrors, run by root,
+# rates the mirrors and puts each new list in place with `install -m 0644
+# --backup=simple --suffix=-backup`, which renames the old one to
+# LIST-backup (x13, cachyos-20261116-163026 restored on 2027-01-02: the four
+# lists changed and four -backup files new, where the strict comparison
+# before that boot had no difference).  The renamed file is the restored list
+# itself, so it has to prove that: only with the script and its timer's link
+# in the baseline, a list may be another regular file of the same mode, owner
+# and attributes while LIST-backup is the baseline's LIST in every field
+# (content and mtime too), and LIST-backup may be new or changed so.  A list
+# changed without that, and anything else in etc/pacman.d, stays unexpected;
+# so is a second run's, which renames the first one's list over the proof.
+CACHYOS_RATER = "usr/bin/cachyos-rate-mirrors"
+CACHYOS_RATER_LINK = "etc/systemd/system/timers.target.wants/cachyos-rate-mirrors.timer"
+CACHYOS_LISTS = [f"etc/pacman.d/{n}" for n in ("mirrorlist", "cachyos-mirrorlist", "cachyos-v3-mirrorlist", "cachyos-v4-mirrorlist")]
+
+
+def cachyos_rated(old, new):
+    """The lists of CACHYOS_LISTS that cachyos-rate-mirrors wrote anew since
+    the backup, each with the baseline's list kept as LIST-backup."""
+    if CACHYOS_RATER not in old or CACHYOS_RATER_LINK not in old:
+        return []
+    def kept_whole(rel):
+        a, b, c = old.get(rel), new.get(rel), new.get(f"{rel}-backup")
+        return (bool(a and b and c) and stat.S_ISREG(int(a[0], 8)) and stat.S_ISREG(int(b[0], 8))
+                and a[:7] == c[:len(a[:7])] and links_same(a, c))
+    return [rel for rel in CACHYOS_LISTS if kept_whole(rel)]
+
+
+def cachyos_ok(label, rel, rated):
+    """Whether REL's difference is that run's: a list of RATED changed, or its
+    LIST-backup new or changed."""
+    return (label == "changed" and rel in rated
+            or label in ("added", "changed") and rel.endswith("-backup") and rel.removesuffix("-backup") in rated)
+
+
+# xfs_scrub_all (Debian 13's xfsprogs).  Its weekly xfs_scrub_all.timer is
+# Persistent, so the restored system's first boot runs a turn missed since
+# the backup: xfs_scrub_all.service, a Python script, as root.  An install
+# whose Python has no bytecode yet (its __pycache__ directories empty) then
+# gets a .pyc for each module the script imports.  Seen on lib-debian13
+# (debian-13-20261116-151543): g3, 2026-12-17, 62 files, which bs1-d7 alone
+# accepted; x13, 2027-01-02, after a strict comparison with no differences
+# (its log shows the last 40 of the same 62).  Expected in verify too (user,
+# 2027-01-02), for this job alone: the source's dump says Debian (its --lvm
+# LAYOUT: a comparison without the dumps, such as bs1-d7's round trip, gets
+# no exception), the baseline has the script, its units and the timer
+# enabled, and the timer's stamp, which systemd touches whenever the timer
+# fires, is newer than the baseline's.  Then a new file of SCRUB_PYC is
+# expected, a regular one, root's, 0644, when its .py (a file or a symlink:
+# sitecustomize.py) is in the baseline and has come back the same.
+# SCRUB_MODULES is what the script of xfsprogs 6.13.0-2+deb13u1 makes Python
+# 3.13.5 load from source, the 62 exactly.  Any other module's .pyc, a new
+# __pycache__ directory (the baseline has all of them), a .pyc changed or
+# gone stay unexpected.
+SCRUB_TIMER = "xfs_scrub_all.timer"
+SCRUB_NEEDS = ("usr/sbin/xfs_scrub_all", "usr/lib/systemd/system/xfs_scrub_all.service", f"usr/lib/systemd/system/{SCRUB_TIMER}")
+SCRUB_TIMER_LINK = f"etc/systemd/system/timers.target.wants/{SCRUB_TIMER}"
+SCRUB_STAMP = f"var/lib/systemd/timers/stamp-{SCRUB_TIMER}"
+SCRUB_MODULES = {
+    "usr/lib/python3.13": "__future__ _colorize _compression _weakrefset argparse bz2 contextlib copyreg datetime enum fnmatch functools "
+                          "gettext glob keyword linecache locale lzma operator reprlib selectors shutil signal sitecustomize string "
+                          "subprocess textwrap threading traceback types warnings weakref",
+    "usr/lib/python3.13/collections": "__init__",
+    "usr/lib/python3.13/encodings": "__init__ aliases utf_8",
+    "usr/lib/python3.13/json": "__init__ decoder encoder scanner",
+    "usr/lib/python3.13/logging": "__init__",
+    "usr/lib/python3.13/pathlib": "__init__ _abc _local",
+    "usr/lib/python3.13/re": "__init__ _casefix _compiler _constants _parser",
+    "usr/lib/python3.13/xml": "__init__",
+    "usr/lib/python3.13/xml/parsers": "__init__ expat",
+    "usr/lib/python3/dist-packages/dbus": "__init__ _compat _dbus _expat_introspect_parser bus connection exceptions lowlevel proxies types",
+}
+# {the .pyc: its .py}
+SCRUB_PYC = {f"{d}/__pycache__/{m}.cpython-313.pyc": f"{d}/{m}.py" for d, names in SCRUB_MODULES.items() for m in names.split()}
+
+
+def dump_os(path):
+    """The os-release ID in a bko-holt dump (PATH), or None."""
+    try:
+        with open(path) as f:
+            return (json.load(f).get("os") or {}).get("id")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def scrub_ran(old, new, os_id):
+    """Whether the rows say a Debian's (OS_ID, the source's dump's)
+    xfs_scrub_all.timer fired since the backup."""
+    link, a, b = old.get(SCRUB_TIMER_LINK), old.get(SCRUB_STAMP), new.get(SCRUB_STAMP)
+    return (os_id == "debian" and all(p in old and stat.S_ISREG(int(old[p][0], 8)) for p in SCRUB_NEEDS)
+            and link is not None and stat.S_ISLNK(int(link[0], 8)) and os.path.basename(link[5]) == SCRUB_TIMER
+            and a is not None and b is not None and all(stat.S_ISREG(int(r[0], 8)) for r in (a, b)) and int(b[4]) > int(a[4]))
+
+
+def scrub_ok(label, rel, old, new):
+    """Whether REL's difference is xfs_scrub_all's, once scrub_ran says it
+    ran: a new .pyc of a module it imports, whose .py came back the same."""
+    src = SCRUB_PYC.get(rel) if label == "added" else None
+    if src is None or src not in old or src not in new or new[rel][:3] != ["0o100644", "0", "0"]:
+        return False
+    a, b, mode = old[src], new[src], int(old[src][0], 8)
+    return (stat.S_ISREG(mode) or stat.S_ISLNK(mode)) and a[:6] == b[:6] and (len(a) < 7 or len(b) < 7 or a[6] == b[6])
+
+
 # udisks2's automount directory.  udisksd mounts a filesystem for a user at
 # /media/USER/LABEL (or /run/media/USER/LABEL); /media/USER, when it isn't
 # there, it makes (calculate_mount_point, udiskslinuxfilesystem.c, the same
@@ -1398,7 +1592,21 @@ def alc_ok(label, rel, old, new):
 # named user's uid NAME's in the restored system's passwd (the manifest's
 # PASSWD_USERS row), or 0 for root.  With contents, another mode, owner or
 # ACL, or a NAME the passwd doesn't give that uid, it stays unexpected.
+#
+# The mount points themselves, media/USER/LABEL, are on the root filesystem,
+# so a backup made with a drive in has them, and a restore brings them back,
+# empty.  udisksd keeps the mounts it made in UDISKS_STATE and, when it
+# starts, removes the directory of each that isn't mounted now
+# (udisks_state_check_mounted_fs_entry, udisksstate.c).  It makes one for
+# each drive the desktop mounts: with other drives in than at the backup,
+# some are gone and some are new (zorin-18-20261116-181641 on x13: the old
+# drive's and the old stick's gone, the new ones' there).  So an empty
+# directory media/USER/LABEL, root's, 0700, without attributes, in a
+# media/USER that is udisks's, is expected (udisks_mount_point): gone, when
+# UDISKS_STATE has changed since the baseline; added, when there is one.
 UDISKS_MEDIA = re.compile(r"media/([^/]+)")
+UDISKS_LABEL = re.compile(r"(media/[^/]+)/[^/]+")
+UDISKS_STATE = "var/lib/udisks2/mounted-fs-persistent"
 ACL_ACCESS = "system.posix_acl_access"
 # Linux's ACL xattr (posix_acl_xattr.h): a version, then (tag, perm, id).
 ACL_VERSION, ACL_UNDEFINED_ID = 2, 0xFFFFFFFF
@@ -1417,11 +1625,14 @@ def udisks_media(rel, rows, users):
     """(NAME, uid) if REL, in ROWS (the after manifest's), is udisks's empty
     media/NAME for NAME (USERS: the restored passwd's, PASSWD_USERS), else
     None.  Whether REL is new is the caller's."""
+    return None if any(under(p, rel) and p != rel for p in rows) else udisks_user(rel, rows, users)
+
+
+def udisks_user(rel, rows, users):
+    """udisks_media's answer for a media/NAME that may hold something."""
     m = UDISKS_MEDIA.fullmatch(rel)
     r = rows.get(rel)
     if not m or r is None or int(r[0], 8) != stat.S_IFDIR | 0o750 or list(r[1:3]) != ["0", "0"] or len(r) < 7:
-        return None
-    if any(under(p, rel) and p != rel for p in rows):
         return None
     xa = parse_xattrs(r[6])
     if set(xa) != {ACL_ACCESS}:
@@ -1440,6 +1651,25 @@ def udisks_media(rel, rows, users):
     if users.get(name) == uid or (name == "root" and uid == 0):
         return name, uid
     return None
+
+
+def udisks_mount_point(label, rel, old, new, users):
+    """Whether REL, missing or added (LABEL), is a mount point udisksd removed
+    or made: an empty media/USER/LABEL (see UDISKS_STATE above).  USERS: the
+    restored passwd's, for both sides: an older baseline has none."""
+    m = UDISKS_LABEL.fullmatch(rel)
+    if not m or label not in ("missing", "added"):
+        return False
+    rows = old if label == "missing" else new
+    r = rows[rel]
+    if int(r[0], 8) != stat.S_IFDIR | 0o700 or list(r[1:3]) != ["0", "0"] or parse_xattrs(r[6]):
+        return False
+    if any(under(p, rel) and p != rel for p in rows) or not udisks_user(m.group(1), rows, users):
+        return False
+    was, now = old.get(UDISKS_STATE), new.get(UDISKS_STATE)
+    if now is None or not stat.S_ISREG(int(now[0], 8)):
+        return False
+    return label == "added" or (was is not None and stat.S_ISREG(int(was[0], 8)) and was[5] != now[5])
 
 
 # The restored system's users ({name: uid} of the tree's etc/passwd), a
@@ -4448,11 +4678,26 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
         n = sum(1 for p in added if not kept(p, held) and alc_ok("added", p, old, new))
         print(f"apt-listchanges: its hourly timer ran apt-listchanges.service since the backup ({alc}), which disabled the timer: "
               f"{ALC_TIMER_LINK} gone and {n} new bytecode files in {ALC_PYCACHE} (their .py in the baseline): expected")
+    rated = cachyos_rated(old, new)
+    if rated:
+        print(f"CachyOS: cachyos-rate-mirrors wrote {' '.join(rated)} anew since the backup, and kept each one's baseline file, "
+              "the same in every field, as its -backup: expected")
+    scrub = bool(lvm) and scrub_ran(old, new, dump_os(lvm[0]))
+    if scrub:
+        n = sum(1 for p in added if not kept(p, held) and scrub_ok("added", p, old, new))
+        print(f"xfs_scrub_all: its timer fired since the backup ({SCRUB_STAMP} is newer), so new bytecode files of the modules it imports "
+              f"are expected, their .py the baseline's: {n}")
     users = read_passwd(new_path)
     media = {p: m for p in added if not kept(p, held) and (m := udisks_media(p, new, users))}
     for p, (name, uid) in sorted(media.items()):
         print(f"udisks: {p}, empty, root's, 0750 with an ACL granting uid {uid} r-x, is the directory udisksd made for "
               f"{name}'s automounts: expected")
+    points = {(label, p) for label, paths in (("missing", missing), ("added", added)) for p in paths
+              if not kept(p, held) and udisks_mount_point(label, p, old, new, users)}
+    for label, p in sorted(points):
+        print(f"udisks: {shown(p)}, an empty mount point of udisksd's, " +
+              ("is gone: it removes those of drives that aren't mounted" if label == "missing" else
+               "is new: it made it for a drive mounted now") + ": expected")
     greeter = (PARROT_GREETER in missing and not kept(PARROT_GREETER, held)
                and parrot_greeter_ok("missing", PARROT_GREETER, old, new, read_passwd(old_path)))
     if greeter:
@@ -4461,6 +4706,12 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
     archived = {p: q for p in missing if not kept(p, held) and (q := journal_archived("missing", p, old, new))}
     for p, q in sorted(archived.items()):
         print(f"journald: {p} is gone under that name, archived as {os.path.basename(q)} (the same {CRTIME}, mode, owner and attributes): expected")
+    trusted = [p for p in trust_checked(old, new) if p in changed and not kept(p, held)]
+    if trusted:
+        print(f"gpg: a trust check that was due wrote {' '.join(trusted)} since the backup; the keyring's bytes are the baseline's: expected")
+    lists = flatpak_lists_replaced(old, new)
+    for d, now in lists.items():
+        print(f"flatpak: {d} is gone, and {os.path.basename(now)} is the active list in its place: expected")
     # A line of a manifest from before the escapes that read couldn't tell
     # a row in: whatever file it was isn't compared.
     bad = [f"unreadable: {path} line {n}: {line!r}" for path, lines in unread for n, line in lines]
@@ -4514,9 +4765,14 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
                        and not gcov_ok(label, p, old, new)
                        and not lvm_ok(p, label, old, new, lvm_free)
                        and not (alc and alc_ok(label, p, old, new))
+                       and not cachyos_ok(label, p, rated)
+                       and not (scrub and scrub_ok(label, p, old, new))
                        and not (label == "added" and p in media)
+                       and (label, p) not in points
                        and not (label == "missing" and greeter and p == PARROT_GREETER)
                        and not (label == "missing" and p in archived)
+                       and not (label == "changed" and p in trusted)
+                       and not (label == "missing" and flatpak_list_gone(p, lists))
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED)))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")

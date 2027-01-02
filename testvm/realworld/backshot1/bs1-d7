@@ -815,8 +815,10 @@ name_the_row() {
 # Debian 13's own xfs_scrub_all.service (a Python script, started by its
 # Persistent timer, a month overdue since the backup) wrote stdlib and dbus
 # .pyc files at the first boot, and verify FAILed "files differ outside
-# what a boot changes".  BackShot1's verify (bs1-verify, bs1-manifest) stays
-# as it is; only this driver reads its output again.  From the restored
+# what a boot changes".  Since 2027-01-02 BackShot1's verify itself expects
+# that job's files (bs1-manifest, scrub_ran), so it passes and this isn't
+# reached for them; this driver still reads a failed verify's output again,
+# as one with a drive's older tools.  From the restored
 # system, the drive's record of the run (the restore verify checked):
 # verify.log, compare.txt and the .py rows of both manifests (RLIB's
 # verify_out), then PYCHECK: verify's sole FAIL is the files check (n/a and
@@ -1094,7 +1096,8 @@ tbl() {
 }
 last_lba() { sed -n 's/^last-lba: *//p' "$W/tbl.txt"; }
 # layout DISK KEY_MIB: FIRST (where partition 4 starts, the first MiB after
-# 1-3, bko-stick-backup's rule), KEY_START, LAST (the last usable sector).
+# 1-3: bko-stick-backup's rule until 2027, and it still finishes an empty
+# BKOBACKUP there; it makes its own 5 GiB into the stick), KEY_START, LAST (the last usable sector).
 layout() {
     local ss total last end=0 n st sz nm
     ss=$(blockdev --getss "$1") && [ "$ss" = 512 ] || { say "$1's sectors are ${ss:-?} bytes, not 512"; return 1; }

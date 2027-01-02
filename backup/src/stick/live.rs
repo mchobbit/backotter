@@ -7,7 +7,10 @@
 //! - the terminal, for `stick repair`'s YES and `stick write`'s ERASE;
 //! - for `stick write`, a whole disk: unmounted in every namespace that counts
 //!   (`nsenter`), taken (an flock and `O_EXCL`), its table read again
-//!   (`blockdev`), and its partitions' devices asked for where they lack.
+//!   (`blockdev`), and its partitions' devices asked for where they lack;
+//! - for `stick update`, a partition 3 in a file (`FILE_DIR`, by a loop device
+//!   that goes with its mount), and a stick's backups, read-only
+//!   (`BACKUPS_DIR`).
 
 use super::find::Disk;
 use super::raw::Taken;
@@ -32,6 +35,10 @@ use tests::fake::{ensure_dir, system, which};
 pub const ISO_DIR: &str = "/run/bko-backup/stick-iso";
 /// Where the config partition is mounted.
 pub const CONFIG_DIR: &str = "/run/bko-backup/stick";
+/// Where a partition 3 that is made in a file is mounted.
+pub const FILE_DIR: &str = "/run/bko-backup/stick-file";
+/// Where a stick's backups are mounted, never to be written.
+pub const BACKUPS_DIR: &str = "/run/bko-backup/stick-backups";
 /// The marker's path on the ISO 9660.
 pub const MARKER: &str = ".disk/backotter.json";
 
@@ -51,6 +58,8 @@ pub struct Live {
     sys: Sys,
     /// Where the config partition is mounted, while it is.
     mounted: Option<PathBuf>,
+    /// Whether the backups are mounted.
+    backups: bool,
 }
 
 impl Default for Live {
@@ -58,6 +67,7 @@ impl Default for Live {
         Self {
             sys: Sys::host(),
             mounted: None,
+            backups: false,
         }
     }
 }
@@ -75,6 +85,11 @@ fn dev_ok(dev: &str) -> Result<(), String> {
 fn mount(dev: &str, fstype: &str, opts: &str, at: &str) -> Result<(), String> {
     // autorewritten
     dev_ok(dev)?;
+    mount_any(dev, fstype, opts, at)
+}
+
+/// `mount` of DEV, a device or the path of an image file.
+fn mount_any(dev: &str, fstype: &str, opts: &str, at: &str) -> Result<(), String> {
     ensure_dir(Path::new(at))?;
     let args = ["-t", fstype, "-o", opts, "--", dev, at];
     let o = system("mount", &args, MOUNT_TIME)?;
@@ -260,9 +275,74 @@ impl Media for Live {
         // Forgotten whatever `umount` gives, so tried once only. One that ran
         // and failed has detached it; one that couldn't be started has not.
         match self.mounted.take() {
-            Some(_) => umount(CONFIG_DIR),
+            Some(at) => umount(&at.to_string_lossy()),
             None => Ok(()),
         }
+    }
+
+    fn mount_file(&mut self, file: &Path) -> Result<PathBuf, String> {
+        if let Some(at) = &self.mounted {
+            return Err(format!("{} is mounted already", at.display()));
+        }
+        let path = file.to_str().ok_or("its path isn't text")?;
+        // (`loop`: the kernel frees the loop device when the mount goes, and that goes with this
+        // program's namespace, however the program ends.)
+        mount_any(path, "vfat", &format!("loop,{RW_OPTIONS}"), FILE_DIR)?;
+        let at = PathBuf::from(FILE_DIR);
+        self.mounted = Some(at.clone());
+        Ok(at)
+    }
+
+    fn btrfs(&mut self) -> bool {
+        let known = |sys: &Sys| {
+            let all = sys.read("/proc/filesystems").unwrap_or_default();
+            all.lines().any(|l| l.trim() == "btrfs")
+        };
+        if !known(&self.sys) {
+            let _ = system("modprobe", &["-q", "btrfs"], MOUNT_TIME);
+        }
+        known(&self.sys)
+    }
+
+    fn mount_backups(&mut self, d: &Disk, start: u64, bytes: u64) -> Result<PathBuf, String> {
+        if self.backups {
+            return Err(format!("{BACKUPS_DIR} is mounted already"));
+        }
+        // Its own device, when the kernel shows it where the table says it is.  A stick whose first
+        // table is damaged shows none: then the same bytes of the disk, through a loop device.
+        let part = d.parts.iter().find(|p| {
+            let at = format!("/sys/block/{}/{}/start", d.name, p.name);
+            p.bytes == bytes && self.sys.read_u64(&at) == Some(start / 512)
+        });
+        let (dev, place) = match part {
+            Some(p) => (format!("/dev/{}", p.name), String::new()),
+            None => (
+                format!("/dev/{}", d.name),
+                format!(",loop,offset={start},sizelimit={bytes}"),
+            ),
+        };
+        dev_ok(&dev)?;
+        // What was read before the stick was written isn't read again.
+        self.sys.flush(&dev);
+        let with = |log: &str| format!("{RO_OPTIONS},{log}{place}");
+        // (Linux before 5.9 knows the second name only.)
+        mount_any(&dev, "btrfs", &with("rescue=nologreplay"), BACKUPS_DIR).or_else(|why| {
+            mount_any(&dev, "btrfs", &with("nologreplay"), BACKUPS_DIR).map_err(|_| why)
+        })?;
+        self.backups = true;
+        Ok(BACKUPS_DIR.into())
+    }
+
+    fn unmount_backups(&mut self) -> Result<(), String> {
+        if std::mem::take(&mut self.backups) {
+            umount(BACKUPS_DIR)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn password(&mut self, prompt: &str) -> Result<Option<crate::setup::ask::Pw>, String> {
+        crate::setup::ask::password_or_enter(prompt)
     }
 
     fn free(&self, at: &Path) -> Option<u64> {
@@ -406,6 +486,7 @@ impl Media for Live {
 impl Drop for Live {
     fn drop(&mut self) {
         let _ = self.unmount();
+        let _ = self.unmount_backups();
     }
 }
 
@@ -537,6 +618,96 @@ mod tests {
         let all = [make, write, off, detach];
         check(&[OK, OK, BUSY], unmount, Err(why), &all);
         check(&[OK, OK, BUSY, NONE], unmount, Err(why), &all);
+    }
+
+    #[test]
+    fn a_partition_in_a_file_mounted_by_a_loop_device() {
+        let file = |l: &mut Live| l.mount_file(Path::new("/var/p3.img"));
+        let calls = [
+            "ensure_dir /run/bko-backup/stick-file",
+            "60s mount|-t|vfat|-o|loop,flush,nosuid,nodev,noexec|--|/var/p3.img|/run/bko-backup/stick-file",
+            "60s umount|--|/run/bko-backup/stick-file",
+        ];
+        check(&[], file, Ok(FILE_DIR.into()), &calls);
+        let gone = |l: &mut Live| file(l).and_then(|_| l.unmount());
+        check(&[], gone, Ok(()), &calls);
+        check(&[OK, NONE], file, Err("none"), &calls[..2]);
+        let twice = |l: &mut Live| file(l).and_then(|_| l.mount(DEV, true));
+        let why = "/run/bko-backup/stick-file is mounted already";
+        check(&[], twice, Err(why), &calls);
+    }
+
+    /// Never to be written, and its log never replayed.
+    #[test]
+    fn the_backups_mounted_read_only() {
+        let t = Tree::new("bko-backup-live");
+        t.file("/sys/block/sdz/sdz4/start", "8192\n");
+        let disk = Disk {
+            name: "sdz".into(),
+            devno: "8:0".into(),
+            bytes: 1 << 30,
+            model: None,
+            serial: None,
+            removable: true,
+            usb: true,
+            parts: vec![super::super::find::Part {
+                name: "sdz4".into(),
+                number: 4,
+                devno: "8:4".into(),
+                bytes: 1 << 20,
+            }],
+            in_use: Vec::new(),
+            mounted: Vec::new(),
+        };
+        let mount = |start: u64, bytes: u64| {
+            let (disk, root) = (disk.clone(), t.root().to_path_buf());
+            move |l: &mut Live| {
+                l.sys = Sys::sysroot(&root, true);
+                l.mount_backups(&disk, start, bytes)
+            }
+        };
+        let make = "ensure_dir /run/bko-backup/stick-backups";
+        let to = "/run/bko-backup/stick-backups";
+        let call = |dev: &str, log: &str, more: &str| {
+            format!("60s mount|-t|btrfs|-o|ro,nosuid,nodev,noexec,{log}{more}|--|{dev}|{to}")
+        };
+        let off = format!("60s umount|--|{to}");
+        let (new, old) = ("rescue=nologreplay", "nologreplay");
+        let at = || Ok(PathBuf::from(BACKUPS_DIR));
+        let own = call("/dev/sdz4", new, "");
+        check(&[], mount(8192 * 512, 1 << 20), at(), &[make, &own, &off]);
+        // An older Linux.
+        let older = call("/dev/sdz4", old, "");
+        let calls = [make, &own, make, &older, &off];
+        check(&[OK, BUSY], mount(8192 * 512, 1 << 20), at(), &calls);
+        let both = [OK, Err("first"), OK, Err("second")];
+        check(&both, mount(8192 * 512, 1 << 20), Err("first"), &calls[..4]);
+        // No device that is where the table says: the disk's own bytes.
+        for (start, bytes) in [(4096 * 512, 1 << 20), (8192 * 512, 1 << 19)] {
+            let more = format!(",loop,offset={start},sizelimit={bytes}");
+            let disk = call("/dev/sdz", new, &more);
+            check(&[], mount(start, bytes), at(), &[make, &disk, &off]);
+        }
+    }
+
+    #[test]
+    fn whether_linux_has_btrfs() {
+        let t = Tree::new("bko-backup-live");
+        t.file("/proc/filesystems", "nodev\tsysfs\n\text4\n");
+        let root = t.root().to_path_buf();
+        let asked = |l: &mut Live| {
+            l.sys = Sys::sysroot(&root, true);
+            Ok(l.btrfs())
+        };
+        let load = ["60s modprobe|-q|btrfs"];
+        check(&[], asked, Ok(false), &load);
+        // It comes with its module.
+        let p = t.p("/proc/filesystems");
+        AT_CALL.set(Some(Box::new(move || {
+            std::fs::write(p, "\tbtrfs\n").unwrap();
+        })));
+        check(&[], asked, Ok(true), &load);
+        check(&[], asked, Ok(true), &[]);
     }
 
     /// What `marker` calls when no call fails.

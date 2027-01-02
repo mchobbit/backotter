@@ -25,19 +25,29 @@
 //! - image.rs: `bko-backup stick write`, which erases a stick and puts the
 //!   rescue image on it; raw.rs, the writing and comparing; kept.rs, a
 //!   `BackOtter` stick's own files, saved before and put back after.
+//! - renew.rs: `bko-backup stick update`, which replaces a stick's rescue
+//!   system and keeps its settings and backups; gpt.rs, its partition tables;
+//!   carry.rs, its writes and their guard; pending.rs, what is kept here until
+//!   it is finished; proof.rs, the backups opened; iso.rs, the image's marker.
 //! - live.rs: the machine's `Media` (mount, umount, statvfs, fsck.vfat,
 //!   mkfs.vfat, the terminal, a whole disk taken).  fixture.rs: a test's.
 
+pub mod carry;
 pub mod cmd;
 pub mod find;
 #[doc(hidden)]
 pub mod fixture;
 pub mod good;
+pub mod gpt;
 pub mod image;
+pub mod iso;
 pub mod kept;
 #[cfg(target_os = "linux")]
 pub mod live;
+pub mod pending;
+pub mod proof;
 pub mod raw;
+pub mod renew;
 pub mod write;
 
 use crate::exit::{Exit, Stop};
@@ -148,6 +158,54 @@ pub trait Media {
     ///
     /// It couldn't, or none showed.
     fn reread(&mut self, _d: &find::Disk, _parts: bool) -> Result<(), String> {
+        Err(CANT.into())
+    }
+    /// What writes the disk T that `take` gave, for `stick update`: T itself.
+    fn writer<'a>(&self, t: &'a mut raw::Taken) -> Box<dyn raw::Raw + 'a> {
+        Box::new(t)
+    }
+    /// Mounts the FAT in the ordinary file FILE, to write it, and says where;
+    /// `unmount` takes it away.
+    ///
+    /// # Errors
+    ///
+    /// The mount failed.
+    fn mount_file(&mut self, _file: &Path) -> Result<PathBuf, String> {
+        Err(CANT.into())
+    }
+    /// Whether this kernel can read btrfs.
+    fn btrfs(&mut self) -> bool {
+        false
+    }
+    /// Mounts the btrfs in the BYTES bytes at START of D, read-only and
+    /// without replaying its log, and says where.
+    ///
+    /// # Errors
+    ///
+    /// The mount failed.
+    fn mount_backups(
+        &mut self,
+        _d: &find::Disk,
+        _start: u64,
+        _bytes: u64,
+    ) -> Result<PathBuf, String> {
+        Err(CANT.into())
+    }
+    /// Takes away the mount that `mount_backups` made.
+    ///
+    /// # Errors
+    ///
+    /// The umount failed (the mount is then detached lazily).
+    fn unmount_backups(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// A password typed at the terminal after PROMPT, unseen; None: Enter
+    /// alone.
+    ///
+    /// # Errors
+    ///
+    /// The terminal gave no answer.
+    fn password(&mut self, _prompt: &str) -> Result<Option<crate::setup::ask::Pw>, String> {
         Err(CANT.into())
     }
     /// Makes sure that DEV (a partition) is still the block device DEVNO

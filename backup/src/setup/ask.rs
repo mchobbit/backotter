@@ -676,6 +676,26 @@ impl Terminal {
         }
     }
 
+    /// As `secret`, but Enter alone is an answer: None.
+    fn secret_or_enter(&mut self, prompt: &str) -> Result<Option<Pw>, Stop> {
+        loop {
+            self.put(prompt);
+            let typed = {
+                let _quiet = tty::Echo::off(&self.out);
+                self.typed()
+            };
+            self.put("\n");
+            let typed = typed?;
+            if typed.is_empty() {
+                return Ok(None);
+            }
+            match Pw::new(typed) {
+                Ok(pw) => return Ok(Some(pw)),
+                Err(e) => self.show(&e),
+            }
+        }
+    }
+
     /// Whether two of the words of W, at random places, are typed back.
     fn typed_back(&mut self, w: &Words) -> Result<bool, Stop> {
         // autorewritten
@@ -981,6 +1001,21 @@ impl Ask for Terminal {
     }
 }
 
+/// A password typed at the terminal after PROMPT, without echo; None: Enter
+/// alone.  For `stick update`.
+///
+/// # Errors
+///
+/// There is no terminal, or its input ended.
+pub(crate) fn password_or_enter(prompt: &str) -> Result<Option<Pw>, String> {
+    let mut terminal = Terminal::open().map_err(|_| "there is no terminal".to_string())?;
+    // Typed before the question shows, it isn't its answer.
+    drop_typed(&terminal.out);
+    terminal
+        .secret_or_enter(prompt)
+        .map_err(|_| "the terminal gave no answer".into())
+}
+
 /// Whether a person is at one of setup's prompts now, for the signal
 /// handler (async-signal-safe: atomics and `tcsetattr` only).  When one
 /// is, the terminal's echo is put back if a password prompt had it off,
@@ -1230,6 +1265,17 @@ pub(crate) mod tests {
         let r = ask(&mut t);
         assert!(!interrupted_at_prompt(), "a prompt still marked");
         (r, fs::read_to_string(&screen).unwrap())
+    }
+
+    /// For `stick update`: Enter alone is an answer, and no answer is none.
+    #[test]
+    fn a_password_or_enter() {
+        let ask = |typed| at_terminal(typed, |t| t.secret_or_enter("Password: "));
+        let (pw, screen) = ask("blue horse\n");
+        assert_eq!(pw.unwrap().unwrap().as_str(), "blue horse");
+        assert_eq!(screen, "Password: \n");
+        assert!(ask("\n").0.unwrap().is_none());
+        assert_eq!(ask("").0.err(), Some(no_answer()));
     }
 
     /// ASK shows INTRO and PROMPT; each line typed of a row of TABLE is then
@@ -2343,6 +2389,8 @@ pub(crate) mod tests {
             let _one = one_at_a_time();
             assert_eq!(asked(true, |t| t.password(0)).as_str(), "blue horse");
             assert_eq!(asked(false, Terminal::hint).as_deref(), Some("blue horse"));
+            let pw = asked(true, |t| t.secret_or_enter("Backup password: "));
+            assert_eq!(pw.unwrap().as_str(), "blue horse");
         }
 
         /// The end of the input, and a line that isn't UTF-8.  An echo that

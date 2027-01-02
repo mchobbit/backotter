@@ -1,0 +1,438 @@
+//! The proof of `stick update` (renew.rs): a stick's backups, mounted read-only,
+//! are opened with the password by the bundled rustic-bko, before the first
+//! write and after the last.
+//!
+//! Nothing is written: no lock (the mount takes none), and no cache.  The
+//! password goes to rustic-bko in a file in the run's folder, which is in RAM,
+//! and is zeroed right after; it is on no command line and in no log.
+
+use super::image::shown;
+use super::{Media, SMALL_MAX, failed, refused};
+use crate::exit::Stop;
+use crate::program::Program;
+use crate::rustic::argv::Cache;
+use crate::rustic::{Probe, Repo, Rustic};
+use crate::setup::ask::Pw;
+use crate::setup::{password_file, zero_out};
+use crate::{installid, state, store};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+/// What bko-stick-backup writes at the top of partition 4.
+const MARKER: &str = "backotter-backup.json";
+/// Where the computers' folders are: the store, and an older stick's.
+const FOLDERS: [&str; 2] = ["backotter/machines", "backups/machines"];
+/// How often a password is asked for.
+const TRIES: usize = 3;
+const PASSWORD: &str = "update-password";
+
+/// A computer that has backups on the stick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Computer {
+    /// Its repository, from the top of partition 4.
+    repo: PathBuf,
+    /// Its name, and if it has none, its ID.
+    pub name: String,
+    /// The newest backup, in words, as the stick's own list has it.
+    pub newest: Option<String>,
+}
+
+/// Whether the path P below TOP leads through folders only, and no link.
+fn folder(top: &Path, p: &Path) -> bool {
+    let mut at = top.to_path_buf();
+    p.components().all(|c| {
+        at.push(c);
+        std::fs::symlink_metadata(&at).is_ok_and(|md| md.is_dir())
+    })
+}
+
+/// The plain file P as text, if it is one and small.
+fn text(p: &Path) -> Option<String> {
+    const MOST: u64 = 16 << 20;
+    if !std::fs::symlink_metadata(p).ok()?.is_file() {
+        return None;
+    }
+    let mut b = Vec::new();
+    let file = std::fs::File::open(p).ok()?;
+    file.take(MOST).read_to_end(&mut b).ok()?;
+    Some(String::from_utf8_lossy(&b).into_owned())
+}
+
+/// The ID of the stick that the backups at TOP belong to.
+///
+/// # Errors
+///
+/// They aren't bko-stick-backup's, in words.
+pub fn stick_id(top: &Path) -> Result<String, String> {
+    let at = top.join(MARKER);
+    let small = std::fs::symlink_metadata(&at).is_ok_and(|md| md.len() <= SMALL_MAX);
+    let doc = text(&at)
+        .filter(|_| small)
+        .and_then(|t| bko_holt::json::parse(&t).ok())
+        .filter(|v| v.get_str("format") == Some("backotter-stick-backup"))
+        .ok_or_else(|| format!("it has no good {MARKER}"))?;
+    if doc.get_u64("schema") != Some(1) {
+        return Err(format!(
+            "its {MARKER} is of a kind this BackOtter doesn't know"
+        ));
+    }
+    let id = doc.get_str("stick_id").filter(|id| installid::is_uuid(id));
+    id.map(str::to_ascii_lowercase)
+        .ok_or_else(|| format!("its {MARKER} names no stick"))
+}
+
+/// The computers with backups at TOP.
+///
+/// # Errors
+///
+/// A folder can't be read.
+pub fn computers(top: &Path) -> Result<Vec<Computer>, String> {
+    let mut all = Vec::new();
+    for folders in FOLDERS {
+        let machines = Path::new(folders);
+        if !folder(top, machines) {
+            continue;
+        }
+        let bad = |e: std::io::Error| format!("/{folders}: {e}");
+        let mut ids = Vec::new();
+        for e in std::fs::read_dir(top.join(machines)).map_err(bad)? {
+            ids.push(e.map_err(bad)?.file_name());
+        }
+        ids.sort();
+        for id in ids {
+            let (dir, id) = (machines.join(&id), id.to_string_lossy().into_owned());
+            let repo = dir.join(store::REPO);
+            // (A name with a dot in front: one that bko-store is making.)
+            if id.starts_with('.') || !folder(top, &repo) {
+                continue;
+            }
+            // DECISION(stick-update-unfinished-repo): a repository without a config and without a
+            // snapshot, which a first backup that was stopped leaves, is passed over.  One that has
+            // a snapshot and no config is damaged, and doesn't open. Alternative: refuse both.
+            // Default, not asked.
+            let config = std::fs::symlink_metadata(top.join(&repo).join("config")).is_ok();
+            let snapshots = std::fs::read_dir(top.join(&repo).join("snapshots"));
+            if !config && !snapshots.is_ok_and(|mut s| s.next().is_some()) {
+                continue;
+            }
+            all.push(about(top, &dir, repo, &id));
+        }
+    }
+    Ok(all)
+}
+
+/// The computer ID, whose folder is DIR below TOP.
+fn about(top: &Path, dir: &Path, repo: PathBuf, id: &str) -> Computer {
+    let list = text(&top.join(dir).join(store::BACKUPS_TXT)).unwrap_or_default();
+    let rows = list.lines().filter_map(row);
+    let last = rows.max_by(|a, b| a.0.cmp(&b.0));
+    let readme = text(&top.join(dir).join(store::README)).unwrap_or_default();
+    let line = |key: &str| {
+        let line = readme.lines().find_map(|l| l.strip_prefix(key));
+        line.map(|l| l.trim().to_string())
+    };
+    let host = line("Machine:")
+        .and_then(|l| l.split(", ").next().map(str::to_string))
+        .filter(|h| !h.is_empty() && h != "no hostname")
+        .or_else(|| last.as_ref().map(|r| r.2.clone()).filter(|h| h != "-"));
+    let newest = match last {
+        Some((when, check, _)) => Some(format!("{when}, {check}")),
+        None => line("Last backup:"),
+    };
+    let short = |t: &str| shown(&t.chars().take(64).collect::<String>());
+    Computer {
+        repo,
+        name: short(host.as_deref().unwrap_or(id)),
+        newest: newest.map(|n| short(&n)),
+    }
+}
+
+/// A line of backups.txt: when, as `2027-01-02 10:00`, `checked` or not, and the
+/// computer's name.
+fn row(line: &str) -> Option<(String, String, String)> {
+    let mut words = line.split_whitespace();
+    let when = words.next()?.strip_prefix("bko")?;
+    if when.len() != 10 || !when.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = |at: usize| &when[at..at + 2];
+    let when = format!("20{}-{}-{} {}:{}", n(0), n(2), n(4), n(6), n(8));
+    let check = words
+        .next()
+        .filter(|w| matches!(*w, "checked" | "unchecked"))?;
+    let check = if check == "checked" {
+        "checked"
+    } else {
+        "not checked"
+    };
+    Some((when, check.into(), words.next()?.into()))
+}
+
+/// How rustic-bko is started for it.
+pub struct Opener<'a> {
+    /// The bundle's.
+    pub exe: &'a Program,
+    /// The run's folder, in RAM.
+    pub work: &'a Path,
+    pub stop: Option<&'static AtomicBool>,
+}
+
+/// What is known of a computer's backups.
+pub enum Known {
+    /// They opened: the password, and each backup's ID.
+    Open(Pw, Vec<String>),
+    /// The person gave no password.
+    Skipped,
+}
+
+impl Opener<'_> {
+    /// The IDs of the backups of C at TOP; None: PW isn't its password.
+    fn open(&self, top: &Path, c: &Computer, pw: &Pw) -> Result<Option<Vec<String>>, String> {
+        let file = password_file(self.work, PASSWORD, pw.as_str()).map_err(|e| e.text)?;
+        let done = self.with(top, c, &file);
+        zero_out(&file);
+        state::remove_file(self.work, PASSWORD)?;
+        done
+    }
+
+    fn with(
+        &self,
+        top: &Path,
+        c: &Computer,
+        password: &Path,
+    ) -> Result<Option<Vec<String>>, String> {
+        let repo = Repo::local(top.join(&c.repo))?;
+        let mut rustic = Rustic::new(self.exe.clone(), self.work, password, repo, Cache::None)?;
+        if let Some(stop) = self.stop {
+            rustic.stop_on(stop);
+        }
+        match rustic.probe() {
+            Probe::Opens(_) => {}
+            Probe::WrongPassword => return Ok(None),
+            Probe::NoConfig => return Err("the repository has no config file".into()),
+            Probe::Unreachable(why) => return Err(why),
+            Probe::Failed(e) => return Err(e.to_string()),
+        }
+        let all = rustic.snapshots().map_err(|e| e.to_string())?;
+        let mut ids: Vec<String> = all.into_iter().map(|s| s.id).collect();
+        ids.sort();
+        Ok(Some(ids))
+    }
+}
+
+/// Opens the backups of each of ALL at TOP with passwords that M asks for.  One
+/// that opened a computer's is tried on the next first.
+///
+/// # Errors
+///
+/// Refused (3): they don't open, or no password fits.
+pub fn ask(
+    m: &mut dyn Media,
+    o: &Opener<'_>,
+    top: &Path,
+    all: &[Computer],
+    say: &mut dyn FnMut(&str),
+) -> Result<Vec<Known>, Stop> {
+    let mut known: Vec<Known> = Vec::new();
+    for c in all {
+        let dont_open = |why: String| {
+            refused(
+                "backups_dont_open",
+                format!(
+                    "the backups of {} on the stick don't open: {why}. They are in danger already. Copy them off the stick first. Nothing was written",
+                    c.name
+                ),
+            )
+        };
+        let mut found = None;
+        for k in &known {
+            if let Known::Open(pw, _) = k
+                && let Some(ids) = o.open(top, c, pw).map_err(dont_open)?
+            {
+                let pw = Pw::new(pw.as_str().into()).map_err(dont_open)?;
+                found = Some(Known::Open(pw, ids));
+                break;
+            }
+        }
+        for tried in 0..TRIES {
+            if found.is_some() {
+                break;
+            }
+            if tried > 0 {
+                say("That isn't the password.");
+            }
+            let prompt = format!(
+                "Backup password of {} (Enter: don't prove its backups): ",
+                c.name
+            );
+            let typed = m
+                .password(&prompt)
+                .map_err(|why| failed("no_answer", format!("{why}. Nothing was written")))?;
+            found = match typed {
+                None => Some(Known::Skipped),
+                Some(pw) => {
+                    say(&format!("opening the backups of {}", c.name));
+                    let ids = o.open(top, c, &pw).map_err(dont_open)?;
+                    ids.map(|ids| Known::Open(pw, ids))
+                }
+            };
+        }
+        known.push(found.ok_or_else(|| {
+            refused(
+                "wrong_password",
+                format!(
+                    "{TRIES} passwords were tried, and none opens the backups of {}. Nothing was written",
+                    c.name
+                ),
+            )
+        })?);
+    }
+    Ok(known)
+}
+
+/// Opens the backups of each of ALL at TOP again, those that KNOWN opened.
+///
+/// # Errors
+///
+/// They don't open, or aren't the same backups, in words.
+pub fn again(o: &Opener<'_>, top: &Path, all: &[Computer], known: &[Known]) -> Result<(), String> {
+    if computers(top)? != all {
+        return Err("other computers are listed on it than before".into());
+    }
+    for (c, known) in all.iter().zip(known) {
+        let Known::Open(pw, before) = known else {
+            continue;
+        };
+        let now = o.open(top, c, pw);
+        match now.map_err(|why| format!("the backups of {} don't open: {why}", c.name))? {
+            None => {
+                return Err(format!(
+                    "the password of {} doesn't open its backups",
+                    c.name
+                ));
+            }
+            Some(now) if now != *before => {
+                return Err(format!(
+                    "the list of {}'s backups is another than before",
+                    c.name
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// What was proven, a line for each computer.
+pub fn proven(all: &[Computer], known: &[Known]) -> Vec<String> {
+    let line = |(c, known): (&Computer, &Known)| match known {
+        Known::Open(_, ids) => {
+            let n = ids.len();
+            let s = if n == 1 { "" } else { "s" };
+            format!(
+                "  {}: proven. Its {n} backup{s} opened with the password.",
+                c.name
+            )
+        }
+        Known::Skipped => format!(
+            "  {}: not proven. No password was given, so its backups weren't opened.",
+            c.name
+        ),
+    };
+    all.iter().zip(known).map(line).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bko_holt::testutil::TempDir;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    fn put(top: &Path, p: &str, text: &str) {
+        let p = top.join(p);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn whose_backups_they_are() {
+        let t = TempDir::new("bko-backup-proof");
+        let id = "9D8C7B6A-0000-4000-8000-000000000002";
+        let doc = |format: &str, schema: u32, id: &str| {
+            format!(r#"{{"format": "{format}", "schema": {schema}, "stick_id": "{id}"}}"#)
+        };
+        assert!(stick_id(t.path()).unwrap_err().contains("no good"));
+        for (text, want) in [
+            (doc("backotter-stick-backup", 1, id), Ok(id.to_lowercase())),
+            (doc("backotter-stick", 1, id), Err("no good")),
+            (doc("backotter-stick-backup", 2, id), Err("doesn't know")),
+            (
+                doc("backotter-stick-backup", 1, "../x"),
+                Err("names no stick"),
+            ),
+            ("{".into(), Err("no good")),
+        ] {
+            put(t.path(), MARKER, &text);
+            match (stick_id(t.path()), want) {
+                (Ok(got), Ok(want)) => assert_eq!(got, want),
+                (Err(got), Err(want)) => assert!(got.contains(want), "{got}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        fs::remove_file(t.path().join(MARKER)).unwrap();
+        symlink("/etc/hostname", t.path().join(MARKER)).unwrap();
+        assert!(stick_id(t.path()).is_err());
+    }
+
+    #[test]
+    fn the_computers_and_their_newest_backups() {
+        let t = TempDir::new("bko-backup-proof");
+        let top = t.path();
+        assert_eq!(computers(top), Ok(vec![]));
+        put(top, "backotter/machines/aa/repo/config", "c");
+        put(
+            top,
+            "backotter/machines/aa/backups.txt",
+            "# BackOtter\nbko2612301405  checked  ada  12345678\nbko2701020900  unchecked  ada  aabbccdd  partial:2\nbkoX  checked  eve  1\n",
+        );
+        put(top, "backotter/machines/bb/repo/config", "c");
+        // Stopped before its first backup; half made; no folder; a link.
+        put(top, "backotter/machines/cc/repo/keys/k", "k");
+        put(top, "backotter/machines/.dd/repo/config", "c");
+        put(top, "backotter/machines/README.txt", "x");
+        symlink("aa", top.join("backotter/machines/ee")).unwrap();
+        // Damaged: it is asked for, and then doesn't open.
+        put(top, "backotter/machines/ff/repo/snapshots/1", "s");
+        // An older stick's.
+        put(top, "backups/machines/gg/repo/config", "c");
+        put(
+            top,
+            "backups/machines/gg/README.txt",
+            "Machine: babbage\x1b[2J, Debian\nLast backup: 20261101-101010\n",
+        );
+        let c = |repo: &str, name: &str, newest: Option<&str>| Computer {
+            repo: repo.into(),
+            name: name.into(),
+            newest: newest.map(Into::into),
+        };
+        assert_eq!(
+            computers(top).unwrap(),
+            [
+                c(
+                    "backotter/machines/aa/repo",
+                    "ada",
+                    Some("2027-01-02 09:00, not checked")
+                ),
+                c("backotter/machines/bb/repo", "bb", None),
+                c("backotter/machines/ff/repo", "ff", None),
+                c(
+                    "backups/machines/gg/repo",
+                    "babbage?[2J",
+                    Some("20261101-101010")
+                ),
+            ]
+        );
+    }
+}

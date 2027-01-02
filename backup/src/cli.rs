@@ -13,6 +13,9 @@ usage:
   bko-backup stick repair [--stick ID]
   bko-backup stick write [--manifest FILE] [--device /dev/X] IMAGE   erase a USB stick and
                                   write the rescue image to it (asks first)
+  bko-backup stick update [--manifest FILE | --sha256 SUM] [--serial SERIAL] [IMAGE]   replace the
+                                  rescue system on a stick, and keep its settings and backups
+                                  (asks first); without --serial, list the sticks
   bko-backup check [--full] [--repair]
   bko-backup prune [--dry-run]   drop old backups now, free their room
   bko-backup verify-release [--older] [--list] MANIFEST [FILE...]   check a release's signature and files
@@ -58,6 +61,13 @@ pub enum Command {
         manifest: Option<String>,
         device: Option<String>,
     },
+    StickUpdate {
+        serial: Option<String>,
+        /// There whenever `serial` is.
+        image: Option<String>,
+        manifest: Option<String>,
+        sha256: Option<String>,
+    },
     Check {
         full: bool,
         repair: bool,
@@ -74,6 +84,36 @@ pub enum Command {
     Install {
         switch: bool,
     },
+}
+
+/// `stick update`'s command line AFTER those words.
+fn stick_update(after: &[String]) -> Result<Command, String> {
+    const CMD: &str = "stick update";
+    const VALUED: [&str; 3] = ["--manifest", "--sha256", "--serial"];
+    // The image stands last; not so what belongs to the option before it.
+    let (image, options) = match after {
+        [.., flag, _] if VALUED.contains(&flag.as_str()) => (None, after),
+        [options @ .., last] if !last.starts_with('-') => (Some(last.clone()), options),
+        _ => (None, after),
+    };
+    let ([manifest, sha256, serial], []) = read_flags(CMD, options, VALUED, [])?;
+    if manifest.is_some() && sha256.is_some() {
+        return Err(format!("{CMD}: give --manifest or --sha256, not both"));
+    }
+    if let Some(sum) = &sha256
+        && (sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(format!("--sha256 {sum}: a sum has 64 hexadecimal digits"));
+    }
+    if serial.is_some() && image.is_none() {
+        return Err(format!("{CMD}: name the image last"));
+    }
+    Ok(Command::StickUpdate {
+        serial,
+        image,
+        manifest,
+        sha256,
+    })
 }
 
 /// Parses ARGS (without the program's name).
@@ -134,6 +174,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     device,
                 })
             }
+            [word, after @ ..] if word == "update" => stick_update(after),
             _ => {
                 let ([stick, allow_fixed_disk], []) =
                     read_flags(cmd, rest, ["--stick", "--allow-fixed-disk"], [])?;
@@ -329,6 +370,57 @@ mod tests {
     }
 
     #[test]
+    fn stick_update() {
+        let sum = "0A".repeat(32);
+        for (line, serial, image, manifest, sha256) in [
+            ("stick update".to_string(), None, None, None, None),
+            ("stick update a.img".into(), None, Some("a.img"), None, None),
+            (
+                "stick update --serial 07 a.img".into(),
+                Some("07"),
+                Some("a.img"),
+                None,
+                None,
+            ),
+            (
+                "stick update --manifest /m --serial 07 a.img".into(),
+                Some("07"),
+                Some("a.img"),
+                Some("/m"),
+                None,
+            ),
+            (
+                format!("stick update --serial 07 --sha256 {sum} a.img"),
+                Some("07"),
+                Some("a.img"),
+                None,
+                Some(sum.as_str()),
+            ),
+        ] {
+            let text = |t: Option<&str>| t.map(str::to_string);
+            let want = Command::StickUpdate {
+                serial: text(serial),
+                image: text(image),
+                manifest: text(manifest),
+                sha256: text(sha256),
+            };
+            assert_eq!(p(&line), Ok(want), "{line}");
+        }
+        // Without its image, what stands last is the serial number.
+        let last = Err("stick update: name the image last".to_string());
+        assert_eq!(p("stick update --serial 07"), last);
+        let both = format!("stick update --manifest /m --sha256 {sum} i");
+        assert!(p(&both).unwrap_err().contains("not both"));
+        for bad in ["0a", &"0g".repeat(32), &"0a".repeat(33)] {
+            let e = p(&format!("stick update --sha256 {bad} i")).unwrap_err();
+            assert_eq!(
+                e,
+                format!("--sha256 {bad}: a sum has 64 hexadecimal digits")
+            );
+        }
+    }
+
+    #[test]
     fn stick_and_stick_repair() {
         // autorewritten
         for (line, stick, disk) in [
@@ -417,6 +509,9 @@ mod tests {
             ("stick repair", "--stick"),
             ("stick write", "--manifest"),
             ("stick write", "--device"),
+            ("stick update", "--manifest"),
+            ("stick update", "--sha256"),
+            ("stick update", "--serial"),
         ] {
             // The image stands last, so after the value.
             let image: &[&str] = if cmd == "stick write" { &["i"] } else { &[] };
@@ -487,6 +582,10 @@ mod tests {
             stick write i --device /dev/sdb => stick write: unknown argument "i"
             stick write i j => stick write: unknown argument "i"
             stick write --yes i => stick write: unknown argument "--yes"
+            stick update --yes i => stick update: unknown argument "--yes"
+            stick update --device /dev/sdb i => stick update: unknown argument "--device"
+            stick update i j => stick update: unknown argument "i"
+            stick update i --serial => stick update: unknown argument "i"
             stick write --json i => stick write: unknown argument "--json"
             install /usr/local => install: unknown argument "/usr/local"
             verify-release l.json - => verify-release: unknown argument "-"
@@ -613,7 +712,8 @@ mod tests {
                 let (mut must, mut may) = (String::new(), Vec::new());
                 for part in parts {
                     let (option, after) = part.split_once(']').unwrap();
-                    may.push(option);
+                    // (Of several only one can be given.)
+                    may.extend(option.split(" | "));
                     must += after;
                 }
                 (cmd, must, may)
@@ -637,6 +737,7 @@ mod tests {
                 "stick",
                 "stick repair",
                 "stick write IMAGE",
+                "stick update",
                 "check",
                 "prune",
                 "verify-release MANIFEST",
@@ -672,6 +773,8 @@ Exit status: 0 checked; 1 failed; 2 bad arguments or config; 3 refused;
             "--allow-fixed-disk /dev/X",
             "--manifest FILE",
             "--device /dev/X",
+            "--sha256 SUM",
+            "--serial SERIAL",
             "--full",
             "--repair",
             "--older",
@@ -682,11 +785,19 @@ Exit status: 0 checked; 1 failed; 2 bad arguments or config; 3 refused;
             let with = |flags: &str| match cmd {
                 // Its image stands last.
                 "stick write" => format!("{cmd} {flags}{must}"),
+                "stick update" => {
+                    let sum = "0a".repeat(32);
+                    format!("{cmd} {} IMAGE", flags.replace("SUM", &sum))
+                }
                 _ => format!("{cmd}{must} {flags}"),
             };
             let bare = p(&with(""));
             assert!(bare.is_ok(), "{cmd}{must}: {bare:?}");
-            let all = with(&may.join(" "));
+            // (`--sha256` only without `--manifest`; IMAGE is there already.)
+            let some = may
+                .iter()
+                .filter(|f| !matches!(**f, "--sha256 SUM" | "IMAGE"));
+            let all = with(&some.copied().collect::<Vec<_>>().join(" "));
             assert!(p(&all).is_ok(), "{all}");
             for flag in flags {
                 let name = flag.split(' ').next().unwrap();

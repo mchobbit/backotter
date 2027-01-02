@@ -68,6 +68,10 @@ name = "stick_image_root"
 harness = false
 
 [[test]]
+name = "stick_update_root"
+harness = false
+
+[[test]]
 name = "place_root"
 harness = false
 

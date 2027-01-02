@@ -192,6 +192,20 @@ fn carry_out(cmd: Command) -> Result<Exit, Stop> {
             };
             return stick::image::write_this_machine(&ask, &mut Report::default());
         }
+        Command::StickUpdate {
+            serial,
+            image,
+            manifest,
+            sha256,
+        } => {
+            let ask = stick::renew::Ask {
+                serial,
+                image: image.map(Into::into),
+                manifest: manifest.map(Into::into),
+                sha256,
+            };
+            return stick::renew::renew_this_machine(&ask, &mut Report::default());
+        }
         Command::Check { full, repair } => {
             run::check_this_machine(full, repair, &mut Report::default())?;
         }

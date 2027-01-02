@@ -200,7 +200,7 @@ fn bad_answer(text: impl Into<String>) -> Stop {
 }
 
 /// Zeroes what P, a secret's file, holds, when it is a plain file.
-fn zero_out(p: &Path) {
+pub(crate) fn zero_out(p: &Path) {
     if let Ok(m) = p.symlink_metadata()
         && m.is_file()
     {
@@ -848,7 +848,7 @@ fn newest_system(r: &Rustic, snaps: &[Snapshot]) -> Result<decide::NewestSystem,
 /// The password in the work folder's NAME (0600, in RAM), for rustic-bko;
 /// the one an earlier try left there zeroed first (it is often the
 /// password but for a letter).
-fn password_file(work: &Path, name: &str, pw: &str) -> Result<PathBuf, Stop> {
+pub(crate) fn password_file(work: &Path, name: &str, pw: &str) -> Result<PathBuf, Stop> {
     let p = work.join(name);
     zero_out(&p);
     state::write_file(work, name, pw.as_bytes()).map_err(|e| failed("work", e))?;

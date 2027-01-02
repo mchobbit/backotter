@@ -24,11 +24,11 @@
 )]
 
 use super::find::{Ask, Disk, Level, Stick};
-use super::raw::Taken;
+use super::raw::{Raw, Taken};
 use super::{Media, StickJsonStep};
 use bko_holt::bytes::MemSource;
-use bko_holt::fatfs::testimg::{Node, dir, fat16, file};
-use bko_holt::fatfs::{Entry, Volume};
+use bko_holt::fatfs::testimg::{Geometry, Node, dir, fat, fat16, file};
+use bko_holt::fatfs::{Entry, Kind, Volume};
 use bko_holt::sys::Sys;
 use bko_holt::testutil::{TempDir, Tree};
 use std::collections::BTreeMap;
@@ -147,6 +147,10 @@ struct Part {
 pub type AtConfirm = Box<dyn FnOnce(&mut Fixture)>;
 
 /// The machine: a `Media` whose sticks a test plugs in, damages and looks at.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is a switch a test turns"
+)]
 pub struct Fixture {
     /// The machine's files, which `sys` reads.
     pub tree: Tree,
@@ -212,6 +216,109 @@ pub struct Fixture {
     pub flash: Flash,
     /// What `reread` fails with when it is to wait for partitions.
     pub reread_fails: Option<String>,
+    /// `reread` leaves the partitions as they are (`stick update`'s tests: a
+    /// stick whose whole disk is real bytes).
+    pub keeps_partitions: bool,
+    /// What is on the backups' partition; None: it can't be mounted.
+    pub backups: Option<PathBuf>,
+    /// Run once, at the next `mount_backups`.
+    pub at_backups: Option<AtConfirm>,
+    /// The mounts of it, each by where it starts and its size.
+    pub backup_mounts: Vec<(u64, u64)>,
+    /// What is typed at each password prompt; "": Enter alone.  Once they are
+    /// used up, the terminal gives no answer.
+    pub passwords: std::collections::VecDeque<String>,
+    /// The password prompts.
+    pub password_prompts: Vec<String>,
+    /// The file mounted by `mount_file`, and its files.
+    file: Option<(PathBuf, TempDir)>,
+    /// Where `stick update`'s writes are cut off, if they are.
+    pub cut: Option<Cut>,
+    /// The writes and syncs of `stick update` so far.
+    pub calls: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+/// What of the writes since the last sync is on the stick after a cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    All,
+    Nothing,
+    /// The first half of each.
+    Half,
+    /// Every other sector of each.
+    Odd,
+}
+
+/// A stick pulled out at its write or sync number AT, counted from 1.
+#[derive(Debug, Clone, Copy)]
+pub struct Cut {
+    pub at: usize,
+    pub left: Left,
+}
+
+/// A taken disk, for `stick update`, that is cut off.
+struct Cutter<'a> {
+    disk: &'a mut Taken,
+    cut: Option<Cut>,
+    calls: std::rc::Rc<std::cell::Cell<usize>>,
+    /// The writes since the last sync: where, and what was there.
+    open: Vec<(u64, Vec<u8>)>,
+}
+
+impl Cutter<'_> {
+    fn works(&mut self) -> std::io::Result<()> {
+        self.calls.set(self.calls.get() + 1);
+        let Some(cut) = self.cut.filter(|cut| self.calls.get() >= cut.at) else {
+            return Ok(());
+        };
+        for (at, was) in std::mem::take(&mut self.open).iter().rev() {
+            for (n, old) in was.chunks(512).enumerate() {
+                let lost = match cut.left {
+                    Left::All => false,
+                    Left::Nothing => true,
+                    Left::Half => n * 1024 >= was.len(),
+                    Left::Odd => n % 2 == 0,
+                };
+                if lost {
+                    self.disk.write(at + n as u64 * 512, old)?;
+                }
+            }
+        }
+        Err(std::io::Error::other("no such device"))
+    }
+}
+
+impl Raw for Cutter<'_> {
+    fn size(&self) -> u64 {
+        self.disk.size()
+    }
+
+    fn write(&mut self, at: u64, b: &[u8]) -> std::io::Result<()> {
+        if self.cut.is_some_and(|cut| self.calls.get() >= cut.at) {
+            return Err(std::io::Error::other("no such device"));
+        }
+        let was = self.disk.read(at, b.len()).unwrap();
+        self.disk.write(at, b)?;
+        self.open.push((at, was));
+        self.works()
+    }
+
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.works()?;
+        self.open.clear();
+        self.disk.sync()
+    }
+
+    fn read(&mut self, at: u64, len: usize) -> Result<Vec<u8>, String> {
+        match self.cut {
+            Some(cut) if self.calls.get() >= cut.at => Err("no such device".into()),
+            _ => self.disk.read(at, len),
+        }
+    }
+
+    fn sees_a_swap(&self) -> bool {
+        self.disk.sees_a_swap()
+    }
 }
 
 /// The name of DISK's partition N: `sdc3`, but `loop7p3` after a digit.
@@ -246,6 +353,20 @@ fn path_in(at: &str, name: &str) -> String {
     } else {
         format!("{at}/{name}")
     }
+}
+
+/// A small FAT12 of TOTAL sectors, for a partition 3 that is written often.
+pub fn small_fat(total: u32, serial: u32, label: &str, nodes: &[Node]) -> Vec<u8> {
+    let g = Geometry {
+        kind: Kind::Fat12,
+        total,
+        spc: 1,
+        reserved: 1,
+        fatsz: 12,
+        root_entries: 224,
+        first: 2,
+    };
+    fat(g, serial, label, nodes)
 }
 
 /// Adds to OUT the files in VOL's folder AT (None: the root) and below:
@@ -355,6 +476,15 @@ impl Fixture {
             at_take: None,
             flash: Flash::Good,
             reread_fails: None,
+            keeps_partitions: false,
+            backups: None,
+            at_backups: None,
+            backup_mounts: Vec::new(),
+            passwords: std::collections::VecDeque::new(),
+            password_prompts: Vec::new(),
+            file: None,
+            cut: None,
+            calls: std::rc::Rc::default(),
         };
         fx.add_stick(disk, kind, None);
         fx
@@ -772,6 +902,16 @@ impl Media for Fixture {
 
     fn unmount(&mut self) -> Result<(), String> {
         // autorewritten
+        if let Some((image, files)) = self.file.take() {
+            let old = std::fs::read(&image).unwrap();
+            let old = MemSource(old);
+            let vol = Volume::open(&old).unwrap();
+            let label = vol.boot_label.clone().unwrap();
+            let total = u32::try_from(old.0.len() / 512).unwrap();
+            let new = small_fat(total, vol.serial.unwrap(), &label, &nodes(files.path()));
+            std::fs::write(&image, new).unwrap();
+            return Ok(());
+        }
         let dev = self.mounted.take().ok_or("nothing mounted")?;
         self.pack(&dev);
         if let Some(then) = self.after_unmount.take() {
@@ -783,7 +923,56 @@ impl Media for Fixture {
         Ok(())
     }
 
+    fn mount_file(&mut self, file: &Path) -> Result<PathBuf, String> {
+        assert!(self.file.is_none() && self.mounted.is_none());
+        let image = MemSource(std::fs::read(file).unwrap());
+        let mut all = BTreeMap::new();
+        walk(&Volume::open(&image)?, None, "", &mut all);
+        let folder = TempDir::new("bko-backup-stick-file");
+        for (path, b) in all {
+            let to = folder.path().join(path);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(to, b).unwrap();
+        }
+        let at = folder.path().to_path_buf();
+        self.file = Some((file.into(), folder));
+        Ok(at)
+    }
+
+    fn btrfs(&mut self) -> bool {
+        !self.sys.exists("/no-btrfs")
+    }
+
+    fn mount_backups(&mut self, _d: &Disk, start: u64, bytes: u64) -> Result<PathBuf, String> {
+        if let Some(meanwhile) = self.at_backups.take() {
+            meanwhile(self);
+        }
+        self.backup_mounts.push((start, bytes));
+        self.backups.clone().ok_or_else(|| "bad superblock".into())
+    }
+
+    fn password(&mut self, prompt: &str) -> Result<Option<crate::setup::ask::Pw>, String> {
+        self.password_prompts.push(prompt.into());
+        let typed = self.passwords.pop_front().ok_or("no answer")?;
+        if typed.is_empty() {
+            return Ok(None);
+        }
+        crate::setup::ask::Pw::new(typed).map(Some)
+    }
+
+    fn writer<'a>(&self, t: &'a mut Taken) -> Box<dyn Raw + 'a> {
+        Box::new(Cutter {
+            disk: t,
+            cut: self.cut,
+            calls: self.calls.clone(),
+            open: Vec::new(),
+        })
+    }
+
     fn stick_json_step(&mut self, step: StickJsonStep) -> std::io::Result<()> {
+        if self.file.is_some() {
+            return Ok(());
+        }
         let dev = self.mounted.as_ref().expect("written while mounted");
         let mut files = BTreeMap::new();
         folder_files(self.parts[dev].files.path(), "", &mut files);
@@ -875,6 +1064,12 @@ impl Media for Fixture {
     fn reread(&mut self, d: &Disk, parts: bool) -> Result<(), String> {
         if self.flash == Flash::ReadOnly {
             return Ok(());
+        }
+        if self.keeps_partitions {
+            return match &self.reread_fails {
+                Some(why) if parts => Err(why.clone()),
+                _ => Ok(()),
+            };
         }
         let disk = std::fs::read(self.tree.p(&format!("/dev/{}", d.name))).unwrap();
         self.drop_partitions(&d.name);

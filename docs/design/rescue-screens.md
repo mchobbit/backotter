@@ -994,7 +994,8 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   this out when you backed up".  That is a partition (`left-empty:`), and a
   folder or volume that the tags call `chosen:` beside its `excluded:`.  All
   else keeps "Left out of it, so empty after a restore": a file system that
-  wasn't open then (`not-open:PATH`), and whatever an older backup left out, as
+  wasn't open then (`not-open:PATH`), a ZFS volume, whose content no backup
+  has, and whatever an older backup left out, as
   its tags don't say which it was.
   The mark and the question are the same for both.
 - Its tag column says "incomplete", or "degraded" when a degraded array or

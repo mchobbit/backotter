@@ -77,7 +77,7 @@ class Split(stacks.LibBase):
     def test_every_warning_in_the_script_is_told(self):
         # Those of the log alone, and where the screen has the same.
         elsewhere = {'say "WARNING: $why.  It is backed up as it is': "the confirm screen's WARNING, and the last one",
-                     'say "not backed up: $line"': "NEVER, AWAY and GAPS: the confirm screen",
+                     'say "not backed up: $line"': "NEVER, AWAY, GAPS and ZVOLS: the confirm screen",
                      'say "LEAVING OUT': "the confirm screen: LEFT, EXCL",
                      'say "NOT BACKED UP: the contents of $p': "the confirm screen: EXCL",
                      'say "$p: NOT BACKED UP, as asked': "the confirm screen: LEFT_EMPTY",
@@ -97,12 +97,12 @@ class Split(stacks.LibBase):
 
 @unittest.skipUnless(BASH, "needs bash")
 class Base(stacks.LibBase):
-    FNS = ("left_text", "vol_size", "gaps_words", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
+    FNS = ("left_text", "vol_size", "gaps_words", "zvols_text", "tag_name", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
            "restore_whys", "excl_text", "listed", "rows_of", "show_confirm", "confirm_again", "confirm_main", "confirm_screen", "holt_kept", "choose", "why_in", "failed_words", "far_run", "time_words",
            "how_long", "reopen", "release_store_mounts", "mount_p4", "part_held", "unconfirmed", "mark_lost", "flush_stick", "ask_flush", "stick_advice", "last_again", "kept", "late_files", "read_late", "p4_free", "waits_for_stick", "confirm_stick", "excl_bytes", "stopped", "stop_traps",
            "stick_gone", "stick_full", "no_metadata_room", "log_end", "log_to_ram", "why_fail", "result_lines", "finish")
     STATE = f"""PLAIN=yes ENDS=$$ OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=() LEFT_EMPTY=()
-SNAP_ID= SNAP_CHECKED=no PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=BKOBACKUP
+SNAP_ID= SNAP_CHECKED=no PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() ZVOLS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=BKOBACKUP
 STAMP=s MDIR= WROTE=no STORING=no RESULT=FAIL NEW_PART=no NEW_REPO=no HALF= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= OLD_AT= OLD_WHAT=
 OLD_BKO=no PARTNO=4 P4=/dev/sdb4 STICK_ID=x mid=m TAGQ=() INTERNAL=(vda nvme0n1) EXTERNALS=() RAWS=() RAW_ALL=0 HDR_FILES=() SRC_DOC=doc
 FLUSHES=yes FLUSH_WHY= FLUSH_DONE=no FLUSH_CLEAN=yes LATE= LATE_WHY= UNCLEAR= ACCEPT=no MARK_LOST=no SYSFS=/sys LOG_REST= BK=/b STICK_SEQ= AWAY=() NEVER=()
@@ -232,6 +232,62 @@ wire() {{ local tgt dev; {block}
         self.assertIn("  this PC's fstab mounts UUID=D1 at /data when it is there, and it isn't\n====", out)
         # A drive without a disc is no news.
         self.assertNotIn("sr0", self.screen("AWAY=($'/media/cdrom0\\t/dev/sr0')"))
+
+    def volumes(self, *rows):
+        """What the run does with a bko-holt source document of ROWS: the confirm screen, how the run ends, its
+        RESULT file, and the tags."""
+        (self.t / "doc").write_text(json.dumps(stacks.doc(unmounted=[*rows, {
+            "kind": "dataset", "name": "rpool/ROOT/old", "why": "canmount=noauto, mountpoint /: another boot environment, not backed up"}])))
+        r = self.go(f"""wire() {{ local tgt dev; {between("    # (Of this open alone", "    while IFS= read -r line; do say ")}
+}}; wire; (confirm_screen)
+opts=() SNAPOPTS=()
+{between('for e in "${LEFT[@]/#/chosen:}"', "# /.bko-holt is the backup tool's own name")}
+echo "TAGS ${{opts[*]}}"; [[ ${{opts[*]}} == "${{SNAPOPTS[*]}}" ]] || echo DIFFER
+LOGDIR=$WORK/logs ON_STICK=yes SNAP_ID=abc SNAP_CHECKED=yes WROTE=yes
+{between('[[ -z $(lacks) ]] || RESULT=PARTIAL', chr(10))}
+trap - EXIT; (exit 0); finish""", state="""STICK=sdb STACKED=yes SRC_DOC=$WORK/../doc SRC_VIEW= STEP=x REPO=
+mkdir -p "$WORK/logs"; RESULT=PASS
+unbind() { :; }; release_src() { :; }; release_mnt() { :; }; findmnt() { return 1; }; kept() { :; }; flush_stick() { :; }""")
+        return r.returncode, r.stdout, (self.t / "work" / "logs" / "RESULT").read_text()
+
+    OLD_BE = "  rpool/ROOT/old (dataset): canmount=noauto, mountpoint /: another boot environment, not backed up\n"
+    VM = {"kind": "volume", "name": "rpool/vm 1", "size_bytes": 32 * GIB, "partial": True,
+          "why": "a ZFS volume (a virtual machine's disk, say): its content isn't saved"}
+    SWAP = {"kind": "volume", "name": "rpool/swap", "size_bytes": 2 * GIB, "partial": False,
+            "why": "a ZFS volume for swap: nothing to back up"}
+
+    def test_a_zfs_volume_isnt_saved(self):
+        # The user, 2027-01-02.  A volume that fstab mounts (nofail) says what is on it, and only once.
+        vm = ("the content of the ZFS volume rpool/vm 1 (32.0 GiB): a ZFS volume (a virtual machine's disk, say): "
+              "its content isn't saved, and a restore makes it again, empty\n")
+        data = {"kind": "volume", "name": "rpool/data", "size_bytes": None, "partial": True, "why": self.VM["why"]}
+        on = {"kind": "filesystem", "name": "/dev/zvol/rpool/data", "fstype": "ext4", "volume": "rpool/data", "file": "/srv",
+              "why": "fstab: /srv is on the ZFS volume rpool/data, and volumes aren't opened: not backed up"}
+        rc, out, result = self.volumes(self.VM, self.SWAP, data, on)
+        self.assertIn("NOT saved, so this backup will be PARTIAL:\n  " + vm +
+                      "  the content of the ZFS volume rpool/data: a ZFS volume (a virtual machine's disk, say): its content isn't saved; "
+                      "/srv is on it, and a restore makes it again, empty\n\n"
+                      "Never saved, and that is no fault:\n  rpool/swap (volume): a ZFS volume for swap: nothing to back up\n" +
+                      self.OLD_BE + "  what is in swap\n", out)
+        self.assertIn("RESULT: PARTIAL.  What is in the backup was read back from the stick, but it lacks:\n  " + vm, out)
+        self.assertEqual(out.count("/srv"), 2, out)
+        self.assertEqual(rc, 3, out)
+        # Neither left out by choice, nor unreadable, nor not open.
+        self.assertIn("\nTAGS --tag excluded:rpool/vm\\0401 --tag excluded:rpool/data\n", out)
+        self.assertNotIn("DIFFER", out)
+        self.assertNotIn("you left it out", out)
+        self.assertEqual(result.splitlines()[0], "PARTIAL")
+        self.assertIn("\nZFS volumes not backed up: rpool/vm 1 (32.0 GiB) and rpool/data\n", result)
+
+    def test_no_zfs_volume_or_only_swap_is_no_lack(self):
+        for rows, said in ((), ""), ((self.SWAP,), "  rpool/swap (volume): a ZFS volume for swap: nothing to back up\n"):
+            rc, out, result = self.volumes(*rows)
+            self.assertIn("Never saved, and that is no fault:\n" + said + self.OLD_BE + "  what is in swap\n", out)
+            self.assertNotIn("PARTIAL", out + result)
+            self.assertIn("RESULT: PASS", out)
+            self.assertIn("\nTAGS \n", out)
+            self.assertNotIn("ZFS volumes", result)
+            self.assertEqual(rc, 0, out)
 
     def test_what_the_systems_own_bko_holt_loses(self):
         (self.t / "src" / ".bko-holt").mkdir()

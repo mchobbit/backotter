@@ -9,6 +9,7 @@ use super::host::{Host, Out};
 use super::parse::{self, Dev, norm_uuid};
 use super::state::{State, Step};
 use crate::json::{Obj, Value};
+use crate::load::commands::zvol_link;
 use crate::parttable::{TRIGGER, Unshown};
 use crate::sys::{dm_escaped, safe_dev_name, safe_luks_name};
 use crate::zfs_text;
@@ -2889,7 +2890,7 @@ impl<'a> Opener<'a> {
             {
                 continue;
             }
-            let dev = crate::load::commands::zvol_link(&ds);
+            let dev = zvol_link(&ds);
             for _ in 0..30 {
                 if self.h.lexists(&dev) {
                     break;
@@ -4911,9 +4912,10 @@ impl<'a> Opener<'a> {
 
     /// The pools' ZFS volumes (a VM's disk, a swap), but a keystore, which
     /// `keystores` opened: each is listed in `unmounted`, as a backup holds
-    /// files and load makes a volume again empty.  Nothing here needs them,
-    /// so volumes that can't be listed stop nothing.  Their names.
-    fn volumes(&mut self) -> Vec<String> {
+    /// files and load makes a volume again empty: as `partial`, but one for
+    /// swap (`for_swap`; LINES: the installed system's fstab).  Nothing here
+    /// needs them, so volumes that can't be listed stop nothing.  Their names.
+    fn volumes(&mut self, lines: &[crate::mounts::FstabEntry]) -> Vec<String> {
         let mut names = Vec::new();
         if self.pools.is_empty() {
             return names;
@@ -4938,32 +4940,83 @@ impl<'a> Opener<'a> {
                 o.why()
             ));
         }
-        for r in parse::tab_rows(&o.stdout) {
+        let rows = parse::tab_rows(&o.stdout);
+        let mut sizes = Vec::new();
+        for r in &rows {
             let [name, size] = r.as_slice() else {
                 continue;
             };
             if pools.iter().any(|p| *name == format!("{p}/keystore")) {
                 continue;
             }
-            let size = size.parse().map_or_else(
-                |_| String::new(),
-                |b| format!(" of {}", crate::report::human(b)),
-            );
+            names.push(name.clone());
+            sizes.push(size.parse::<u64>().ok());
+        }
+        // udev links them a moment after the pool's import; one without a
+        // device (volmode=none, its key not loaded) never gets it.
+        for _ in 0..5 {
+            if names.iter().all(|v| self.h.lexists(&zvol_link(v))) {
+                break;
+            }
+            self.settle();
+            self.h.sleep(1);
+        }
+        for (name, size) in names.iter().zip(sizes) {
+            let swap = self.for_swap(name, &names, lines);
             self.unmounted.push(
                 Obj::new()
                     .set("kind", "volume")
                     .set("name", name.as_str())
+                    .set("size_bytes", size)
                     .set(
                         "why",
-                        format!(
-                            "a ZFS volume{size}: not backed up; a restore makes it again, empty"
-                        ),
+                        if swap {
+                            "a ZFS volume for swap: nothing to back up"
+                        } else {
+                            "a ZFS volume (a virtual machine's disk, say): its content isn't saved"
+                        },
                     )
+                    .set("partial", !swap)
                     .build(),
             );
-            names.push(name.clone());
         }
         names
+    }
+
+    /// Whether the ZFS volume VOL, one of VOLUMES, is for swap, so nothing
+    /// of it is to keep: a swap area and nothing else known is on it, in use
+    /// or not, as with a partition or an LV (`coverage`); or one of fstab's
+    /// LINES swaps on it, and nothing else known is there (dm-crypt's swap
+    /// has no signature, or LUKS's).  Else it isn't sure: what can't be read,
+    /// a partition table, a swap area that doesn't fit the volume, or a
+    /// hibernation image that no line swaps on.  (FreeBSD says it with
+    /// `org.freebsd:swap`.)
+    fn for_swap(&self, vol: &str, volumes: &[String], lines: &[crate::mounts::FstabEntry]) -> bool {
+        let Some(src) = self.h.direct(&zvol_link(vol)) else {
+            return false;
+        };
+        let head = src.read_at(0, 1024);
+        if head.len() < 1024
+            || head[510..512] == [0x55, 0xaa]
+            || head[512..].starts_with(b"EFI PART")
+        {
+            return false;
+        }
+        let found = crate::wholedisk::signatures(&*src);
+        if let [c] = &found[..]
+            && c.kind == "swap"
+            && c.to_json().get_str("hibernation_image").is_none()
+        {
+            return true;
+        }
+        lines.iter().any(|e| {
+            let luks = e.spec.starts_with("/dev/mapper/");
+            e.vfstype == "swap"
+                && found
+                    .iter()
+                    .all(|c| c.kind == "swap" || (luks && c.kind == "crypto_LUKS"))
+                && self.volume_of(&e.spec, volumes).as_deref() == Some(vol)
+        })
     }
 
     /// The one of VOLUMES (`volumes`) that the device fstab's SPEC names
@@ -4988,8 +5041,7 @@ impl<'a> Opener<'a> {
         volumes
             .iter()
             .find(|v| {
-                // (udev's link has a + for a space.)
-                let dev = format!("/dev/zvol/{}", v.replace(' ', "+"));
+                let dev = zvol_link(v);
                 on(&link, &dev, "-part")
                     || real
                         .as_ref()
@@ -5161,7 +5213,6 @@ impl<'a> Opener<'a> {
     #[allow(clippy::too_many_lines)]
     fn mount_rest(&mut self, root: &Root) -> R<()> {
         let (datasets, looks) = self.dataset_plan(root)?;
-        let volumes = self.volumes();
         let alt = self.o.altroot.clone();
         self.etc_upper(root)?;
         let fstab_rel = self.fstab_path(root);
@@ -5178,6 +5229,7 @@ impl<'a> Opener<'a> {
         // dataset whose mount point the line's filesystem hasn't is
         // mounted before it instead (`mount_hidden_first`).
         let lines = crate::mounts::parse_fstab(&text);
+        let volumes = self.volumes(&lines);
         let mut all_ds = datasets.clone();
         all_ds.sort_by(|a, b| a.2.cmp(&b.2));
         let line_files: Vec<String> = lines.iter().map(|e| e.file.clone()).collect();
@@ -5285,6 +5337,8 @@ impl<'a> Opener<'a> {
                             .set("name", e.spec.as_str())
                             .set("fstype", e.vfstype.as_str())
                             .set("why", format!("fstab: {} {why}: not backed up", e.file))
+                            .set("volume", vol)
+                            .set("file", e.file.as_str())
                             .build(),
                     );
                     continue;

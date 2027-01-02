@@ -8994,6 +8994,118 @@ const ZFS_VOLUMES: &[&str] = &[
     "rpool",
 ];
 
+/// The ZFS volumes of V's `unmounted`: name, size, why, and whether the
+/// backup lacks it.
+fn volumes(v: &Value) -> Vec<(&str, Option<u64>, &str, bool)> {
+    v.get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter(|u| u.get_str("kind") == Some("volume"))
+        .map(|u| {
+            (
+                u.get_str("name").unwrap(),
+                u.get_u64("size_bytes"),
+                u.get_str("why").unwrap(),
+                u.get_bool("partial").unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_zfs_volume_for_swap_is_no_lack() {
+    let swap = || crate::probe::misc::sample::swap(256, "");
+    let with = |at: usize, bytes: &[u8]| {
+        let mut b = swap();
+        b[at..at + bytes.len()].copy_from_slice(bytes);
+        b
+    };
+    let luks = || crate::probe::luks::sample::luks2("u", "");
+    let (named, mapped) = (
+        "/dev/zvol/rpool/my+swap none swap sw 0 0\n",
+        "/dev/mapper/cswap none swap sw 0 0\n",
+    );
+    let other = "/dev/zvol/rpool/other none swap sw 0 0\n";
+    let ext4 = crate::probe::ext::sample::image(0, 2, 0, "");
+    // What is on it (None: it has no device), fstab's line, whether the
+    // backup lacks it.
+    for (what, holds, line, partial) in [
+        ("in use", Some(swap()), named, false),
+        ("not in use", Some(swap()), "", false),
+        ("another's line", Some(swap()), other, false),
+        ("dm-crypt's", Some(vec![7; 1 << 20]), mapped, false),
+        ("LUKS's", Some(luks()), mapped, false),
+        ("hibernated", Some(with(4086, b"S1SUSPEND\0")), named, false),
+        ("nothing known", Some(vec![7; 1 << 20]), "", true),
+        (
+            "nothing known, another's line",
+            Some(vec![7; 1 << 20]),
+            other,
+            true,
+        ),
+        ("LUKS, no line", Some(luks()), "", true),
+        ("LUKS, the volume's line", Some(luks()), named, true),
+        (
+            "hibernated, no line",
+            Some(with(4086, b"S1SUSPEND\0")),
+            "",
+            true,
+        ),
+        (
+            "more pages than it has",
+            Some(with(1028, &[0xff; 4])),
+            "",
+            true,
+        ),
+        ("under an MBR", Some(with(510, &[0x55, 0xaa])), named, true),
+        ("under a GPT", Some(with(512, b"EFI PART")), named, true),
+        ("a file system, and a line", Some(ext4), named, true),
+        ("no device", None, named, true),
+    ] {
+        let mut f = zfs_fake("ONLINE")
+            .text(ZFS_VOLUMES, "rpool/my swap\t1048576\n")
+            .content(
+                "rpool/ROOT/void",
+                &[
+                    (
+                        "etc/fstab",
+                        &format!("{line}UUID=EF /boot/efi vfat defaults 0 0\n"),
+                    ),
+                    (
+                        "etc/crypttab",
+                        "cswap /dev/zvol/rpool/my+swap /dev/urandom swap\n",
+                    ),
+                ],
+            );
+        let dev = "/dev/zvol/rpool/my+swap";
+        match holds {
+            Some(b) => {
+                f.dev_bytes.insert(dev.into(), b);
+            }
+            None => {
+                f.unopenable.insert(dev.into());
+            }
+        }
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        let why = if partial {
+            "a ZFS volume (a virtual machine's disk, say): its content isn't saved"
+        } else {
+            "a ZFS volume for swap: nothing to back up"
+        };
+        assert_eq!(
+            volumes(&v),
+            [("rpool/my swap", Some(1_048_576), why, partial)],
+            "{what}"
+        );
+    }
+    // A pool without volumes.
+    let f = zfs_fake("ONLINE").text(ZFS_VOLUMES, "");
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(volumes(&v), []);
+}
+
 #[test]
 fn zfs_volumes_are_listed_as_not_backed_up_with_their_size() {
     // A VM's disk and a swap, which a backup of files hasn't; Ubuntu's
@@ -9004,24 +9116,13 @@ fn zfs_volumes_are_listed_as_not_backed_up_with_their_size() {
     );
     let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
     ok_or_show(c, &v, &f);
-    let volumes: Vec<(&str, &str)> = v
-        .get_arr("unmounted")
-        .unwrap()
-        .iter()
-        .filter(|u| u.get_str("kind") == Some("volume"))
-        .map(|u| (u.get_str("name").unwrap(), u.get_str("why").unwrap()))
-        .collect();
+    // (What the swap's holds can't be told here: it isn't taken for one.)
+    let why = "a ZFS volume (a virtual machine's disk, say): its content isn't saved";
     assert_eq!(
-        volumes,
+        volumes(&v),
         [
-            (
-                "rpool/data/vm-100-disk-0",
-                "a ZFS volume of 32 GiB: not backed up; a restore makes it again, empty"
-            ),
-            (
-                "rpool/swap",
-                "a ZFS volume of 4.1 GiB: not backed up; a restore makes it again, empty"
-            ),
+            ("rpool/data/vm-100-disk-0", Some(34_359_738_368), why, true),
+            ("rpool/swap", Some(4_402_341_478), why, true),
         ]
     );
     // Volumes that can't be listed stop nothing: a note says so.
@@ -9105,6 +9206,11 @@ fn an_fstab_line_on_a_zfs_volume_is_refused_for_what_it_is_or_listed() {
                 "{spec} {options}: {why}"
             );
             assert!(!why.contains("isn't here"), "{spec} {options}: {why}");
+            assert_eq!(
+                (line.get_str("volume"), line.get_str("file")),
+                (Some("rpool/docker"), Some("/var/lib/docker"))
+            );
+            assert!(volumes(&v)[0].3, "{spec} {options}");
         }
     }
     // Another mapping isn't here.

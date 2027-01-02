@@ -753,13 +753,31 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   So whatever a checked backup lacks makes it `RESULT: PARTIAL`, exit 3, and
   the result screen names each thing on a line of its own: what couldn't be
   read, what a restore will refuse or ask about, a file system that isn't
-  open here, and what the person left out: a folder, a volume or
-  `--leave-empty`.  Those say "you left it out": a choice, no damage.  After
-  a PARTIAL, Enter on the console opens the menu instead of powering the PC
+  open here, a ZFS volume (below), and what the person left out: a folder, a
+  volume or `--leave-empty`.  Those say "you left it out": a choice, no
+  damage.  After a PARTIAL, Enter on the console opens the menu instead of powering the PC
   off, and `--poweroff` doesn't.  The backup is kept, listed and restored as
   any other.  Before, a folder left out, `--leave-empty` and a file system
   not open ended PASS, exit 0; a backup made then stays what it was: its
   tags are the same.
+- **A ZFS volume's content** (a virtual machine's disk, say) is in no backup:
+  a restore makes the volume again, empty.  Since 2027-01-02 (the user; both
+  sticks) that is a lack: the confirm screen and the result name each one with
+  its size, and the run ends PARTIAL, exit 3.  RESULT, README.txt and
+  backups.txt name it too, and the snapshot is tagged `excluded:POOL/NAME`,
+  with no second tag, so bko-rescue and bko-stick-restore say that it was left
+  out and comes back empty, and not that the person chose it.  What fstab
+  mounts from it (nofail or noauto: any other line on a volume still stops the
+  run) is said on its line.  Ubuntu's keystore is opened, so it is none.  Nor
+  is a volume for swap: it stays under "Never saved, and that is no fault".
+  FreeBSD tells one by the property `org.freebsd:swap`.  Linux has no such
+  mark, so `bko-holt source open` looks at what is on the volume: a swap area
+  and nothing else known is swap, in use or not, as with a partition or a
+  logical volume.  A volume that fstab swaps on is swap too if nothing else
+  known is on it (encrypted swap shows no swap area).  Anything less sure
+  counts as a lack: a volume that can't be read, a partition table, a swap area
+  that doesn't fit the volume, or a hibernated system that fstab doesn't name.
+  Other boot environments stay as they were, no fault.
 - **PARTIAL (D2).** When rustic-bko leaves files out (exit 3 under
   RUSTIC_STRICT_EXIT; only on stacked disks: a plain run still stops), the
   run lists them (`unreadable.txt` in its log dir, the first 20 on the
@@ -945,6 +963,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q39 | The passphrase on the serial console: menu item 5 over `ubuntu26-luks` (this checkout's scripts put in first) | the passphrase asked before the password, no keyboard note on ttyS0, PASS; a `--dry-run` on tty3 shows the keyboard note right before the passphrase prompt; stopped there (TERM), nothing is left open |
 | Q43 | Raw volumes, written 2026-12-22, not run: `ubuntu26-luks` with a second disk, a VG on it holding a 200 MiB LV of random bytes and one with a GPT | PASS; both images in the one snapshot, the disks unchanged |
 | Q44 | The same disk with a thin volume and its snapshot, which LVM doesn't start; written 2026-12-22, not run | refused, naming the snapshot and `--leave-out`, nothing written; with `--leave-out` exit 3, `RESULT: PARTIAL`, tagged `excluded:rawvg/snap` |
+| Q45 | `ubuntu26-zfs` with a ZFS volume of random bytes and one for swap that nothing uses | PARTIAL for the first alone, named on the confirm screen and in the result, tagged `excluded:POOL/NAME`; restored as Q40's are, both volumes are there again, of their size and empty |
 | Q43r | Q43's backup restored as Q40's are (`rt_restore`), onto blank disks of the guest's and a blank second disk of its size and serial; written 2026-12-23 for the fsmeta/judge comparisons, not run | PASS, D8's compare 0 unexpected; each `rawvg` LV hashes (sha256) as the preparing boot hashed it on the source; `judge.py` of bko-holt's dump of the restored disks (boot B, before their first boot) against its dump of the source exits 0; the restored guest boots |
 | Q44r | Q44's `--leave-out` backup restored the same way, the volume the backup hasn't answered `y`; written 2026-12-23, not run | PASS; `rawvg/snap` comes back all zeros, its size kept; `thin` hashes as the source's |
 | Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |

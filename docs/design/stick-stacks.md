@@ -90,7 +90,8 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   is looked into read-only: one holding files is named in `unmounted`
   (nothing says where the installed system has it), an empty one noted
   (audit open-3).  Volumes (a VM's disk, a swap) aren't opened, but
-  Ubuntu's keystore: each is named in `unmounted` with its size, and an
+  Ubuntu's keystore: each is named in `unmounted` with its size, the backup
+  is PARTIAL for it unless it is for swap (stick-backup.md), and an
   fstab line on one stops the run.  The root dataset is the pool's `bootfs`,
   or ZFSBootMenu's `org.zfsbootmenu` properties, else the one dataset
   with mountpoint `/` and canmount not off (Ubuntu sets no `bootfs`).  A DEGRADED pool is

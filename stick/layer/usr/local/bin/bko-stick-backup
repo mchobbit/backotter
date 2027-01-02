@@ -134,7 +134,8 @@
 # PASS (exit 0) means complete.  A backup that lacks anything ends PARTIAL
 # (exit 3), kept and checked, each thing named: also what was left out by
 # choice (a folder, a volume, --leave-empty), which the result says was your
-# choice, and a file system that isn't open here.
+# choice, a file system that isn't open here, and the content of a ZFS volume
+# (a virtual machine's disk, say), but one for swap.
 #
 # On a low-RAM boot ("Back up this PC" on a PC with under 3.0 GiB of RAM, or
 # bko.lowmem: docs/design/boot-menu.md) the whole run is pinned to 2 CPUs and
@@ -158,9 +159,10 @@ GIB=1073741824
 # those to store, bko-store raw-list's lines; RAW_ALL and RAW_NEW, the room
 # they need, and what of it isn't on the stick yet; LEAVE, --leave-out's; LEFT,
 # the volumes left out, "VG/LV<tab>BYTES"; GAPS, what else the layout lists
-# that isn't open here, "PATH (DEVICE, TYPE)"; RAW_DIRTY: image snapshots are
-# in the repository that no merge took in yet.
-RAWS=() RAW_ALL=0 RAW_NEW=0 LEAVE=() LEFT=() GAPS=() RAW_DIRTY=no SYSFS=/sys
+# that isn't open here, "PATH (DEVICE, TYPE)"; ZVOLS, the ZFS volumes whose
+# content isn't saved, "POOL/NAME<tab>BYTES<tab>WHY"; RAW_DIRTY: image snapshots
+# are in the repository that no merge took in yet.
+RAWS=() RAW_ALL=0 RAW_NEW=0 LEAVE=() LEFT=() GAPS=() ZVOLS=() RAW_DIRTY=no SYSFS=/sys
 declare -A RAW_NEED=()              # raw volume or partition -> "ROOM NEW"
 EXCL=() PREV=() CAND_DONE=no LEAVE_EMPTY=() LEFT_EMPTY=()
 # refuse_unmounted's words on how past a partition with no filesystem (the
@@ -532,6 +534,16 @@ gaps_words() {
     echo "$t $([[ ${#GAPS[@]} -gt 1 ]] && echo were || echo was) NOT backed up: not open here"
 }
 
+# zvols_text: "rpool/vm1 (32.0 GiB) and rpool/vm2 (8.0 GiB)".
+zvols_text() {
+    local e n t=
+    for e in "${ZVOLS[@]}"; do
+        IFS=$'\t' read -r e n _ <<<"$e"
+        t+="${t:+ and }$e$(vol_size "$n")"
+    done
+    echo "$t"
+}
+
 # tag_name NAME: NAME in a snapshot's tag, each backslash, blank, tab, newline
 # and comma in it written as fstab writes them (\134, \040, \011, \012, \054):
 # rustic-bko splits a --tag at its commas, and bko-stick-restore splits the
@@ -859,6 +871,10 @@ lacks() {
         p="and a restore gives it back EMPTY"
         [[ ${e%%$'\t'*} != @(/boot/efi|/efi) ]] || p="and a restore puts only a boot loader in it"
         echo "what is in ${e%%$'\t'*} (${e#*$'\t'}): it isn't open here, $p"
+    done
+    for e in ${ZVOLS[@]+"${ZVOLS[@]}"}; do
+        p=${e#*$'\t'}
+        echo "the content of the ZFS volume ${e%%$'\t'*}$(vol_size "${p%%$'\t'*}"): ${p#*$'\t'}, and a restore makes it again, empty"
     done
     [[ -z $RESTORE ]] ||
         sed -n $'s/^refused\t/a restore will REFUSE it as it is: /p; s/^ask\t/a restore will need a decision: /p' "$WORK/warnings.txt"
@@ -1775,6 +1791,7 @@ finish() {
             [[ -z $SNAP_ID ]] || echo "snapshot: $SNAP_ID$([[ $SNAP_CHECKED == yes ]] || echo ", tagged bko-unchecked")"
             [[ ${#LEFT[@]} -eq 0 ]] || echo "volumes not backed up: $(left_text)"
             [[ ${#GAPS[@]} -eq 0 ]] || gaps_words
+            [[ ${#ZVOLS[@]} -eq 0 ]] || echo "ZFS volumes not backed up: $(zvols_text)"
             [[ ${#EXCL[@]} -eq 0 ]] || echo "not backed up: $(excl_text)"
             [[ ${#LEFT_EMPTY[@]} -eq 0 ]] || echo "left empty: $(empty_text)"
             if [[ $PARTIAL_UNNAMED == yes ]]; then
@@ -2027,6 +2044,7 @@ open_stacked() {
     # (Of this open alone: mount_installed may have gone before it.)
     mapfile -t AWAY < <(source_doc "$SRC_DOC" away)
     mapfile -t NEVER < <(source_doc "$SRC_DOC" never)
+    mapfile -t ZVOLS < <(source_doc "$SRC_DOC" volumes)
     while IFS=$'\t' read -r tgt dev; do
         GAPS+=("$tgt"$'\t'"$dev, on a disk that this PC has lost")
     done < <(source_doc "$SRC_DOC" lost)
@@ -2719,6 +2737,13 @@ for e in "${LEFT[@]/#/chosen:}" "${GAPS[@]/#/not-open:}"; do
     e=$(tag_name "${e%%$'\t'*}")
     opts+=(--tag "excluded:${e#*:}" --tag "$e")
     SNAPOPTS+=(--tag "excluded:${e#*:}" --tag "$e")
+done
+# A ZFS volume has the first alone, as on the FreeBSD stick: no backup holds
+# its content, so neither says why.
+for e in ${ZVOLS[@]+"${ZVOLS[@]}"}; do
+    e=$(tag_name "${e%%$'\t'*}")
+    opts+=(--tag "excluded:$e")
+    SNAPOPTS+=(--tag "excluded:$e")
 done
 # /.bko-holt is the backup tool's own name.  bko-holt load restores an
 # installed system's own /.bko-holt exactly when the layout has raw volumes

@@ -626,7 +626,7 @@ class ChosenOut(stacks.LibBase):
         exe(self.t / "bin" / "lsblk", '#!/bin/bash\necho 4294967296\n')
         (self.t / "work" / "warnings.txt").write_text("")
         r = self.run_bash("""OWN_MNT=no S0_PENDING=no ON_STICK=yes HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=yes EXCL=() DEGRADED=() LEFT_EMPTY=()
-SNAP_ID=abc SNAP_CHECKED=yes PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=N STAMP=s MDIR= WROTE=yes
+SNAP_ID=abc SNAP_CHECKED=yes PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() ZVOLS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=N STAMP=s MDIR= WROTE=yes
 declare -A CAND=([/home]=2147483648)
 sync() { :; }
 systemctl() { echo "systemctl $*"; }

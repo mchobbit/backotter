@@ -447,13 +447,13 @@ def backup_name(s):
 
 
 # The tags that say what a snapshot left out (backups.txt's last column):
-# a folder's contents (excluded:PATH), a raw volume (excluded:VG/LV), a
-# partition left empty by choice (left-empty:NAME, bko-stick-backup
-# --leave-empty), N paths not read whole (partial:N, bko-stick-backup's
-# unreadable files), an array or pool backed up with a member missing
-# (degraded:NAME), and what its layout's own warnings say of a restore:
-# refused as it is (restore-refused), or with a decision to make
-# (restore-asks).
+# a folder's contents (excluded:PATH), a raw volume (excluded:VG/LV), a ZFS
+# volume's content (excluded:POOL/NAME), a partition left empty by choice
+# (left-empty:NAME, bko-stick-backup --leave-empty), N paths not read whole
+# (partial:N, bko-stick-backup's unreadable files), an array or pool backed up
+# with a member missing (degraded:NAME), and what its layout's own warnings
+# say of a restore: refused as it is (restore-refused), or with a decision to
+# make (restore-asks).
 LEFT_OUT = ("excluded:", "left-empty:", "partial:", "degraded:", "restore-refused", "restore-asks")
 
 

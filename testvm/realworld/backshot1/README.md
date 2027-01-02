@@ -4384,6 +4384,19 @@ fails.  Anything else that is
 gone, from `/var/lib`, `/var/spool` or a home too, fails `verify`.  The systems' own lists
 still take what those systems remove.
 
+Two things happen at the first boot of a restore made weeks after its backup,
+and the comparison names each:
+- flatpak replaces its list of a remote's programs
+  (`var/lib/flatpak/appstream/REMOTE/ARCH/COMMIT`) with a newer one.  The old
+  list may be gone only when all of it is, and `active` names another list
+  that is there (`flatpak_lists_replaced`).
+- gpg checks the trust of pacman's keys once a date in `trustdb.gpg` has
+  passed.  It writes `trustdb.gpg` and, for an old `pubring.gpg`, that file and
+  `pubring.gpg~` too.  They may have changed only while the keyring has the
+  baseline's bytes (`trust_checked`).  The manifest can't tell what changed
+  inside `trustdb.gpg`: only the strict comparison, before the first boot,
+  shows that it came back as it was.
+
 A few files a boot writes again must keep their content (`REMADE`):
 `/etc/machine-id`, systemd-boot's `entry-token`, and OpenRC's saved console
 keymap and encoding (`/usr/libexec/rc/console/*`, Gentoo's `save-keymaps`).

@@ -304,7 +304,7 @@ class Stick(Base):
                                                      "esp_gone", "esp_words", "espcopy_words", "mkinitfs_words", "left_out_words",
                                                      "accept_empty_screen", "accept_empty_confirm", "luks_defaults_confirm", "lacking_words"))
         own += re.search(r"^ESPCOPY=.*\n", STICK.read_text(), re.M).group(0)       # as the script starts them
-        own += "".join(function(LIB, n) for n in ("to_log", "tell", "step", "die", "confirm_word", "load_through", "lacking", "load_ended"))
+        own += "".join(function(LIB, n) for n in ("to_log", "tell", "step", "die", "drop_typed", "confirm_word", "load_through", "lacking", "load_ended"))
         return self.bash(f"""set -uo pipefail
 WORK={t}/work LOG={t}/work/run.log BIN={t}/holt STACKSPY={BIN}/bko-stick-stacks TGT=/mnt/bko-target CFG={t}/cfg BK={t}/bk PROBE={t}/probe PWF={t}/pw
 STEP=starting RESULT=FAIL REASON= DRY={'yes' if dry else 'no'} ERASING=no LOADED=no REDO=no TO_MENU=no BK_MNT=no OWN_MNT=no PW_OURS=no PLAIN=no

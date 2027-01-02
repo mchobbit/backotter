@@ -461,11 +461,13 @@ print("" if v is None else v)' "$1" "$2"
 hsize() { awk -v b="$1" -v plain="$PLAIN" 'BEGIN { if (plain == "yes" && b > 0 && b < 1048576) printf "less than 1 MiB"; else if (b >= 1073741824) printf "%.1f GiB", b / 1073741824; else printf "%.0f MiB", b / 1048576 }'; }
 
 # menu DEFAULT OPTION...: numbered; sets PICK to the chosen index from 0.
-# Anything but a number on the list stops the run: nothing was changed.
+# Anything but a number on the list stops the run: nothing was changed.  On a
+# terminal nothing typed before the question answers it (drop_typed).
 menu() {
     local def=$1 i a
     shift
     for ((i = 1; i <= $#; i++)); do echo "  $i. ${!i}"; done | tee -a "$LOG"
+    drop_typed
     read -r -p "Choose 1-$#${def:+ [$def]}: " a || die "no answer"
     say "answer: $a"
     [[ -z $a && -n $def ]] && a=$def
@@ -474,9 +476,11 @@ menu() {
 }
 
 # confirm_word PROMPT WORD: goes on only if the answer is WORD exactly;
-# anything else stops the run, nothing changed.
+# anything else stops the run, nothing changed.  No word typed before the
+# question, on a terminal (drop_typed).
 confirm_word() {
     local answer
+    drop_typed
     read -r -p "$1" answer || die "no answer"
     say "answer: $answer"
     [[ $answer == "$2" ]] || { REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1; }

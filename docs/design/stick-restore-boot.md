@@ -104,7 +104,7 @@ already do.
    - Then the backup: hostname, OS and date.
    - "Everything on the disks above will be erased.  Type ERASE to go on:"
      (D2). Anything else leaves the disks as they were and goes back to
-     the menu.
+     the menu. What was typed before the question doesn't answer it.
 8. **The restore:** `--through restore --commit`, then
    `--through close --commit`, as README.txt says.
    - Once the first commit starts, Ctrl-C, Ctrl-\ and hangups are ignored, with a

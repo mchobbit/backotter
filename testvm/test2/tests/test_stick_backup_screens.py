@@ -676,6 +676,23 @@ whole "${EXCL[@]}"; confirm_screen | to_screen""").replace("what is in ", ""))
         self.assertIn("echo_on\n", function(TEXT, "stopped"))
         self.assertIn("""trap 'echo_on; die "interrupted during: $STEP"' INT TERM HUP QUIT\ntrap '' TSTP""", (SCRIPT.parent / "bko-stick-restore").read_text())
 
+    def test_keys_typed_ahead_answer_no_question(self):
+        # The restore's ERASE, its menus and its y/Enter questions too.
+        for ask, ahead, key, got in (("confirm_word 'Type ERASE: ' ERASE; echo WENT ON", "ERASE\n", "no\n", "not confirmed"),
+                                     ("confirm_word 'Type ERASE: ' ERASE; echo WENT ON", "no\n", "ERASE\n", "WENT ON"),
+                                     ("menu '' a b; echo PICK=$PICK", "2\n", "1\n", "PICK=0")):
+            out = self.tty("trap 'echo \"$REASON\"' EXIT\n" + ask, typed=ahead, keys=[(": ", key)])
+            self.assertIn(got, out)
+            self.assertEqual("WENT ON" in out, got == "WENT ON")
+        # Piped answers stay.
+        r = self.go("printf '2\\nERASE\\n' | { menu '' a b; confirm_word 'Type ERASE: ' ERASE; echo PICK=$PICK; }")
+        self.assertIn("PICK=1", r.stdout)
+        lines = (SCRIPT.parent / "bko-stick-restore").read_text().split("\n")
+        asks = [i for i, x in enumerate(lines) if x.strip().startswith("read -r -p ")]
+        self.assertEqual(len(asks), 5)
+        for i in asks:
+            self.assertEqual(lines[i - 1].strip(), "drop_typed", lines[i])
+
     def test_keys_that_stop_or_kill(self):
         # Ctrl-\\ ends the run as Ctrl-C does: its EXIT trap closes the disks.  Ctrl-Z does nothing.
         echo = "stty -a | grep -o -- '-*echo ' | sed 's/^/ECHO: /'"

@@ -201,7 +201,8 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
   neither counts nor shows from then on; it comes back on after the answer,
   and after Ctrl-C.  The same between tries, and for the questions for
   the backup's password and the encrypted volumes' passphrases in
-  bko-stick-restore.  Answers that come through a pipe count as before.
+  bko-stick-restore.  Its menus, its y/Enter questions and its ERASE take
+  nothing typed ahead either.  Answers that come through a pipe count as before.
 - **How long it takes.** Before the backup it writes 64 MiB to partition 4,
   each MiB flushed (`bko-store write-speed`), and says the speed, how much
   there is to save at most, and how long that takes; under 10 MB a second it

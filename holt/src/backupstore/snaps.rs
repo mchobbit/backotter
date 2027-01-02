@@ -15,8 +15,9 @@ const RAW_LABEL: &str = "bko-raw";
 
 /// The tags that say what a snapshot left out, and what a restore will do
 /// (bko-store's `LEFT_OUT`): backups.txt's last column.
-const LEFT_OUT: [&str; 6] = [
+const LEFT_OUT: [&str; 7] = [
     "excluded:",
+    "unlisted:",
     "left-empty:",
     "partial:",
     "degraded:",
@@ -26,10 +27,11 @@ const LEFT_OUT: [&str; 6] = [
 
 /// Whether a "checked" backup with TAG is checked, but not whole
 /// (bko-store's `not_whole`): each of `LEFT_OUT` but a folder left out by
-/// choice (`excluded:/PATH`) and a partition left empty by choice.
+/// choice (`excluded:/PATH`, but /dev/NAME is a disk of a ZFS pool that
+/// wasn't opened) and a partition left empty by choice.
 pub fn not_whole(tag: &str) -> bool {
     LEFT_OUT.iter().any(|p| tag.starts_with(p))
-        && !tag.starts_with("excluded:/")
+        && (!tag.starts_with("excluded:/") || tag.starts_with("excluded:/dev/"))
         && !tag.starts_with("left-empty:")
 }
 
@@ -457,13 +459,23 @@ pub(super) mod tests {
             "partial:1",
             "degraded:tank",
             "excluded:tank/vm",
+            "excluded:/dev/sdb",
+            "unlisted:volumes",
+            "unlisted:boot-environments",
             "restore-refused",
             "restore-asks",
         ] {
             assert!(not_whole(t), "{t}");
+            // And its line in backups.txt has it.
+            let all = parse(&listed(&[(1, "2027-01-02T10:00:00Z", &[t], None)])).unwrap();
+            assert!(
+                backups_txt(&all, None).ends_with(&format!("  {t}\n")),
+                "{t}"
+            );
         }
         for t in [
             "excluded:/home",
+            "excluded:/devel",
             "chosen:/home",
             "left-empty:da0p3",
             "bko-unchecked",

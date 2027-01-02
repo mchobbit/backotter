@@ -127,7 +127,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
 
     def run_guest(self, a):
         m = sbq.JANITOR.mark("Q41")
-        sbq.q41_guest(a, self.res, "Q41", "zm", (), (), ())
+        sbq.q41_guest(a, self.res, "Q41", "zm", (), (), (), ("the mirror comes back whole",))
         sbq.JANITOR.done(("Q41",), "q41-zm-*.qcow2", "q41-zm-*.fd", since=m)
 
     def test_one_backup_and_one_restore_at_most(self):
@@ -145,6 +145,8 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
         self.run_guest(self.janitor())
         self.assertEqual(self.orders, {"q41-zm-drop1-onto01": True, "q41-zm-drop1-onto0": False,
                                        "q41-zm-drop0-onto01": True, "q41-zm-drop0-onto1": False})
+        # And what the guest's row says is wanted of those, and of no other.
+        self.assertEqual({t: "the mirror comes back whole" in want for t, (_, want, _) in self.asked.items()}, self.orders)
 
     def test_disk_0_left_out_built_degraded(self):
         # A1 (2026-12-14): onto the disks the backup has, DEGRADED typed, the booted guest's

@@ -199,9 +199,14 @@
 # set, or an attended run), else, as where the drive's key should open the
 # volumes, after 210 s (BS1_TYPE_LATE=yes says so with BS1_TYPE_KEY too); then
 # every 120 s, 5 times at most, and never while the system answers
-# (TYPIST_DELAY, TYPIST_EVERY, TYPIST_TRIES).  Only if the last restart here
-# saw the Pi on that PC.  It prints TYPIST=typed N, TYPIST=failed N WHY or
-# TYPIST=gave-up WHY (a person types then).
+# (TYPIST_DELAY, TYPIST_EVERY, TYPIST_TRIES).  After two times in vain it types
+# the backups, twice each, then starts again: the files in ~/.ssh/backshot1
+# that the conf's TYPIST_BACKUP names and that hold another passphrase, for a
+# volume that still has an older one.  Each adds two tries to the 5.
+# BS1_TYPE_BACKUP="NAME...": these backups instead; =no: none.  Only if the
+# last restart here saw the Pi on that PC.  It prints TYPIST=typed N (for a
+# backup also "(backup: NAME)"), TYPIST=failed N WHY or TYPIST=gave-up WHY (a
+# person types then).
 #
 # --on names the testbed: a100, x13 or g3, for a100.conf and so on beside
 # this, or a conf's path; BS1_CONF in the environment is the same.  With
@@ -252,7 +257,7 @@ if [[ ! -e $conf && $(dirname "$conf") -ef $here ]]; then
 fi
 [[ -r $conf ]] || die "no conf $conf (BS1_CONF)"
 # The conf's alone, never the environment's.
-unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY STICK_SWITCH USB_MACS_NONE SSH_CONNECT_TIMEOUT TYPIST TYPIST_SERIAL
+unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY STICK_SWITCH USB_MACS_NONE SSH_CONNECT_TIMEOUT TYPIST TYPIST_SERIAL TYPIST_BACKUP
 # shellcheck disable=SC1090
 . "$conf"
 [[ -n ${SOURCE_HOST:-} ]] || die "$conf has no SOURCE_HOST"
@@ -286,10 +291,13 @@ esac
     die "$conf's SSH_CONNECT_TIMEOUT is seconds, 1 to 300, not \"$SSH_CONNECT_TIMEOUT\""
 # TYPIST=USER@HOST: the Raspberry Pi that is a USB keyboard on this testbed
 # (typist_turn), and TYPIST_SERIAL, its serial number as a USB device there.
-: "${TYPIST:=}" "${TYPIST_SERIAL:=}"
+# TYPIST_BACKUP: the names in KEYS of the passphrases that it tries after the
+# one it was told to (typist_files).
+: "${TYPIST:=}" "${TYPIST_SERIAL:=}" "${TYPIST_BACKUP:=}"
 if [[ -n $TYPIST ]]; then
     [[ $TYPIST =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "$conf's TYPIST is USER@HOST, not \"$TYPIST\""
     [[ $TYPIST_SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "$conf sets TYPIST, and its TYPIST_SERIAL isn't a plain USB serial number: \"$TYPIST_SERIAL\""
+    [[ $TYPIST_BACKUP != *[!A-Za-z0-9._\ -]* ]] || die "$conf's TYPIST_BACKUP is plain names of files in $HOME/.ssh/backshot1, not \"$TYPIST_BACKUP\""
 fi
 
 # HOSTS: the names the installed system may answer to, its own first, then
@@ -1289,18 +1297,19 @@ typist_ready() {
     fi
     [[ -z $TYPIST_WHY ]]
 }
-# typist_args: BS1_TYPE_KEY, BS1_TYPE_LATE and the three times checked, before
-# anything changes.
+# typist_args: BS1_TYPE_KEY, BS1_TYPE_BACKUP, BS1_TYPE_LATE and the three times
+# checked, before anything changes.
 typist_args() {
     local v
     [[ -n ${BS1_TYPE_KEY:-}$TYPIST ]] || return 0
     [[ -z ${BS1_TYPE_KEY:-} || $BS1_TYPE_KEY =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "BS1_TYPE_KEY is \"drive\", \"no\" or the plain name of a file in $KEYS, not \"$BS1_TYPE_KEY\""
+    [[ ${BS1_TYPE_BACKUP:-} != *[!A-Za-z0-9._\ -]* ]] || die "BS1_TYPE_BACKUP is \"no\" or the plain names of files in $KEYS, not \"$BS1_TYPE_BACKUP\""
     [[ ${BS1_TYPE_LATE:-no} =~ ^(yes|no)$ ]] || die "BS1_TYPE_LATE is yes or no, not \"$BS1_TYPE_LATE\""
-    : "${TYPIST_EVERY:=120}" "${TYPIST_TRIES:=5}"
+    : "${TYPIST_EVERY:=120}"
     for v in TYPIST_DELAY TYPIST_EVERY; do
         [[ ${!v:-0} =~ ^(0|[1-9][0-9]{0,5})$ ]] || die "$v is seconds, not \"${!v}\""
     done
-    [[ $TYPIST_TRIES =~ ^[1-9][0-9]{0,2}$ ]] || die "TYPIST_TRIES is a number of tries, not \"$TYPIST_TRIES\""
+    [[ ${TYPIST_TRIES:-5} =~ ^[1-9][0-9]{0,2}$ ]] || die "TYPIST_TRIES is a number of tries, not \"$TYPIST_TRIES\""
 }
 # typist_here: the Pi is plugged into this controller (BS1_USB_DEVICES: the
 # tests'; a Mac: ioreg).
@@ -1309,16 +1318,41 @@ typist_here() {
     if [[ -d $d ]]; then grep -qsxF -- "$TYPIST_SERIAL" "$d"/*/serial
     else [[ $(ioreg -p IOUSB -l -w 0 2>/dev/null) == *"\"$TYPIST_SERIAL\""* ]]; fi
 }
+# typist_files [FILE]: TYPIST_FILES, what the Pi types, in turn: FILE, then the
+# backups, those of BS1_TYPE_BACKUP or else the conf's TYPIST_BACKUP that hold
+# another passphrase than the files before them.  One that can't be typed is
+# left out.  TYPIST_NAMED: how many are no backups, 1 or 0.
+TYPIST_FILES=()
+typist_files() {
+    local n f g why names=()
+    TYPIST_FILES=(${1:+"$1"}) TYPIST_NAMED=$#
+    [[ ${BS1_TYPE_BACKUP:-} != no ]] || return 0
+    read -r -a names <<<"${BS1_TYPE_BACKUP:-$TYPIST_BACKUP}" || true
+    for n in ${names[@]+"${names[@]}"}; do
+        f=$KEYS/$n why=
+        if [[ ! -f $f || ! -r $f || ! -s $f ]]; then why="no passphrase in $f"
+        elif ! printable "$f"; then why="$f has a byte that isn't printable ASCII (a newline?)"; fi
+        if [[ -n $why ]]; then
+            echo "backshot1: a backup passphrase left out: $why" >&2
+            continue
+        fi
+        for g in ${TYPIST_FILES[@]+"${TYPIST_FILES[@]}"}; do
+            ! cmp -s "$g" "$f" || continue 2
+        done
+        TYPIST_FILES+=("$f")
+    done
+}
 # typist_start: at wait-host's start: may the Pi type in this wait?  With no
 # BS1_TYPE_KEY, if the restart saw encryption.  TYPIST_LATE=yes: no prompt is
 # expected, so the first try comes late, once a boot that opens by itself is up
 # (35 to 110 s in BackShot1All's run of 2026-12-31).  A no where one is
 # expected is said at once, as TYPIST=gave-up; else only on stderr.  typist-seen counts for
 # one wait, typed or not, and for 15 min (a restart takes up to 5 to be seen).
-# TYPIST_FILE: what the Pi is to type.
+# The drive's own key not to be had here: the backups alone, if there are any.
+# A file named by BS1_TYPE_KEY that can't be typed is a no all the same.
 TYPIST_SEEN_FOR=900
 typist_start() {
-    local seen=$STATE/typist-seen key=${BS1_TYPE_KEY:-} found='' t='' age='' why='' crypt='' f
+    local seen=$STATE/typist-seen key=${BS1_TYPE_KEY:-} found='' t='' age='' why='' nokey='' drive='' crypt='' f
     TYPIST_AT='' TYPIST_LATE=${BS1_TYPE_LATE:-no}
     if [[ -e $seen ]]; then
         read -r t found TYPIST_AT crypt <"$seen" || true
@@ -1331,24 +1365,32 @@ typist_start() {
         key=drive
         attended || TYPIST_LATE=yes
     fi
-    [[ $key != drive ]] || key=${found#-}
+    [[ $key != drive ]] || { drive=yes; key=${found#-}; }
     f=$KEYS/$key
     [[ ! $t =~ ^[1-9][0-9]*$ ]] || age=$(( $(date +%s) - t ))
     if [[ -z $TYPIST ]]; then why="${conf##*/} has no TYPIST"
     elif [[ ! $age =~ ^[0-9]+$ || $age -gt $TYPIST_SEEN_FOR ]]; then
         why="$TYPIST_SERIAL wasn't seen on $SOURCE_HOST's USB by a restart just before this wait"
     elif typist_here; then why="$TYPIST_SERIAL is plugged into this controller, not $SOURCE_HOST"
-    elif [[ -z $key ]]; then why="no passphrase file in $KEYS matches the key on $SOURCE_HOST's drive, or that key couldn't be read"
-    elif [[ ! -f $f || ! -r $f || ! -s $f ]]; then why="no passphrase in $f"
-    elif ! printable "$f"; then why="$f has a byte that isn't printable ASCII (a newline?)"
+    elif [[ -z $key ]]; then nokey="no passphrase file in $KEYS matches the key on $SOURCE_HOST's drive, or that key couldn't be read"
+    elif [[ ! -f $f || ! -r $f || ! -s $f ]]; then nokey="no passphrase in $f"
+    elif ! printable "$f"; then nokey="$f has a byte that isn't printable ASCII (a newline?)"
     fi
+    if [[ -n $nokey && -z $drive ]]; then why=$nokey
+    elif [[ -n $nokey ]]; then
+        typist_files
+        if [[ ${#TYPIST_FILES[@]} -eq 0 ]]; then why=$nokey
+        else echo "backshot1: $nokey: the Pi types the backups alone" >&2; fi
+    elif [[ -z $why ]]; then typist_files "$f"; fi
     if [[ -n $why ]]; then
         if [[ $TYPIST_LATE == yes ]]; then echo "backshot1: should $SOURCE_HOST ask for a passphrase, the Pi won't type it: $why" >&2
         else echo "TYPIST=gave-up $why"; fi
         return 1
     fi
     controller_os    # PING
-    TYPIST_FILE=$f TYPIST_TRY=0
+    TYPIST_TRY=0 TYPIST_SENT=0
+    # Two for each, and three that may fail (a Pi still booting) or start again.
+    : "${TYPIST_TRIES:=$((2 * ${#TYPIST_FILES[@]} + 3))}"
 }
 # typist_up: host_up, as wait_for's COMMAND, and after each no a try that is
 # due.  Its words are on stdout: wait_for keeps stderr for host_up's.
@@ -1363,9 +1405,11 @@ typist_up() {
 # the keys on its desktop.  Ctrl+U first, for a line half typed.  The
 # passphrase goes on ssh's stdin, never in a command; what usbkbd says isn't
 # repeated.  A try that fails is a try: the PC powers the Pi, which may still
-# be booting itself.
+# be booting itself.  But it isn't one of its passphrase's two: each of
+# TYPIST_FILES is typed twice in a row (TYPIST_SENT counts), as a boot may have
+# two prompts, or none yet at the first, and GRUB's takes one wrong answer only.
 typist_turn() {
-    local now a rc=0 why='' cap=() err=$STATE/typist.err
+    local now a i f rc=0 why='' backup='' cap=() err=$STATE/typist.err
     now=$(date +%s)
     [[ -n $TYPIST_NEXT && $now -ge $TYPIST_NEXT ]] || return 0
     if (( TYPIST_TRY >= TYPIST_TRIES )); then
@@ -1375,6 +1419,9 @@ typist_turn() {
     fi
     TYPIST_NEXT=$((now + TYPIST_EVERY))
     TYPIST_TRY=$((TYPIST_TRY + 1))
+    i=$((TYPIST_SENT / 2 % ${#TYPIST_FILES[@]}))
+    f=${TYPIST_FILES[$i]}
+    (( i < TYPIST_NAMED )) || backup=" (backup: ${f##*/})"
     for a in "${HOSTS[0]}" $TYPIST_AT; do
         if "${PING[@]}" "$a" >/dev/null 2>&1 || [[ -n $(ssh-keyscan -T 3 "$a" 2>/dev/null </dev/null) ]]; then
             why="$a answers, so a system is up: not typed"
@@ -1385,7 +1432,7 @@ typist_turn() {
         # macOS has no timeout(1): ssh's own limits alone there.
         ! command -v timeout >/dev/null || cap=(timeout -k 5 60)
         ${cap[@]+"${cap[@]}"} ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o StrictHostKeyChecking=yes \
-            "$TYPIST" 'usbkbd key ctrl+u && usbkbd type --enter' <"$TYPIST_FILE" >/dev/null 2>"$err" 9>&- || rc=$?
+            "$TYPIST" 'usbkbd key ctrl+u && usbkbd type --enter' <"$f" >/dev/null 2>"$err" 9>&- || rc=$?
         case $rc in
         0) ;;
         1) why="the PC doesn't take $TYPIST's keys" ;;
@@ -1397,7 +1444,10 @@ typist_turn() {
         rm -f "$err"
     fi
     TYPIST_LAST=${why:-typed, and no system came up}
-    if [[ -n $why ]]; then echo "TYPIST=failed $TYPIST_TRY $why"; else echo "TYPIST=typed $TYPIST_TRY"; fi
+    if [[ -n $why ]]; then echo "TYPIST=failed $TYPIST_TRY $why"; else
+        TYPIST_SENT=$((TYPIST_SENT + 1))
+        echo "TYPIST=typed $TYPIST_TRY$backup"
+    fi
 }
 
 # lane WHERE ARGS...: bs1-lane ARGS (its guard, D3, or format) as root on the
@@ -2936,8 +2986,9 @@ wait-host)
     if typist_start; then
         up=typist_up
         : "${TYPIST_DELAY:=$([[ $TYPIST_LATE == yes ]] && echo 210 || echo 60)}"
-        # All five tries fit, and the boot after them.
-        [[ -n ${BS1_WAIT_HOST:-} || $limit -ge 1200 ]] || limit=1200
+        # All tries fit, and the boot after them: 20 min for five.
+        room=$((1200 + (TYPIST_TRIES > 5 ? TYPIST_TRIES - 5 : 0) * (TYPIST_EVERY + 30)))
+        [[ -n ${BS1_WAIT_HOST:-} || $limit -ge $room ]] || limit=$room
     fi
     sleep 30
     [[ $up == host_up ]] || TYPIST_NEXT=$(( $(date +%s) + TYPIST_DELAY ))

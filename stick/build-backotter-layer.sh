@@ -86,6 +86,12 @@
 #   - adds ping, nano, less, rsync and ifconfig, for whoever sits at the
 #     console (the user, 2027-01-01), whose shell there is the base's bash with
 #     its completion (stick/layer's bashrc); rsync's service stays off
+#   - adds, for them too (the user, 2027-01-02): smartmontools, ddrescue,
+#     cifs-utils and nfs-common, nvme-cli, ntfs-3g and exfatprogs, acl and attr,
+#     psmisc and lsof, parted and hdparm.  Nothing of these runs until someone
+#     types it: their services and two udev rules are off (TOOL_MASK_UNITS,
+#     DISABLE_UNITS, MASK_RULES), and `mount -t ntfs` stays the kernel's
+#     driver (tame_tools)
 #   - adds restic-bko, rustic-bko, bko-holt, bko-mondo and bko-rescue in
 #     /usr/local/bin
 #   - swap in compressed RAM only: systemd-zram-generator's zram0, half of
@@ -100,7 +106,8 @@
 #   - nothing assembles, activates, scrubs, trims or clears on the machine at
 #     boot (docs/design/ro-boot.md): udev's md, LVM and bcache rules are
 #     masked by empty files in /etc/udev/rules.d (make-img.sh puts the same
-#     files in the initrd), and so are e2scrub, fstrim, xfs_scrub, and the
+#     files in the initrd), and so are hdparm's and NVMe over network's (which
+#     the initrd doesn't have), e2scrub, fstrim, xfs_scrub, and the
 #     services that delete firmware crash records and the hibernation variable
 #   - the boot splash's theme, bko (docs/design/plymouth.md): stick/layer's
 #     bko.plymouth and watermark.png, and every PNG of the base's spinner
@@ -133,9 +140,21 @@ ARCHIVE=http://archive.ubuntu.com/ubuntu/
 # systemd-zram-generator (universe): compressed swap in RAM, zram0
 # (docs/design/rescue-ram.md, R4; its config is stick/layer's).
 # bzip2 (main) and lzop (universe): bko-mondo's unpackers.
-# iputils-ping to net-tools (main): ping, nano, less, rsync and ifconfig, which
-# the minimal server lacks.
-ARCHIVE_PACKAGES=(dosfstools nilfs-tools f2fs-tools systemd-zram-generator bzip2 lzop iputils-ping nano less rsync net-tools)
+ARCHIVE_PACKAGES=(dosfstools nilfs-tools f2fs-tools systemd-zram-generator bzip2 lzop)
+# For whoever sits at the console, and for nothing of BackOtter's own (the user,
+# 2027-01-01 and 2027-01-02; docs/design/rescue-tui.md, "More tools"): ping, nano,
+# less, rsync and ifconfig, which the minimal server lacks; smartctl; ddrescue
+# (gddrescue is GNU's); SMB and NFS shares; nvme; NTFS and exFAT; ACLs and extended
+# attributes; killall, fuser, pstree and lsof; parted and hdparm.
+TOOL_PACKAGES=(iputils-ping nano less rsync net-tools smartmontools gddrescue cifs-utils nfs-common
+    nvme-cli ntfs-3g exfatprogs acl attr psmisc lsof parted hdparm)
+ARCHIVE_PACKAGES+=("${TOOL_PACKAGES[@]}")
+# What those need and the base may lack.  These may come from the archive too, or apt's
+# pin keeps them away and the install stops; apt itself picks the ones it needs.  Not
+# every name is in both releases: libntfs-3g90 is 26.10's (amd64), libntfs-3g89t64
+# 26.04's (arm64), whose base also lacks libwrap0 and fuse3.
+TOOL_NEEDS=(keyutils libevent-core-2.1-7t64 liblsof0 libnfsidmap1 libntfs-3g90 libntfs-3g89t64
+    libnvme1t64 libparted2t64 libtalloc2 libwbclient0 rpcbind uuid-runtime libwrap0 fuse3 libfuse3-4)
 # The release's -updates and -security pockets, whatever they have newer than
 # the above: the base is up to date with them (slim-base-layer.sh), so the
 # layer must be too.  Through another host of Ubuntu's, which serves the same
@@ -189,6 +208,12 @@ MASK_UNITS=(
     # keeps the kernel from copying the clock to the RTC once it syncs.
     systemd-timesyncd.service
 )
+# Nor may the console's tools run anything on their own: smartd on the machine's disks
+# (it has ConditionVirtualization=no, so no test in QEMU would ever show it running), nor
+# NVMe disks attached over the network or Fibre Channel.
+TOOL_MASK_UNITS=(smartmontools.service nvmf-autoconnect.service nvmefc-boot-connections.service
+    nvmf-connect-nbft.service)
+MASK_UNITS+=("${TOOL_MASK_UNITS[@]}")
 # The machine's hardware clock (docs/design/ro-boot.md, "The RTC"): the stick
 # never sets it.  chrony's rtcsync (Ubuntu's chrony.conf has it) tells the
 # kernel the clock is synced, and the kernel then copies the system time to
@@ -199,9 +224,12 @@ MASK_UNITS=(
 # chrony's directives are case-insensitive.
 RTC_DIRECTIVES='rtcsync|rtcfile|rtcautotrim'
 # udev rules masked by stick/layer's empty files of the same name (see them).
-MASK_RULES=(64-md-raid-assembly.rules 69-lvm.rules 69-bcache.rules)
+MASK_RULES=(64-md-raid-assembly.rules 69-lvm.rules 69-bcache.rules 85-hdparm.rules 70-nvmf-autoconnect.rules)
 # remote-access and key-access start ssh.service; rsync is here as a command.
-DISABLE_UNITS=(ssh.service ssh.socket rsync.service)
+# rpcbind (port 111, open to the network), nfs-client.target and uuidd are off
+# but not masked: an NFS 3 mount with locks starts rpcbind when it needs it.
+DISABLE_UNITS=(ssh.service ssh.socket rsync.service rpcbind.socket rpcbind.service nfs-client.target
+    uuidd.socket uuidd.service)
 ENABLE_UNITS=(backotter-key-access.service)
 # The boot splash's theme (docs/design/plymouth.md, "Where everything goes"):
 # bko.plymouth and watermark.png are stick/layer's; the rest is copied from
@@ -461,6 +489,77 @@ write_source() {
 # The host part of a URI: what an apt preference's "Pin: origin" matches.
 uri_host() { local h=${1#*://}; echo "${h%%/*}"; }
 in_root() { chroot "$root" "$@"; }
+
+# --- The console's tools (TOOL_PACKAGES) ---------------------------------------------
+# tame_tools: what their packages bring that would act by itself, or change a
+# mount of BackOtter's own, goes from $root (all files of the layer's own, so no
+# whiteouts).  A file that is no longer there stops the build: look at it again.
+# dpkg is told too, as a running stick can upgrade a package: what to leave out is
+# stick/layer's 50-backotter-tools, and the modes are overrides in dpkg's own list.
+#   - ntfs-3g's mount helpers: mount(8) runs /usr/sbin/mount.TYPE when there is
+#     one, so bko-store's read-only look at an NTFS, and bko-holt's mount of one,
+#     would go through FUSE and not the kernel's driver.  `ntfs-3g DEV DIR` works,
+#     and so does the type fuse.ntfs-3g, by the base's mount.fuse3.
+#   - hdparm's sleep hook, which sends the disks their settings as its udev rule does.
+#   - setuid root, as only root uses them here (fusermount3 is the layer's own on
+#     arm64, which has no fuse3 in its base; amd64's base file stays as it is).
+#   - the NVMe host's names, which nvme-cli's postinst makes: from the build
+#     host's hardware UUID, and every stick would have the same.
+tool_excludes() { sed -n 's/^path-exclude=//p' "$root/etc/dpkg/dpkg.cfg.d/50-backotter-tools"; }
+tame_tools() {
+    local f files plain=(/usr/bin/ntfs-3g /usr/sbin/mount.nfs /usr/sbin/mount.cifs)
+    files=$(tool_excludes) || die "no list of the files that dpkg leaves out"
+    while IFS= read -r f; do rm "$root$f"; done <<<"$files"
+    [[ ! -f $upper/usr/bin/fusermount3 ]] || plain+=(/usr/bin/fusermount3)
+    for f in "${plain[@]}"; do in_root dpkg-statoverride --update --add root root 755 "$f"; done
+    rm -f "$root"/etc/nvme/host{nqn,id}
+}
+# check_tools: each of them runs, and nothing of theirs acts by itself.
+check_tools() {
+    local c f files needs
+    for c in "bash --version" "nano --version" "rsync --version" "less --version" "ping -V" "ifconfig lo" \
+             "smartctl --version" "ddrescue --version" "mount.cifs -V" "mount.nfs -V" "nvme version" \
+             "ntfs-3g --version" "mkntfs --version" "getfacl --version" "setfacl --version" \
+             "getfattr --version" "setfattr --version" "killall --version" "pstree --version" "fuser -V" \
+             "lsof -v" "parted --version" "hdparm -V"; do
+        # shellcheck disable=SC2086
+        in_root $c >/dev/null 2>&1 </dev/null || die "$c fails in the image"
+    done
+    # (exfatprogs' -V gives 1, or 16: so a file system in a file, made and checked.)
+    in_root sh -c 'truncate -s 8M /run/exfat && mkfs.exfat /run/exfat && fsck.exfat -n /run/exfat && rm /run/exfat' \
+        >/dev/null 2>&1 || die "mkfs.exfat or fsck.exfat fails in the image"
+    # (Status 1 when one of TOOL_NEEDS isn't there, as is usual.)
+    mapfile -t needs < <(in_root dpkg-query -W -f '${Package}\n' "${TOOL_NEEDS[@]}" 2>/dev/null)
+    files=$(in_root dpkg -L "${TOOL_PACKAGES[@]}" "${needs[@]}") || die "can't list the files of the console's tools"
+    while IFS= read -r f; do
+        case $f in
+            */systemd/system/*.wants/* | */systemd/system/*.requires/*) die "a package starts a unit at boot by itself: $f" ;;
+            */systemd/system/*/*) ;;
+            */systemd/system/*.*)
+                [[ $(in_root systemctl is-enabled "${f##*/}" 2>/dev/null </dev/null || true) != enabled* ]] ||
+                    die "${f##*/} is enabled: the console's tools start nothing at boot (TOOL_MASK_UNITS, DISABLE_UNITS)" ;;
+            */systemd/system-sleep/* | */systemd/system-shutdown/*)
+                [[ ! -e $root$f ]] || die "$f would run by itself (tame_tools)" ;;
+            */udev/rules.d/*.rules)
+                # The harmless ones; any other must be masked (a renamed hdparm rule, say).
+                case ${f##*/} in
+                    65-persistent-net-nbft.rules | 70-nvmf-keys.rules | 71-nvmf-*.rules | 99-nfs.rules) ;;
+                    *) [[ " ${MASK_RULES[*]} " == *" ${f##*/} "* ]] || die "$f is new: see what it does, then mask it (MASK_RULES) or name it here" ;;
+                esac ;;
+            */sbin/mount.cifs | */sbin/mount.smb3 | */sbin/mount.nfs | */sbin/mount.nfs4 | */sbin/mount.fuse | */sbin/mount.fuse3) ;;
+            */sbin/mount.* | */bin/mount.*)
+                [[ ! -e $root$f && ! -L $root$f ]] || die "$f would change what mount does with that type (tame_tools)" ;;
+        esac
+        [[ -L $upper$f || ! -f $upper$f || ( ! -u $upper$f && ! -g $upper$f ) ]] || die "setuid or setgid: $f"
+    done <<<"$files"
+    # dpkg leaves a file out only by the very name that the package has.
+    while IFS= read -r f; do
+        grep -qxF -- "$f" <<<"$files" || die "no package has the file $f (50-backotter-tools)"
+    done < <(tool_excludes)
+    for f in "$root"/etc/nvme/host{nqn,id}; do
+        [[ ! -e $f ]] || die "${f#"$root"} is the build host's: every stick would have it"
+    done
+}
 
 # --- What a full build and a refresh share -------------------------------------------
 # install_bins DIR: the five binaries into DIR/usr/local/bin, as root, mode 755
@@ -745,7 +844,7 @@ Package: *
 Pin: origin "$(uri_host "$ARCHIVE")"
 Pin-Priority: -1
 
-Package: ${ARCHIVE_PACKAGES[*]}
+Package: ${ARCHIVE_PACKAGES[*]} ${TOOL_NEEDS[*]}
 Pin: origin "$(uri_host "$ARCHIVE")"
 Pin-Priority: 500
 
@@ -849,6 +948,9 @@ chmod 600 "$root/etc/netplan/50-backotter-wired.yaml"   # netplan warns otherwis
 chmod 440 "$root/etc/sudoers.d/backotter"
 in_root visudo -cq -f /etc/sudoers.d/backotter || die "sudoers file rejected"
 
+tame_tools
+# (Disabled first: no link that starts them stays, nor the name smartd.service.)
+in_root systemctl disable "${TOOL_MASK_UNITS[@]}" >/dev/null 2>&1
 in_root systemctl mask "${MASK_UNITS[@]}" >/dev/null 2>&1
 no_rtc_sync "$root"
 in_root systemctl disable "${DISABLE_UNITS[@]}" >/dev/null 2>&1
@@ -861,16 +963,9 @@ in_root dpkg --audit | grep . && die "dpkg --audit reports problems"
 for c in wpa_supplicant efibootmgr zpool zfs sshd mkfs.vfat mkfs.jfs mkfs.nilfs2 mkfs.f2fs mkfs.bcachefs; do
     in_root sh -c "command -v $c" >/dev/null || die "missing $c after install"
 done
-# For whoever sits at the console: the tools run, none is setuid, and the bash
-# that bko-rescue's shell starts has completion.  In a session of its own: an
-# interactive bash would take this terminal.
-for c in "bash --version" "nano --version" "rsync --version" "less --version" "ping -V" "ifconfig lo"; do
-    # shellcheck disable=SC2086
-    in_root $c >/dev/null 2>&1 || die "$c fails in the image"
-done
-c=$(in_root sh -c 'dpkg -L iputils-ping nano less rsync net-tools | while read -r f; do
-    if [ -f "$f" ] && { [ -u "$f" ] || [ -g "$f" ]; }; then echo "$f"; fi; done')
-[[ -z $c ]] || die "setuid or setgid: $c"
+check_tools
+# And the bash that bko-rescue's shell starts has completion.  In a session of its
+# own: an interactive bash would take this terminal.
 setsid -w chroot "$root" env -i PATH=/usr/sbin:/usr/bin HOME=/root TERM=vt100 \
     bash --rcfile /usr/lib/backotter/bashrc -ic 'complete -p -D' >/dev/null 2>&1 </dev/null ||
     die "bash with /usr/lib/backotter/bashrc has no completion"

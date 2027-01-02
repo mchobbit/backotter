@@ -1,9 +1,9 @@
 # shellcheck shell=sh
-# bash with completion, nano and rsync on the BSDs' rescue images, from their own
-# packages (stick/bsd_pkgs.py fetches and checks them).  Sourced by the four
-# build.sh as root in the build VM, with $in (the in/ directory) set; in/ has
-# the packages, their tools.list, and bashrc (stick/layer's start-up file for
-# bash).  die is build.sh's.
+# bash with completion, ddrescue, nano, rsync and smartctl on the BSDs' rescue
+# images, from their own packages (stick/bsd_pkgs.py fetches and checks them).
+# Sourced by the four build.sh as root in the build VM, with $in (the in/
+# directory) set; in/ has the packages, their tools.list, and bashrc
+# (stick/layer's start-up file for bash).  die is build.sh's.
 #
 #   tools_stage          unpack the packages into TOOLS_STAGE, trimmed
 #   tools_kib            what is there, in KiB
@@ -179,10 +179,14 @@ tools_run() {
 
 tools_try() {
     b=/$TOOLS_PREFIX/bin
-    for c in bash nano rsync; do
-        v=$(tools_run "$1" "$b/$c" --version 2>&1) || die "$c doesn't run: $v"
+    for c in bin/bash bin/ddrescue bin/nano bin/rsync sbin/smartctl; do
+        v=$(tools_run "$1" "/$TOOLS_PREFIX/$c" --version 2>&1) || die "${c#*/} doesn't run: $v"
         echo "Tools: $(echo "$v" | sed q)"
     done
+    # Its own list of drives: bsd_pkgs.py leaves the package's file of them out.
+    n=$(tools_run "$1" "/$TOOLS_PREFIX/sbin/smartctl" -P showall 2>&1 | sed -n 's/^Total number of entries *: *//p')
+    [ "${n:-0}" -gt 0 ] || die "smartctl has no drive database"
+    echo "Tools: smartctl knows $n kinds of drives"
     for c in ifconfig ping less; do
         tools_run "$1" /bin/sh -c "command -v $c" >/dev/null || die "the base system has no $c"
     done

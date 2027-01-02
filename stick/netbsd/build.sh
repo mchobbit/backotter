@@ -322,7 +322,7 @@ assemble() {
         xz -dc "$s" | tar -C "$r" -xpf -
     done
     configure "$r"
-    . "$in/tools.sh"            # bash, nano and rsync
+    . "$in/tools.sh"            # bash, ddrescue, nano, rsync and smartctl
     tools_install "$r"
 
     echo "Making the file systems"

@@ -1,0 +1,9 @@
+# Files that the rescue image leaves out, also when the running stick upgrades a package.
+# build-backotter-layer.sh (tame_tools) removes the same ones.  ntfs-3g's mount helpers would
+# put every `mount -t ntfs` (bko-store's too) through FUSE; hdparm's hook sends settings to
+# the disks.
+# See docs/design/rescue-tui.md, "More tools".
+path-exclude=/usr/sbin/mount.ntfs
+path-exclude=/usr/sbin/mount.ntfs-3g
+path-exclude=/usr/sbin/mount.lowntfs-3g
+path-exclude=/usr/lib/systemd/system-sleep/hdparm

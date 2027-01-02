@@ -121,6 +121,21 @@ initrd, so there is one copy.  `MASK_UNITS` gains e2scrub_reap.service,
 e2scrub_all.timer, fstrim.timer, xfs_scrub_all.timer, systemd-pstore.service
 and systemd-hibernate-clear.service.
 
+Since 2027-01-02 the layer has more tools for whoever sits at the console
+(rescue-tui.md, "More tools"), and keeps what they bring from acting by
+itself.  So `MASK_RULES` has five names, and `ro-boot-udev-masked` looks for
+all five:
+
+- 85-hdparm.rules, and hdparm's sleep hook (removed): they send a power
+  setting to the disks.
+- smartmontools.service (`smartd`): it watches the disks.
+- 70-nvmf-autoconnect.rules, nvmf-autoconnect.service,
+  nvmefc-boot-connections.service and nvmf-connect-nbft.service: they attach
+  NVMe disks over a network.
+
+These are masked in the layer only: the initrd has none of those packages, and
+still gets the first three masks alone.
+
 Nothing on the stick relies on what's masked:
 
 - bko-holt creates its arrays and VGs itself, activates with

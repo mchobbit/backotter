@@ -1,4 +1,4 @@
-"""The BSD images' bash, nano and rsync: stick/bsd_pkgs.py (the fetch, offline here: made-up
+"""The BSD images' bash, ddrescue, nano, rsync and smartctl: stick/bsd_pkgs.py (the fetch, offline here: made-up
 indexes, a key made for the test, and a server on this machine) and stick/bsd/tools.sh (the install, on a made-up root
 with stand-ins for chroot, mount and chown).  The real packages run only on the BSDs."""
 import base64
@@ -416,7 +416,12 @@ class Words(unittest.TestCase):
         self.assertEqual(set(B.TABLE), {"freebsd", "netbsd", "openbsd", "dragonfly"})
         for p in B.TABLE:
             self.assertIn(f'bsd_pkgs.py" {p} "', rd(os.path.join(STICK, p, "platform.conf")))
-            self.assertTrue({"bash", "bash-completion", "nano"} < set(B.TABLE[p]["want"]), p)
+            self.assertTrue({"bash", "bash-completion", "ddrescue", "nano", "smartmontools"} < set(B.TABLE[p]["want"]), p)
+            # smartctl alone of smartmontools: nothing that could start smartd.
+            only = [x.rsplit("/", 1)[1] for x in B.TABLE[p]["only"]["smartmontools"]]
+            self.assertLessEqual(set(only), {"smartctl", "smartctl.8", "smartctl.8.gz", "licenses"}, p)
+            prefix = "usr/pkg" if p == "netbsd" else "usr/local"
+            self.assertEqual(B.TABLE[p]["only"]["smartmontools"][0], prefix + "/sbin/smartctl")
         for p in ("illumos", "haiku"):
             self.assertNotIn("bsd_pkgs", rd(os.path.join(STICK, p, "platform.conf")))
 
@@ -499,7 +504,8 @@ class Tools(unittest.TestCase):
                   '*"$FAKE_FAIL"*) echo "no library"; exit 1 ;;\n'
                   '*/etc/defaults/rc.conf*) exec /bin/sh -c "$(echo "$4" | sed "s|/etc/defaults|$1&|")" ;;\n'
                   '*ldconfig*) echo made >"$1/var/run/$FAKE_HINTS" ;;\n'
-                  '*--version*) echo "x 1" ;;\n*-ic*) echo 7 ;;\nesac\n')
+                  '*--version*) echo "x 1" ;;\n*-ic*) echo 7 ;;\n'
+                  '*showall*) printf "MODEL REGEXP: x\\n\\nTotal number of entries  :%5u\\n" "$FAKE_DRIVES" ;;\nesac\n')
         self.pkgs = []
 
     def stub(self, name, text):
@@ -510,10 +516,10 @@ class Tools(unittest.TestCase):
         self.pkgs.append(f"{name} 1.0 {name}.{ext} {'0' * 64} https://x.example/{name} {only}\n")
         wr(os.path.join(self.d, "in", "tools.list"), "".join(self.pkgs))
 
-    def run_it(self, system="FreeBSD", fail="nothing"):
+    def run_it(self, system="FreeBSD", fail="nothing", drives="752"):
         return subprocess.run([SH, os.path.join(self.d, "in", "tools.sh"), self.root], capture_output=True, text=True,
                               env={"PATH": os.path.join(self.d, "stub") + ":" + os.environ["PATH"], "FAKE_OS": system,
-                                   "FAKE_LOG": self.log, "FAKE_FAIL": fail,
+                                   "FAKE_LOG": self.log, "FAKE_FAIL": fail, "FAKE_DRIVES": drives,
                                    "FAKE_HINTS": "ld.so.hints" if system == "OpenBSD" else "ld-elf.so.hints"})
 
     def files(self):
@@ -548,6 +554,42 @@ class Tools(unittest.TestCase):
         self.assertIn(f"chroot {self.root} /sbin/ldconfig /usr/local/lib\n", log)
         self.assertEqual(log.splitlines()[-1], f"umount {self.root}/dev")
         self.assertEqual(sorted(os.listdir(self.d)), ["in", "log", "root", "stub"])     # no stage left
+
+    def test_smartctl_alone(self):
+        """Of smartmontools as each system packs it, by the table's own `only`: no smartd, and nothing that
+        starts it or runs daily."""
+        rest = ["etc/rc.d/smartd", "etc/periodic/daily/smart", "etc/smartd.conf.sample", "etc/smartd_warning.sh",
+                "share/examples/rc.d/smartd", "share/examples/smartmontools/smartd.conf", "share/smartmontools/drivedb.h",
+                "sbin/smartd", "sbin/update-smart-drivedb", "share/doc/smartmontools/COPYING"]
+        for p, system in (("freebsd", "FreeBSD"), ("netbsd", "NetBSD"), ("openbsd", "OpenBSD"), ("dragonfly", "DragonFly")):
+            with self.subTest(p):
+                self.setUp()
+                prefix = "usr/pkg/" if p == "netbsd" else "usr/local/"
+                only = B.TABLE[p]["only"]["smartmontools"]
+                mine = [x[len(prefix):] + ("/smartmontools-7.5/GPLv2+" if x.endswith("/licenses") else "") for x in only]
+                files = {n: "x" for n in mine + rest}
+                pkg = p in ("freebsd", "dragonfly")
+                if pkg:
+                    files = {"/" + prefix + n: x for n, x in files.items()}
+                elif p == "openbsd":
+                    files["/etc/rc.d/smartd"] = "x"     # as it is there, outside the prefix
+                before = self.files()
+                self.pkg("smartmontools", files, ",".join(only), ext="pkg" if pkg else "tgz")
+                r = self.run_it(system)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.files() - before, self.OURS | {prefix + n for n in mine})
+                self.assertIn("smartctl knows 752 kinds of drives", r.stdout)
+                log = rd(self.log)
+                for c in ("bin/ddrescue", "sbin/smartctl"):
+                    self.assertIn(f"/{prefix}{c} --version\n", log)
+
+    def test_no_drive_database(self):
+        for drives in ("0", "x"):
+            self.setUp()
+            self.pkg("a", {"/usr/local/bin/a": "x"})
+            r = self.run_it(drives=drives)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("smartctl has no drive database", r.stderr)
 
     def test_freebsd_15s_ldconfig_paths(self):
         """They name a variable, as in its /etc/defaults/rc.conf."""
@@ -609,7 +651,7 @@ class Tools(unittest.TestCase):
 
     def test_a_tool_that_fails(self):
         """Refused, with what it said; /dev is unmounted and the hints are gone all the same."""
-        for fail in ("rsync --version", "command -v ping", "--rcfile"):
+        for fail in ("rsync --version", "ddrescue --version", "smartctl --version", "showall", "command -v ping", "--rcfile"):
             with self.subTest(fail):
                 self.setUp()
                 self.pkg("a", {"/usr/local/bin/a": "x"})
@@ -633,8 +675,13 @@ class Image(unittest.TestCase):
                 self.assertEqual(subprocess.run([SH, "-n"], input=x, text=True).returncode, 0)
             for tool in ("bash", "nano", "rsync", "less", "ifconfig", "ping"):
                 self.assertIn(f'"{tool} ', mine[0], p)
-            self.assertEqual(sum(x.startswith("mf user-tools ") for x in
-                                 rd(os.path.join(STICK, p, "manifest.sh")).splitlines()), 1, p)
+            mf = [x for x in rd(os.path.join(STICK, p, "manifest.sh")).splitlines() if x.startswith("mf user-tools ")]
+            self.assertEqual(len(mf), 1, p)
+            if p in B.TABLE:
+                for tool in ("ddrescue", "smartctl"):
+                    self.assertIn(f'"{tool} --version"', mine[0], p)
+                want = {n.partition("--")[0] for n in B.TABLE[p]["want"]}
+                self.assertEqual(set(mf[0].split("(")[1].split(")")[0].split("|")), want, p)
 
     def test_checks_fail_without_the_tools(self):
         """On an image with none of them, each check says FAIL (boot-test.py's own check function)."""

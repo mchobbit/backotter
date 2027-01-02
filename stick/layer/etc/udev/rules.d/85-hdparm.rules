@@ -1,0 +1,4 @@
+# Masks /usr/lib/udev/rules.d/85-hdparm.rules: an /etc file of the same name replaces it.
+# That rule sends each disk, as it appears, hdparm's settings: -B254 (power management) where the
+# disk has it.  BackOtter never changes a machine's disks on its own; hdparm is here for a user to
+# type.  See docs/design/rescue-tui.md, "More tools".

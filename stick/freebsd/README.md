@@ -127,15 +127,21 @@ What changes from the memstick:
   symbol versions); see `../build-rustic-native.sh` for `SRC=` (local trees)
   and the rest.
 
-bash with TAB completion, nano and rsync aren't in the base system (ping, less and
-ifconfig are), so they come from FreeBSD's quarterly packages, with the libraries
-they need, since 2027-01-01.  `fetch` runs `../bsd_pkgs.py`, which takes today's versions
+bash with TAB completion, ddrescue, nano, rsync and smartctl aren't in the base system
+(ping, less and ifconfig are), so they come from FreeBSD's quarterly packages, with the libraries
+they need, since 2027-01-01 (ddrescue and smartctl: 2027-01-02).
+`fetch` runs `../bsd_pkgs.py`, which takes today's versions
 each time and keeps them in `tools/` beside the other media.  The index is
 signed: its key must be FreeBSD's package key, whose fingerprint is in `bsd_pkgs.py`.
 `../bsd/tools.sh` unpacks them into `/usr/local` as `build.sh assemble` runs, without headers,
 translations, info pages and rsync's service script, and runs each in the image's root.
 The memstick's directories of mode 0 in `/usr/local` become 755, so that every user can read
 the completions.
+Of smartmontools only `smartctl` is taken, with its manual page and licence texts: not `smartd`, so nothing
+watches the disks by itself, and not the script that updates the drive database, as the
+root is read-only.  `smartctl` has that database built in, as new as the package.
+For an NVMe disk name the controller: `smartctl -a /dev/nvme0`, not `/dev/nda0`.
+All these packages add 13.0 MiB to the root (measured on UFS), ddrescue and smartctl 1.2 of it.
 `/usr/local/lib/backotter/tools.txt` lists them, with where each came from.  root's login
 shell and `/bin/sh` stay the system's: bko-rescue's shell and the console menu start bash
 with `/usr/local/lib/backotter/bashrc`, which `/root/.bashrc` reads too.

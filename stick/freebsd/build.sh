@@ -390,7 +390,7 @@ install -m 755 in/restic-bko root/usr/local/bin/
 install -m 755 in/bko-holt root/usr/local/bin/
 install -m 755 in/bko-rescue root/usr/local/bin/
 install -m 644 in/backotter.json root/.disk/
-# bash, nano and rsync; before /root is copied below (its .bashrc).
+# bash, ddrescue, nano, rsync and smartctl; before /root is copied below (its .bashrc).
 in=$PWD/in
 . in/tools.sh
 tools_install "$PWD/root"

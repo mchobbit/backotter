@@ -8,7 +8,7 @@ mf bin:restic-bko 'f=$(command -v restic-bko) && cksum -a sha256 "$f" | sed "s/.
 mf bin:rustic-bko 'f=$(command -v rustic-bko) && cksum -a sha256 "$f" | sed "s/.*= //"'
 mf bin:bko-holt 'f=$(command -v bko-holt) && cksum -a sha256 "$f" | sed "s/.*= //"'
 mf bin:bko-rescue 'f=$(command -v bko-rescue) && cksum -a sha256 "$f" | sed "s/.*= //"'
-mf user-tools 'grep -E "^(bash|bash-completion|nano|rsync) " /usr/local/lib/backotter/tools.txt | cut -d" " -f1,2'
+mf user-tools 'grep -E "^(bash|bash-completion|ddrescue|nano|rsync|smartmontools) " /usr/local/lib/backotter/tools.txt | cut -d" " -f1,2'
 mf tool:gpt 'f=$(command -v gpt) && cksum -a sha256 "$f" | sed "s/.*= //"'
 mf tool:dkctl 'f=$(command -v dkctl) && cksum -a sha256 "$f" | sed "s/.*= //"'
 mf tool:disklabel 'f=$(command -v disklabel) && cksum -a sha256 "$f" | sed "s/.*= //"'

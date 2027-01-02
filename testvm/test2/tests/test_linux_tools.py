@@ -87,11 +87,16 @@ class Lists(unittest.TestCase):
         self.assertNotIn("TOOL_NEEDS", install[:install.index(">/dev/null")])
 
     def test_the_rule_masks(self):
-        """One file each in stick/layer, with no rule in it, and the image's check names them all."""
+        """One file each in stick/layer, with no rule in it, and the image's check names them all.
+        Beside them only BackOtter's own rules, each named here."""
+        own = ["62-backotter-force-screen.rules"]   # turns the picture on when no display is found
         rules = words("MASK_RULES")
         self.assertLessEqual({"85-hdparm.rules", "70-nvmf-autoconnect.rules"}, set(rules))
         d = STICK / "layer" / "etc" / "udev" / "rules.d"
-        self.assertEqual(sorted(rules), sorted(os.listdir(d)))
+        self.assertFalse(set(own) & set(rules))
+        self.assertEqual(sorted(rules + own), sorted(os.listdir(d)))
+        for r in own:
+            self.assertTrue([x for x in (d / r).read_text().splitlines() if x.strip() and not x.startswith("#")], r)
         for r in rules:
             for x in (d / r).read_text().splitlines():
                 self.assertTrue(x.startswith("#"), (r, x))
